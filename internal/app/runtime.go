@@ -2367,6 +2367,7 @@ func (service *trackedService) Generate(ctx context.Context, request aistudio.Ge
 	api.SetAccessLogGenerationConfig(ctx, request.Config)
 	api.SetAccessLogGenerationInput(ctx, request)
 	api.StartAccessLog(ctx)
+	request.Contents = aistudio.DropUnsupportedAssistantMedia(request.Contents)
 	request.Model = service.catalogModelID(ctx, request.Model)
 	requestCtx, cancel, err := service.dataRequestContext(ctx)
 	if err == nil && suffixErr != nil {

@@ -853,6 +853,8 @@ func (s *PooledService) CountTokens(ctx context.Context, request TokenCountReque
 	if opts.StripThoughtSignatures {
 		request.Contents = stripThoughtSignatures(request.Contents)
 	}
+	var droppedMedia *assistantMediaCountMap
+	request.Contents, droppedMedia = dropUnsupportedAssistantMedia(request.Contents, true)
 	systemOnly := len(request.Contents) == 0
 	if systemOnly {
 		if strings.TrimSpace(SystemText(request.System)) == "" {
@@ -870,6 +872,9 @@ func (s *PooledService) CountTokens(ctx context.Context, request TokenCountReque
 	})
 	if systemOnly && len(count.Contents) == 1 {
 		count = systemOnlyCount(count)
+	}
+	if err == nil && droppedMedia != nil {
+		count.Contents = droppedMedia.restore(count.Contents, count.System != nil)
 	}
 	return count, err
 }
