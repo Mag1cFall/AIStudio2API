@@ -17,15 +17,20 @@ import StyleDropdown from './StyleDropdown.vue'
 import { useSamplePlayer } from './sample'
 import { accentOptions, paceOptions, useSpeech, type StylePreset } from './speech'
 import { voiceTraits, voiceValue } from './speech-voices'
+import { useCustomVoices } from './voices'
 
 const open = defineModel<boolean>('open', { required: true })
 const props = defineProps<{ speaker: number }>()
+const emit = defineEmits<{ create: [] }>()
 const { t, locale } = useI18n()
 const speech = useSpeech()
 const { state, voices, daikon, styles } = speech
 const { playingSample, loadingSample, toggleSample, stopSample } = useSamplePlayer()
 const current = computed(() => state.speakers[props.speaker]!)
 const currentDetail = computed(() => speech.voiceDetail(current.value.voice))
+const { customVoices, customVoice, voiceSample, deleteVoice } = useCustomVoices()
+// customSamples 是已读取的自定义声音试听地址
+const customSamples = ref<Record<string, string>>({})
 
 // FilterKey 是音色筛选项
 type FilterKey = 'locale' | 'gender' | 'pitch' | 'trait' | 'use_case'
@@ -125,6 +130,30 @@ const groups = computed(() => {
   return drill.value ? result.filter((group) => group.id === drill.value) : result
 })
 const drillGroup = computed(() => groups.value.find((group) => group.id === drill.value))
+// customShown 是声音库顶部列出的自定义声音，按搜索词匹配名称与描述，使用筛选或查看分组时隐藏
+const customShown = computed(() => {
+  const query = search.value.trim().toLowerCase()
+  if (drill.value || Object.values(filters.value).some(Boolean)) return []
+  return customVoices.value.filter(
+    (voice) =>
+      !query ||
+      [voice.display_name, voice.prompted?.input].some((value) =>
+        value?.toLowerCase().includes(query),
+      ),
+  )
+})
+
+// playCustom 播放自定义声音的试听音频
+async function playCustom(id: string): Promise<void> {
+  customSamples.value[id] ??= await voiceSample(id)
+  await toggleSample(customSamples.value[id]!)
+}
+
+// removeCustom 删除自定义声音，正在使用它的说话人都换回默认音色
+async function removeCustom(id: string): Promise<void> {
+  await deleteVoice(id)
+  speech.ensureVoices()
+}
 
 // choose 为当前说话人选择音色
 function choose(name: string): void {
@@ -218,10 +247,33 @@ watch(open, (value) => {
         <div class="current-voice-card">
           <div class="current-voice-info">
             <span class="current-voice-caption">{{ t('pg.currentVoice') }}</span>
-            <span class="current-voice-name">{{ current.voice || t('pg.none') }}</span>
+            <span class="current-voice-name">{{
+              current.voice ? speech.voiceLabel(current.voice) : t('pg.none')
+            }}</span>
           </div>
           <button
-            v-if="currentDetail?.sample_url"
+            v-if="customVoice(current.voice)"
+            v-tooltip.left="
+              playingSample === customSamples[current.voice] ? t('pg.pause') : t('pg.play')
+            "
+            type="button"
+            class="play-pill"
+            :aria-label="t('pg.playVoiceSample')"
+            @click="playCustom(current.voice)"
+          >
+            <UiIcon
+              :name="
+                loadingSample && loadingSample === customSamples[current.voice]
+                  ? 'spinner'
+                  : playingSample && playingSample === customSamples[current.voice]
+                    ? 'stopFill'
+                    : 'playFill'
+              "
+              :size="16"
+            />
+          </button>
+          <button
+            v-else-if="currentDetail?.sample_url"
             v-tooltip.left="
               playingSample === currentDetail.sample_url ? t('pg.pause') : t('pg.play')
             "
@@ -252,6 +304,10 @@ watch(open, (value) => {
               :aria-label="t('pg.searchVoices')"
             />
           </label>
+          <button type="button" ms-button class="ms-button-secondary" @click="emit('create')">
+            <UiIcon name="add" :size="18" />
+            {{ t('pg.newVoice') }}
+          </button>
         </div>
         <div class="filter-chips-row">
           <DropdownMenuRoot v-for="filter in filterKeys" :key="filter.key" :modal="false">
@@ -315,6 +371,75 @@ watch(open, (value) => {
             <div class="drilldown-title-group">
               <span class="group-title">{{ drillGroup.title }}</span>
               <span class="group-count">{{ drillGroup.total }}</span>
+            </div>
+          </div>
+          <div v-if="customShown.length > 0" class="voice-group">
+            <div class="voice-group-header">
+              <span class="group-title">{{ t('pg.customVoices') }}</span>
+            </div>
+            <div class="voice-group-items">
+              <div
+                v-for="voice in customShown"
+                :key="voice.id"
+                class="voice-card"
+                :class="{ selected: voice.id === current.voice }"
+              >
+                <UiIcon
+                  v-if="voice.id === current.voice"
+                  name="check"
+                  :size="18"
+                  class="voice-lead-check"
+                />
+                <button
+                  type="button"
+                  class="voice-card-content"
+                  :aria-label="voice.display_name"
+                  @click="choose(voice.id)"
+                >
+                  <span class="voice-row-primary">
+                    <span class="voice-name">{{ voice.display_name }}</span>
+                  </span>
+                  <span v-tooltip.below="voice.prompted?.input" class="voice-subtitle">{{
+                    t('pg.customVoiceBase')
+                      .replace('{voice}', voice.base_voice ?? '')
+                      .replace('{description}', voice.prompted?.input ?? '')
+                  }}</span>
+                </button>
+                <div class="voice-row-actions">
+                  <button
+                    v-tooltip.below="t('pg.deleteVoice')"
+                    type="button"
+                    ms-button
+                    class="ms-button-borderless ms-button-icon voice-action-btn"
+                    :aria-label="t('pg.deleteVoice')"
+                    @click="removeCustom(voice.id)"
+                  >
+                    <UiIcon name="delete" :size="18" />
+                  </button>
+                  <button
+                    v-tooltip.below="
+                      playingSample && playingSample === customSamples[voice.id]
+                        ? t('pg.pause')
+                        : t('pg.play')
+                    "
+                    type="button"
+                    class="play-pill"
+                    :aria-label="t('pg.playVoiceSample')"
+                    @click="playCustom(voice.id)"
+                  >
+                    <UiIcon
+                      :name="
+                        loadingSample && loadingSample === customSamples[voice.id]
+                          ? 'spinner'
+                          : playingSample && playingSample === customSamples[voice.id]
+                            ? 'stopFill'
+                            : 'playFill'
+                      "
+                      :size="16"
+                    />
+                  </button>
+                </div>
+              </div>
             </div>
           </div>
           <div v-for="group in groups" :key="group.id" class="voice-group">
@@ -402,7 +527,11 @@ watch(open, (value) => {
               </div>
             </div>
           </div>
-          <p v-if="filtering && matched.length === 0" role="status" class="empty-state">
+          <p
+            v-if="filtering && matched.length === 0 && customShown.length === 0"
+            role="status"
+            class="empty-state"
+          >
             {{ t('pg.noVoicesMatch') }}
           </p>
         </section>

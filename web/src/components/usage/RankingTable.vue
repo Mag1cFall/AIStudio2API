@@ -21,6 +21,8 @@ type Pairs = UsagePair[]
 const props = defineProps<{
   report: UsageReport
   loadPairs: (dimension: Breakdown, key: string) => Promise<Pairs>
+  // apiKeys 表示列出 API key 标签页
+  apiKeys: boolean
 }>()
 const emit = defineEmits<{
   filter: [dimension: UsageDimension, key: string]
@@ -30,16 +32,22 @@ const emit = defineEmits<{
 const { t, errorText } = useI18n()
 const { compact, integer, duration, percent, dimensionLabel } = useUsageFormat()
 const id = useId()
-const tabs: Tab[] = ['account', 'model', 'channel', 'protocol', 'state', 'status']
-const tab = ref<Tab>(
-  readPreference('usage.rankingTab', 'account', (value) => tabs.includes(value as Tab)),
+const allTabs: Tab[] = ['account', 'model', 'channel', 'protocol', 'state', 'api_key', 'status']
+const tabs = computed(() => allTabs.filter((item) => item !== 'api_key' || props.apiKeys))
+const chosen = ref<Tab>(
+  readPreference('usage.rankingTab', 'account', (value) => allTabs.includes(value as Tab)),
 )
+// tab 是显示的标签页，记住的 API key 标签页不可用时显示账户
+const tab = computed<Tab>({
+  get: () => (tabs.value.includes(chosen.value) ? chosen.value : 'account'),
+  set: (value) => (chosen.value = value),
+})
 const sort = ref<{ key: SortKey; descending: boolean }>({ key: 'requests', descending: true })
 const expanded = ref(new Set<string>())
 // shown 是显示组合明细的行：展开的行与正在收起的行，收起过渡结束后移除
 const shown = ref(new Set<string>())
-watch(tab, (value) => {
-  writePreference('usage.rankingTab', value)
+watch(chosen, (value) => writePreference('usage.rankingTab', value))
+watch(tab, () => {
   expanded.value = new Set()
   shown.value = new Set()
 })

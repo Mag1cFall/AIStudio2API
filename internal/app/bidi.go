@@ -15,6 +15,10 @@ func (service *trackedService) OpenBidi(ctx context.Context, request aistudio.Bi
 	request.Model = service.mappedModel(request.Model)
 	api.SetAccessLogTarget(ctx, request.Model, "")
 	request.Model = service.catalogModelID(ctx, request.Model)
+	if err := service.modelUnavailable(request.Model); err != nil {
+		api.SetAccessLogError(ctx, err)
+		return nil, err
+	}
 	requestCtx, cancel, err := service.bidiRequestContext(ctx)
 	if err != nil {
 		api.SetAccessLogError(ctx, err)

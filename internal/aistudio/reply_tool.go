@@ -81,6 +81,24 @@ func reportReplyToolBypassed(ctx context.Context) {
 	}
 }
 
+// ReplyToolActive 判断请求在租约账户与当前通道上实际是否启用回复工具，与 Generate 共用同一资格判定
+func (l *AccountLease) ReplyToolActive(request GenerateRequest, modelID string) bool {
+	if !request.ReplyTool {
+		return false
+	}
+	model, ok := l.Model(modelID)
+	if !ok {
+		return false
+	}
+	route := l.InteractionRoute(modelID)
+	if route.IsInteraction() {
+		return false
+	}
+	defaults := modelGenerationDefaults(model)
+	defaults.InteractionStream, defaults.InteractionTask = route.IsStream(), route.IsTask()
+	return replyToolEligible(request, modelEntry{model: model, defaults: defaults}, l.Channel() == ChannelBuild, model.Capabilities["assistant_route"])
+}
+
 // replyToolEligible 判断本次生成是否启用回复工具：仅限 Playground 通道的文本生成，排除结构化输出、强制或禁止工具调用、非文本模型与同名函数
 func replyToolEligible(request GenerateRequest, entry modelEntry, build bool, assistant bool) bool {
 	if !request.ReplyTool || build || assistant || entry.defaults.InteractionStream || entry.defaults.InteractionTask {

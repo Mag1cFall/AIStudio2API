@@ -14,6 +14,7 @@ import {
 } from '@/access/endpoints'
 import { maskKey, splitKeys } from '@/apikey'
 import { useI18n, type TranslationKey } from '@/i18n'
+import { truncateCodePoints } from '@/text'
 import type { IconName } from '@/icons'
 import { formatLogNumber } from '@/logs'
 import { defaultChatModel } from '@/playground/catalog'
@@ -209,7 +210,7 @@ async function runTest(): Promise<void> {
             .content ?? ''
         return text.trim() === ''
           ? t('access.testEmptyReply')
-          : t('access.testReply').replace('{text}', text.trim().slice(0, 200))
+          : t('access.testReply').replace('{text}', truncateCodePoints(text.trim(), 200))
       },
     )
   testing.value = false

@@ -99,16 +99,17 @@ const expanded = ref(false)
 // hidden 是收起时一行放不下的标签数，排在最后的这些标签不显示
 const hidden = ref(0)
 
-// measure 统计收起时一行放不下的标签数：换到第一行以外或在第一行被截断的标签及其后的标签
+// measure 统计收起时一行放不下的标签数：第一个标签之后换到第一行以外或在第一行被截断的标签及其后的标签
 function measure(): void {
   if (expanded.value) return
   const items = Array.from(list.value!.children) as HTMLElement[]
   const overflow = items.findIndex(
-    (item) =>
-      item.offsetTop > items[0]!.offsetTop ||
-      Array.from(item.querySelectorAll<HTMLElement>('.truncate')).some(
-        (text) => text.scrollWidth > text.clientWidth,
-      ),
+    (item, index) =>
+      index > 0 &&
+      (item.offsetTop > items[0]!.offsetTop ||
+        Array.from(item.querySelectorAll<HTMLElement>('.truncate')).some(
+          (text) => text.scrollWidth > text.clientWidth,
+        )),
   )
   hidden.value = overflow === -1 ? 0 : items.length - overflow
 }
@@ -156,7 +157,7 @@ function proxyText(proxies: string[]): string {
       :class="
         expanded
           ? 'col-span-full mt-2 max-h-40 cursor-auto overflow-y-auto rounded-md border border-line bg-panel p-2'
-          : 'h-6 overflow-hidden'
+          : 'h-6 overflow-hidden max-md:col-span-full max-md:mt-2'
       "
     >
       <span

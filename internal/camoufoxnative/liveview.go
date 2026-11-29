@@ -59,12 +59,13 @@ var errLiveViewReplaced = errors.New("登录窗口已在其他连接中打开")
 
 // LiveView 把无头隔离登录浏览器的画面推给管理页登录窗口，并把窗口中的输入转发给浏览器
 type LiveView struct {
-	mu        sync.Mutex
-	status    string
-	frame     *liveFrame
-	frameSeq  int
-	dialog    *liveDialog
-	dialogSeq int
+	mu          sync.Mutex
+	status      string
+	statusError string
+	frame       *liveFrame
+	frameSeq    int
+	dialog      *liveDialog
+	dialogSeq   int
 	// contexts 为顶层页面，按打开顺序排列，画面取最后一个
 	contexts []string
 	viewer   *liveViewer
@@ -143,14 +144,20 @@ func (view *LiveView) notify() {
 	}
 }
 
-// setStatus 更新登录阶段，view 为 nil 时不做任何事
+// setStatus 更新登录阶段并清除阶段提示错误，view 为 nil 时不做任何事
 func (view *LiveView) setStatus(status string) {
+	view.setStatusWithError(status, "")
+}
+
+// setStatusWithError 更新登录阶段与非致命核对失败原因，view 为 nil 时不做任何事
+func (view *LiveView) setStatusWithError(status, errText string) {
 	if view == nil {
 		return
 	}
 	view.mu.Lock()
 	defer view.mu.Unlock()
 	view.status = status
+	view.statusError = errText
 	view.notify()
 }
 
@@ -224,7 +231,7 @@ func (view *LiveView) enqueue(input liveInput) {
 
 // push 在状态变化时向登录窗口写出登录阶段、页面对话框与最新一帧画面
 func (view *LiveView) push(ctx context.Context, connection *websocket.Conn, viewer *liveViewer) error {
-	status, frameSeq, dialogSeq := "", 0, 0
+	status, statusError, frameSeq, dialogSeq := "", "", 0, 0
 	write := func(messageType int, data []byte) error {
 		if err := connection.SetWriteDeadline(time.Now().Add(liveViewWriteTimeout)); err != nil {
 			return err
@@ -247,13 +254,17 @@ func (view *LiveView) push(ctx context.Context, connection *websocket.Conn, view
 		case <-viewer.wake:
 		}
 		view.mu.Lock()
-		currentStatus, frame, currentFrame, dialog, currentDialog := view.status, view.frame, view.frameSeq, view.dialog, view.dialogSeq
+		currentStatus, currentError, frame, currentFrame, dialog, currentDialog := view.status, view.statusError, view.frame, view.frameSeq, view.dialog, view.dialogSeq
 		view.mu.Unlock()
-		if currentStatus != status {
-			if err := writeJSON(map[string]any{"type": "status", "status": currentStatus}); err != nil {
+		if currentStatus != status || currentError != statusError {
+			message := map[string]any{"type": "status", "status": currentStatus}
+			if currentError != "" {
+				message["error"] = currentError
+			}
+			if err := writeJSON(message); err != nil {
 				return err
 			}
-			status = currentStatus
+			status, statusError = currentStatus, currentError
 		}
 		if currentDialog != dialogSeq {
 			if err := writeJSON(map[string]any{"type": "dialog", "dialog": dialog}); err != nil {

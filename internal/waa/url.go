@@ -4,7 +4,7 @@ import (
 	cryptorand "crypto/rand"
 	"fmt"
 
-	whatwgurl "github.com/nlnwa/whatwg-url/url"
+	whatwgurl "github.com/nationallibraryofnorway/whatwg-url/url"
 )
 
 // urlParser 按 WHATWG URL 标准解析地址

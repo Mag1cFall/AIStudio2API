@@ -10,6 +10,7 @@ import { audioBlob, generateContent } from './api'
 import { modelMatches } from '../catalog'
 import { pageKindOf } from './kinds'
 import type { SpeechTemplate } from './speech-templates'
+import { useCustomVoices } from './voices'
 
 // SpeechProtocol 是语音页发送请求使用的公开协议
 type SpeechProtocol = 'gemini' | 'openai-speech'
@@ -54,6 +55,7 @@ export interface StylePreset {
 }
 
 const { t, locale } = useI18n()
+const { customVoice } = useCustomVoices()
 
 // daikonTags 是支持分段风格的 TTS 模型的表情与音效标签，插入为 <tag>
 const daikonTags =
@@ -233,9 +235,16 @@ const temperature = computed(
   () => state.settings.temperature ?? currentModel.value?.temperature ?? 1,
 )
 
-// voiceDetail 返回音色的介绍
+// voiceDetail 返回音色的介绍，自定义声音的介绍为它的描述
 function voiceDetail(name: string): VoiceDetail | undefined {
+  const custom = customVoice(name)
+  if (custom) return { name, descriptions: [custom.prompted?.input ?? ''] }
   return voices.value.find((voice) => voice.name === name)
+}
+
+// voiceLabel 返回音色在界面上的名称：自定义声音为它的名称，预置音色为音色名
+function voiceLabel(name: string): string {
+  return customVoice(name)?.display_name || name
 }
 
 // defaultVoice 返回第 index 位说话人的默认音色：与官网相同优先 Fola、Rami 或 Zephyr、Puck
@@ -313,6 +322,12 @@ function newDialog(): void {
   state.blocks = [{ id: newTurnID(), speaker: 0, style: '', text: '' }]
   state.scene = ''
   state.context = ''
+}
+
+// useVoice 与官网一致以新建的声音打开空白对话：第一位说话人使用该声音
+function useVoice(id: string): void {
+  newDialog()
+  state.speakers[0]!.voice = id
 }
 
 // close 回到语音页空态
@@ -421,7 +436,8 @@ function legacyPrompt(blocks: readonly SpeechBlock[], isMulti: boolean): string 
 function requestBody(model: Model, blocks: readonly SpeechBlock[]): Record<string, unknown> {
   const isMulti = multi.value
   const speakers = isMulti ? state.speakers : [state.speakers[0]!]
-  const voice = (name: string) => ({ prebuiltVoiceConfig: { voiceName: name } })
+  const voice = (name: string) =>
+    name.startsWith('voice_') ? { voice: name } : { prebuiltVoiceConfig: { voiceName: name } }
   const speechConfig = isMulti
     ? {
         multiSpeakerVoiceConfig: {
@@ -583,11 +599,14 @@ export function useSpeech() {
     usedSpeakers,
     temperature,
     voiceDetail,
+    voiceLabel,
     speakerName,
+    ensureVoices,
     ensureModel,
     setModel,
     reset,
     newDialog,
+    useVoice,
     close,
     useTemplate,
     addBlock,

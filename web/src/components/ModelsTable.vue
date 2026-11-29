@@ -2,6 +2,7 @@
 import { computed, ref } from 'vue'
 import { parseAccountBindings } from '@/accountBindings'
 import { api } from '@/api'
+import { apiVisible, buildChatModel, hiddenModels } from '@/apiModels'
 import { channelLabelKey, useI18n, type TranslationKey } from '@/i18n'
 import { capabilityNames, outputLimit, priceLines, tokenLimit } from '@/playground/catalog'
 import type { Account, Model, ServiceConfig, UpstreamChannel } from '@/types'
@@ -10,6 +11,7 @@ import AccountFilterMenu from './AccountFilterMenu.vue'
 import DetailDialog from './DetailDialog.vue'
 import UiIcon from './UiIcon.vue'
 import UiSelect, { keepSelected } from './UiSelect.vue'
+import UiSwitch from './UiSwitch.vue'
 
 const props = defineProps<{
   models: Model[]
@@ -26,6 +28,8 @@ const emit = defineEmits<{
 const { locale, t, errorText } = useI18n()
 const query = useQueryText('q')
 const selectedMethod = useQueryText('method')
+// visibility 是按是否在公开 API 中提供筛选：空为全部，shown 为提供，hidden 为不提供
+const visibility = useQueryText('api')
 const detail = ref<Model | null>(null)
 const saving = ref(false)
 
@@ -96,6 +100,28 @@ async function setModelAccounts(model: Model, ids: string[]): Promise<void> {
   )
 }
 
+// buildOff 判断模型是 -build 模型且 Build 对话模型已在设置中关闭
+function buildOff(model: Model): boolean {
+  return buildChatModel(model) && props.config?.build_chat_models !== true
+}
+
+// hiddenCount 是在公开 API 中不提供的模型数
+const hiddenCount = computed(
+  () => props.models.filter((model) => !apiVisible(model, props.config)).length,
+)
+
+// setShown 保存模型是否在公开 API 中提供，保存的是隐藏名单
+async function setShown(model: Model, shown: boolean): Promise<void> {
+  if (props.config === null) return
+  const hidden = hiddenModels(props.config.hide_models)
+  if (shown) hidden.delete(model.id)
+  else hidden.add(model.id)
+  await saveConfig(
+    { hide_models: [...hidden].join(',') },
+    t(shown ? 'models.apiShown' : 'models.apiHidden').replace('{model}', model.id),
+  )
+}
+
 // saveConfig 保存模型详情中修改的配置项并提示结果
 async function saveConfig(changes: Partial<ServiceConfig>, savedNotice: string): Promise<void> {
   saving.value = true
@@ -130,7 +156,9 @@ const filteredModels = computed(() => {
       )
     const matchesMethod =
       selectedMethod.value === '' || model.methods.includes(selectedMethod.value)
-    return matchesQuery && matchesMethod
+    const matchesVisibility =
+      visibility.value === '' || apiVisible(model, props.config) === (visibility.value === 'shown')
+    return matchesQuery && matchesMethod && matchesVisibility
   })
 })
 
@@ -241,12 +269,26 @@ function modelSummary(model: Model): string {
           <option value="">{{ t('models.allMethods') }}</option>
           <option v-for="method in methods" :key="method" :value="method">{{ method }}</option>
         </UiSelect>
-        <span v-if="!loading" class="shrink-0 text-xs text-gray-500 tabular-nums">{{
-          t(filteredModels.length === 1 ? 'models.countOne' : 'models.count').replace(
-            '{count}',
-            String(filteredModels.length),
-          )
-        }}</span>
+        <UiSelect
+          v-if="!loading && config"
+          v-model="visibility"
+          class="rounded-md border border-line bg-canvas px-2 py-1.5 text-xs text-gray-200 focus:border-blue-500 focus:outline-none"
+          :aria-label="t('models.apiVisibility')"
+        >
+          <option value="">{{ t('models.apiAll') }}</option>
+          <option value="shown">{{ t('models.apiShownFilter') }}</option>
+          <option value="hidden">{{ t('models.apiHiddenFilter') }}</option>
+        </UiSelect>
+        <span v-if="!loading" class="shrink-0 text-xs text-gray-500 tabular-nums"
+          >{{
+            t(filteredModels.length === 1 ? 'models.countOne' : 'models.count').replace(
+              '{count}',
+              String(filteredModels.length),
+            )
+          }}<template v-if="hiddenCount > 0">
+            · {{ t('models.hiddenCount').replace('{count}', String(hiddenCount)) }}</template
+          ></span
+        >
       </div>
 
       <div v-if="error" class="rounded border border-red-500/40 bg-red-500/10 p-4 text-red-300">
@@ -273,61 +315,88 @@ function modelSummary(model: Model): string {
           <span class="w-28 shrink-0 text-right">{{ t('models.context') }}</span>
           <span class="w-28 shrink-0 text-right">{{ t('models.output') }}</span>
           <span class="w-3.5 shrink-0" aria-hidden="true"></span>
+          <span
+            v-if="config"
+            v-tooltip="t('models.apiColumnHelp')"
+            class="w-8 shrink-0 text-center"
+            >{{ t('models.apiColumn') }}</span
+          >
         </div>
-        <button
+        <div
           v-for="model in filteredModels"
           :key="model.id"
-          type="button"
-          class="flex w-full items-center gap-3 border-b border-line/60 px-4 py-2 text-left transition hover:bg-raised"
-          @click="detail = model"
+          class="flex w-full items-center gap-3 border-b border-line/60 pr-4 transition hover:bg-raised"
         >
-          <div class="min-w-0 flex-1">
-            <div class="flex min-w-0 items-center gap-2">
-              <span v-tooltip.overflow="model.name" class="truncate text-sm text-gray-200">{{
-                model.name
-              }}</span>
+          <button
+            type="button"
+            class="flex min-w-0 flex-1 items-center gap-3 py-2 pl-4 text-left"
+            @click="detail = model"
+          >
+            <div class="min-w-0 flex-1">
+              <div class="flex min-w-0 items-center gap-2">
+                <span v-tooltip.overflow="model.name" class="truncate text-sm text-gray-200">{{
+                  model.name
+                }}</span>
+                <span
+                  v-if="model.paid"
+                  class="shrink-0 rounded border border-amber-700/60 bg-amber-900/20 px-1.5 py-0.5 text-xs font-medium text-amber-300"
+                >
+                  {{ t('models.paid') }}
+                </span>
+                <span
+                  v-if="hiddenHelp(model)"
+                  v-tooltip="t(hiddenHelp(model)!)"
+                  class="shrink-0 rounded border border-amber-700/60 bg-amber-900/20 px-1.5 py-0.5 text-xs font-medium text-amber-300"
+                >
+                  {{ t('models.hidden') }}
+                </span>
+                <span
+                  v-if="accountRisk(model)"
+                  v-tooltip="t('models.accountRiskHelp')"
+                  class="shrink-0 rounded border border-amber-700/60 bg-amber-900/20 px-1.5 py-0.5 text-xs font-medium text-amber-300"
+                >
+                  {{ t('models.accountRisk') }}
+                </span>
+              </div>
+              <code v-tooltip.overflow="model.id" class="block truncate text-xs text-blue-400">{{
+                model.id
+              }}</code>
+            </div>
+            <div class="hidden w-40 shrink-0 gap-1 sm:flex">
               <span
-                v-if="model.paid"
-                class="shrink-0 rounded border border-amber-700/60 bg-amber-900/20 px-1.5 py-0.5 text-xs font-medium text-amber-300"
+                v-for="channel in model.channels ?? []"
+                :key="channel"
+                class="rounded border border-green-900/50 bg-green-900/20 px-1.5 py-0.5 text-xs text-green-300"
               >
-                {{ t('models.paid') }}
-              </span>
-              <span
-                v-if="hiddenHelp(model)"
-                v-tooltip="t(hiddenHelp(model)!)"
-                class="shrink-0 rounded border border-amber-700/60 bg-amber-900/20 px-1.5 py-0.5 text-xs font-medium text-amber-300"
-              >
-                {{ t('models.hidden') }}
-              </span>
-              <span
-                v-if="accountRisk(model)"
-                v-tooltip="t('models.accountRiskHelp')"
-                class="shrink-0 rounded border border-amber-700/60 bg-amber-900/20 px-1.5 py-0.5 text-xs font-medium text-amber-300"
-              >
-                {{ t('models.accountRisk') }}
+                {{ t(channelLabelKey(channel)) }}
               </span>
             </div>
-            <code v-tooltip.overflow="model.id" class="block truncate text-xs text-blue-400">{{
-              model.id
-            }}</code>
-          </div>
-          <div class="hidden w-40 shrink-0 gap-1 sm:flex">
             <span
-              v-for="channel in model.channels ?? []"
-              :key="channel"
-              class="rounded border border-green-900/50 bg-green-900/20 px-1.5 py-0.5 text-xs text-green-300"
+              class="hidden w-28 shrink-0 text-right text-xs text-gray-300 tabular-nums sm:block"
             >
-              {{ t(channelLabelKey(channel)) }}
+              {{ tokenLimit(model.input_token_limit, locale) }}
             </span>
-          </div>
-          <span class="hidden w-28 shrink-0 text-right text-xs text-gray-300 tabular-nums sm:block">
-            {{ tokenLimit(model.input_token_limit, locale) }}
+            <span
+              class="hidden w-28 shrink-0 text-right text-xs text-gray-300 tabular-nums sm:block"
+            >
+              {{ tokenLimit(outputLimit(model), locale) }}
+            </span>
+            <UiIcon name="chevronRight" :size="14" class="shrink-0 text-gray-600" />
+          </button>
+          <span
+            v-if="config"
+            v-tooltip="buildOff(model) ? t('models.buildChatModelsOff') : undefined"
+            class="flex w-8 shrink-0 justify-center"
+          >
+            <UiSwitch
+              :id="`model-api-${model.id}`"
+              :model-value="apiVisible(model, config)"
+              :disabled="saving || buildOff(model)"
+              :aria-label="t('models.apiSwitch').replace('{model}', model.id)"
+              @update:model-value="setShown(model, $event)"
+            />
           </span>
-          <span class="hidden w-28 shrink-0 text-right text-xs text-gray-300 tabular-nums sm:block">
-            {{ tokenLimit(outputLimit(model), locale) }}
-          </span>
-          <UiIcon name="chevronRight" :size="14" class="shrink-0 text-gray-600" />
-        </button>
+        </div>
       </div>
     </div>
 

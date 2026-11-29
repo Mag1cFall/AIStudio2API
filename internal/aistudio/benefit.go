@@ -1,6 +1,7 @@
 package aistudio
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -156,6 +157,12 @@ func (e *ModelAccessError) HTTPStatus() int {
 // ErrorCode 返回 OpenAI 兼容的错误代码
 func (e *ModelAccessError) ErrorCode() string {
 	return "account_required"
+}
+
+// NoMoreEligibleAccounts 判断取号错误是剩余候选都不具备调用资格：没有可用账户或剩余候选权益不足
+func NoMoreEligibleAccounts(err error) bool {
+	var access *ModelAccessError
+	return errors.Is(err, ErrNoEligibleAccount) || errors.As(err, &access)
 }
 
 func modelAllowedByTier(model Model, tier BenefitTier) bool {

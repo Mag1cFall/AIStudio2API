@@ -71,8 +71,7 @@ const agentName = computed(() => {
         :aria-label="t('pg.selectAgentModel')"
         @click="openAgentModel(model!, choice())"
       >
-        <span>{{ agentName }}</span
-        ><UiIcon name="chevronRight" :size="16" />
+        <span>{{ agentName }}</span><UiIcon name="chevronRight" :size="16" />
       </button>
     </div>
   </div>

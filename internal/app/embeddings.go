@@ -16,6 +16,10 @@ func (service *trackedService) Embed(ctx context.Context, request aistudio.Embed
 	api.StartAccessLog(ctx)
 	request.Model = service.catalogModelID(ctx, request.Model)
 	modelID := strings.TrimPrefix(strings.TrimSpace(request.Model), "models/")
+	if err := service.modelUnavailable(request.Model); err != nil {
+		api.SetAccessLogError(ctx, err)
+		return aistudio.EmbeddingResult{}, err
+	}
 	requestCtx, cancel, err := service.dataRequestContext(ctx)
 	if err != nil {
 		api.SetAccessLogError(ctx, err)

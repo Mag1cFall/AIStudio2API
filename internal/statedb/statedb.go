@@ -29,7 +29,7 @@ func Open(path string, log func(level, message string, attrs ...any)) (*Store, e
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return nil, err
 	}
-	db, err := sqlitedb.Open(path, schema, 0)
+	db, _, err := sqlitedb.Open(path, schema, 0)
 	if err != nil {
 		return nil, fmt.Errorf("初始化续接状态库: %w", err)
 	}

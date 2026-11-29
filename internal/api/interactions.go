@@ -131,7 +131,7 @@ func (s *server) handleInteraction(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	r = r.WithContext(ctx)
-	events, err := s.service.Generate(ctx, generate)
+	events, err := s.generate(ctx, generate)
 	if err == nil && request.Stream {
 		events, _, err = awaitStreamStart(ctx, events)
 	}

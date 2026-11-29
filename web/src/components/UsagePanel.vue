@@ -2,11 +2,21 @@
 import { computed, onActivated, onDeactivated, provide, ref, shallowRef, watch } from 'vue'
 import { api } from '@/api'
 import { useI18n } from '@/i18n'
-import type { Model, UsageDimension, UsagePair, UsageReport, UsageStats } from '@/types'
+import type {
+  Account,
+  Cooldown,
+  Model,
+  UsageDimension,
+  UsagePair,
+  UsageReport,
+  UsageStats,
+} from '@/types'
 import UiIcon from './UiIcon.vue'
 import UiSelect, { keepSelected } from './UiSelect.vue'
 import FilterMenu from './FilterMenu.vue'
+import ApiKeyUsage from './usage/ApiKeyUsage.vue'
 import KpiCard from './usage/KpiCard.vue'
+import QuotaOverview from './usage/QuotaOverview.vue'
 import RangePicker from './usage/RangePicker.vue'
 import RankingTable from './usage/RankingTable.vue'
 import RecordsTable from './usage/RecordsTable.vue'
@@ -24,7 +34,7 @@ import {
   type RangePreset,
 } from './usage/model'
 
-const props = defineProps<{ models: Model[] }>()
+const props = defineProps<{ models: Model[]; accounts: Account[]; cooldowns: Cooldown[] }>()
 const { t, errorText } = useI18n()
 const { compact, integer, usd, percent, duration, dateTime, dimensionLabel } = useUsageFormat()
 const state = useUsageState()
@@ -61,6 +71,14 @@ const minute = computed(() => Math.floor(now.value / 60_000) * 60_000)
 const resolved = computed(() => resolveRange(state, new Date(minute.value)))
 const live = computed(() => liveRange(state.range))
 const hasFilters = computed(() => dimensions.some((item) => (state.filters[item] ?? []).length > 0))
+// apiKeys 表示时间范围内出现过至少两个 API key，此时 API key 才作为维度出现
+const apiKeys = computed(
+  () => (report.value?.options.api_key ?? []).filter((value) => value !== '').length >= 2,
+)
+// shownDimensions 是筛选栏与堆叠方式列出的维度
+const shownDimensions = computed(() =>
+  dimensions.filter((item) => item !== 'api_key' || apiKeys.value),
+)
 const scope = computed(() => JSON.stringify([state.range, state.from, state.to, state.filters]))
 
 // baseQuery 在调用时解析时间范围并写入范围与筛选参数，自定义范围无效时返回 null
@@ -122,6 +140,11 @@ watch(
   () => JSON.stringify([state.range, state.from, state.to, state.stack, state.filters]),
   () => void load(),
 )
+
+// API key 维度消失时按模型堆叠
+watch(apiKeys, (value) => {
+  if (!value && state.stack === 'api_key') state.stack = 'model'
+})
 
 // tick 每秒更新时钟，到期且页面可见时自动刷新
 function tick(): void {
@@ -399,7 +422,7 @@ const statusOptions = computed(() =>
       <RangePicker :range="state.range" :resolved="resolved" @apply="applyRange" />
       <span class="mx-1 hidden h-5 w-px bg-line sm:block" aria-hidden="true"></span>
       <FilterMenu
-        v-for="dimension in dimensions"
+        v-for="dimension in shownDimensions"
         :key="dimension"
         :label="t(`usage.dimension.${dimension}`)"
         :options="filterOptions(dimension)"
@@ -535,11 +558,31 @@ const statusOptions = computed(() =>
             <UsageCharts
               :report="report"
               :stack="state.stack"
+              :dimensions="shownDimensions"
               @update:stack="state.stack = $event"
             />
+          </template>
+          <div class="grid grid-cols-1 gap-4 xl:grid-cols-2">
+            <QuotaOverview
+              :class="{ 'xl:col-span-2': !apiKeys || report.totals.requests === 0 }"
+              :accounts="accounts"
+              :cooldowns="cooldowns"
+              :models="models"
+              :refresh-key="recordsRefresh"
+              :quota-day="state.range === 'quotaDay'"
+              @quota-day="applyRange('quotaDay', '', '')"
+            />
+            <ApiKeyUsage
+              v-if="apiKeys && report.totals.requests > 0"
+              :report="report"
+              @filter="addFilter('api_key', $event)"
+            />
+          </div>
+          <template v-if="report.totals.requests > 0">
             <RankingTable
               :report="report"
               :load-pairs="loadPairs"
+              :api-keys="apiKeys"
               @filter="addFilter"
               @status="state.status = $event"
             />
@@ -551,6 +594,7 @@ const statusOptions = computed(() =>
               :total="report.totals.requests"
               :status-options="statusOptions"
               :refresh-key="recordsRefresh"
+              :api-keys="apiKeys"
               @update:status="state.status = $event"
               @update:search="state.search = $event"
             />

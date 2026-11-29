@@ -65,6 +65,8 @@ type Worker struct {
 	tabs map[string]*tabUse
 	// chats 是可运行界面对话的标签页，第一个是当前页面所在的标签页
 	chats []*chatTab
+	// readyPages 是当前未重置的可立即接收请求的界面对话标签页数，供选号路径无锁读取
+	readyPages atomic.Int32
 	// chatsChanged 在界面对话标签页空出或新开结束时关闭
 	chatsChanged chan struct{}
 	// chatOpening 表示正在后台新开界面对话标签页，chatOpenErr 是最近一次新开失败的原因
@@ -444,6 +446,7 @@ func (worker *Worker) abort() error {
 		return nil
 	}
 	worker.closed = true
+	worker.syncReadyPages()
 	connection := worker.connection
 	process := worker.process
 	worker.mu.Unlock()
@@ -516,6 +519,7 @@ func (worker *Worker) switchTab(contextID string, loaded loadedPage) error {
 	worker.reloads++
 	worker.contextID, worker.page, worker.state, worker.pageCatalog = contextID, loaded.page, loaded.state, loaded.catalog
 	worker.chats = []*chatTab{{contextID: contextID, page: loaded.page}}
+	worker.syncReadyPages()
 	if previous != contextID || worker.selected == "" {
 		worker.selected = contextID
 	}
@@ -676,6 +680,7 @@ func (worker *Worker) Close() error {
 	}
 	worker.mu.Lock()
 	worker.closed = true
+	worker.syncReadyPages()
 	worker.mu.Unlock()
 	return nil
 }
@@ -694,6 +699,7 @@ func (worker *Worker) Retire() {
 		return
 	}
 	worker.closed = true
+	worker.syncReadyPages()
 	worker.mu.Unlock()
 	directory := worker.options.CacheDirectory
 	if directory != "" {
@@ -800,7 +806,28 @@ func (worker *Worker) bootstrap(ctx context.Context, options Options, storage st
 	}
 	worker.page, worker.state, worker.pageCatalog = loaded.page, loaded.state, loaded.catalog
 	worker.chats, worker.selected = []*chatTab{{contextID: contextID, page: loaded.page}}, contextID
+	worker.syncReadyPages()
 	return nil
+}
+
+// syncReadyPages 按当前未重置的界面对话标签页数更新 readyPages，调用方持有 mu
+func (worker *Worker) syncReadyPages() {
+	if worker.closed {
+		worker.readyPages.Store(0)
+		return
+	}
+	ready := 0
+	for _, tab := range worker.chats {
+		if !tab.resetting {
+			ready++
+		}
+	}
+	worker.readyPages.Store(int32(ready))
+}
+
+// ReadyPages 返回当前可立即接收请求的界面对话标签页数
+func (worker *Worker) ReadyPages() int {
+	return int(worker.readyPages.Load())
 }
 
 // loadedPage 是一次官网页面载入取得的 WAA 页面对象、页面状态与目录 RPC 响应

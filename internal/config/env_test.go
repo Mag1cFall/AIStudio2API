@@ -28,15 +28,24 @@ func readTestEnv(t *testing.T, path string) string {
 	return string(data)
 }
 
-// TestSaveWritesOnlyChangedKeys 核对保存写入 WAA 后端与其余和默认值不同的键，未写的键取当前默认值
+// TestSaveWritesOnlyChangedKeys 核对首次加载缺少 .env 时不创建文件，保存只写入与默认值不同的键，未写的键取当前默认值
 func TestSaveWritesOnlyChangedKeys(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), ".env")
+	fresh, err := Load(missing)
+	if err != nil || fresh.WAABackend != WAABackendSpiderMonkey {
+		t.Fatalf("fresh = %+v, err = %v", fresh, err)
+	}
+	if _, err := os.Stat(missing); !os.IsNotExist(err) {
+		t.Fatalf("加载不存在的 .env 创建了文件: %v", err)
+	}
+
 	path := writeTestEnv(t, "")
 	cfg := Default()
 	cfg.RoutingStrategy = "fill-first"
 	if err := cfg.Save(path); err != nil {
 		t.Fatal(err)
 	}
-	if got := readTestEnv(t, path); got != "ROUTING_STRATEGY=fill-first\nWAA_BACKEND=spidermonkey\n" {
+	if got := readTestEnv(t, path); got != "ROUTING_STRATEGY=fill-first\n" {
 		t.Fatalf(".env = %q", got)
 	}
 	loaded, err := Load(path)
@@ -47,13 +56,14 @@ func TestSaveWritesOnlyChangedKeys(t *testing.T) {
 
 // TestLoadInvalidValueUsesDefault 核对取值无效的项按默认值加载并记录键与原值
 func TestLoadInvalidValueUsesDefault(t *testing.T) {
-	path := writeTestEnv(t, "ROUTING_STRATEGY=fill-first\nMEDIA_OUTPUT=file\nPER_ACCOUNT_CONCURRENCY=abc\nWARM_WORKER_LIMIT=30\n")
+	path := writeTestEnv(t, "ROUTING_STRATEGY=fill-first\nMEDIA_OUTPUT=file\nPER_ACCOUNT_CONCURRENCY=abc\nWARM_WORKER_LIMIT=30\nWAA_BACKEND=go\n")
 	cfg, err := Load(path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if cfg.MediaOutput != MediaOutputInline || cfg.PerAccountConcurrency != defaultAccountConcurrency ||
-		cfg.WarmWorkerLimit != defaultWarmWorkerLimit || cfg.MaxActiveWorkers != defaultMaxActiveWorkers || cfg.RoutingStrategy != "fill-first" {
+		cfg.WarmWorkerLimit != defaultWarmWorkerLimit || cfg.MaxActiveWorkers != defaultMaxActiveWorkers ||
+		cfg.WAABackend != WAABackendSpiderMonkey || cfg.RoutingStrategy != "fill-first" {
 		t.Fatalf("cfg = %+v", cfg)
 	}
 	var keys []string
@@ -61,7 +71,7 @@ func TestLoadInvalidValueUsesDefault(t *testing.T) {
 		keys = append(keys, item.Key+"="+item.Value)
 	}
 	slices.Sort(keys)
-	if !slices.Equal(keys, []string{"MEDIA_OUTPUT=file", "PER_ACCOUNT_CONCURRENCY=abc", "WARM_WORKER_LIMIT=30"}) {
+	if !slices.Equal(keys, []string{"MEDIA_OUTPUT=file", "PER_ACCOUNT_CONCURRENCY=abc", "WAA_BACKEND=go", "WARM_WORKER_LIMIT=30"}) {
 		t.Fatalf("invalid = %v", keys)
 	}
 }
@@ -87,7 +97,7 @@ func TestEnvironmentKeepsSavedFile(t *testing.T) {
 	if err := update.Save(path); err != nil {
 		t.Fatal(err)
 	}
-	if got := readTestEnv(t, path); got != "ROUTING_STRATEGY=fill-first\nWAA_BACKEND=spidermonkey\nREQUEST_BODY_LOG=true\n" {
+	if got := readTestEnv(t, path); got != "ROUTING_STRATEGY=fill-first\nREQUEST_BODY_LOG=true\n" {
 		t.Fatalf(".env = %q", got)
 	}
 }

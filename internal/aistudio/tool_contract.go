@@ -214,6 +214,225 @@ func validationSchema(value any) any {
 	return schema
 }
 
+// toolContractState 保存单个生成流的工具约束校验、回复工具 final 解包分段与停止序列状态
+type toolContractState struct {
+	ctx                   context.Context
+	contract              *toolContract
+	calls                 int
+	serverSideUsed        bool
+	failed                bool
+	usedReplyTool         bool
+	hasFinalText          bool
+	lastFinalEndedNewline bool
+	sawPlainText          bool
+	bypassReported        bool
+	matchedStop           string
+	pendingCalls          []Event
+	lastTextEvent         Event
+	matcher               *stopSequenceMatcher
+}
+
+// newState 为单次生成流构造校验与回复工具解包状态，contract 为 nil 时返回 nil
+func (contract *toolContract) newState(ctx context.Context) *toolContractState {
+	if contract == nil {
+		return nil
+	}
+	state := &toolContractState{ctx: ctx, contract: contract}
+	if contract.replyTool && len(contract.stopSequences) > 0 {
+		state.matcher = newStopSequenceMatcher(contract.stopSequences)
+	}
+	return state
+}
+
+// stopped 表示该流已因约束失败或命中停止序列停止接收后续正文与续接
+func (state *toolContractState) stopped() bool {
+	return state != nil && (state.failed || state.matchedStop != "")
+}
+
+func (state *toolContractState) flushTextTail(send func(Event) bool) bool {
+	if state.matcher == nil || state.matchedStop != "" {
+		return true
+	}
+	pending := state.matcher.flush()
+	if pending == "" {
+		return true
+	}
+	textEvent := Event{
+		Kind:          EventText,
+		Part:          Part{Text: pending},
+		ProviderModel: state.lastTextEvent.ProviderModel,
+		TurnToken:     state.lastTextEvent.TurnToken,
+		DebugInfo:     state.lastTextEvent.DebugInfo,
+		ResponseID:    state.lastTextEvent.ResponseID,
+		FrameUsage:    state.lastTextEvent.FrameUsage,
+		FinishFrame:   state.lastTextEvent.FinishFrame,
+	}
+	return send(textEvent)
+}
+
+func (state *toolContractState) flushPendingCalls(send func(Event) bool) bool {
+	if !state.flushTextTail(send) {
+		return false
+	}
+	if state.matchedStop != "" {
+		state.pendingCalls = nil
+		return true
+	}
+	for _, pending := range state.pendingCalls {
+		if !send(pending) {
+			return false
+		}
+	}
+	state.pendingCalls = nil
+	return true
+}
+
+func (state *toolContractState) reportBypass() {
+	if state.contract.replyTool && !state.usedReplyTool && state.sawPlainText && !state.bypassReported {
+		state.bypassReported = true
+		reportReplyToolBypassed(state.ctx)
+	}
+}
+
+// push 校验并转发单个事件，将回复工具 final 分段拼接为正文并应用停止序列，下游停止接收时返回 false
+func (state *toolContractState) push(event Event, send func(Event) bool) bool {
+	if state == nil {
+		return send(event)
+	}
+	if state.failed {
+		return true
+	}
+	if state.matchedStop != "" {
+		state.pendingCalls = nil
+		switch event.Kind {
+		case EventUsage:
+			return send(event)
+		case EventFinish:
+			state.reportBypass()
+			event.FinishReason = "stop_sequence"
+			event.StopSequence = state.matchedStop
+			return send(event)
+		}
+		return true
+	}
+	if state.contract.replyTool && event.Kind == EventToolCall && event.FunctionCall != nil && isReplyToolName(event.FunctionCall.Name) {
+		text, ok := replyToolText(event.FunctionCall.Arguments)
+		if !ok {
+			state.failed = true
+			state.reportBypass()
+			return send(Event{Kind: EventError, Err: fmt.Errorf("上游 function %q 参数违反 strict Schema: %w", replyToolName, errors.New("reply tool final arguments must include string content"))})
+		}
+		state.usedReplyTool = true
+		reportReplyToolCall(state.ctx)
+		state.lastTextEvent = event
+		rawText := text
+		if rawText != "" {
+			if state.hasFinalText && !state.lastFinalEndedNewline && !strings.HasPrefix(rawText, "\n") && !strings.HasPrefix(rawText, "\r") {
+				text = "\n\n" + rawText
+			}
+			state.hasFinalText = true
+			state.lastFinalEndedNewline = strings.HasSuffix(rawText, "\n") || strings.HasSuffix(rawText, "\r")
+		}
+		if state.matcher != nil {
+			var sequence string
+			text, sequence = state.matcher.write(text)
+			if sequence != "" {
+				state.matchedStop = sequence
+			}
+		}
+		if text != "" {
+			textEvent := Event{
+				Kind:          EventText,
+				Part:          Part{Text: text},
+				ProviderModel: event.ProviderModel,
+				TurnToken:     event.TurnToken,
+				DebugInfo:     event.DebugInfo,
+				ResponseID:    event.ResponseID,
+				FrameUsage:    event.FrameUsage,
+				FinishFrame:   event.FinishFrame,
+			}
+			return send(textEvent)
+		}
+		return true
+	}
+	if state.contract.replyTool && event.Kind == EventText && event.Text != "" {
+		state.sawPlainText = true
+		state.lastTextEvent = event
+		if state.matcher != nil {
+			text, sequence := state.matcher.write(event.Text)
+			if sequence != "" {
+				state.matchedStop = sequence
+			}
+			if text == "" {
+				return true
+			}
+			event.Text = text
+		}
+	}
+	var err error
+	if event.Kind == EventGrounding || event.Kind == EventExecutableCode || event.Kind == EventCodeExecutionResult || event.Kind == EventServerToolCall {
+		state.serverSideUsed = true
+	}
+	if event.Kind == EventToolCall && event.FunctionCall != nil {
+		state.calls++
+		call := event.FunctionCall
+		switch {
+		case state.contract.names != nil && !state.contract.names[call.Name]:
+			err = fmt.Errorf("上游返回了未选择的函数 %q", call.Name)
+		case state.contract.parallel != nil && !*state.contract.parallel && state.calls > 1:
+			err = fmt.Errorf("上游违反单次工具调用约束")
+		default:
+			if schema := state.contract.schemas[call.Name]; schema != nil {
+				value, decodeErr := jsonschema.UnmarshalJSON(bytes.NewReader(call.Arguments))
+				if decodeErr != nil {
+					err = decodeErr
+				} else {
+					err = schema.Validate(value)
+				}
+				if err != nil {
+					err = fmt.Errorf("上游 function %q 参数违反 strict Schema: %w", call.Name, err)
+				}
+			}
+		}
+	}
+	if event.Kind == EventFinish && state.contract.required && state.calls == 0 && !(state.contract.serverSide && state.serverSideUsed) {
+		err = fmt.Errorf("上游未返回 required tool call")
+	}
+	if err != nil {
+		event = Event{Kind: EventError, Err: err}
+		state.failed = true
+	}
+	if state.contract.replyTool && !state.failed && event.Kind == EventToolCall && event.FunctionCall != nil {
+		state.pendingCalls = append(state.pendingCalls, event)
+		return true
+	}
+	if state.contract.replyTool && (event.Kind == EventUsage || event.Kind == EventFinish) {
+		if !state.flushPendingCalls(send) {
+			return false
+		}
+	} else if state.contract.replyTool && !state.failed && event.Kind != EventText && event.Kind != EventError {
+		if !state.flushTextTail(send) {
+			return false
+		}
+	}
+	if state.contract.replyTool && (event.Kind == EventFinish || event.Kind == EventError) {
+		state.reportBypass()
+	}
+	return send(event)
+}
+
+// close 在事件流结束时补发暂存文本与挂起的客户端工具调用并报告绕过
+func (state *toolContractState) close(send func(Event) bool) bool {
+	if state == nil || state.failed {
+		return true
+	}
+	if !state.flushPendingCalls(send) {
+		return false
+	}
+	state.reportBypass()
+	return true
+}
+
 // forward 在完整工具事件发送给客户端前核对显式约束并转换回复工具输出
 func (contract *toolContract) forward(ctx context.Context, source <-chan Event) <-chan Event {
 	if contract == nil {
@@ -222,21 +441,7 @@ func (contract *toolContract) forward(ctx context.Context, source <-chan Event) 
 	destination := make(chan Event, 8)
 	go func() {
 		defer close(destination)
-		calls := 0
-		serverSideUsed := false
-		failed := false
-		usedReplyTool := false
-		hasFinalText := false
-		lastFinalEndedNewline := false
-		sawPlainText := false
-		bypassReported := false
-		matchedStop := ""
-		var pendingCalls []Event
-		var lastTextEvent Event
-		var matcher *stopSequenceMatcher
-		if contract.replyTool && len(contract.stopSequences) > 0 {
-			matcher = newStopSequenceMatcher(contract.stopSequences)
-		}
+		state := contract.newState(ctx)
 		send := func(event Event) bool {
 			select {
 			case destination <- event:
@@ -245,187 +450,12 @@ func (contract *toolContract) forward(ctx context.Context, source <-chan Event) 
 				return false
 			}
 		}
-		flushTextTail := func() bool {
-			if matcher == nil || matchedStop != "" {
-				return true
-			}
-			pending := matcher.flush()
-			if pending == "" {
-				return true
-			}
-			textEvent := Event{
-				Kind:          EventText,
-				Part:          Part{Text: pending},
-				ProviderModel: lastTextEvent.ProviderModel,
-				TurnToken:     lastTextEvent.TurnToken,
-				DebugInfo:     lastTextEvent.DebugInfo,
-				ResponseID:    lastTextEvent.ResponseID,
-				FrameUsage:    lastTextEvent.FrameUsage,
-				FinishFrame:   lastTextEvent.FinishFrame,
-			}
-			return send(textEvent)
-		}
-		flushPendingCalls := func() bool {
-			if !flushTextTail() {
-				return false
-			}
-			if matchedStop != "" {
-				pendingCalls = nil
-				return true
-			}
-			for _, pending := range pendingCalls {
-				if !send(pending) {
-					return false
-				}
-			}
-			pendingCalls = nil
-			return true
-		}
-		reportBypass := func() {
-			if contract.replyTool && !usedReplyTool && sawPlainText && !bypassReported {
-				bypassReported = true
-				reportReplyToolBypassed(ctx)
-			}
-		}
 		for event := range source {
-			if failed {
-				continue
-			}
-			if matchedStop != "" {
-				pendingCalls = nil
-				switch event.Kind {
-				case EventUsage:
-					if !send(event) {
-						return
-					}
-				case EventFinish:
-					reportBypass()
-					event.FinishReason = "stop_sequence"
-					event.StopSequence = matchedStop
-					if !send(event) {
-						return
-					}
-				}
-				continue
-			}
-			if contract.replyTool && event.Kind == EventToolCall && event.FunctionCall != nil && isReplyToolName(event.FunctionCall.Name) {
-				text, ok := replyToolText(event.FunctionCall.Arguments)
-				if !ok {
-					failed = true
-					reportBypass()
-					if !send(Event{Kind: EventError, Err: fmt.Errorf("上游 function %q 参数违反 strict Schema: %w", replyToolName, errors.New("reply tool final arguments must include string content"))}) {
-						return
-					}
-					continue
-				}
-				usedReplyTool = true
-				reportReplyToolCall(ctx)
-				lastTextEvent = event
-				rawText := text
-				if rawText != "" {
-					if hasFinalText && !lastFinalEndedNewline && !strings.HasPrefix(rawText, "\n") && !strings.HasPrefix(rawText, "\r") {
-						text = "\n\n" + rawText
-					}
-					hasFinalText = true
-					lastFinalEndedNewline = strings.HasSuffix(rawText, "\n") || strings.HasSuffix(rawText, "\r")
-				}
-				if matcher != nil {
-					var sequence string
-					text, sequence = matcher.write(text)
-					if sequence != "" {
-						matchedStop = sequence
-					}
-				}
-				if text != "" {
-					textEvent := Event{
-						Kind:          EventText,
-						Part:          Part{Text: text},
-						ProviderModel: event.ProviderModel,
-						TurnToken:     event.TurnToken,
-						DebugInfo:     event.DebugInfo,
-						ResponseID:    event.ResponseID,
-						FrameUsage:    event.FrameUsage,
-						FinishFrame:   event.FinishFrame,
-					}
-					if !send(textEvent) {
-						return
-					}
-				}
-				continue
-			}
-			if contract.replyTool && event.Kind == EventText && event.Text != "" {
-				sawPlainText = true
-				lastTextEvent = event
-				if matcher != nil {
-					text, sequence := matcher.write(event.Text)
-					if sequence != "" {
-						matchedStop = sequence
-					}
-					if text == "" {
-						continue
-					}
-					event.Text = text
-				}
-			}
-			var err error
-			if event.Kind == EventGrounding || event.Kind == EventExecutableCode || event.Kind == EventCodeExecutionResult || event.Kind == EventServerToolCall {
-				serverSideUsed = true
-			}
-			if event.Kind == EventToolCall && event.FunctionCall != nil {
-				calls++
-				call := event.FunctionCall
-				switch {
-				case contract.names != nil && !contract.names[call.Name]:
-					err = fmt.Errorf("上游返回了未选择的函数 %q", call.Name)
-				case contract.parallel != nil && !*contract.parallel && calls > 1:
-					err = fmt.Errorf("上游违反单次工具调用约束")
-				default:
-					if schema := contract.schemas[call.Name]; schema != nil {
-						value, decodeErr := jsonschema.UnmarshalJSON(bytes.NewReader(call.Arguments))
-						if decodeErr != nil {
-							err = decodeErr
-						} else {
-							err = schema.Validate(value)
-						}
-						if err != nil {
-							err = fmt.Errorf("上游 function %q 参数违反 strict Schema: %w", call.Name, err)
-						}
-					}
-				}
-			}
-			if event.Kind == EventFinish && contract.required && calls == 0 && !(contract.serverSide && serverSideUsed) {
-				err = fmt.Errorf("上游未返回 required tool call")
-			}
-			if err != nil {
-				event = Event{Kind: EventError, Err: err}
-				failed = true
-			}
-			if contract.replyTool && !failed && event.Kind == EventToolCall && event.FunctionCall != nil {
-				pendingCalls = append(pendingCalls, event)
-				continue
-			}
-			if contract.replyTool && (event.Kind == EventUsage || event.Kind == EventFinish) {
-				if !flushPendingCalls() {
-					return
-				}
-			} else if contract.replyTool && !failed && event.Kind != EventText && event.Kind != EventError {
-				if !flushTextTail() {
-					return
-				}
-			}
-			if contract.replyTool && (event.Kind == EventFinish || event.Kind == EventError) {
-				reportBypass()
-			}
-			if !send(event) {
+			if !state.push(event, send) {
 				return
 			}
 		}
-		if !failed {
-			if !flushPendingCalls() {
-				return
-			}
-			reportBypass()
-		}
+		state.close(send)
 	}()
 	return destination
 }

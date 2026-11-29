@@ -309,6 +309,7 @@ func (session *loginSession) waitVerification(
 	view.setStatus(liveViewVerifying)
 	reportVerifyStep(onStep, "verify")
 	var latest []byte
+	lastCheckError := ""
 	sawVerifyPage := false
 	checkedAppPage := false
 	lastCheck := time.Now()
@@ -344,21 +345,27 @@ func (session *loginSession) waitVerification(
 			} else if loginBrowserExit(exportErr) != nil || ctx.Err() != nil {
 				return true, latest, nil
 			}
-			view.setStatus(liveViewChecking)
+			view.setStatusWithError(liveViewChecking, lastCheckError)
 			reportVerifyStep(onStep, "verifying")
 			needVerify, checkErr := check(ctx, latest)
 			lastCheck = time.Now()
 			if checkErr == nil && !needVerify {
+				view.setStatus(liveViewChecking)
 				return false, latest, nil
 			}
 			if ctx.Err() != nil {
 				return true, latest, nil
 			}
+			if checkErr != nil {
+				lastCheckError = checkErr.Error()
+			} else {
+				lastCheckError = ""
+			}
 			if leftVerify {
 				sawVerifyPage = false
 				checkedAppPage = true
 			}
-			view.setStatus(liveViewVerifying)
+			view.setStatusWithError(liveViewVerifying, lastCheckError)
 			reportVerifyStep(onStep, "verify")
 		}
 		if waitContext(ctx, 300*time.Millisecond) != nil {

@@ -708,9 +708,11 @@ generation config 字段：
 
 生成与计数请求的模型名可以带思考后缀 `<模型 ID>(<值>)`，例如 `gemini-4-argon(low)`、`gemini-2.5-pro(16384)`。值不区分大小写：`none`、`minimal`、`low`、`medium`、`high`、`xhigh`、`extra_high`、`max` 作为思考强度，非负整数作为思考预算，`auto` 与 `-1` 使用模型默认思考设置；后缀覆盖请求体中的思考强度与预算，去掉后缀的模型 ID 用于调度、请求日志与用量统计。其他值返回 400。Claude Code 1M 上下文模式加在模型名末尾的 `[1m]`（不区分大小写）在完整模型名不是 `MODEL_MAPPING` 别名时去掉，例如 `gemini-4-argon(low)[1m]` 按 `gemini-4-argon(low)` 处理。
 
-能力码 48 的模型在目录中另有 `<模型 ID>-build` 条目，经 Build 写代码助手生成，思考后缀写在 `-build` 之后，例如 `gemini-3.8-flash-build(low)`；条目定义、请求与流格式见 [Build 通道](build.md)。
+能力码 48 的模型在目录中另有 `<模型 ID>-build` 条目，经 Build 写代码助手生成，思考后缀写在 `-build` 之后，例如 `gemini-3.8-flash-build(low)`；`BUILD_CHAT_MODELS` 为 `true` 时公开；条目定义、请求与流格式见 [Build 通道](build.md)。
 
 模型名等于 `MODEL_MAPPING` 中的别名（可带 `models/` 前缀）时，生成、计数、embedding、Live、视频与转录请求先换成映射的模型名，再解析思考后缀，映射目标可以带后缀，例如 `fast:gemini-4-argon(low)`；别名本身带后缀时以该后缀替换目标自带的后缀，例如 `fast(high)` 按 `gemini-4-argon(high)` 处理。同一别名写了多次时以第一项为准，映射只替换一次。`/v1/models` 与 `/v1beta/models` 在目录之后列出目标在目录中的别名，字段取自目标模型；与目录 ID 同名的别名替换该条目。
+
+`HIDE_MODELS` 列出的模型不出现在 `/v1/models` 与 `/v1beta/models`，目标为这些模型的别名同样不列出；生成、计数、embedding、Live、视频与转录请求的模型名换成映射目标并去掉思考后缀与 `models/` 前缀后命中隐藏模型时返回 404 `Model <模型> is hidden in settings`；`-build` 模型在 `BUILD_CHAT_MODELS` 关闭时同样不列出，请求返回 404 `Build chat model <模型> is turned off in settings`。
 
 response modalities：
 
@@ -1317,7 +1319,7 @@ MIME 与内容：
 | TTS | modalities `[3]`，speech config | Part field 3 音频 chunk |
 | Lyria | modalities `[3]` | Part field 3 音频 chunk |
 
-单声音 speech config 为 `[[[voiceName]]]`。TTS 模型的请求没有设置声音时使用官网默认声音 `Zephyr`。多说话人 speech config 为 `[null,null,[null,[[speaker,[[voiceName]]],...],mode?]]`，mode `1` 为 `VERBATIM`、`2` 为 `CONVERSATIONAL`。
+单声音 speech config 为 `[[[voiceName]]]`，VoiceConfig field 5 为 Gemini API 已存声音 `voice_...` 或声音复刻密钥 `voicekey_...`，写法为 `[[null,null,null,null,"voice_..."]]`。TTS 模型的请求没有设置声音时使用官网默认声音 `Zephyr`。多说话人 speech config 为 `[null,null,[null,[[speaker,[[voiceName]]],...],mode?]]`，mode `1` 为 `VERBATIM`、`2` 为 `CONVERSATIONAL`。
 
 文本 Part field 41 为 SpeechMetadata `[speaker?, style?]`；能力码 85 的 TTS 模型要求多说话人请求的每个文本 Part 带 speaker，且台词不写 `## Transcript:`。相邻且 MIME 相同的音频 Part 按到达顺序拼接。图片宽高比、图片分辨率与 TTS voice 必须来自当前模型能力选项。
 
@@ -1421,7 +1423,7 @@ Interaction 请求的内容转换：
 
 ### 后台 Interaction 任务
 
-模型目录 field 79 的 kind 为 `1`（agent，如 `deep-research-preview-04-2026`、`deep-research-max-preview-04-2026`、`antigravity-preview-09-2026`）或 `2`（模型，如被迁移账户的 `gemini-4-*`）且 background 为真时，经两个 RPC 生成：`CreateInteraction` 创建任务，`GetInteractionStream` 按 interaction ID 读取任务的增量与终态。
+模型目录 field 79 的 kind 为 `1`（agent，如 `deep-research-preview-04-2026`、`deep-research-max-preview-04-2026`、`antigravity-preview-09-2026`）或 `2`（模型，如被迁移账户的 `gemini-4-*`）且 background 为真时，经两个 RPC 生成：`CreateInteraction` 创建任务，`GetInteractionStream` 按 interaction ID 读取任务的增量与终态。`GENERATE_CONTENT_ACCOUNTS` 列出的账户上，kind 为 `2` 的后台模型改经 `GenerateContent` 生成。
 
 两个 RPC 的 WAA proof 都位于 field 5，`CreateInteraction` 的 binding 为发送的 user/model 文本与内联图片 Base64 按内容顺序以空格连接（工具步骤不参与 binding），`GetInteractionStream` 的 binding 为 interaction ID：
 
@@ -1645,6 +1647,7 @@ setup 与每个后续客户端 wire 都在发送前把 fresh WAA proof 写入外
 | 实时 WebSocket | `GET /v1/live`、`GET /v1/robotics/stream` |
 | Gemini Interactions | `POST /v1beta/interactions`、`GET /v1beta/interactions/{id}`、`DELETE /v1beta/interactions/{id}`、`POST /v1beta/interactions/{id}/cancel`，`/v1` 前缀相同 |
 | Gemini 文件 | `POST /upload/v1beta/files`、`GET /v1beta/files`、`GET /v1beta/files/{id}`、`DELETE /v1beta/files/{id}` |
+| Gemini 声音 | `GET /v1beta/voices`、`POST /v1beta/voices`、`GET /v1beta/voices/{id}`、`DELETE /v1beta/voices/{id}` |
 
 动态路由的注册形状如下，端点表中的 `{id}` 表示对应资源标识：
 
@@ -1862,13 +1865,14 @@ GET/DELETE /v1beta/files/{file}
 | `from`、`to` | 必填，RFC 3339 时间 |
 | `tz` | IANA 时区，默认 UTC |
 | `bucket` | 分桶秒数 `60`、`300`、`900`、`3600`、`86400`，或 `auto` |
-| `model`、`account`、`channel`、`protocol`、`state` | 维度筛选，逗号分隔多个取值 |
+| `model`、`account`、`channel`、`protocol`、`state`、`api_key` | 维度筛选，逗号分隔多个取值 |
 | `stack` | `series` 的堆叠维度，默认 `model` |
 
 - 统计区间为 `[from, to)`，长度不超过 93 天，分桶数不超过 1500
 - `tz` 决定按天分桶的自然日与分钟、小时分桶的对齐
 - 同一维度的多个取值为或，不同维度之间为且
-- `stack` 取上述五个筛选维度之一
+- `stack` 取上述六个筛选维度之一
+- `api_key` 的取值是请求所用 API key 的标识：`••••` 加 key 的末 4 个字符，不足 8 个字符的 key 只显示后一半；末几位相同的 key 记为同一个标识；没有配置 key 时为空
 
 `auto` 按范围长度选择粒度：
 
@@ -1883,7 +1887,7 @@ GET/DELETE /v1beta/files/{file}
 - `previous` 是紧邻 `from` 之前的等长周期；`recent` 统计最近 5 分钟
 - `succeeded` 包含 `completed`、`tool_calls`、`limited` 与 `blocked`；`rate_limited` 是 HTTP 429 的失败数
 - `duration` 与 `first_event` 只统计成功请求，分位数相对误差约 0.5%
-- `groups` 按 `model`、`account`、`channel`、`protocol`、`state` 与 HTTP 状态码 `status` 列出全部取值；`series` 取请求数前 8 的取值，其余合并为 `other: true` 的一组
+- `groups` 按 `model`、`account`、`channel`、`protocol`、`state`、`api_key` 与 HTTP 状态码 `status` 列出全部取值；`series` 取请求数前 8 的取值，其余合并为 `other: true` 的一组
 - `options` 列出范围内出现过的维度取值，不受筛选影响
 - `latest_at` 是账本中最新一条记录的完成时间
 
@@ -1896,6 +1900,7 @@ GET/DELETE /v1beta/files/{file}
 - 按提示长度分档的模型按每个请求的输入 token 选档
 - 单价表只含文本生成模型，图片、音频、视频、语音与嵌入模型计为 0
 - `unpriced_models` 按名称列出范围内有 token 但没有单价的模型
+- `api_key_cost` 按 `api_key` 取值列出 `cost` 的拆分
 
 `GET /api/usage/pairs` 接受同样的 `from`、`to` 与维度筛选，返回范围内账户与模型的组合，按请求数降序、账户与模型升序排列，管理页的用量排名展开一行时以该行取值作为筛选读取。
 
@@ -2929,6 +2934,24 @@ delta 联合类型为 `text_delta{text}`、`citations_delta{citation}`、`thinki
 - redacted thinking 使用一个 start/stop block
 - tool_use 先发送空 input，再通过 `input_json_delta` 发送完整参数 JSON
 - 搜索块在来源汇总后以完整的 start/stop block 输出，查询计数随最终 `message_delta.usage` 返回
+
+### Gemini 声音
+
+`/v1beta/voices` 与 Gemini API VoicesService 同形，字段为 snake_case。官网语音页的 MakerSuite `CreateVoice`、`ListVoices`、`GetVoice` 与 `DeleteVoice` 需要 Gemini API 付费层级的 API key，Google AI 方案账户不带 API key 调用时返回 400 `INVALID_ARGUMENT`；服务自己保存 prompted 声音，在预置音色上以风格提示生成语音：
+
+| 操作 | 行为 |
+| --- | --- |
+| 创建 | `voice.type` 为 `prompted`，`prompted.input` 必填，`store` 省略或为 `true` |
+| 挑选音色 | `gemini-flash-lite-latest` 从 Voice Design 模型的目录音色中排出最贴近描述的 3 个互不相同的音色，同一模型与描述的创建依次取下一个，排名保留到服务重启 |
+| 试听 | 以描述为 SpeechMetadata style，在该音色上朗读文本模型按人设写的一句台词，`sample_audio` 为 24 kHz WAV |
+| 保存 | `runtime/voices/<id>.json` 与 `<id>.wav`，ID 为 `voice_` 加 16 位十六进制 |
+| 列出 | 自定义声音（最新的在前）后接 Voice Design 模型的目录音色（生成服务未启动时只有自定义声音），按 `language_code`、`region_code`、`accent`、`gender`、`pitch`、`persona`、`context`、`type` 与 `search` 筛选，`page_size` 默认 50、最多 1000 |
+| 读取与删除 | `GET` 返回带 `sample_audio` 的声音，声音不存在时返回 404 `NOT_FOUND` |
+| 复刻 | `type` 为 `replicated` 时返回 400 `FAILED_PRECONDITION` |
+
+- Voice Design 模型为请求的 `voice.model`，省略时为目录中第一个带 `speech_metadata` 与 `speech_route` 能力的模型
+- 自定义声音的 `base_voice` 是生成时使用的预置音色
+- Gemini `voiceConfig.voice` 或 `prebuiltVoiceConfig.voiceName`、OpenAI Speech `voice` 与 Interactions `speech_config` 的 `voice` 引用自定义声音（可带 `voices/` 前缀）时，请求改写为它的预置音色，描述写在对应台词的 style 之前；多说话人请求只改写 speaker 与该说话人相同的台词；未保存的 `voice_...` 与 `voicekey_...` 写入 VoiceConfig field 5 发给上游
 
 ### Gemini Interactions
 

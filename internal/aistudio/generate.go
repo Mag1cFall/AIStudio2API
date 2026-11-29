@@ -637,7 +637,7 @@ func applySpeechTranscript(contents []Content, model Model, config GenerationCon
 		return contents
 	}
 	if model.Capabilities["speech_metadata"] {
-		return splitSpeakerSegments(contents, config.SpeechConfig.Speakers)
+		return SplitSpeakerSegments(contents, config.SpeechConfig.Speakers)
 	}
 	result := foldSpeechMetadata(contents)
 	for contentIndex, content := range result {
@@ -681,8 +681,8 @@ func foldSpeechMetadata(contents []Content) []Content {
 	return result
 }
 
-// splitSpeakerSegments 把 "说话人: 台词" 文本按多说话人配置拆成带 SpeechMetadata 的分段
-func splitSpeakerSegments(contents []Content, speakers []SpeakerVoiceConfig) []Content {
+// SplitSpeakerSegments 把 "说话人: 台词" 文本按多说话人配置拆成带 SpeechMetadata 的分段
+func SplitSpeakerSegments(contents []Content, speakers []SpeakerVoiceConfig) []Content {
 	if len(speakers) == 0 {
 		return contents
 	}
@@ -798,6 +798,11 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 		channel = ChannelBuild
 	}
 	route := interactionRouting(entry.model, entry.defaults, channel)
+	if leased {
+		route = lease.routeFor(route)
+		entry.defaults.InteractionStream, entry.defaults.InteractionTask = route.IsStream(), route.IsTask()
+		entry.defaults.InteractionAgent, entry.defaults.InteractionModel = route.IsAgent(), route.IsModel()
+	}
 	apiKey, _ := ctx.Value(apiKeyContextKey{}).(string)
 	assistant := entry.model.Capabilities["assistant_route"]
 	if chineseRewriteEligible(request, entry) {
@@ -916,16 +921,28 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 		providerModel := entry.model.ID
 		// sentOutput 表示下游已收到本次生成的事件
 		sentOutput := false
-		send := func(event Event) error {
-			providerModel = cmp.Or(event.ProviderModel, providerModel)
-			event.ProviderModel = providerModel
+		contractState := contract.newState(ctx)
+		writeEvent := func(event Event) bool {
 			select {
 			case events <- event:
 				sentOutput = true
-				return nil
+				return true
 			case <-ctx.Done():
+				return false
+			}
+		}
+		defer func() {
+			if ctx.Err() == nil {
+				contractState.close(writeEvent)
+			}
+		}()
+		send := func(event Event) error {
+			providerModel = cmp.Or(event.ProviderModel, providerModel)
+			event.ProviderModel = providerModel
+			if !contractState.push(event, writeEvent) {
 				return ctx.Err()
 			}
+			return nil
 		}
 		var usage *Usage
 		var finish *Event
@@ -947,13 +964,6 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 		}
 		// roundParts 记录当前上游回合收到的未合并 Part，用于回复工具在 more=true 提前收尾时自动构造续接轮
 		var roundParts []Part
-		var replyStopMatcher *stopSequenceMatcher
-		replyStopMatched := false
-		replyHasFinalText := false
-		replyLastEndedNewline := false
-		if useReplyTool && len(request.Config.StopSequences) > 0 {
-			replyStopMatcher = newStopSequenceMatcher(request.Config.StopSequences)
-		}
 		matchedStopSequence := ""
 		emitEvent := func(event Event) error {
 			turn.turnToken = cmp.Or(event.TurnToken, turn.turnToken)
@@ -980,19 +990,6 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 						}
 						if useReplyTool {
 							roundParts = append(roundParts, clonePart(event.Part))
-						}
-					}
-					if replyStopMatcher != nil && !replyStopMatched && event.Kind == EventToolCall && event.FunctionCall != nil && isReplyToolName(event.FunctionCall.Name) {
-						if text, _, ok := replyToolCallArgs(event.FunctionCall.Arguments); ok && text != "" {
-							chunk := text
-							if replyHasFinalText && !replyLastEndedNewline && !strings.HasPrefix(text, "\n") && !strings.HasPrefix(text, "\r") {
-								chunk = "\n\n" + text
-							}
-							replyHasFinalText = true
-							replyLastEndedNewline = strings.HasSuffix(text, "\n") || strings.HasSuffix(text, "\r")
-							if _, seq := replyStopMatcher.write(chunk); seq != "" {
-								replyStopMatched = true
-							}
 						}
 					}
 					committed = committed || !event.Thought && event.payload()
@@ -1041,10 +1038,7 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 			stopClose()
 			_ = response.Body.Close()
 			usage, finish, held, turn, roundUsage, output, roundParts = nil, nil, nil, modelTurn{}, nil, Output{}, nil
-			replyStopMatched, replyHasFinalText, replyLastEndedNewline = false, false, false
-			if useReplyTool && len(request.Config.StopSequences) > 0 {
-				replyStopMatcher = newStopSequenceMatcher(request.Config.StopSequences)
-			}
+			contractState = contract.newState(ctx)
 			if response, decodeStream, err = sendRequest(); err != nil {
 				if ctx.Err() == nil {
 					_ = send(Event{Kind: EventError, Err: err})
@@ -1057,7 +1051,7 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 		}
 		// 模型在回复工具开启时若发出 final(more=true) 后即结束回合（期待工具返回），自动回传 functionResponse 续接剩余段落
 		replyContinued := false
-		for replyRound := 0; useReplyTool && !build && !assistant && replyRound < maxReplyToolContinuationRounds && ctx.Err() == nil && err == nil && finish != nil && finish.FinishReason == "stop" && !replyStopMatched; replyRound++ {
+		for replyRound := 0; useReplyTool && !build && !assistant && replyRound < maxReplyToolContinuationRounds && ctx.Err() == nil && err == nil && finish != nil && finish.FinishReason == "stop" && !contractState.stopped(); replyRound++ {
 			results, ok := replyToolContinuationResults(roundParts)
 			if !ok {
 				break
@@ -1203,7 +1197,7 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 			c.turns.store(apiKey, request.turnChain.tip, turn)
 		}
 	}()
-	return contract.forward(ctx, events), nil
+	return events, nil
 }
 
 // calledFunction 表示本次生成已输出函数调用，上游的函数调用 Part 总是完整到达

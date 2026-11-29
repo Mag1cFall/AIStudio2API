@@ -1,8 +1,10 @@
 package aistudio
 
 import (
+	"bytes"
 	"context"
 	"sync"
+	"time"
 )
 
 // pageUploader 是在服务上传附件前后发出官网页面伴随请求的账户页面
@@ -55,4 +57,86 @@ func pageLoginState(ctx context.Context, account *Account) (StorageState, error)
 		return worker.BrowserStorageState(ctx)
 	}
 	return LoadStorageState(account.StoragePath)
+}
+
+// pageTokenEntry 非阻塞读取页面启动时取得、仍在 pageTokenLifetime 内的 access token 及其取得时刻
+func (runtime *goWAARuntime) pageTokenEntry() (string, time.Time) {
+	select {
+	case <-runtime.tokenReady:
+		token := runtime.pageToken()
+		if token == "" {
+			return "", time.Time{}
+		}
+		return token, runtime.tokenAt
+	default:
+		return "", time.Time{}
+	}
+}
+
+// driveDeniedFast 非阻塞判断页面启动时的 GenerateAccessToken 是否明确拒绝了 Drive 授权，known 为 false 表示尚未返回
+func (runtime *goWAARuntime) driveDeniedFast() (denied bool, known bool) {
+	select {
+	case <-runtime.tokenReady:
+		return runtime.accessToken == "", true
+	default:
+		return false, false
+	}
+}
+
+// beforeUploadNonBlocking 不等页面启动请求返回，记录官网插入文件的界面操作
+// GetUserPreferences 尚未返回时这组操作不做，步数计入下一次取 proof 的跳过步数
+func (runtime *goWAARuntime) beforeUploadNonBlocking(ctx context.Context, rerun bool) {
+	if rerun && runtime.pointer != nil && !runtime.pointer.Clicked().IsZero() {
+		return
+	}
+	if runtime.preferencesReady == nil {
+		return
+	}
+	select {
+	case <-runtime.preferencesReady:
+	default:
+		runtime.skippedInserts.Add(2)
+		return
+	}
+	dialog := !runtime.mediaAcknowledged.Load() && !acknowledgedMedia(runtime.preferences)
+	menu, picker := insertPause(), insertPause()
+	var reading time.Duration
+	steps := 2
+	if dialog {
+		reading, steps = insertPause(), 3
+	}
+	finished := time.Now()
+	opened := finished.Add(-menu - picker - reading)
+	if opened.Before(runtime.elements.lastRecorded()) {
+		runtime.skippedInserts.Add(int64(steps))
+	} else {
+		runtime.elements.insertClicked(opened)
+		runtime.elements.insertClicked(opened.Add(menu))
+		if dialog {
+			runtime.mediaAcknowledged.Store(true)
+			runtime.elements.disclaimer(opened.Add(menu+picker), finished)
+			runtime.acknowledgeMedia(ctx, finished)
+		}
+	}
+}
+
+// refreshAppFolderAsync 在本页面还没发过 GetAppFolder 时于后台发出一次，返回的文件夹 ID 交给 onFresh
+func (runtime *goWAARuntime) refreshAppFolderAsync(ctx context.Context, onFresh func(string)) {
+	if runtime.client == nil || runtime.session == nil || !runtime.appFolderCalled.CompareAndSwap(false, true) {
+		return
+	}
+	apiKey := runtime.headers.Get("x-goog-api-key")
+	visitID := runtime.headers.Get("x-aistudio-visit-id")
+	if apiKey == "" {
+		return
+	}
+	runtime.startBackground(ctx, func(bg context.Context) {
+		body := runtime.sendPageRPCs(bg, apiKey, visitID, runtime.headers.Get("x-goog-ext-519733851-bin"), []pageRPC{{method: "GetAppFolder", body: "[]"}})[0]
+		if len(body) == 0 {
+			return
+		}
+		if fresh, err := parseFirstString(bytes.NewReader(body), "GetAppFolder", "应用文件夹 ID"); err == nil {
+			onFresh(fresh)
+		}
+	})
 }

@@ -89,8 +89,7 @@ const fields = computed(() =>
     }}<span
       class="log-field"
       :class="{ 'log-field-block': field.block, 'log-field-error': field.key === 'error' }"
-      ><span class="log-field-key">{{ field.label }}</span
-      >&nbsp;{{ field.value }}</span
+      ><span class="log-field-key">{{ field.label }}</span>&nbsp;{{ field.value }}</span
     ></template
   >
 </template>

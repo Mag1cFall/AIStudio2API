@@ -10,6 +10,7 @@ import {
   watch,
 } from 'vue'
 import { useI18n } from '@/i18n'
+import { truncateCodePoints } from '@/text'
 import ChatTurn from './ChatTurn.vue'
 import ItemsScrollbar, { type ScrollbarItem } from './ItemsScrollbar.vue'
 import { usePlayground } from './session'
@@ -105,7 +106,7 @@ const scrollbarItems = computed<ScrollbarItem[]>(() => {
       group = turn.id
       items.push({
         id: turn.id,
-        label: text ? (text.length > 39 ? `${text.slice(0, 39)}...` : text) : t('pg.userTurn'),
+        label: text ? truncateCodePoints(text, 39, '...') : t('pg.userTurn'),
       })
     }
   }

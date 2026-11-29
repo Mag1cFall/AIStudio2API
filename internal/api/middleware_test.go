@@ -77,10 +77,10 @@ func TestDynamicAPIKeyHotReload(t *testing.T) {
 	}, 1)
 	pool.SetAPIKeyAccounts(map[string][]string{"key-b": {"acct-b"}, "key-c": {"acct-c"}})
 	var allowed []string
-	handler := browserOriginMiddleware(keySource, authMiddleware(keySource, apiKeyContextMiddleware(keySource, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	handler := browserOriginMiddleware(keySource, authMiddleware(keySource, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		allowed = pool.ScopedSelection(r.Context(), aistudio.AccountSelection{}).AllowedAccountIDs
 		w.WriteHeader(http.StatusOK)
-	}))))
+	})))
 
 	send := func(headers map[string]string) int {
 		allowed = nil

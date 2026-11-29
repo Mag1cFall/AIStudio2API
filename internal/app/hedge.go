@@ -122,10 +122,10 @@ func percentile95(waits []time.Duration) time.Duration {
 	return waits[(len(waits)*95+99)/100-1]
 }
 
-// canHedge 判断请求是否允许在等待首事件超时后发起备用请求，后台任务、助手模型与开启回复工具的请求不发起备用请求
+// canHedge 判断请求是否允许在等待首事件超时后发起备用请求，后台任务与助手模型不发起备用请求，回复工具按每次尝试实际是否启用判断
 func (service *trackedService) canHedge(request aistudio.GenerateRequest, assistant bool, modelID string) bool {
 	policy := service.currentFirstEventPolicy()
-	return !request.Background && !assistant && !request.ReplyTool &&
+	return !request.Background && !assistant &&
 		(policy.hedgeAuto || policy.hedgeAfter > 0) && slices.Contains(policy.hedgeModels, modelID)
 }
 
@@ -157,8 +157,8 @@ func (service *trackedService) hedgeSelections(primary aistudio.AccountSelection
 	return []aistudio.AccountSelection{other, same}
 }
 
-// tryHedgeLease 按顺序立即取得备用请求的租约：其他账户只用 Worker 已就绪且没有活动请求的，原账户用其余并发槽位；都没有时返回 nil
-func (service *trackedService) tryHedgeLease(ctx context.Context, selections []aistudio.AccountSelection) (*aistudio.AccountLease, aistudio.AccountSelection) {
+// tryHedgeLease 按顺序立即取得不会启用回复工具的备用请求租约：其他账户只用 Worker 已就绪且没有活动请求的，原账户用其余并发槽位；都没有时返回 nil
+func (service *trackedService) tryHedgeLease(ctx context.Context, selections []aistudio.AccountSelection, request aistudio.GenerateRequest, modelID string) (*aistudio.AccountLease, aistudio.AccountSelection) {
 	for _, selection := range selections {
 		if selection.AccountID == "" && len(selection.AllowedAccountIDs) == 0 {
 			continue
@@ -171,12 +171,21 @@ func (service *trackedService) tryHedgeLease(ctx context.Context, selections []a
 		if selection.AccountID != "" {
 			idle = append(slices.Clone(idle), groups.WarmAvailable...)
 		}
-		if len(idle) == 0 {
-			continue
-		}
-		selection.AllowedAccountIDs = idle
-		if lease, _, err := service.pool.TryAcquireFor(ctx, selection); err == nil {
-			return lease, selection
+		for len(idle) > 0 {
+			selection.AllowedAccountIDs = idle
+			lease, _, err := service.pool.TryAcquireFor(ctx, selection)
+			if err != nil {
+				break
+			}
+			if !lease.ReplyToolActive(request, modelID) {
+				return lease, selection
+			}
+			rejectedID := lease.Account().ID
+			_ = lease.Release()
+			if selection.AccountID != "" {
+				break
+			}
+			idle = slices.DeleteFunc(slices.Clone(idle), func(id string) bool { return id == rejectedID })
 		}
 	}
 	return nil, aistudio.AccountSelection{}
@@ -218,7 +227,7 @@ func (service *trackedService) awaitFirstEvent(
 			primaryDone = nil
 			check = nil
 			if primary.err == nil {
-				if !request.ReplyTool {
+				if !primary.replyTool {
 					service.requests.firstEvents.observe(modelID, string(primary.lease.Channel()), primary.firstAt, primary.firstAt.Sub(primary.startedAt))
 				}
 				if hedgeDone != nil {
@@ -233,7 +242,7 @@ func (service *trackedService) awaitFirstEvent(
 			if hedge.err == nil {
 				waited := time.Since(primary.startedAt)
 				if primaryDone != nil {
-					if !request.ReplyTool {
+					if !primary.replyTool {
 						service.requests.firstEvents.observe(modelID, string(primary.lease.Channel()), time.Now(), waited)
 					}
 					service.supersede(requestCtx, request.ID, primary, "备用请求先返回首事件")
@@ -249,7 +258,7 @@ func (service *trackedService) awaitFirstEvent(
 				check = time.After(schedulingRecheck)
 				continue
 			}
-			lease, selection := service.tryHedgeLease(requestCtx, plan.selections)
+			lease, selection := service.tryHedgeLease(requestCtx, plan.selections, request, modelID)
 			if lease == nil {
 				service.hedges.Add(-1)
 				check = time.After(schedulingRecheck)

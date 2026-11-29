@@ -168,7 +168,7 @@ func (s *server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 	if request.Stream {
 		estimate = aistudio.StartInputTokenEstimate(generateRequest)
 	}
-	events, err := s.service.Generate(r.Context(), generateRequest)
+	events, err := s.generate(r.Context(), generateRequest)
 	var startUsage *aistudio.Usage
 	if err == nil && request.Stream {
 		events, startUsage, err = awaitStreamStart(r.Context(), events)
@@ -237,7 +237,7 @@ func (s *server) writeAnthropicPrefill(w http.ResponseWriter, r *http.Request, r
 	one := int64(1)
 	generateRequest.Config.MaxOutputTokens = &one
 	generateRequest.Unary = true
-	events, err := s.service.Generate(r.Context(), generateRequest)
+	events, err := s.generate(r.Context(), generateRequest)
 	var generated generationResult
 	if err == nil {
 		generated, err = consumeEvents(r.Context(), events)

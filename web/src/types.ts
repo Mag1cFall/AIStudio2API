@@ -52,6 +52,8 @@ export interface Account {
   verification_required?: boolean
   // device_bound_session 表示账户会话带 __Secure-1PSIDRTS 且缺少本地与远程续签材料，约 2 小时内失效
   device_bound_session?: boolean
+  // migrated_models 是账户目录中被 Google 迁移到任务接口的模型 ID
+  migrated_models?: string[]
 }
 
 // AccountExit 是一个账户出口代理的公网 IP 与按 IP 定位的国家，proxy 为空时是直连，查询失败时 error 为原因
@@ -501,6 +503,13 @@ export interface ServiceConfig {
   waa_backend: 'camoufox' | 'spidermonkey'
   media_output: 'inline' | 'url'
   media_base_url: string
+  build_chat_models: boolean
+  // hide_models 是逗号分隔、不在公开 API 中提供的目录模型 ID
+  hide_models: string
+  // generate_content_accounts 是逗号分隔、被迁移到任务接口的模型改走 GenerateContent 的账户 ID
+  generate_content_accounts: string
+  // sillytavern_api_keys 是逗号分隔、For SillyTavern 各项生效的 API key，为空时对全部 key 生效
+  sillytavern_api_keys: string
   environment: string[]
   invalid: InvalidConfigValue[]
 }
@@ -512,7 +521,7 @@ export interface InvalidConfigValue {
   reason: string
 }
 
-export type UsageDimension = 'model' | 'account' | 'channel' | 'protocol' | 'state'
+export type UsageDimension = 'model' | 'account' | 'channel' | 'protocol' | 'state' | 'api_key'
 
 export type UsageFilters = Partial<Record<UsageDimension, string[]>>
 
@@ -571,6 +580,7 @@ export interface UsageReport {
   previous: UsageStats
   cost: number
   previous_cost: number
+  api_key_cost: Record<string, number>
   unpriced_models: string[]
   recent: { minutes: number; requests: number; tokens: number }
   buckets: UsageBucket[]
@@ -603,6 +613,7 @@ export interface UsageRecord {
   model: string
   account: string
   channel: string
+  api_key: string
   status: number
   state: string
   duration_ms: number
