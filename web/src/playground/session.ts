@@ -16,6 +16,7 @@ import { api, ApiError } from '@/api'
 import { useConsole } from '@/console'
 import { keepPage } from '@/desktop'
 import { useI18n } from '@/i18n'
+import { truncateCodePoints } from '@/text'
 import type { Model, PromptInput, SavedPrompt, SystemInstructionPreset } from '@/types'
 import {
   copyAttachmentBlob,
@@ -481,7 +482,7 @@ function createSession(temporary = false, links: SessionLinks = {}, initial?: Pa
         .find((part) => part.text)
         ?.text?.trim()
         .split('\n')[0] ?? ''
-    return text.length > 60 ? `${text.slice(0, 60)}…` : text
+    return truncateCodePoints(text, 60, '…')
   }
 
   // clearSave 取消尚未到时的合并保存
@@ -1341,9 +1342,6 @@ export function useCompare() {
   }
 }
 
-// localPresetsKey 是浏览器本机保存系统指令预设的键，读取时并入对话库后删除
-const localPresetsKey = 'playground_system_instructions'
-
 // useInstructionPresets 管理保存在对话库中的系统指令预设
 export function useInstructionPresets(
   open: () => boolean,
@@ -1438,24 +1436,10 @@ export function useInstructionPresets(
     choose('')
   }
 
-  // refresh 从服务端读取预设，并入浏览器本机保存的预设后匹配当前指令
+  // refresh 从服务端读取预设并匹配当前指令
   async function refresh(): Promise<void> {
     try {
       presets.value = await api.systemInstructions()
-      const local = localStorage.getItem(localPresetsKey)
-      if (local !== null) {
-        const remote = presets.value
-        const missing = (JSON.parse(local) as SystemInstructionPreset[]).filter(
-          (item) =>
-            !remote.some(
-              (preset) =>
-                preset.id === item.id || (preset.title === item.title && preset.text === item.text),
-            ),
-        )
-        for (const preset of missing) await api.saveSystemInstruction(preset)
-        presets.value = [...remote, ...missing]
-        localStorage.removeItem(localPresetsKey)
-      }
       syncSelection()
     } catch (cause) {
       showNotice(errorText(cause), 'error')

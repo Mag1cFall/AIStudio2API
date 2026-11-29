@@ -63,7 +63,7 @@ func Open(path string) (*Store, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
 	}
-	db, err := sqlitedb.Open(path, schema, 0)
+	db, _, err := sqlitedb.Open(path, schema, 0)
 	if err != nil {
 		return nil, fmt.Errorf("初始化对话库: %w", err)
 	}

@@ -93,7 +93,7 @@ func (s *PooledService) Transcribe(ctx context.Context, request TranscriptionReq
 		recoveryAccountID = ""
 		lease, owned, err := acquireQueuedLease(ctx, s.pool, selection)
 		if err != nil {
-			if requestErr != nil && errors.Is(err, ErrNoEligibleAccount) {
+			if requestErr != nil && NoMoreEligibleAccounts(err) {
 				break
 			}
 			return result, err

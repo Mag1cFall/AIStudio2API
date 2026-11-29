@@ -371,20 +371,26 @@ const bodyParts = computed(() =>
     </p>
     <div v-else-if="request.usage" class="log-op-row request-metrics">
       <span class="log-field"
-        ><span class="log-field-key">{{ t('logs.reasoning') }}</span
-        >&nbsp;{{ number(request.usage.reasoning_tokens) }}</span
+        ><span class="log-field-key">{{ t('logs.reasoning') }}</span>&nbsp;{{
+          number(request.usage.reasoning_tokens)
+        }}</span
       >
       <span class="log-field"
-        ><span class="log-field-key">{{ t('logs.reply') }}</span
-        >&nbsp;{{ number(request.usage.reply_tokens) }}</span
+        ><span class="log-field-key">{{ t('logs.reply') }}</span>&nbsp;{{
+          number(request.usage.reply_tokens)
+        }}</span
       >
       <span class="log-field"
-        ><span class="log-field-key">{{ t('logs.outputTotal') }}</span
-        >&nbsp;{{ number(request.usage.output_tokens) }} tokens</span
+        ><span class="log-field-key">{{ t('logs.outputTotal') }}</span>&nbsp;{{
+          number(request.usage.output_tokens)
+        }}
+        tokens</span
       >
       <span v-if="request.usage.average_tokens_per_second !== undefined" class="log-field"
-        ><span class="log-field-key">{{ t('logs.averageSpeed') }}</span
-        >&nbsp;{{ number(request.usage.average_tokens_per_second, 1) }} tokens/s</span
+        ><span class="log-field-key">{{ t('logs.averageSpeed') }}</span>&nbsp;{{
+          number(request.usage.average_tokens_per_second, 1)
+        }}
+        tokens/s</span
       >
       <span v-if="request.first_event_ms !== undefined" class="log-field"
         ><span class="log-field-key" :title="labels.firstToken.title">{{

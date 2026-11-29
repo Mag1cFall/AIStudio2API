@@ -273,9 +273,10 @@ func (runtime *goWAARuntime) loadPageIcons(ctx context.Context, document pageDoc
 		if icon == "" {
 			continue
 		}
-		go func() {
-			_ = runtime.fetchCached(context.WithoutCancel(ctx), icon, subresourceHeaders(icon, imageAccept, "image", "u=6"))
-		}()
+		target := icon
+		runtime.startBackground(ctx, func(bg context.Context) {
+			_ = runtime.fetchCached(bg, target, subresourceHeaders(target, imageAccept, "image", "u=6"))
+		})
 	}
 }
 
@@ -317,6 +318,9 @@ func (runtime *goWAARuntime) fetchCached(ctx context.Context, target string, hea
 		if notes, err = read(body); err != nil {
 			return err
 		}
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
 	}
 	return runtime.pageCache.store(target, response, time.Now(), notes)
 }
@@ -554,7 +558,7 @@ func (cache *pageCache) store(target string, response *http.Response, received t
 	if err != nil {
 		return err
 	}
-	return atomicWriteFile(cache.path, data, 0o600)
+	return atomicWriteExistingDirFile(cache.path, data, 0o600)
 }
 
 // cacheMaxAge 返回 Cache-Control 的 max-age，no-cache、no-store 或没有 max-age 时不可直接使用缓存

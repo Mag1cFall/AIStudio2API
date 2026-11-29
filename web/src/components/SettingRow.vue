@@ -1,8 +1,9 @@
 <script setup lang="ts">
+import { computed } from 'vue'
 import { useI18n } from '@/i18n'
 import HelpHint from './HelpHint.vue'
 
-defineProps<{
+const props = defineProps<{
   label: string
   controlId?: string
   groupId?: string
@@ -18,11 +19,16 @@ defineProps<{
 }>()
 
 const { t } = useI18n()
+
+// descriptionParts 是按以连字符开头的词（如 -build）拆开的说明，奇数位是这些词
+const descriptionParts = computed(
+  () => props.description?.split(/(?<![\p{L}\p{N}_])(-[\p{L}\p{N}]+)/u) ?? [],
+)
 </script>
 
 <template>
   <div
-    class="group/row @container border-b border-line py-3.5 last:border-b-0 [&:has([role=switch])_label]:cursor-pointer"
+    class="group/row @container border-b border-line py-3.5 last:border-b-0 last:pb-0 [&:has([role=switch])_label]:cursor-pointer"
   >
     <div
       class="flex flex-col gap-3 has-[[role=switch]]:flex-row has-[[role=switch]]:items-center has-[[role=switch]]:justify-between @xl:flex-row @xl:items-start @xl:justify-between @xl:has-[[role=switch]]:items-start"
@@ -37,7 +43,12 @@ const { t } = useI18n()
           }}</label>
           <slot name="tag" />
           <HelpHint :label="label">
-            <p v-if="description">{{ description }}</p>
+            <p v-if="description">
+              <template v-for="(part, index) in descriptionParts" :key="index">
+                <span v-if="index % 2" class="whitespace-nowrap">{{ part }}</span>
+                <template v-else>{{ part }}</template>
+              </template>
+            </p>
             <p :class="description ? 'mt-1.5 text-gray-500' : 'text-gray-500'">
               {{ t(`settings.effect.${effect}`) }}
             </p>

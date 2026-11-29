@@ -95,6 +95,49 @@ type Client struct {
 	frontendMu      sync.Mutex
 	// frontend 是按地址解析过的官网前端主程序推荐模型
 	frontend map[string]frontendModels
+	// driveCacheMu 保护账户级 Drive access token 与应用文件夹缓存及在途去重表
+	driveCacheMu      sync.Mutex
+	driveTokens       map[string]cachedDriveValue
+	appFolders        map[string]cachedDriveValue
+	driveTokenFlights map[string]*driveStringFlight
+	appFolderFlights  map[string]*driveStringFlight
+	// inlineUploadMu 保护同账户同新附件的在途上传去重表
+	inlineUploadMu sync.Mutex
+	inlineUploads  map[inlineUploadFlightKey]*inlineUploadFlight
+}
+
+// cachedDriveValue 保存按账户与认证代次缓存的 Drive 令牌或应用文件夹 ID
+type cachedDriveValue struct {
+	value   string
+	account *Account
+	authGen uint64
+	at      time.Time
+}
+
+// driveStringFlight 合并同账户并发的 Drive 令牌或应用文件夹查询，所有等待方取消后立即中止底层调用
+// waiters 由 Client.driveCacheMu 保护
+type driveStringFlight struct {
+	waiters int
+	cancel  context.CancelFunc
+	done    chan struct{}
+	value   string
+	err     error
+}
+
+// inlineUploadFlightKey 标识同账户下同一个待上传内联附件
+type inlineUploadFlightKey struct {
+	accountID string
+	key       inlineMediaKey
+}
+
+// inlineUploadFlight 合并同账户同新附件的并发上传，所有等待方取消后才中止底层上传
+// waiters 由 Client.inlineUploadMu 保护
+type inlineUploadFlight struct {
+	waiters int
+	cancel  context.CancelFunc
+	done    chan struct{}
+	file    FileRef
+	err     error
 }
 
 // NewClient 创建协议客户端
@@ -112,6 +155,28 @@ func NewClient(options ClientOptions) *Client {
 		turns:           newModelTurnHistory(),
 		assistants:      newAssistantAppletCache(),
 		frontend:        make(map[string]frontendModels),
+		driveTokens:     make(map[string]cachedDriveValue),
+		appFolders:      make(map[string]cachedDriveValue),
+		inlineUploads:   make(map[inlineUploadFlightKey]*inlineUploadFlight),
+	}
+}
+
+// accountDriveInvalidator 清理传输层上按账户缓存的 Drive discovery 与指纹状态
+type accountDriveInvalidator interface {
+	InvalidateAccountDrive(string)
+}
+
+// InvalidateDriveCache 清除账户缓存的 Drive access token、应用文件夹 ID 及传输层 Drive 状态
+func (c *Client) InvalidateDriveCache(accountID string) {
+	c.driveCacheMu.Lock()
+	delete(c.driveTokens, accountID)
+	delete(c.appFolders, accountID)
+	c.driveCacheMu.Unlock()
+	if invalidator, ok := c.transport.(accountDriveInvalidator); ok {
+		invalidator.InvalidateAccountDrive(accountID)
+	}
+	if invalidator, ok := c.static.(accountDriveInvalidator); ok {
+		invalidator.InvalidateAccountDrive(accountID)
 	}
 }
 

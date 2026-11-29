@@ -21,6 +21,11 @@ func (service *trackedService) Transcribe(
 	api.StartAccessLog(ctx)
 	request.Model = service.catalogModelID(ctx, request.Model)
 	requestCtx, cancel, err := service.dataRequestContext(ctx)
+	if err == nil {
+		if err = service.modelUnavailable(request.Model); err != nil {
+			cancel()
+		}
+	}
 	if err != nil {
 		api.SetAccessLogError(ctx, err)
 		service.requests.start(aistudio.GenerateRequest{ID: request.ID, Model: request.Model}, func() {})

@@ -19,10 +19,12 @@ import (
 	"github.com/Mag1cFall/AIStudio2API/internal/proxydial"
 	fhttp "github.com/Mag1cFall/fhttp"
 	"github.com/Mag1cFall/fhttp/http2"
+	fhttptrace "github.com/Mag1cFall/fhttp/httptrace"
 	"github.com/bogdanfinn/tls-client/profiles"
 	tls "github.com/bogdanfinn/utls"
 	"github.com/bogdanfinn/utls/dicttls"
 	"golang.org/x/net/proxy"
+	"golang.org/x/sync/singleflight"
 )
 
 const (
@@ -226,6 +228,14 @@ type browserRoundTripper struct {
 	mu        sync.Mutex
 	// preflights 按 preflightKey 记录 CORS 预检缓存
 	preflights map[string]preflightGrant
+	// gapiPreflights 仅对 gapiHosts 合并并发的 CORS 预检，使用独立超时上下文防取消传播
+	gapiPreflights singleflight.Group
+}
+
+// prewarmDual 同时在后台预拨目标主机的匿名连接（供 CORS OPTIONS）与凭据连接（供后续请求）
+func (transport *browserRoundTripper) prewarmDual(address string) {
+	transport.pool.speculate(address, requestClass{anonymous: true})
+	transport.pool.speculate(address, requestClass{anonymous: false})
 }
 
 // preflightGrant 是一个 URL 的 CORS 预检缓存：预检响应允许的方法与请求头（小写）各自的到期时刻，与 Firefox nsPreflightCache 相同
@@ -402,9 +412,12 @@ func (pool *firefoxConnPool) get(ctx context.Context, address string) (*http2.Cl
 	class := requestClassOf(ctx)
 	key := poolKey(address, class)
 	inverted := poolKey(address, requestClass{anonymous: !class.anonymous})
+	host, _, _ := net.SplitHostPort(address)
+	reuseInflight := gapiHosts[host]
 	pool.mu.Lock()
 	conn := pool.availableLocked(key, inverted)
-	for conn == nil && len(pool.conns[key])+pool.dialing[key] >= firefoxMaxPersistentConns {
+	for conn == nil && (len(pool.conns[key])+pool.dialing[key] >= firefoxMaxPersistentConns ||
+		reuseInflight && len(pool.conns[key]) == 0 && pool.dialing[key] > 0) {
 		added := pool.added
 		pool.mu.Unlock()
 		select {
@@ -638,12 +651,41 @@ func dialBrowserTLS(ctx context.Context, dialer proxy.ContextDialer, sessions *f
 	return connection, nil
 }
 
+type requestWroteHeadersKey struct{}
+type beforeActualRequestKey struct{}
+
+// withRequestWroteHeaders 在主请求（不含 CORS 预检）的 HTTP/2 请求头写入连接后回调 onWrote
+func withRequestWroteHeaders(ctx context.Context, onWrote func()) context.Context {
+	if onWrote == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, requestWroteHeadersKey{}, onWrote)
+}
+
+// withBeforeActualRequest 在主请求的 CORS 预检完成之后、发出主请求之前调用 wait
+func withBeforeActualRequest(ctx context.Context, wait func(context.Context)) context.Context {
+	if wait == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, beforeActualRequestKey{}, wait)
+}
+
 // RoundTrip 按缓存先发 CORS 预检再发送请求，context 标为匿名类别的请求经不带凭据的连接发送，请求在收到响应头前失败时清除它的预检缓存
 func (transport *browserRoundTripper) RoundTrip(request *stdhttp.Request) (*stdhttp.Response, error) {
 	err := transport.ensurePreflight(request)
+	if err == nil {
+		if wait, ok := request.Context().Value(beforeActualRequestKey{}).(func(context.Context)); ok {
+			wait(request.Context())
+			err = request.Context().Err()
+		}
+	}
 	var upstream *fhttp.Request
 	if err == nil {
-		upstream, err = fhttp.NewRequestWithContext(request.Context(), request.Method, request.URL.String(), request.Body)
+		upstreamCtx := request.Context()
+		if onWrote, ok := upstreamCtx.Value(requestWroteHeadersKey{}).(func()); ok {
+			upstreamCtx = fhttptrace.WithClientTrace(upstreamCtx, &fhttptrace.ClientTrace{WroteHeaders: onWrote})
+		}
+		upstream, err = fhttp.NewRequestWithContext(upstreamCtx, request.Method, request.URL.String(), request.Body)
 	}
 	if err != nil {
 		if request.Body != nil {
@@ -662,9 +704,11 @@ func (transport *browserRoundTripper) RoundTrip(request *stdhttp.Request) (*stdh
 	upstream.Header[fhttp.HeaderOrderKey] = orderedHeaderNames(upstream.Header, request.URL.Host)
 	response, err := transport.roundTrip(upstream, requestClassOf(request.Context()).anonymous)
 	if err != nil {
-		transport.mu.Lock()
-		delete(transport.preflights, preflightKey(request))
-		transport.mu.Unlock()
+		if !gapiHosts[request.URL.Hostname()] || request.Context().Err() == nil {
+			transport.mu.Lock()
+			delete(transport.preflights, preflightKey(request))
+			transport.mu.Unlock()
+		}
 		return nil, err
 	}
 	responseTrailer := standardHeader(response.Trailer)
@@ -768,7 +812,6 @@ func (transport *browserRoundTripper) ensurePreflight(request *stdhttp.Request) 
 	if len(unsafe) == 0 && (request.Method == stdhttp.MethodGet || request.Method == stdhttp.MethodHead || request.Method == stdhttp.MethodPost) {
 		return nil
 	}
-	target := request.URL.String()
 	class := requestClassOf(request.Context())
 	key := preflightKey(request)
 	transport.mu.Lock()
@@ -777,6 +820,32 @@ func (transport *browserRoundTripper) ensurePreflight(request *stdhttp.Request) 
 	if cached {
 		return nil
 	}
+	if !gapiHosts[request.URL.Hostname()] {
+		return transport.sendPreflight(request.Context(), request, key, class, unsafe)
+	}
+	flightKey := key + "|" + request.Method + "|" + strings.Join(unsafe, ",")
+	ch := transport.gapiPreflights.DoChan(flightKey, func() (any, error) {
+		transport.mu.Lock()
+		hit := transport.preflights[key].allows(request.Method, unsafe, time.Now())
+		transport.mu.Unlock()
+		if hit {
+			return nil, nil
+		}
+		pfCtx, cancel := context.WithTimeout(context.WithoutCancel(request.Context()), 30*time.Second)
+		defer cancel()
+		return nil, transport.sendPreflight(pfCtx, request, key, class, unsafe)
+	})
+	select {
+	case result := <-ch:
+		return result.Err
+	case <-request.Context().Done():
+		return fmt.Errorf("CORS 预检: %w", request.Context().Err())
+	}
+}
+
+// sendPreflight 发出单次 CORS 预检请求并将允许的方法与请求头写入预检缓存
+func (transport *browserRoundTripper) sendPreflight(ctx context.Context, request *stdhttp.Request, key string, class requestClass, unsafe []string) error {
+	target := request.URL.String()
 	if !class.anonymous {
 		port := request.URL.Port()
 		if port == "" {
@@ -784,7 +853,7 @@ func (transport *browserRoundTripper) ensurePreflight(request *stdhttp.Request) 
 		}
 		transport.pool.speculate(net.JoinHostPort(request.URL.Hostname(), port), class)
 	}
-	preflight, err := fhttp.NewRequestWithContext(request.Context(), stdhttp.MethodOptions, target, nil)
+	preflight, err := fhttp.NewRequestWithContext(ctx, stdhttp.MethodOptions, target, nil)
 	if err != nil {
 		return err
 	}

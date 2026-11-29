@@ -149,7 +149,7 @@ defineExpose({ focus })
             :class="{ 'speaker-two': block.speaker === 1 }"
           ></span>
           <span class="voice-chip-label"
-            >{{ speech.speakerName(block.speaker) }} - {{ speaker.voice }}</span
+            >{{ speech.speakerName(block.speaker) }} - {{ speech.voiceLabel(speaker.voice) }}</span
           >
           <UiIcon name="arrowDropDown" :size="18" class="voice-chip-chevron" />
         </button>

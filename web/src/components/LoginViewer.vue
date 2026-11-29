@@ -25,7 +25,7 @@ interface ViewerDialog {
 
 // ViewerMessage 是登录窗口连接上的服务端消息
 type ViewerMessage =
-  | { type: 'status'; status: string }
+  | { type: 'status'; status: string; error?: string }
   | { type: 'dialog'; dialog: ViewerDialog | null }
   | (ViewerFrame & { type: 'frame' })
 
@@ -36,7 +36,7 @@ const props = defineProps<{
   mode?: 'login' | 'verify'
 }>()
 const emit = defineEmits<{ unavailable: []; cancel: []; hide: []; close: [] }>()
-const { t } = useI18n()
+const { t, logText } = useI18n()
 // camoufoxPercent 与 camoufoxSize 是登录浏览器启动前 Camoufox 的下载进度
 const { percent: camoufoxPercent, sizeText: camoufoxSize } = useDownloadProgress(
   () => props.camoufox,
@@ -47,6 +47,8 @@ const camoufoxLabel = computed(() =>
 )
 
 const status = ref('')
+const checkError = ref('')
+const showCheckDetail = ref(false)
 const frame = ref<ViewerFrame | null>(null)
 const dialog = ref<ViewerDialog | null>(null)
 const dialogText = ref('')
@@ -71,6 +73,7 @@ const resizeObserver = new ResizeObserver(([entry]) => {
 })
 let pendingMove: { x: number; y: number } | null = null
 let moveFrame = 0
+let detailOverlayPressed = false
 // pressed 是已发送按下的键，键为 KeyboardEvent.code，值为按下时发送的 key
 const pressed = new Map<string, string>()
 // touch 是正在进行的单指触摸，移动超过阈值后转为滚动
@@ -165,6 +168,8 @@ function connect(): void {
 function receive(message: ViewerMessage): void {
   if (message.type === 'status') {
     status.value = message.status
+    checkError.value = message.error ?? ''
+    if (checkError.value === '') showCheckDetail.value = false
   } else if (message.type === 'dialog') {
     dialog.value = message.dialog
     dialogText.value = message.dialog?.value ?? ''
@@ -382,6 +387,17 @@ function blur(): void {
   releaseKeys()
 }
 
+// pressDetailOverlay 记下是否在遮罩本身按下，避免框内拖选文字到框外松开时误关弹窗
+function pressDetailOverlay(event: PointerEvent): void {
+  detailOverlayPressed = event.target === event.currentTarget
+}
+
+// dismissDetailOverlay 仅在按下与松开都在遮罩本身时关闭核对失败详情弹窗
+function dismissDetailOverlay(event: MouseEvent): void {
+  if (detailOverlayPressed && event.target === event.currentTarget) showCheckDetail.value = false
+  detailOverlayPressed = false
+}
+
 // answer 按用户的选择关闭页面对话框
 function answer(accept: boolean): void {
   send({ type: 'dialog', accept, text: dialogText.value })
@@ -427,7 +443,9 @@ onBeforeUnmount(() => {
           <span
             v-else
             class="h-2 w-2 rounded-full"
-            :class="error === '' ? 'bg-green-500' : 'bg-red-500'"
+            :class="
+              error !== '' ? 'bg-red-500' : checkError !== '' ? 'bg-amber-400' : 'bg-green-500'
+            "
           ></span>
           <span class="max-sm:sr-only">{{ statusText }}</span>
         </span>
@@ -457,6 +475,24 @@ onBeforeUnmount(() => {
           {{ error === '' ? t('common.cancel') : t('common.close') }}
         </button>
       </header>
+      <div
+        v-if="checkError !== '' && error === ''"
+        class="flex shrink-0 items-start gap-2 border-b border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs text-amber-200 sm:px-4"
+        role="status"
+      >
+        <UiIcon name="warning" :size="15" class="mt-0.5 shrink-0 text-amber-300" />
+        <p class="min-w-0 flex-1 line-clamp-2 [overflow-wrap:anywhere]">
+          <span class="font-medium">{{ t('accounts.liveCheckFailed') }}：</span
+          >{{ logText(checkError) }}
+        </p>
+        <button
+          type="button"
+          class="shrink-0 rounded border border-amber-500/35 bg-panel px-2 py-0.5 text-xs text-amber-200 transition hover:bg-raised"
+          @click="showCheckDetail = true"
+        >
+          {{ t('accounts.reason') }}
+        </button>
+      </div>
       <div ref="stage" class="relative flex min-h-0 flex-1 overflow-auto">
         <canvas
           v-show="frame"
@@ -562,6 +598,38 @@ onBeforeUnmount(() => {
               </button>
             </div>
           </form>
+        </div>
+        <div
+          v-if="showCheckDetail && checkError !== '' && error === ''"
+          class="absolute inset-0 flex items-center justify-center bg-black/40 p-4"
+          role="dialog"
+          aria-modal="true"
+          :aria-label="t('accounts.liveCheckFailed')"
+          @pointerdown="pressDetailOverlay"
+          @click="dismissDetailOverlay"
+        >
+          <div
+            class="flex max-h-full w-full max-w-md flex-col rounded-lg border border-line bg-panel p-5 shadow-2xl"
+          >
+            <p class="mb-2 flex shrink-0 items-center gap-2 text-sm font-medium text-amber-300">
+              <UiIcon name="warning" :size="16" />
+              {{ t('accounts.liveCheckFailed') }}
+            </p>
+            <p
+              class="mb-4 min-h-0 overflow-y-auto text-sm [overflow-wrap:anywhere] whitespace-pre-wrap text-gray-300"
+            >
+              {{ logText(checkError) }}
+            </p>
+            <div class="flex justify-end">
+              <button
+                type="button"
+                class="rounded border border-line bg-raised px-4 py-1.5 text-sm text-gray-200 transition hover:bg-line"
+                @click="showCheckDetail = false"
+              >
+                {{ t('common.close') }}
+              </button>
+            </div>
+          </div>
         </div>
         <div
           v-if="error !== ''"

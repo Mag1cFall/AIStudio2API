@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -41,11 +42,14 @@ const hourMS = int64(time.Hour / time.Millisecond)
 // rollupColumns 是小时与本地日汇总表的列，start 是分段起点
 const rollupColumns = `
  start INTEGER NOT NULL, model TEXT NOT NULL, account TEXT NOT NULL, channel TEXT NOT NULL, protocol TEXT NOT NULL,
- state TEXT NOT NULL, status INTEGER NOT NULL, requests INTEGER NOT NULL,
- input_tokens INTEGER NOT NULL, reasoning_tokens INTEGER NOT NULL, reply_tokens INTEGER NOT NULL, total_tokens INTEGER NOT NULL,
- duration_ms INTEGER NOT NULL, first_event_ms INTEGER NOT NULL, first_events INTEGER NOT NULL, queue_ms INTEGER NOT NULL,
- duration_hist BLOB NOT NULL, first_event_hist BLOB NOT NULL, last_time INTEGER NOT NULL, cached_tokens INTEGER NOT NULL DEFAULT 0,
- PRIMARY KEY (start, model, account, channel, protocol, state, status)`
+ api_key TEXT NOT NULL, state TEXT NOT NULL, status INTEGER NOT NULL, requests INTEGER NOT NULL,
+ input_tokens INTEGER NOT NULL, cached_tokens INTEGER NOT NULL, reasoning_tokens INTEGER NOT NULL, reply_tokens INTEGER NOT NULL,
+ total_tokens INTEGER NOT NULL, duration_ms INTEGER NOT NULL, first_event_ms INTEGER NOT NULL, first_events INTEGER NOT NULL,
+ queue_ms INTEGER NOT NULL, duration_hist BLOB NOT NULL, first_event_hist BLOB NOT NULL, last_time INTEGER NOT NULL,
+ PRIMARY KEY (start, model, account, channel, protocol, api_key, state, status)`
+
+// rollupTables 是可由 requests 重建的汇总表
+var rollupTables = []string{"hours", "days"}
 
 const schema = `
 CREATE TABLE IF NOT EXISTS requests (
@@ -56,9 +60,10 @@ CREATE TABLE IF NOT EXISTS requests (
  total_tokens INTEGER NOT NULL, tool_calls INTEGER NOT NULL, error TEXT NOT NULL, attempts TEXT NOT NULL,
  cached_tokens INTEGER NOT NULL DEFAULT 0, proof_ms INTEGER NOT NULL DEFAULT 0, proof_lock_ms INTEGER NOT NULL DEFAULT 0,
  proof_interaction_ms INTEGER NOT NULL DEFAULT 0, proof_refresh_ms INTEGER NOT NULL DEFAULT 0, proof_compute_ms INTEGER NOT NULL DEFAULT 0,
- reply_tool INTEGER NOT NULL DEFAULT 0, reply_tool_calls INTEGER NOT NULL DEFAULT 0, reply_tool_continuations INTEGER NOT NULL DEFAULT 0);
+ reply_tool INTEGER NOT NULL DEFAULT 0, reply_tool_calls INTEGER NOT NULL DEFAULT 0, reply_tool_continuations INTEGER NOT NULL DEFAULT 0,
+ api_key TEXT NOT NULL DEFAULT '');
 CREATE INDEX IF NOT EXISTS requests_time ON requests(time);
-CREATE INDEX IF NOT EXISTS requests_cost ON requests(time, model, input_tokens, cached_tokens, reasoning_tokens, reply_tokens);
+CREATE INDEX IF NOT EXISTS requests_cost ON requests(time, model, input_tokens, cached_tokens, reasoning_tokens, reply_tokens, api_key);
 CREATE INDEX IF NOT EXISTS requests_model_time ON requests(model, time);
 CREATE INDEX IF NOT EXISTS requests_account_time ON requests(account, time);
 CREATE INDEX IF NOT EXISTS requests_state_time ON requests(state, time);
@@ -77,6 +82,7 @@ type Row struct {
 	Model                  string
 	Account                string
 	Channel                string
+	APIKey                 string
 	Status                 int
 	State                  string
 	Duration               time.Duration
@@ -122,14 +128,32 @@ func Open(path string, log Logger) (*Store, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return nil, err
 	}
-	db, err := sqlitedb.Open(path, schema, statementCache)
+	db, stale, err := sqlitedb.Open(path, schema, statementCache, rollupTables...)
 	if err != nil {
 		return nil, fmt.Errorf("初始化请求账本: %w", err)
 	}
 	db.SetMaxOpenConns(4)
 	store := &Store{db: db, writes: make(chan write, queueLimit), done: make(chan struct{}), log: log}
-	if err := store.alignDays(); err != nil {
-		return nil, errors.Join(fmt.Errorf("重建本地日汇总: %w", err), db.Close())
+	misaligned, err := store.daysMisaligned()
+	if err != nil {
+		return nil, errors.Join(fmt.Errorf("读取本地日汇总: %w", err), db.Close())
+	}
+	if misaligned {
+		stale = append(stale, "days")
+	}
+	empty, err := store.emptyRollups()
+	if err != nil {
+		return nil, errors.Join(fmt.Errorf("重建汇总: %w", err), db.Close())
+	}
+	for _, table := range empty {
+		if !slices.Contains(stale, table) {
+			stale = append(stale, table)
+		}
+	}
+	if len(stale) > 0 {
+		if err := store.rebuildRollups(stale); err != nil {
+			return nil, errors.Join(fmt.Errorf("重建汇总: %w", err), db.Close())
+		}
 	}
 	go store.run()
 	return store, nil
@@ -240,6 +264,7 @@ type rollupKey struct {
 	account  string
 	channel  string
 	protocol string
+	apiKey   string
 	state    string
 	status   int
 }
@@ -248,7 +273,7 @@ type rollupKey struct {
 func keyOf(start int64, value *entry) rollupKey {
 	return rollupKey{
 		start: start, model: value.model, account: value.account, channel: value.channel,
-		protocol: value.protocol, state: value.state, status: value.status,
+		protocol: value.protocol, apiKey: value.apiKey, state: value.state, status: value.status,
 	}
 }
 
@@ -290,12 +315,12 @@ func (store *Store) write(batch []write) (err error) {
 			if row.ReplyTool {
 				replyTool = 1
 			}
-			result, err := tx.Exec(`INSERT OR IGNORE INTO requests VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			result, err := tx.Exec(`INSERT OR IGNORE INTO requests VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 				row.ID, row.Time.UnixMilli(), row.Protocol, row.Path, row.Model, row.Account, row.Channel, row.Status, row.State,
 				row.Duration.Milliseconds(), row.FirstEvent.Milliseconds(), row.Queue.Milliseconds(),
 				row.InputTokens, row.ReasoningTokens, row.ReplyTokens, row.TotalTokens, row.ToolCalls, row.Error, string(encoded),
 				row.CachedTokens, row.Proof.Total.Milliseconds(), row.Proof.Lock.Milliseconds(), row.Proof.Interaction.Milliseconds(),
-				row.Proof.Refresh.Milliseconds(), row.Proof.Compute.Milliseconds(), replyTool, row.ReplyToolCalls, row.ReplyToolContinuations)
+				row.Proof.Refresh.Milliseconds(), row.Proof.Compute.Milliseconds(), replyTool, row.ReplyToolCalls, row.ReplyToolContinuations, row.APIKey)
 			if err != nil {
 				return err
 			}
@@ -346,13 +371,13 @@ func (store *Store) write(batch []write) (err error) {
 func mergeRollup(tx *sql.Tx, table string, key rollupKey, value *entry) error {
 	existing := &entry{}
 	var durations, firstEvents []byte
-	err := tx.QueryRow(`SELECT requests, input_tokens, reasoning_tokens, reply_tokens, total_tokens, duration_ms, first_event_ms,
- first_events, queue_ms, duration_hist, first_event_hist, last_time, cached_tokens FROM `+table+`
- WHERE start=? AND model=? AND account=? AND channel=? AND protocol=? AND state=? AND status=?`,
-		key.start, key.model, key.account, key.channel, key.protocol, key.state, key.status).Scan(
-		&existing.requests, &existing.inputTokens, &existing.reasoningTokens, &existing.replyTokens, &existing.totalTokens,
-		&existing.durationMS, &existing.firstEventMS, &existing.firstEvents, &existing.queueMS, &durations, &firstEvents, &existing.lastTime,
-		&existing.cachedTokens)
+	err := tx.QueryRow(`SELECT requests, input_tokens, cached_tokens, reasoning_tokens, reply_tokens, total_tokens, duration_ms,
+ first_event_ms, first_events, queue_ms, duration_hist, first_event_hist, last_time FROM `+table+`
+ WHERE start=? AND model=? AND account=? AND channel=? AND protocol=? AND api_key=? AND state=? AND status=?`,
+		key.start, key.model, key.account, key.channel, key.protocol, key.apiKey, key.state, key.status).Scan(
+		&existing.requests, &existing.inputTokens, &existing.cachedTokens, &existing.reasoningTokens, &existing.replyTokens,
+		&existing.totalTokens, &existing.durationMS, &existing.firstEventMS, &existing.firstEvents, &existing.queueMS, &durations,
+		&firstEvents, &existing.lastTime)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
 	case err != nil:
@@ -366,11 +391,11 @@ func mergeRollup(tx *sql.Tx, table string, key rollupKey, value *entry) error {
 		}
 		value.combine(existing)
 	}
-	_, err = tx.Exec(`INSERT OR REPLACE INTO `+table+` VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-		key.start, key.model, key.account, key.channel, key.protocol, key.state, key.status, value.requests,
-		value.inputTokens, value.reasoningTokens, value.replyTokens, value.totalTokens,
+	_, err = tx.Exec(`INSERT OR REPLACE INTO `+table+` VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		key.start, key.model, key.account, key.channel, key.protocol, key.apiKey, key.state, key.status, value.requests,
+		value.inputTokens, value.cachedTokens, value.reasoningTokens, value.replyTokens, value.totalTokens,
 		value.durationMS, value.firstEventMS, value.firstEvents, value.queueMS,
-		value.duration.encode(), value.firstEvent.encode(), value.lastTime, value.cachedTokens)
+		value.duration.encode(), value.firstEvent.encode(), value.lastTime)
 	return err
 }
 
@@ -387,27 +412,48 @@ func (store *Store) prune() {
 	}
 }
 
-// alignDays 在本地日汇总的起点与当前服务器时区不一致时，从小时汇总与原始记录重建全部本地日汇总
-func (store *Store) alignDays() (err error) {
+// daysMisaligned 判断本地日汇总中有起点不是当前服务器时区零点的分段
+func (store *Store) daysMisaligned() (misaligned bool, err error) {
 	rows, err := store.db.Query(`SELECT start FROM days GROUP BY start`)
 	if err != nil {
-		return err
+		return false, err
 	}
-	aligned := true
 	for rows.Next() {
 		var start int64
 		if err := rows.Scan(&start); err != nil {
-			return errors.Join(err, rows.Close())
+			return false, errors.Join(err, rows.Close())
 		}
 		if day, _ := localDay(start); day != start {
-			aligned = false
+			misaligned = true
 		}
 	}
-	if err := errors.Join(rows.Err(), rows.Close()); err != nil || aligned {
-		return err
+	return misaligned, errors.Join(rows.Err(), rows.Close())
+}
+
+// emptyRollups 返回原始记录不为空而自身为空的汇总表
+func (store *Store) emptyRollups() ([]string, error) {
+	var requests bool
+	if err := store.db.QueryRow(`SELECT EXISTS (SELECT 1 FROM requests)`).Scan(&requests); err != nil || !requests {
+		return nil, err
 	}
-	var earliest sql.NullInt64
-	if err := store.db.QueryRow(`SELECT MIN(start) FROM hours`).Scan(&earliest); err != nil {
+	var empty []string
+	for _, table := range rollupTables {
+		var rows bool
+		if err := store.db.QueryRow(`SELECT EXISTS (SELECT 1 FROM ` + table + `)`).Scan(&rows); err != nil {
+			return nil, err
+		}
+		if !rows {
+			empty = append(empty, table)
+		}
+	}
+	return empty, nil
+}
+
+// rebuildRollups 在一个事务内清空指定的汇总表，再按服务器本地日逐日从原始记录重新累加
+func (store *Store) rebuildRollups(tables []string) (err error) {
+	began := time.Now()
+	var earliest, latest sql.NullInt64
+	if err := store.db.QueryRow(`SELECT MIN(time), MAX(time) FROM requests`).Scan(&earliest, &latest); err != nil {
 		return err
 	}
 	tx, err := store.db.Begin()
@@ -419,20 +465,30 @@ func (store *Store) alignDays() (err error) {
 			err = errors.Join(err, tx.Rollback())
 		}
 	}()
-	if _, err := tx.Exec(`DELETE FROM days`); err != nil {
-		return err
-	}
-	rebuilt, now := 0, time.Now().UnixMilli()
-	for start, end := localDay(earliest.Int64); earliest.Valid && start <= now; start, end = localDay(end) {
-		days := map[rollupKey]*entry{}
-		for _, part := range planHours(start, end, nil) {
-			if err := store.scan(context.Background(), part, nil, func(value *entry) { collect(days, keyOf(start, value), value) }); err != nil {
-				return err
-			}
+	for _, table := range tables {
+		if _, err := tx.Exec(`DELETE FROM ` + table); err != nil {
+			return err
 		}
-		for key, value := range days {
-			if err := mergeRollup(tx, "days", key, value); err != nil {
-				return err
+	}
+	hours, days := slices.Contains(tables, "hours"), slices.Contains(tables, "days")
+	rebuilt := 0
+	for start, end := localDay(earliest.Int64); earliest.Valid && start <= latest.Int64; start, end = localDay(end) {
+		rollups := map[string]map[rollupKey]*entry{"hours": {}, "days": {}}
+		if err := store.scan(context.Background(), segment{from: start, to: end}, nil, func(value *entry) {
+			if hours {
+				collect(rollups["hours"], keyOf(floorDiv(value.time, hourMS)*hourMS, value), value)
+			}
+			if days {
+				collect(rollups["days"], keyOf(start, value), value)
+			}
+		}); err != nil {
+			return err
+		}
+		for table, values := range rollups {
+			for key, value := range values {
+				if err := mergeRollup(tx, table, key, value); err != nil {
+					return err
+				}
 			}
 		}
 		rebuilt++
@@ -440,7 +496,7 @@ func (store *Store) alignDays() (err error) {
 	if err := tx.Commit(); err != nil {
 		return err
 	}
-	store.log("INFO", "请求账本已按服务器时区重建本地日汇总", "days", rebuilt)
+	store.log("INFO", "请求账本已从请求记录重建汇总", "tables", tables, "days", rebuilt, "elapsed", time.Since(began).Round(time.Millisecond))
 	return nil
 }
 

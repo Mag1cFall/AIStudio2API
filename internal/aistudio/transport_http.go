@@ -17,8 +17,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-
-	"golang.org/x/sync/singleflight"
 )
 
 const publicDiscoveryUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:158.0) Gecko/20100101 Firefox/158.0"
@@ -62,16 +60,48 @@ type MakerSuiteHTTPTransport struct {
 	clientsMu      sync.Mutex
 	clients        map[string]*http.Client
 	accountClients map[string]accountHTTPClient
-	// driveMu 保护 driveDiscovered
+	// driveMu 保护 driveDiscovered 与 driveStarting
 	driveMu sync.Mutex
-	// driveDiscovered 记录已按官网页面读取 Drive discovery 文档的账户
-	driveDiscovered map[string]bool
-	// driveDiscovery 按账户合并同时进行的 Drive discovery 读取
-	driveDiscovery singleflight.Group
+	// driveDiscovered 记录已按官网页面读取 Drive discovery 文档的账户指针，账户删除重导后自动失效
+	driveDiscovered map[string]*Account
+	// driveStarting 记录正在后台发起 Drive discovery 的账户，通道在 GET discovery 写入网络后关闭
+	driveStarting map[string]chan struct{}
+	// gapiFpMu 保护按账户缓存的 gapi 指纹字段（appVersion 与 platform）
+	gapiFpMu sync.Mutex
+	gapiFp   map[string]cachedGapiFingerprint
+}
+
+// gapiFingerprint 缓存从账户指纹文件读取的 X-ClientDetails 不变字段
+type gapiFingerprint struct {
+	appVersion string
+	platform   string
+}
+
+// cachedGapiFingerprint 绑定账户指针与路径/区域键缓存 gapi 指纹，删除重导同名账户时不带出旧指纹
+type cachedGapiFingerprint struct {
+	account *Account
+	key     string
+	fp      gapiFingerprint
 }
 
 type accountLeaseContextKey struct{}
+type flightAccountContextKey struct{}
 type accountSelectionObserverContextKey struct{}
+
+// contextWithFlightAccount 剥离单个请求的账户租约并注入共享内部调用使用的只读账户指针，避免取消方扣住并发槽位
+func contextWithFlightAccount(ctx context.Context, account *Account) context.Context {
+	stripped := contextWithoutAccountLease{Context: ctx}
+	if account == nil {
+		return stripped
+	}
+	return context.WithValue(stripped, flightAccountContextKey{}, account)
+}
+
+// flightAccountFromContext 返回共享内部调用上下文中绑定的只读账户指针
+func flightAccountFromContext(ctx context.Context) (*Account, bool) {
+	account, ok := ctx.Value(flightAccountContextKey{}).(*Account)
+	return account, ok
+}
 
 // residentCatalogContextKey 是 context 中要求账户目录读取在常驻 Worker 的页面上进行的键
 type residentCatalogContextKey struct{}
@@ -122,7 +152,9 @@ func NewMakerSuiteHTTPTransport(options HTTPTransportOptions) (*MakerSuiteHTTPTr
 		now:             time.Now,
 		clients:         make(map[string]*http.Client),
 		accountClients:  make(map[string]accountHTTPClient),
-		driveDiscovered: make(map[string]bool),
+		driveDiscovered: make(map[string]*Account),
+		driveStarting:   make(map[string]chan struct{}),
+		gapiFp:          make(map[string]cachedGapiFingerprint),
 	}
 	if err := transport.SetGlobalProxy(options.GlobalProxy); err != nil {
 		return nil, err
@@ -316,9 +348,18 @@ func (t *MakerSuiteHTTPTransport) UploadAssistantFile(ctx context.Context, accou
 
 // Do 发送普通 MakerSuite RPC 并让响应 body 持有租约，账户有 WAA Worker 时 pageIssuedRPCs 中的方法与 issuedByPage 上下文中的请求由页面发出
 func (t *MakerSuiteHTTPTransport) Do(ctx context.Context, rpc RPCRequest) (*RPCResponse, error) {
-	lease, owned, err := resolveAccountLease(ctx, t.pool, AccountSelection{AccountID: rpc.AccountID})
-	if err != nil {
-		return nil, err
+	var lease *AccountLease
+	var owned bool
+	var account *Account
+	if flightAccount, ok := flightAccountFromContext(ctx); ok && flightAccount.ID == rpc.AccountID && t.pool.isCurrentAccount(flightAccount) {
+		account = flightAccount
+	} else {
+		var err error
+		lease, owned, err = resolveAccountLease(ctx, t.pool, AccountSelection{AccountID: rpc.AccountID})
+		if err != nil {
+			return nil, err
+		}
+		account = lease.Account()
 	}
 	releaseOnError := func(requestErr error) error {
 		if !owned {
@@ -326,7 +367,6 @@ func (t *MakerSuiteHTTPTransport) Do(ctx context.Context, rpc RPCRequest) (*RPCR
 		}
 		return errors.Join(requestErr, lease.Release())
 	}
-	account := lease.Account()
 	finish := func() error {
 		if owned {
 			return lease.Release()
@@ -341,7 +381,13 @@ func (t *MakerSuiteHTTPTransport) Do(ctx context.Context, rpc RPCRequest) (*RPCR
 		response.Body = &leaseResponseBody{body: response.Body, finish: finish}
 		return response, nil
 	}
-	_, headers, err := prepareProtocolHeaders(ctx, lease, rpc, t.signer, t.headers, t.now(), true)
+	var headers http.Header
+	var err error
+	if lease != nil {
+		_, headers, err = prepareProtocolHeaders(ctx, lease, rpc, t.signer, t.headers, t.now(), true)
+	} else {
+		_, headers, err = prepareProtocolHeadersForAccount(ctx, t.pool, account, rpc, t.signer, t.headers, t.now(), true)
+	}
 	if err != nil {
 		return nil, releaseOnError(err)
 	}
@@ -359,9 +405,15 @@ func (t *MakerSuiteHTTPTransport) Do(ctx context.Context, rpc RPCRequest) (*RPCR
 		return nil, releaseOnError(fmt.Errorf("执行 MakerSuite %s 请求: %w", rpc.Method, err))
 	}
 	if setCookies := response.Header.Values("Set-Cookie"); len(setCookies) > 0 {
-		if err := lease.MergeSetCookieHeaders(setCookies, rpc.URL, t.now()); err != nil {
+		var mergeErr error
+		if lease != nil {
+			mergeErr = lease.MergeSetCookieHeaders(setCookies, rpc.URL, t.now())
+		} else {
+			mergeErr = t.pool.mergeSetCookieHeaders(account, setCookies, rpc.URL, t.now())
+		}
+		if mergeErr != nil {
 			_ = response.Body.Close()
-			return nil, releaseOnError(fmt.Errorf("合并 MakerSuite %s 响应 Cookie: %w", rpc.Method, err))
+			return nil, releaseOnError(fmt.Errorf("合并 MakerSuite %s 响应 Cookie: %w", rpc.Method, mergeErr))
 		}
 	}
 	body := &leaseResponseBody{body: response.Body, finish: finish}
@@ -426,9 +478,50 @@ func (t *MakerSuiteHTTPTransport) clientForAccount(account *Account) (*http.Clie
 	t.accountClients[account.ID] = accountHTTPClient{proxyURL: proxyURL, client: client}
 	t.clientsMu.Unlock()
 	if previous != nil {
+		t.driveMu.Lock()
+		delete(t.driveDiscovered, account.ID)
+		t.driveMu.Unlock()
 		previous.CloseIdleConnections()
 	}
 	return client, nil
+}
+
+// InvalidateAccountDrive 清除指定账户缓存的 Drive discovery 标记与 gapi 指纹字段
+func (t *MakerSuiteHTTPTransport) InvalidateAccountDrive(accountID string) {
+	t.driveMu.Lock()
+	delete(t.driveDiscovered, accountID)
+	t.driveMu.Unlock()
+	t.gapiFpMu.Lock()
+	delete(t.gapiFp, accountID)
+	t.gapiFpMu.Unlock()
+}
+
+// PrewarmDriveUpload 在后台同时预拨 content.googleapis.com 与 clients6.google.com 的匿名连接（供预检）与凭据连接（供上传与 discovery），隐藏首次冷上传的 TLS 握手耗时
+func (t *MakerSuiteHTTPTransport) PrewarmDriveUpload(ctx context.Context, accountID string) {
+	var account *Account
+	if lease, ok := AccountLeaseFromContext(ctx); ok && lease.Account() != nil && lease.Account().ID == accountID {
+		account = lease.Account()
+	} else if flightAccount, ok := flightAccountFromContext(ctx); ok && flightAccount.ID == accountID {
+		account = flightAccount
+	} else {
+		account, _ = t.pool.Account(accountID)
+	}
+	if account == nil {
+		return
+	}
+	client, err := t.clientForAccount(account)
+	if err != nil {
+		return
+	}
+	if rt, ok := client.Transport.(*browserRoundTripper); ok {
+		rt.prewarmDual("content.googleapis.com:443")
+		t.driveMu.Lock()
+		discovered := t.driveDiscovered[account.ID] == account
+		t.driveMu.Unlock()
+		if !discovered {
+			rt.prewarmDual("clients6.google.com:443")
+		}
+	}
 }
 
 // clientForProxy 返回按代理共用的无凭据客户端，供不带账户 Cookie 与授权头的公开静态资源请求使用
@@ -459,7 +552,36 @@ func prepareProtocolHeaders(
 	if err != nil {
 		return StorageState{}, nil, fmt.Errorf("读取账户 storage state: %w", err)
 	}
-	account := lease.Account()
+	return buildProtocolHeaders(ctx, lease.Account(), state, rpc, signer, provider, now, includeCookie)
+}
+
+func prepareProtocolHeadersForAccount(
+	ctx context.Context,
+	pool *AccountPool,
+	account *Account,
+	rpc RPCRequest,
+	signer *Signer,
+	provider ProtocolHeaderProvider,
+	now time.Time,
+	includeCookie bool,
+) (StorageState, http.Header, error) {
+	state, err := pool.reloadStorageState(account)
+	if err != nil {
+		return StorageState{}, nil, fmt.Errorf("读取账户 storage state: %w", err)
+	}
+	return buildProtocolHeaders(ctx, account, state, rpc, signer, provider, now, includeCookie)
+}
+
+func buildProtocolHeaders(
+	ctx context.Context,
+	account *Account,
+	state StorageState,
+	rpc RPCRequest,
+	signer *Signer,
+	provider ProtocolHeaderProvider,
+	now time.Time,
+	includeCookie bool,
+) (StorageState, http.Header, error) {
 	publicHeaders, err := provider.ProtocolHeaders(ctx, account.ID)
 	if err != nil {
 		return StorageState{}, nil, fmt.Errorf("读取账户动态公共头: %w", err)

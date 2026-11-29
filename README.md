@@ -71,7 +71,7 @@
 ## 核心能力
 
 - **双通道**: 每个账户经 Playground 生成；Build 应用代理是旧通道，上游已对账户停用其生成（`PROXY_GENERATION_DISABLED`），默认关闭，可在 `UPSTREAM_CHANNELS` 中启用；启用后经 Build 发送的生成请求返回上游原因；免费账户的两个通道共用同一模型的每日请求次数
-- **Build 对话模型**: Build 对话面板可选的模型各提供一个 `<模型>-build`（如 `gemini-3.8-flash-build`），由 Build 写代码助手连同其系统提示词回复，支持函数调用、工具结果续接与 Google 搜索，用量计入 Build 对话额度（免费请求或 Google AI 订阅额度）；每个账户使用一个 Build 应用，同一段对话在应用中续接，服务重启后照常续接。⚠️ 这类模型的每次请求都带有 Build 写代码助手自带的系统提示词注入，回答风格、格式与身份会受其影响，请按用途自行评估
+- **Build 对话模型**: Build 对话面板可选的模型各提供一个 `<模型>-build`（如 `gemini-3.8-flash-build`，可在设置“运行与通道”中关闭），由 Build 写代码助手连同其系统提示词回复，支持函数调用、工具结果续接与 Google 搜索，用量计入 Build 对话额度（免费请求或 Google AI 订阅额度）；每个账户使用一个 Build 应用，同一段对话在应用中续接，服务重启后照常续接。⚠️ 这类模型的每次请求都带有 Build 写代码助手自带的系统提示词注入，回答风格、格式与身份会受其影响；用过 `-build` 模型的账户曾被 Google 成批限制使用 AI Studio
 - **多账户高并发**: 识别 Free、Pro、Ultra 与 Plus 权益，按实时模型目录在账户间轮询或优先复用
 - **两种 WAA 后端**: 默认由服务进程内的 SpiderMonkey（Firefox 的 JavaScript 引擎）生成官方 proof，运行时不下载、不启动浏览器；设置 `WAA_BACKEND=camoufox` 后由 Camoufox 持有官方 WAA 生命周期
 - **四套 API 协议**: OpenAI Chat Completions、OpenAI Responses、Anthropic Messages 与 Gemini GenerateContent；Responses 支持 `/v1/responses/compact` 与 `compaction`、`compaction_trigger` 输入项的上下文压缩，Anthropic Messages 支持 `context_management` 的工具结果与思考清理和阈值压缩
@@ -88,12 +88,12 @@
 - **决策模型**: `gemini-decision-1` 经 `/v1beta/decisions` 对同一份输入一次回答多个是非、单选与评分问题，返回校准后的概率与置信度；输入可以是文本、图片、音频、视频与 PDF，只计输入 token；这个模型在 AI Studio 官网中隐藏，官网选中后只显示示例应用，本服务可以直接使用
 - **YouTube 输入**: YouTube 视频 URL 作为外部视频附件读取；开启 `YOUTUBE_LINKS` 后，消息文本中的 YouTube 链接同样作为视频读取
 - **视频理解设置**: Gemini 与 Interactions 支持逐视频的起止时间、0–24 FPS 范围内的正数采样率和静态/Agentic 处理；Agentic 返回服务端处理步骤并支持历史续接
-- **智能模型切换**: 从 AI Studio 实时发现模型并按 `model` 字段路由；开启 `DISCOVER_HIDDEN_MODELS` 后，AI Studio 官网尚未公开的模型在确认账户能用后也会加入模型列表
+- **智能模型切换**: 从 AI Studio 实时发现模型并按 `model` 字段路由；开启 `DISCOVER_HIDDEN_MODELS` 后，AI Studio 官网尚未公开的模型在确认账户能用后也会加入模型列表；在“模型目录”中可逐个选择模型是否在 API 中显示
 - **Google 工具**: 支持 Search、Image Search、URL Context、Code Execution 和 Maps
 - **Files 与 Transcribe**: 支持文件上传、查询、内容读取、删除和音频转录
 - **Live 与 Robotics**: 通过 WebSocket 支持文本、音频、JPEG、媒体结束、工具调用、恢复和中断
 - **反指纹检测**: 为每个账户固定 Firefox 指纹与出口，官方 WAA 在 SpiderMonkey 的 Firefox 页面环境或 Camoufox 页面中运行
-- **图形界面启动器**: 通过网页管理账户、服务启停、实时日志、模型、请求、用量统计和配置，界面提供深色与浅色两种配色，以及简体中文、繁體中文、English、日本語、한국어、Français 与 Deutsch 七种语言
+- **图形界面启动器**: 通过网页管理账户、服务启停、实时日志、模型、请求、用量统计（用过多把 API key 时可按 key 拆分）、按模型与账户查看的号池额度和配置，界面提供深色与浅色两种配色，以及简体中文、繁體中文、English、日本語、한국어、Français 与 Deutsch 七种语言
 - **桌面版**: Windows、macOS 与 Linux 桌面应用在窗口中显示管理页面，关闭窗口后在系统托盘继续运行
 - **在线更新**: 管理端“版本”页显示最新发行版本与更新说明，桌面版与 Linux、macOS 命令行版一键下载、校验并重启到新版本，Linux deb 安装时由系统弹出管理员认证；新版本 1 分钟内没有启动时，浏览器中的管理页面提示重新打开程序与日志位置
 - **模块化架构**: Go 负责协议、调度、API 与管理端，SpiderMonkey 或 Camoufox 负责 WAA 运行时，Camoufox 负责隔离登录
@@ -108,7 +108,7 @@
 - **Linux 桌面版**: GTK 3 与 WebKitGTK 4.1，例如 Ubuntu 22.04、Debian 12 或更新版本；deb 安装时一并安装这些依赖与 Camoufox 运行库，AppImage 另需下一行的 Camoufox 运行库
 - **Linux Release 运行**: 解压 `linux-amd64.tar.gz` 后运行 `./aistudio2api`，Camoufox 需要 Firefox 系运行库与 Xvfb，Debian/Ubuntu 执行 `sudo apt-get update && sudo apt-get satisfy -y "libgtk-3-0, libasound2t64 | libasound2, libx11-xcb1, xvfb"`
 - **源码运行**:
-  - Go 1.27.3+、Node.js 22.18+、24.11+ 或 26+，以及配套 npm
+  - Go 1.27.4+、Node.js 22.18+、24.11+ 或 26+，以及配套 npm
   - C/C++ 编译器：Windows 为 [llvm-mingw](https://github.com/mstorsjo/llvm-mingw/releases) 的 UCRT 版 clang，macOS 为 Xcode Command Line Tools，Linux 为 [Zig](https://ziglang.org/download/) 0.16
   - 当前平台的 SpiderMonkey 与 libwebp 静态库，分别从 [Mag1cFall/firefox](https://github.com/Mag1cFall/firefox/releases) 与 [Mag1cFall/libwebp](https://github.com/Mag1cFall/libwebp/releases) 的 Releases 下载
 - **操作系统**: Windows、macOS、Linux
@@ -189,7 +189,7 @@ sudo apt install ./aistudio2api-<版本>-linux-amd64.deb
 
 #### 1. 安装依赖
 
-- Go 1.27.3 或更高版本
+- Go 1.27.4 或更高版本
 - Node.js 22.18+、24.11+ 或 26+，以及配套 npm
 - C/C++ 编译器：macOS 为 Xcode Command Line Tools，Linux 为 [Zig](https://ziglang.org/download/) 0.16
 
@@ -422,7 +422,7 @@ agy
 | Gemini | `POST /v1beta/models/{model}:generateContent`、`:streamGenerateContent`、`:countTokens`；`POST`/`GET /v1beta/cachedContents`、`GET`/`PATCH`/`DELETE /v1beta/cachedContents/{id}` |
 | Embeddings | `POST /v1/embeddings`、`POST /v1beta/models/{model}:embedContent`、`:batchEmbedContents` |
 | 图片 | `POST /v1/images/generations`、`POST /v1/images/edits`、Imagen `POST /v1beta/models/{model}:predict` |
-| 语音 | `POST /v1/audio/speech` |
+| 语音 | `POST /v1/audio/speech`；声音 `GET`/`POST /v1beta/voices`、`GET`/`DELETE /v1beta/voices/{id}` |
 | 转录与翻译 | `POST /v1/audio/transcriptions`、`POST /v1/audio/translations` |
 | 音乐 | Gemini `generateContent` + `responseModalities: ["AUDIO"]` |
 | 视频 | `POST /v1/videos`、`GET /v1/videos`、`GET`/`DELETE /v1/videos/{id}`、`GET /v1/videos/{id}/content` |
@@ -506,6 +506,7 @@ curl http://127.0.0.1:2048/v1beta/models/gemini-2.5-flash-preview-tts:generateCo
 - 可用语音由实时模型目录中的 `capability_options.voices` 返回
 - `gemini-3.8-flash-tts` 等带 `speech_metadata` 能力的模型同样接受上面的 `说话人: 台词` 写法，也可以为每个文本 part 设置 `speechMetadata.speaker` 与 `speechMetadata.style`，并用 `multiSpeakerVoiceConfig.mode` 选择 `VERBATIM` 或 `CONVERSATIONAL`
 - OpenAI `instructions` 在这些模型上作为语音风格
+- 自定义声音（Voice Design）：`POST /v1beta/voices` 以 `{"voice":{"type":"prompted","display_name":"Old Sailor","prompted":{"input":"<声音描述>"}}}` 创建，返回 `voice_...` ID 与试听音频，之后在任一协议的声音参数中填这个 ID；服务按描述挑选最接近的预置音色，生成时把描述作为风格提示。API 试用页的语音页「新建声音」提供同样的流程
 
 ### 图片生成 (Nano Banana)
 
@@ -655,7 +656,7 @@ AIStudio2API/
 cp .env.example .env
 ```
 
-进程环境变量覆盖 `.env` 中的同名项，这些项在设置页中不可修改；在管理页面保存设置时 `.env` 写入 WAA 后端与其余和默认值不同的项；取值无效的项按默认值运行，并在管理页面顶部与日志中列出。
+进程环境变量覆盖 `.env` 中的同名项，这些项在设置页中不可修改；在管理页面保存设置时 `.env` 只写入与默认值不同的项；取值无效的项按默认值运行，并在管理页面顶部与日志中列出。
 
 | 变量 | 默认值 | 作用 |
 | --- | --- | --- |
@@ -688,7 +689,10 @@ cp .env.example .env
 | `MODEL_MAPPING` | 空 | 客户端模型名到目录模型的映射，每项写成 `别名:模型 ID`，逗号分隔多项 |
 | `MODEL_CHANNELS` | 空 | 限定模型只走一个通道，每项写成 `模型 ID:playground` 或 `模型 ID:build`；也可在“模型目录”的模型详情中选择，保存后立即生效 |
 | `MODEL_ACCOUNTS` | 空 | 模型可用的账户，每项写成 `模型 ID:账户\|账户`，未列出的模型可用全部账户；也可在“模型目录”的模型详情中勾选，保存后立即生效 |
+| `HIDE_MODELS` | 空 | 不在 API 中显示的模型 ID，逗号分隔；这些模型不出现在 `/v1/models`，请求时返回模型已在设置中隐藏的错误；也可在“模型目录”中逐个切换，保存后立即生效 |
+| `GENERATE_CONTENT_ACCOUNTS` | 空 | 被 Google 迁到任务接口的模型在这些账户上改用 GenerateContent 发送，账户 ID 逗号分隔；请求方式与官网不同，可能触发 Google 风控；保存后立即生效 |
 | `BUILD_NATIVE_NONSTREAM` | `true` | 启用 Build 通道时非流式请求优先使用 Build 原生单次调用；不可用时回退流式并记录原因 |
+| `BUILD_CHAT_MODELS` | `true` | 提供 `-build` 对话模型；关闭时这些模型不出现在 `/v1/models`，请求时返回已在设置中关闭的错误；保存后立即生效 |
 | `NONSTREAM_KEEPALIVE` | `true` | 非流式请求等待结果超过 10 秒时先返回 200 并定时写出换行保持连接 |
 | `FAKE_STREAM` | `false` | 流式请求先按非流式取得完整结果再按流式格式输出，中途失败时换号重发，等待期间照常发送心跳 |
 | `YOUTUBE_LINKS` | `false` | 用户消息文本中的 YouTube 链接作为视频发送给模型，并从文本中移除 |
@@ -700,6 +704,7 @@ cp .env.example .env
 | `CONTINUATION_PROMPT` | 内置英文续写句 | 改写时与末尾 assistant 消息一起写入系统指令的提示词；设为空时末尾 assistant 消息改作 user 消息发送 |
 | `REPLY_TOOL` | `false` | 仅限角色扮演场景：声明内部 `final` 工具让模型一次性交付完整正文以减轻流式截断，思考照常实时输出；保存后立即生效 |
 | `THINKING_GUARD` | `false` | 角色扮演场景思考防拦截：引导模型在内部思考中保持简洁抽象、不复述敏感词，并将思考强度上限收敛到低档，降低思考阶段触发上游过滤截断的概率；保存后立即生效 |
+| `SILLYTAVERN_API_KEYS` | 空 | `REPLY_TOOL`、`THINKING_GUARD` 与 `USER_MESSAGE_REWRITE` 只作用于使用这些本地 API key 的请求，逗号分隔；为空时作用于全部请求，保存后立即生效 |
 | `USER_MESSAGE_REWRITE` | `off` | 发送前将用户消息中的中文改写为繁体中文或火星文（不改模型历史回答），并在系统指令中要求模型默认以简体中文回复；取值 `off`、`traditional` 或 `martian`，保存后立即生效 |
 | `FIRST_EVENT_HEDGE` | `off` | 原请求迟迟没有首字时用空闲账户发起一个备用请求，取值 `off`、`auto` 或等待秒数 |
 | `FIRST_EVENT_HEDGE_MODELS` | `gemini-4-argon` | 发起备用请求的模型 ID，逗号分隔；备用请求同样计入账户额度 |
@@ -716,6 +721,7 @@ cp .env.example .env
 - `ACCOUNT_SWITCH_INTERVAL`：切往冷备账户时先等满间隔再启动 Worker，就绪后直接发送，不重复等待；等待期间客户端断开即结束
 - `NONSTREAM_KEEPALIVE`：返回 200 后每 10 秒写出一个换行直到写出 JSON 正文，经 Cloudflare 等反向代理时连接不会因长时间无数据断开；此后才出现的错误以协议错误正文返回
 - `STRIP_THOUGHT_SIGNATURES`：函数调用带 `skip_thought_signature_validator`；之前各轮的思考内容不随签名发给模型，长对话的输入 token 较少
+- `GENERATE_CONTENT_ACCOUNTS`：Google 已把部分账户的 `gemini-4` 等模型迁到任务接口，官网对这些账户改发 `CreateInteraction` 后台任务，服务默认与官网一致；设置页“运行与通道”标出被迁移的账户，尚未被迁移的账户也可以预先选中
 - `DISCOVER_HIDDEN_MODELS`：
   - 在同步账户模型目录时探测：启动、每 24 小时与账户页“刷新全部”
   - 确认账户能用的模型加入目录，可直接用于各协议请求并列在 `/v1/models` 中，“模型目录”页标为“官网隐藏”
@@ -728,8 +734,7 @@ cp .env.example .env
   - 每次尝试从取得账户起独立计时，收到首个语义事件即停止；到时取消这次尝试并换号，计入 `MAX_ACCOUNT_SWITCHES`、不冷却账户，没有可换账户时返回 504
   - 与 `FIRST_EVENT_HEDGE` 同开时原请求与备用请求各自计时，建议大于对冲等待秒数；排除后台请求与 agent 后台任务，慢思考请求的首字可能需要几分钟
 - `WAA_BACKEND`：
-  - `spidermonkey` 在服务进程内的 SpiderMonkey 中运行 WAA，不下载也不启动 Camoufox；`camoufox` 在 Camoufox 页面运行 WAA；其他取值按 `spidermonkey`
-  - 未设置时，启动时按 `auth/` 确定后写入 `.env`：已有账户而没有 `auth/.waa-interpreters` 时为 `camoufox`，否则为 `spidermonkey`
+  - `spidermonkey` 在服务进程内的 SpiderMonkey 中运行 WAA，不下载也不启动 Camoufox；`camoufox` 在 Camoufox 页面运行 WAA
 - `MEDIA_OUTPUT`：
   - `inline` 以 data URI 内联
   - `url` 按内容命名保存到 `runtime/media/`，以本服务的 `/media/<文件名>` URL 引用，该路径不校验 API key；目录总量超过 1 GB 时从最久未使用的文件开始删除

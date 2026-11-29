@@ -153,8 +153,7 @@ function openAgent(event: Event): void {
           :aria-disabled="agentLocked"
           @click="openAgent"
           @keydown.enter.space.prevent="openAgent"
-          ><span>{{ agentModel }}</span
-          ><UiIcon name="chevronRight" :size="16"
+          ><span>{{ agentModel }}</span><UiIcon name="chevronRight" :size="16"
         /></span>
         <span class="agent-pricing"
           ><UiIcon name="price" :size="15" /><span

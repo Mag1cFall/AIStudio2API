@@ -43,6 +43,7 @@ ListModels: gemini-3.8-flash（主能力码含 48）
 
 - 默认参数：输出上限取基础模型；可选 thinking level 为基础模型中的 high、medium、low 与 minimal（Build 设置面板的四档）；思考开启，默认 level 为 high（3），基础模型不支持 high 时取最接近的可用 level，目录的默认档位为该 level
 - `-build` 模型生成的候选通道只有 `assistant`；该通道始终启用，`UPSTREAM_CHANNELS` 与 `BUILD_NATIVE_NONSTREAM` 只作用于其他模型
+- `BUILD_CHAT_MODELS` 为 `false` 时 `/v1/models` 与 `/v1beta/models` 不列出 `-build` 条目，生成与计数请求返回 404 `Build chat model <模型> is turned off in settings`；管理端模型目录照常列出
 - 账户的目录含该 `-build` 条目、且账户权益满足基础模型的 AccessModes 时，账户可以承担请求；候选顺序、热 Worker 优先与 `round-robin`、`fill-first` 策略与其他模型相同
 - 同一账户同时只运行一个 `-build` 生成：
   - 占用时段从取得租约起，到本轮回复完整结束为止；回复没有完整结束时到取消请求结束为止

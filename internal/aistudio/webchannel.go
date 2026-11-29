@@ -145,7 +145,7 @@ func (s *PooledService) OpenBidi(ctx context.Context, request BidiRequest) (*Bid
 		}
 		lease, owned, err := resolveAccountLease(ctx, s.pool, selection)
 		if err != nil {
-			if requestErr != nil && errors.Is(err, ErrNoEligibleAccount) {
+			if requestErr != nil && NoMoreEligibleAccounts(err) {
 				return nil, requestErr
 			}
 			return nil, err

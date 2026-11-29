@@ -29,6 +29,7 @@ type entry struct {
 	account         string
 	channel         string
 	protocol        string
+	apiKey          string
 	state           string
 	status          int
 	requests        int64
@@ -50,7 +51,7 @@ type entry struct {
 func rowEntry(row *Row) *entry {
 	value := &entry{
 		time: row.Time.UnixMilli(), model: row.Model, account: row.Account, channel: row.Channel, protocol: row.Protocol,
-		state: row.State, status: row.Status, requests: 1, inputTokens: row.InputTokens, cachedTokens: row.CachedTokens, reasoningTokens: row.ReasoningTokens,
+		apiKey: row.APIKey, state: row.State, status: row.Status, requests: 1, inputTokens: row.InputTokens, cachedTokens: row.CachedTokens, reasoningTokens: row.ReasoningTokens,
 		replyTokens: row.ReplyTokens, totalTokens: row.TotalTokens, durationMS: row.Duration.Milliseconds(),
 		queueMS: row.Queue.Milliseconds(), duration: single(row.Duration.Milliseconds()), lastTime: row.Time.UnixMilli(),
 	}
@@ -95,6 +96,8 @@ func (value *entry) dimension(name string) string {
 		return value.channel
 	case "protocol":
 		return value.protocol
+	case "api_key":
+		return value.apiKey
 	case "state":
 		return value.state
 	case "status":
@@ -310,18 +313,18 @@ func (store *Store) scan(ctx context.Context, part segment, filters api.UsageFil
 	table, column := part.source.table()
 	value := &entry{}
 	if part.source != fromRequests {
-		rows, err := store.db.QueryContext(ctx, `SELECT start, model, account, channel, protocol, state, status, requests,
- input_tokens, reasoning_tokens, reply_tokens, total_tokens, duration_ms, first_event_ms, first_events, queue_ms,
- duration_hist, first_event_hist, last_time, cached_tokens FROM `+table+` WHERE `+column+` >= ? AND `+column+` < ?`+clause, args...)
+		rows, err := store.db.QueryContext(ctx, `SELECT start, model, account, channel, protocol, api_key, state, status, requests,
+ input_tokens, cached_tokens, reasoning_tokens, reply_tokens, total_tokens, duration_ms, first_event_ms, first_events, queue_ms,
+ duration_hist, first_event_hist, last_time FROM `+table+` WHERE `+column+` >= ? AND `+column+` < ?`+clause, args...)
 		if err != nil {
 			return err
 		}
 		var durations, firstEvents []byte
 		for rows.Next() {
-			if err := rows.Scan(&value.time, &value.model, &value.account, &value.channel, &value.protocol, &value.state,
-				&value.status, &value.requests, &value.inputTokens, &value.reasoningTokens, &value.replyTokens, &value.totalTokens,
-				&value.durationMS, &value.firstEventMS, &value.firstEvents, &value.queueMS, &durations, &firstEvents, &value.lastTime,
-				&value.cachedTokens); err != nil {
+			if err := rows.Scan(&value.time, &value.model, &value.account, &value.channel, &value.protocol, &value.apiKey, &value.state,
+				&value.status, &value.requests, &value.inputTokens, &value.cachedTokens, &value.reasoningTokens, &value.replyTokens,
+				&value.totalTokens, &value.durationMS, &value.firstEventMS, &value.firstEvents, &value.queueMS, &durations, &firstEvents,
+				&value.lastTime); err != nil {
 				return errors.Join(err, rows.Close())
 			}
 			if value.duration, err = decodeCounts(durations); err != nil {
@@ -334,7 +337,7 @@ func (store *Store) scan(ctx context.Context, part segment, filters api.UsageFil
 		}
 		return errors.Join(rows.Err(), rows.Close())
 	}
-	rows, err := store.db.QueryContext(ctx, `SELECT time, model, account, channel, protocol, state, status,
+	rows, err := store.db.QueryContext(ctx, `SELECT time, model, account, channel, protocol, api_key, state, status,
  duration_ms, first_event_ms, queue_ms, input_tokens, reasoning_tokens, reply_tokens, total_tokens, cached_tokens
  FROM requests WHERE time >= ? AND time < ?`+clause, args...)
 	if err != nil {
@@ -343,8 +346,8 @@ func (store *Store) scan(ctx context.Context, part segment, filters api.UsageFil
 	var duration, firstEvent [1]bucketCount
 	value.requests = 1
 	for rows.Next() {
-		if err := rows.Scan(&value.time, &value.model, &value.account, &value.channel, &value.protocol, &value.state, &value.status,
-			&value.durationMS, &value.firstEventMS, &value.queueMS, &value.inputTokens, &value.reasoningTokens, &value.replyTokens,
+		if err := rows.Scan(&value.time, &value.model, &value.account, &value.channel, &value.protocol, &value.apiKey, &value.state,
+			&value.status, &value.durationMS, &value.firstEventMS, &value.queueMS, &value.inputTokens, &value.reasoningTokens, &value.replyTokens,
 			&value.totalTokens, &value.cachedTokens); err != nil {
 			return errors.Join(err, rows.Close())
 		}
@@ -360,14 +363,15 @@ func (store *Store) scan(ctx context.Context, part segment, filters api.UsageFil
 	return errors.Join(rows.Err(), rows.Close())
 }
 
-// cost 是一段时间内按 API 单价估算的美元费用、各分桶费用与有 token 但没有单价的模型
+// cost 是一段时间内按 API 单价估算的美元费用、各分桶与各 API key 的费用，以及有 token 但没有单价的模型
 type cost struct {
 	total    float64
 	buckets  []float64
+	keys     map[string]float64
 	unpriced map[string]bool
 }
 
-// scanCost 在 SQL 中按分桶、单价分段、模型与长上下文分档汇总 [from, to) 内符合筛选的原始记录 token，再按单价累加费用，starts 非空时同时累加到各分桶
+// scanCost 在 SQL 中按分桶、单价分段、模型、长上下文分档与 API key 汇总 [from, to) 内符合筛选的原始记录 token，再按单价累加费用，starts 非空时同时累加到各分桶
 func (store *Store) scanCost(ctx context.Context, from, to int64, starts []int64, filters api.UsageFilters) (cost, error) {
 	clause, filterArgs := filterSQL(filters)
 	boundaries := pricing.Boundaries(time.UnixMilli(from), time.UnixMilli(to))
@@ -407,15 +411,15 @@ func (store *Store) scanCost(ctx context.Context, from, to int64, starts []int64
 		}
 		addSlot(index, start, stop)
 	}
-	result := cost{buckets: make([]float64, len(starts)), unpriced: map[string]bool{}}
+	result := cost{buckets: make([]float64, len(starts)), keys: map[string]float64{}, unpriced: map[string]bool{}}
 	if len(args) == 0 {
 		return result, nil
 	}
 	tier := "input_tokens > " + strconv.Itoa(pricing.LongContext)
 	rows, err := store.db.QueryContext(ctx, `WITH slots(slot, start, stop) AS (VALUES `+slots.String()+`)
- SELECT slot, start, model, `+tier+`, SUM(input_tokens), SUM(cached_tokens), SUM(reasoning_tokens + reply_tokens)
+ SELECT slot, start, model, `+tier+`, api_key, SUM(input_tokens), SUM(cached_tokens), SUM(reasoning_tokens + reply_tokens)
  FROM slots JOIN requests INDEXED BY requests_cost ON time >= start AND time < stop`+clause+`
- GROUP BY slot, start, model, `+tier, append(args, filterArgs...)...)
+ GROUP BY slot, start, model, `+tier+`, api_key`, append(args, filterArgs...)...)
 	if err != nil {
 		return cost{}, err
 	}
@@ -423,9 +427,9 @@ func (store *Store) scanCost(ctx context.Context, from, to int64, starts []int64
 	var start int64
 	var long bool
 	var input, cached, output int64
-	var model string
+	var model, key string
 	for rows.Next() {
-		if err := rows.Scan(&slot, &start, &model, &long, &input, &cached, &output); err != nil {
+		if err := rows.Scan(&slot, &start, &model, &long, &key, &input, &cached, &output); err != nil {
 			return cost{}, errors.Join(err, rows.Close())
 		}
 		if input+output > 0 && !pricing.Priced(model) {
@@ -433,6 +437,7 @@ func (store *Store) scanCost(ctx context.Context, from, to int64, starts []int64
 		}
 		value := pricing.TierCost(model, time.UnixMilli(start), long, input, cached, output)
 		result.total += value
+		result.keys[key] += value
 		if starts != nil {
 			result.buckets[slot] += value
 		}
@@ -506,7 +511,8 @@ func (store *Store) Usage(ctx context.Context, query api.UsageQuery) (api.UsageR
 	slices.Sort(unpriced)
 	report := api.UsageReport{
 		From: query.From.UTC(), To: query.To.UTC(), BucketSeconds: int64(query.Bucket / time.Second), GeneratedAt: now.UTC(),
-		Totals: totals.stats(), Previous: previous.stats(), Cost: current.total, PreviousCost: before.total, UnpricedModels: unpriced, StackBy: query.Stack,
+		Totals: totals.stats(), Previous: previous.stats(), Cost: current.total, PreviousCost: before.total, APIKeyCost: current.keys,
+		UnpricedModels: unpriced, StackBy: query.Stack,
 		Recent:  api.UsageRecent{Minutes: int(recentWindow / time.Minute), Requests: recent.requests, Tokens: recent.totalTokens},
 		Buckets: make([]api.UsageBucket, len(starts)), Groups: map[string][]api.UsageGroup{},
 	}

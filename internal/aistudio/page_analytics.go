@@ -329,19 +329,25 @@ func (analytics *pageAnalytics) load(ctx context.Context) {
 	}
 	analytics.mu.Unlock()
 	pauseContext(ctx, 70*time.Millisecond+rand.N(150*time.Millisecond))
+	var group sync.WaitGroup
 	if tagSample() >= 1-container.Diagnostics {
 		analytics.mu.Lock()
 		experiments := analytics.experiments(container)
 		analytics.mu.Unlock()
-		go func() {
+		group.Go(func() {
 			pauseContext(ctx, 40*time.Millisecond+rand.N(10*time.Millisecond))
-			analytics.diagnoseContainer(container, experiments, containerCached)
-		}()
+			if ctx.Err() != nil {
+				return
+			}
+			analytics.diagnoseContainer(ctx, container, experiments, containerCached)
+		})
 	}
-	var group sync.WaitGroup
 	for index, tag := range analyticsTags {
 		group.Go(func() {
 			pauseContext(ctx, time.Duration(index)*(10*time.Millisecond+rand.N(20*time.Millisecond)))
+			if ctx.Err() != nil {
+				return
+			}
 			target := tagManagerOrigin + "/gtag/js?id=" + tag.id + "&cx=c&gtm=4e" + container.Build
 			cached := runtime.pageCache.notes(target).Tags != nil
 			if runtime.fetchCached(ctx, target, subresourceHeaders(target, "*/*", "script", "")) != nil {
@@ -349,6 +355,9 @@ func (analytics *pageAnalytics) load(ctx context.Context) {
 			}
 			script := runtime.pageCache.notes(target).Tags
 			pauseContext(ctx, 90*time.Millisecond+rand.N(60*time.Millisecond))
+			if ctx.Err() != nil {
+				return
+			}
 			analytics.ready(tag, container, script, target, cached)
 		})
 	}
@@ -746,7 +755,7 @@ func (analytics *pageAnalytics) diagnose(target *analyticsTarget, fin bool) {
 }
 
 // diagnoseContainer 像抽中诊断的 GTM 容器一样在 gtm.init 时以图片请求发出 seq=1 的 tag 诊断：experiments 是容器上报的实验，cached 表示容器脚本取自页面缓存
-func (analytics *pageAnalytics) diagnoseContainer(container *tagScript, experiments string, cached bool) {
+func (analytics *pageAnalytics) diagnoseContainer(ctx context.Context, container *tagScript, experiments string, cached bool) {
 	address, err := url.Parse(analytics.container)
 	if err != nil {
 		return
@@ -758,9 +767,9 @@ func (analytics *pageAnalytics) diagnoseContainer(container *tagScript, experime
 	}
 	params := []string{"id=" + id, "v=3", "t=t", "pid=" + strconv.FormatInt(rand.Int64N(1<<31), 10), "gtm=45He" + container.Build + "v9" + container.Version + "za200zd9" + container.Container + "xf1", "seq=1", "exp=" + experiments,
 		"dl=" + uriComponent(strings.TrimPrefix(analytics.location, "https://")), "tdp=" + id + ";" + container.Version + ";0;0;0", "frm=0", "rtg=" + container.Container, slo, "hlo=1", "lst=2", "bt=0", "ct=3", "jsp=16~17", "z=0"}
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	reqCtx, cancel := context.WithTimeout(ctx, time.Minute)
 	defer cancel()
-	analytics.runtime.drain(analytics.runtime.do(ctx, http.MethodGet, analyticsDiagnosticsURL+"?"+strings.Join(params, "&"), nil, diagnosticsImageHeaders()))
+	analytics.runtime.drain(analytics.runtime.do(reqCtx, http.MethodGet, analyticsDiagnosticsURL+"?"+strings.Join(params, "&"), nil, diagnosticsImageHeaders()))
 }
 
 // diagnosticsImageHeaders 返回 Firefox 以图片请求发出 tag 诊断的请求头

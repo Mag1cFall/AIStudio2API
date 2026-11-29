@@ -185,12 +185,15 @@ func encodeModelInteraction(request GenerateRequest, model Model, defaults Gener
 		return nil, nil, fmt.Errorf("模型 %s 不接受 agent_config", request.Model)
 	}
 	contents := request.Contents
-	if request.PreviousInteractionID != "" {
-		// 续接上游 interaction 时与官网 oLb 一样只发送最后一个模型轮之后的新输入与工具结果
+	var priorCallNames map[string]string
+	continued := request.PreviousInteractionID != ""
+	if continued {
+		// 续接上游 interaction 时与官网 oLb 一样只发送最后一个模型轮之后的新输入与工具结果，保留前序调用名供结果补齐
+		priorCallNames = functionCallNames(request.Contents)
 		contents = AgentInput(request.Contents, true)
 	}
 	nativeTools := model.Capabilities["function_declarations"]
-	steps, binding, hasModelTurn, err := encodeInteractionSteps(contents, nativeTools)
+	steps, binding, hasModelTurn, err := encodeInteractionSteps(contents, nativeTools, continued, priorCallNames)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -339,7 +342,8 @@ func encodeAgentInteraction(request GenerateRequest, model Model) ([]any, []Cont
 	if config := request.AgentConfig; config != nil && config.Type != kind {
 		return nil, nil, fmt.Errorf("agent_config.type %q 与 agent %s 不匹配，应为 %q", config.Type, agent, kind)
 	}
-	steps, binding, _, err := encodeInteractionSteps(AgentInput(request.Contents, request.PreviousInteractionID != ""), false)
+	continued := request.PreviousInteractionID != ""
+	steps, binding, _, err := encodeInteractionSteps(AgentInput(request.Contents, continued), false, continued, nil)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -434,23 +438,26 @@ func interactionVideoFormat(config *VideoConfig, resolution string) ([]any, int6
 	return format, task, nil
 }
 
+// functionCallNames 收集对话中带 ID 的函数调用名称，供带 previous_interaction_id 续接时补齐工具结果名称
+func functionCallNames(contents []Content) map[string]string {
+	names := make(map[string]string)
+	for _, content := range contents {
+		for _, part := range content.Parts {
+			if part.FunctionCall != nil && part.FunctionCall.ID != "" {
+				names[part.FunctionCall.ID] = part.FunctionCall.Name
+			}
+		}
+	}
+	return names
+}
+
 // encodeInteractionSteps 把规范消息编码为 Interaction input steps（field 1 user、field 2 model、nativeTools 时支持 field 4 tool_call 与 field 5 tool_result），并返回参与 WAA 绑定的内容
-func encodeInteractionSteps(contents []Content, nativeTools bool) ([]any, []Content, bool, error) {
+func encodeInteractionSteps(contents []Content, nativeTools bool, continued bool, priorCallNames map[string]string) ([]any, []Content, bool, error) {
 	if !nativeTools {
 		var err error
 		contents, err = transcribeFunctionParts(contents)
 		if err != nil {
 			return nil, nil, false, fmt.Errorf("Interaction 模型的 %w", err)
-		}
-	}
-	callNames := make(map[string]string)
-	if nativeTools {
-		for _, content := range contents {
-			for _, part := range content.Parts {
-				if part.FunctionCall != nil && part.FunctionCall.ID != "" {
-					callNames[part.FunctionCall.ID] = part.FunctionCall.Name
-				}
-			}
 		}
 	}
 	wire := make([]any, 0, len(contents))
@@ -494,6 +501,9 @@ func encodeInteractionSteps(contents []Content, nativeTools bool) ([]any, []Cont
 			return nil, nil, false, fmt.Errorf("Interaction 模型不接受 %s 消息", content.Role)
 		}
 		model := content.Role == RoleAssistant
+		if nativeTools && content.Role == RoleUser && !slices.ContainsFunc(content.Parts, func(part Part) bool { return part.FunctionResult != nil }) {
+			pendingCalls = nil
+		}
 		bindingParts := make([]Part, 0, len(content.Parts))
 		if !model && len(carried) > 0 {
 			for _, item := range carried {
@@ -548,25 +558,40 @@ func encodeInteractionSteps(contents []Content, nativeTools bool) ([]any, []Cont
 				wire = append(wire, step)
 				hasModelTurn = true
 			case nativeTools && part.FunctionResult != nil:
-				flushText()
-				// 结果按显式 ID、同名的待完成调用或唯一的待完成调用沿用调用的 ID
-				id := part.FunctionResult.ID
+				// 按 linkFunctionResults 规则关联待完成调用：先按 ID、再按唯一待完成调用、最后按名称；无对应调用时改写为文本转录（续接上游 interaction 且有函数名时保留为工具结果步骤）
+				id, name := part.FunctionResult.ID, part.FunctionResult.Name
 				match := slices.IndexFunc(pendingCalls, func(call pendingCall) bool {
-					return id != "" && call.id == id || id == "" && call.name == part.FunctionResult.Name
+					return id != "" && call.id == id
 				})
-				if match < 0 && id == "" && len(pendingCalls) == 1 {
+				if match < 0 && len(pendingCalls) == 1 && (name == "" || name == pendingCalls[0].name) {
 					match = 0
 				}
-				name := part.FunctionResult.Name
+				if match < 0 && name != "" {
+					match = slices.IndexFunc(pendingCalls, func(call pendingCall) bool {
+						return call.name == name
+					})
+				}
 				if match >= 0 {
 					id, name = pendingCalls[match].id, cmp.Or(name, pendingCalls[match].name)
 					pendingCalls = slices.Delete(pendingCalls, match, match+1)
+				} else if continued {
+					name = cmp.Or(name, priorCallNames[id])
 				}
+				if match < 0 && (!continued || name == "") {
+					transcript, err := ToolPartTranscript(part)
+					if err != nil {
+						return nil, nil, false, fmt.Errorf("Interaction 模型的 contents[%d]: %w", index, err)
+					}
+					appendTextPart(model, []any{[]any{transcript}})
+					bindingParts = append(bindingParts, Part{Text: transcript})
+					continue
+				}
+				flushText()
 				if id == "" {
 					callSeq++
 					id = fmt.Sprintf("call_%d", callSeq)
 				}
-				step, err := encodeInteractionFunctionResult(part.FunctionResult, id, cmp.Or(name, callNames[id]))
+				step, err := encodeInteractionFunctionResult(part.FunctionResult, id, name)
 				if err != nil {
 					return nil, nil, false, fmt.Errorf("Interaction 模型的 contents[%d]: %w", index, err)
 				}

@@ -21,6 +21,9 @@ func restoreStartupCache(cacheDirectory, profile string) {
 
 // saveStartupCache 用浏览器退出后 profile 中的启动缓存替换账户缓存目录中保存的副本
 func saveStartupCache(profile, cacheDirectory string) {
+	if _, err := os.Stat(cacheDirectory); err != nil {
+		return
+	}
 	if _, err := os.Stat(filepath.Join(profile, "startupCache")); err != nil {
 		return
 	}

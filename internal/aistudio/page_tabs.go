@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log/slog"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 )
@@ -24,6 +25,45 @@ type pageTab struct {
 
 // pageModelKey 标记请求的模型，按需新开的页面以它载入新对话页
 type pageModelKey struct{}
+
+// ContextWithPageModel 返回携带规范化请求模型的上下文，按需新开标签页时直接以该模型载入
+func ContextWithPageModel(ctx context.Context, modelID string) context.Context {
+	modelID = strings.TrimPrefix(strings.TrimSpace(modelID), "models/")
+	if modelID == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, pageModelKey{}, modelID)
+}
+
+// HasIdlePage 无锁判断账户此刻是否有未被占用且未在重置的空闲页面
+func (worker *NativeWorker) HasIdlePage(activeLeases int) bool {
+	if worker.camoufox != nil {
+		return worker.camoufox.ReadyPages() > activeLeases
+	}
+	ready := int(worker.readyPages.Load())
+	if ready < 0 {
+		return false
+	}
+	if ready == 0 {
+		ready = 1
+	}
+	return ready > activeLeases
+}
+
+// syncReadyPages 按当前未退役页面数更新 readyPages，调用方持有 tabsMu
+func (worker *NativeWorker) syncReadyPages() {
+	if phase := worker.State().Phase; phase == WorkerClosing || phase == WorkerClosed {
+		worker.readyPages.Store(-1)
+		return
+	}
+	ready := 0
+	for _, tab := range worker.tabs {
+		if !tab.retired {
+			ready++
+		}
+	}
+	worker.readyPages.Store(int32(ready))
+}
 
 // extraPage 是账户并发时按需打开的另一个官网页面，operationMu 串行化该页面的界面操作
 type extraPage struct {
@@ -60,6 +100,41 @@ func leaseActive(lease *AccountLease) bool {
 	return !lease.released
 }
 
+// assignTabLocked 将空闲页面分给 lease 并登记归还与预开逻辑，调用方持有 tabsMu
+func (worker *NativeWorker) assignTabLocked(ctx context.Context, lease *AccountLease, tab *pageTab) {
+	if tab.holder == lease {
+		return
+	}
+	tab.holder, tab.used = lease, nil
+	lease.AfterRelease(func() {
+		worker.tabsMu.Lock()
+		tab.freed = time.Now()
+		worker.notifyTabs()
+		worker.tabsMu.Unlock()
+	})
+	worker.openSpare(ctx, lease)
+}
+
+// popOnPageLocked 取出并清除 lease 登记的页面就绪回调，调用方持有 tabsMu
+func (worker *NativeWorker) popOnPageLocked(lease *AccountLease) []func(context.Context, workerRuntime) {
+	callbacks := worker.onPage[lease]
+	if len(callbacks) > 0 {
+		delete(worker.onPage, lease)
+	}
+	return callbacks
+}
+
+// runOnPage 在不持有 tabsMu 时按登记顺序在 tab 的页面上执行回调
+func (worker *NativeWorker) runOnPage(ctx context.Context, tab *pageTab, callbacks []func(context.Context, workerRuntime)) {
+	if len(callbacks) == 0 {
+		return
+	}
+	page := worker.tabPage(tab)
+	for _, run := range callbacks {
+		run(ctx, page)
+	}
+}
+
 // usePage 返回 ctx 中请求使用的页面
 // 同一租约始终使用同一页面；有空闲页面时用空出最早的一个，账户并发时由 openSpare 在后台预先打开下一个页面
 // 都在使用中时在后台再载入一个页面，已有页面空出与新页面载入完成先到哪个用哪个，新开失败且没有页面空出时返回失败原因
@@ -70,31 +145,28 @@ func (worker *NativeWorker) usePage(ctx context.Context) (*pageTab, error) {
 		return &pageTab{}, nil
 	}
 	worker.tabsMu.Lock()
-	defer worker.tabsMu.Unlock()
 	if len(worker.tabs) == 0 {
 		worker.tabs = []*pageTab{{}}
+		worker.syncReadyPages()
 	}
 	waited := false
 	for {
 		tab := worker.pageFor(lease)
 		if tab != nil {
-			if tab.holder != lease {
-				tab.holder, tab.used = lease, nil
-				lease.AfterRelease(func() {
-					worker.tabsMu.Lock()
-					tab.freed = time.Now()
-					worker.notifyTabs()
-					worker.tabsMu.Unlock()
-				})
-				worker.openSpare(ctx, lease)
-			}
+			worker.assignTabLocked(ctx, lease, tab)
+			callbacks := worker.popOnPageLocked(lease)
+			worker.tabsMu.Unlock()
+			worker.runOnPage(ctx, tab, callbacks)
 			return tab, nil
 		}
 		if phase := worker.State().Phase; phase == WorkerClosing || phase == WorkerClosed {
+			worker.tabsMu.Unlock()
 			return nil, errors.New("WAA runtime 已关闭")
 		}
 		if waited && !worker.spare && worker.openErr != nil {
-			return nil, worker.openErr
+			err := worker.openErr
+			worker.tabsMu.Unlock()
+			return nil, err
 		}
 		if !worker.spare {
 			worker.openPage(ctx, false)
@@ -107,12 +179,102 @@ func (worker *NativeWorker) usePage(ctx context.Context) (*pageTab, error) {
 		select {
 		case <-changed:
 		case <-ctx.Done():
-			worker.tabsMu.Lock()
 			return nil, ctx.Err()
 		}
 		worker.tabsMu.Lock()
 		waited = true
 	}
+}
+
+// tryUsePage 非阻塞尝试取得当前请求的页面；有空闲页面时立即分配并返回 true，全部在用时启动后台新开页面并立即返回 false
+func (worker *NativeWorker) tryUsePage(ctx context.Context) (*pageTab, bool) {
+	lease, ok := AccountLeaseFromContext(ctx)
+	if _, opens := worker.current().(tabOpener); !ok || !opens {
+		return &pageTab{}, true
+	}
+	worker.tabsMu.Lock()
+	if len(worker.tabs) == 0 {
+		worker.tabs = []*pageTab{{}}
+		worker.syncReadyPages()
+	}
+	if tab := worker.pageFor(lease); tab != nil {
+		worker.assignTabLocked(ctx, lease, tab)
+		callbacks := worker.popOnPageLocked(lease)
+		worker.tabsMu.Unlock()
+		worker.runOnPage(ctx, tab, callbacks)
+		return tab, true
+	}
+	if phase := worker.State().Phase; phase != WorkerClosing && phase != WorkerClosed && !worker.spare {
+		worker.openPage(ctx, false)
+	}
+	worker.tabsMu.Unlock()
+	return nil, false
+}
+
+// ensurePage 在全部页面都在使用中时立即启动后台新开页面，不占有页面也不等待
+func (worker *NativeWorker) ensurePage(ctx context.Context) {
+	lease, ok := AccountLeaseFromContext(ctx)
+	if _, opens := worker.current().(tabOpener); !ok || !opens {
+		return
+	}
+	worker.tabsMu.Lock()
+	defer worker.tabsMu.Unlock()
+	if len(worker.tabs) == 0 {
+		worker.tabs = []*pageTab{{}}
+		worker.syncReadyPages()
+	}
+	if worker.pageFor(lease) != nil {
+		return
+	}
+	if phase := worker.State().Phase; phase != WorkerClosing && phase != WorkerClosed && !worker.spare {
+		worker.openPage(ctx, false)
+	}
+}
+
+// deferOnPage 登记租约取得实际页面后在 RunProof 之前执行的回调；租约已持有页面时立即执行，未取得页面便归还租约时自动清理
+func (worker *NativeWorker) deferOnPage(ctx context.Context, lease *AccountLease, run func(context.Context, workerRuntime)) {
+	worker.tabsMu.Lock()
+	for _, tab := range worker.tabs {
+		if tab.holder == lease {
+			worker.tabsMu.Unlock()
+			run(ctx, worker.tabPage(tab))
+			return
+		}
+	}
+	if worker.onPage == nil {
+		worker.onPage = make(map[*AccountLease][]func(context.Context, workerRuntime))
+	}
+	first := len(worker.onPage[lease]) == 0
+	worker.onPage[lease] = append(worker.onPage[lease], run)
+	worker.tabsMu.Unlock()
+	if first {
+		lease.AfterRelease(func() {
+			worker.tabsMu.Lock()
+			delete(worker.onPage, lease)
+			worker.tabsMu.Unlock()
+		})
+	}
+}
+
+// pageForRPC 非阻塞返回发送页面伴随 RPC 使用的页面：租约已持有页面时返回该页面，否则直接返回当前主页面，不等待也不新开页面
+func (worker *NativeWorker) pageForRPC(ctx context.Context) workerRuntime {
+	lease, ok := AccountLeaseFromContext(ctx)
+	if !ok {
+		return worker.current()
+	}
+	worker.tabsMu.Lock()
+	var held *pageTab
+	for _, tab := range worker.tabs {
+		if tab.holder == lease {
+			held = tab
+			break
+		}
+	}
+	worker.tabsMu.Unlock()
+	if held != nil {
+		return worker.tabPage(held)
+	}
+	return worker.current()
 }
 
 // notifyTabs 唤醒等待页面空出或新开结束的请求；调用方持有 tabsMu
@@ -181,6 +343,7 @@ func (worker *NativeWorker) openPage(ctx context.Context, spare bool) {
 		worker.spare, worker.openErr = false, err
 		if err == nil {
 			worker.tabs = append(worker.tabs, &pageTab{extra: &extraPage{runtime: opened}, freed: time.Now()})
+			worker.syncReadyPages()
 		}
 		worker.notifyTabs()
 	}()
@@ -247,6 +410,7 @@ func (worker *NativeWorker) retirePages(previous workerRuntime) error {
 		worker.tabs = append([]*pageTab{{freed: time.Now()}}, worker.tabs...)
 		worker.notifyTabs()
 	}
+	worker.syncReadyPages()
 	worker.tabsMu.Unlock()
 	if !pinned {
 		closing = append(closing, previous)
@@ -264,6 +428,7 @@ func (worker *NativeWorker) dropTab(tab *pageTab) {
 	index := slices.Index(worker.tabs, tab)
 	if index >= 0 {
 		worker.tabs = slices.Delete(worker.tabs, index, index+1)
+		worker.syncReadyPages()
 	}
 	worker.tabsMu.Unlock()
 	if index >= 0 {
@@ -298,5 +463,6 @@ func (worker *NativeWorker) closeExtraPages() error {
 		err = errors.Join(err, tabRuntime(tab).Close())
 	}
 	worker.tabs = tabs
+	worker.syncReadyPages()
 	return err
 }

@@ -15,7 +15,7 @@ import (
 )
 
 // recordColumns 是请求记录查询读取的列，最后一列表示是否保存了正文
-const recordColumns = `r.id, r.time, r.protocol, r.path, r.model, r.account, r.channel, r.status, r.state,
+const recordColumns = `r.id, r.time, r.protocol, r.path, r.model, r.account, r.channel, r.api_key, r.status, r.state,
  r.duration_ms, r.first_event_ms, r.queue_ms, r.input_tokens, r.cached_tokens, r.reasoning_tokens, r.reply_tokens, r.total_tokens,
  r.tool_calls, r.reply_tool, r.reply_tool_calls, r.reply_tool_continuations, r.error, r.attempts, r.proof_ms, r.proof_lock_ms, r.proof_interaction_ms, r.proof_refresh_ms, r.proof_compute_ms,
  EXISTS(SELECT 1 FROM request_bodies b WHERE b.id = r.id)`
@@ -43,7 +43,7 @@ func scanRecord(rows *sql.Rows) (api.UsageRecord, error) {
 	var at int64
 	var replyTool int
 	var attempts string
-	err := rows.Scan(&record.ID, &at, &record.Protocol, &record.Path, &record.Model, &record.Account, &record.Channel,
+	err := rows.Scan(&record.ID, &at, &record.Protocol, &record.Path, &record.Model, &record.Account, &record.Channel, &record.APIKey,
 		&record.Status, &record.State, &record.DurationMS, &record.FirstEventMS, &record.QueueMS, &record.InputTokens, &record.CachedTokens,
 		&record.ReasoningTokens, &record.ReplyTokens, &record.TotalTokens, &record.ToolCalls, &replyTool, &record.ReplyToolCalls, &record.ReplyToolContinuations,
 		&record.Error, &attempts,
@@ -93,7 +93,7 @@ func (store *Store) Records(ctx context.Context, query api.UsageRecordQuery) (ap
 
 // csvHeader 是导出文件的列名
 var csvHeader = []string{
-	"time", "id", "protocol", "path", "model", "account", "channel", "status", "state", "duration_ms", "first_event_ms",
+	"time", "id", "protocol", "path", "model", "account", "channel", "api_key", "status", "state", "duration_ms", "first_event_ms",
 	"queue_ms", "input_tokens", "cached_tokens", "reasoning_tokens", "reply_tokens", "total_tokens", "tool_calls", "reply_tool", "reply_tool_calls", "reply_tool_continuations", "error", "attempts",
 	"proof_ms", "proof_lock_ms", "proof_interaction_ms", "proof_refresh_ms", "proof_compute_ms",
 }
@@ -137,7 +137,7 @@ func (store *Store) ExportRecords(ctx context.Context, query api.UsageRecordQuer
 		integer := func(value int64) string { return strconv.FormatInt(value, 10) }
 		if err := writer.Write([]string{
 			record.Time.Format(time.RFC3339Nano), record.ID, record.Protocol, csvText(record.Path), csvText(record.Model),
-			csvText(record.Account), record.Channel, strconv.Itoa(record.Status), record.State, integer(record.DurationMS),
+			csvText(record.Account), record.Channel, record.APIKey, strconv.Itoa(record.Status), record.State, integer(record.DurationMS),
 			integer(record.FirstEventMS), integer(record.QueueMS), integer(record.InputTokens), integer(record.CachedTokens), integer(record.ReasoningTokens),
 			integer(record.ReplyTokens), integer(record.TotalTokens), strconv.Itoa(record.ToolCalls), strconv.FormatBool(record.ReplyTool), strconv.Itoa(record.ReplyToolCalls), strconv.Itoa(record.ReplyToolContinuations), csvText(record.Error), string(attempts),
 			integer(record.ProofMS), milliseconds(record.ProofPhases.LockMS), milliseconds(record.ProofPhases.InteractionMS),

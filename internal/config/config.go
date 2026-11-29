@@ -50,6 +50,8 @@ var configKeys = [...]string{
 	"MODEL_MAPPING",
 	"MODEL_CHANNELS",
 	"MODEL_ACCOUNTS",
+	"HIDE_MODELS",
+	"GENERATE_CONTENT_ACCOUNTS",
 	"WAA_BACKEND",
 	"MEDIA_OUTPUT",
 	"MEDIA_BASE_URL",
@@ -62,6 +64,7 @@ var configKeys = [...]string{
 	"ADMIN_USERNAME",
 	"ADMIN_PASSWORD",
 	"BUILD_NATIVE_NONSTREAM",
+	"BUILD_CHAT_MODELS",
 	"NONSTREAM_KEEPALIVE",
 	"FAKE_STREAM",
 	"YOUTUBE_LINKS",
@@ -77,6 +80,7 @@ var configKeys = [...]string{
 	"REPLY_TOOL",
 	"USER_MESSAGE_REWRITE",
 	"THINKING_GUARD",
+	"SILLYTAVERN_API_KEYS",
 }
 
 // LogFileMB 是单个日志文件的轮转大小
@@ -187,6 +191,14 @@ type Config struct {
 	Invalid []InvalidValue
 	// Environment 是取自进程环境变量、覆盖 .env 的配置键
 	Environment []string
+	// BuildChatModels 让公开 API 提供并接受 Build 对话模型（-build）
+	BuildChatModels bool
+	// HideModels 是不在公开 API 中提供的目录模型 ID，逗号分隔
+	HideModels string
+	// GenerateContentAccounts 是被迁移到任务接口的模型改走 GenerateContent 的账户 ID，逗号分隔
+	GenerateContentAccounts string
+	// SillyTavernAPIKeys 是 For SillyTavern 各项生效的 API key，逗号分隔，其中没有一个在 PROXY_API_KEY 中时对全部 key 生效
+	SillyTavernAPIKeys string
 }
 
 // workerDefaultKeys 是默认值随 WAA 后端变化的键
@@ -208,6 +220,7 @@ func Default() Config {
 		LogFile:                true,
 		LogMaxTotalMB:          500,
 		BuildNativeNonstream:   true,
+		BuildChatModels:        true,
 		NonstreamKeepalive:     true,
 		SearchModelAliases:     true,
 		FirstEventHedge:        FirstEventHedgeOff,
@@ -299,13 +312,17 @@ var configSetters = map[string]func(*Config, string) error{
 	"MODEL_CHANNELS":           textSetter(func(c *Config) *string { return &c.ModelChannels }, strings.TrimSpace),
 	"MODEL_ACCOUNTS":           textSetter(func(c *Config) *string { return &c.ModelAccounts }, strings.TrimSpace),
 	"API_KEY_ACCOUNTS":         textSetter(func(c *Config) *string { return &c.APIKeyAccounts }, strings.TrimSpace),
-	"WAA_BACKEND":              setWAABackend,
+	"WAA_BACKEND":              textSetter(func(c *Config) *string { return &c.WAABackend }, lowerTrim),
 	"MEDIA_OUTPUT":             textSetter(func(c *Config) *string { return &c.MediaOutput }, lowerTrim),
 	"MEDIA_BASE_URL":           textSetter(func(c *Config) *string { return &c.MediaBaseURL }, strings.TrimSpace),
 	"UPSTREAM_CHANNELS": func(c *Config, value string) error {
 		c.UpstreamChannels = parseUpstreamChannels(value)
 		return nil
 	},
+	"BUILD_CHAT_MODELS":         boolSetter("BUILD_CHAT_MODELS", func(c *Config) *bool { return &c.BuildChatModels }),
+	"HIDE_MODELS":               textSetter(func(c *Config) *string { return &c.HideModels }, strings.TrimSpace),
+	"GENERATE_CONTENT_ACCOUNTS": textSetter(func(c *Config) *string { return &c.GenerateContentAccounts }, strings.TrimSpace),
+	"SILLYTAVERN_API_KEYS":      textSetter(func(c *Config) *string { return &c.SillyTavernAPIKeys }, strings.TrimSpace),
 }
 
 func boolSetter(key string, field func(*Config) *bool) func(*Config, string) error {
@@ -362,15 +379,6 @@ func setMaxAccountSwitches(c *Config, value string) error {
 		return errMaxAccountSwitches
 	}
 	c.MaxAccountSwitches = parsed
-	return nil
-}
-
-// setWAABackend 设置 WAA 后端，camoufox 以外的取值都使用 spidermonkey
-func setWAABackend(c *Config, value string) error {
-	c.WAABackend = WAABackendSpiderMonkey
-	if lowerTrim(value) == WAABackendCamoufox {
-		c.WAABackend = WAABackendCamoufox
-	}
 	return nil
 }
 
@@ -520,16 +528,11 @@ var configChecks = []configCheck{
 	}},
 }
 
-// Load 从指定 env 文件和进程环境加载配置，取值无效的项改用默认值并记入 Invalid，没写的常驻预热账户数与启动并发取默认值且不超过活动 Worker 上限，两者都没有 WAA 后端时按账户状态目录确定后端并追加到文件
+// Load 从指定 env 文件和进程环境加载配置，取值无效的项改用默认值并记入 Invalid，没写的常驻预热账户数与启动并发取默认值且不超过活动 Worker 上限
 func Load(path string) (Config, error) {
-	values, commented, err := readEnvFile(path)
+	values, err := readEnvFile(path)
 	if err != nil {
 		return Config{}, err
-	}
-	if !commented && upgradeEnv(values) {
-		if err := writeEnv(path, values); err != nil {
-			return Config{}, err
-		}
 	}
 	cfg := Default()
 	for _, key := range configKeys {
@@ -543,14 +546,6 @@ func Load(path string) (Config, error) {
 			if err := configSetters[key](&cfg, value); err != nil {
 				cfg.Invalid = append(cfg.Invalid, invalidValue(key, value, err))
 			}
-		}
-	}
-	if _, ok := values["WAA_BACKEND"]; !ok {
-		if camoufoxOnlyAccounts(cfg.AuthStates) {
-			cfg.WAABackend = WAABackendCamoufox
-		}
-		if err := appendEnv(path, "WAA_BACKEND", cfg.WAABackend); err != nil {
-			return Config{}, err
 		}
 	}
 	defaults := defaultsFor(cfg.WAABackend).envValues()
@@ -586,56 +581,6 @@ func Load(path string) (Config, error) {
 		return Config{}, err
 	}
 	return cfg, nil
-}
-
-// legacyEnvKeys 是 v0.2.18 及之前的版本保存设置时总会写出的键
-var legacyEnvKeys = []string{
-	"AISTUDIO_AUTH_STATES", "LISTEN_ADDR", "PROXY_API_KEY", "PROXY", "INIT_TIMEOUT", "REQUEST_TIMEOUT", "WARM_WORKER_LIMIT",
-	"MAX_ACTIVE_WORKERS", "WARM_STARTUP_CONCURRENCY", "PER_ACCOUNT_CONCURRENCY", "ROUTING_STRATEGY", "UPSTREAM_CHANNELS", "WAA_BACKEND",
-}
-
-// upgradeEnv 改写旧版本写出的没有注释的全量 .env：上游通道与请求超时的旧默认值改为当前值，WAA 后端保留为当前取值，删去其余等于默认值的键，返回是否改写
-func upgradeEnv(values map[string]string) bool {
-	if slices.ContainsFunc(legacyEnvKeys, func(key string) bool {
-		_, ok := values[key]
-		return !ok
-	}) {
-		return false
-	}
-	defaults := Default().envValues()
-	isDefault := func(key, value string) bool {
-		parsed := Default()
-		return configSetters[key](&parsed, value) == nil && parsed.envValues()[key] == defaults[key]
-	}
-	if slices.Equal(parseUpstreamChannels(values["UPSTREAM_CHANNELS"]), []string{"playground", "build"}) {
-		delete(values, "UPSTREAM_CHANNELS")
-	}
-	if timeout, err := time.ParseDuration(strings.TrimSpace(values["REQUEST_TIMEOUT"])); err == nil && timeout == 5*time.Minute {
-		delete(values, "REQUEST_TIMEOUT")
-	}
-	backend := Default()
-	configSetters["WAA_BACKEND"](&backend, values["WAA_BACKEND"])
-	values["WAA_BACKEND"] = backend.WAABackend
-	for key, value := range values {
-		if key != "WAA_BACKEND" && isDefault(key, value) {
-			delete(values, key)
-		}
-	}
-	return true
-}
-
-// camoufoxOnlyAccounts 判断账户状态目录中已有账户而都没有 SpiderMonkey 的解释器缓存，即账户只在 Camoufox 后端下运行过
-func camoufoxOnlyAccounts(authStates string) bool {
-	found := false
-	for _, directory := range strings.Split(authStates, ",") {
-		directory = strings.TrimSpace(directory)
-		if _, err := os.Stat(filepath.Join(directory, WAAInterpreterCacheName)); err == nil {
-			return false
-		}
-		accounts, _ := filepath.Glob(filepath.Join(directory, "*", "account.json"))
-		found = found || len(accounts) > 0
-	}
-	return found
 }
 
 // KeepEnvironment 返回把进程环境变量决定的项及其无效记录取 saved 中的值后的配置
@@ -700,15 +645,20 @@ func (c Config) envValues() map[string]string {
 		"WAA_BACKEND":              c.WAABackend,
 		"MEDIA_OUTPUT":             c.MediaOutput,
 		"MEDIA_BASE_URL":           c.MediaBaseURL,
+
+		"BUILD_CHAT_MODELS":         strconv.FormatBool(c.BuildChatModels),
+		"HIDE_MODELS":               c.HideModels,
+		"GENERATE_CONTENT_ACCOUNTS": c.GenerateContentAccounts,
+		"SILLYTAVERN_API_KEYS":      c.SillyTavernAPIKeys,
 	}
 }
 
-// Save 将 WAA 后端与其余和默认值不同的配置原子写入指定 env 文件，进程环境变量决定的项保留文件中原有的值；文件中没有的常驻预热账户数与活动 Worker 上限仍等于原后端的默认值时不写入，随后端取默认值
+// Save 将与默认值不同的配置原子写入指定 env 文件，进程环境变量决定的项保留文件中原有的值；文件中没有的常驻预热账户数与活动 Worker 上限仍等于原后端的默认值时不写入，随后端取默认值
 func (c Config) Save(path string) error {
 	if err := c.Validate(); err != nil {
 		return err
 	}
-	saved, _, err := readEnvFile(path)
+	saved, err := readEnvFile(path)
 	if err != nil {
 		return err
 	}
@@ -726,8 +676,6 @@ func (c Config) Save(path string) error {
 			if inFile {
 				file[key] = saved[key]
 			}
-		case key == "WAA_BACKEND":
-			file[key] = values[key]
 		case slices.Contains(workerDefaultKeys, key) && !inFile && values[key] == previousDefaults[key]:
 		case values[key] != defaults[key]:
 			file[key] = values[key]
@@ -748,18 +696,6 @@ func writeEnv(path string, values map[string]string) error {
 		}
 	}
 	return atomicWrite(path, []byte(output.String()), 0o600)
-}
-
-// appendEnv 在 env 文件末尾原子追加一个键，文件不存在时创建
-func appendEnv(path, key, value string) error {
-	content, err := os.ReadFile(path)
-	if err != nil && !os.IsNotExist(err) {
-		return fmt.Errorf("读取配置文件: %w", err)
-	}
-	if len(content) > 0 && content[len(content)-1] != '\n' {
-		content = append(content, '\n')
-	}
-	return atomicWrite(path, append(content, key+"="+formatEnvValue(value)+"\n"...), 0o600)
 }
 
 // Validate 校验配置值是否能用于服务启动
@@ -913,6 +849,23 @@ func APIKeys(value string) []string {
 	return keys
 }
 
+// ScopedAPIKeys 返回 value 中逗号分隔、出现在 apiKeys 里的 key
+func ScopedAPIKeys(value string, apiKeys string) []string {
+	keys := APIKeys(apiKeys)
+	return slices.DeleteFunc(APIKeys(value), func(key string) bool { return !slices.Contains(keys, key) })
+}
+
+// AccountList 返回逗号分隔、去掉空白与重复的账户 ID
+func AccountList(value string) []string {
+	var ids []string
+	for id := range strings.SplitSeq(value, ",") {
+		if id = strings.TrimSpace(id); id != "" && !slices.Contains(ids, id) {
+			ids = append(ids, id)
+		}
+	}
+	return ids
+}
+
 // ParseModelMapping 解析逗号分隔的 别名:模型 ID，别名可含冒号，以最后一个冒号分隔
 func ParseModelMapping(value string) ([]ModelAlias, error) {
 	var mapping []ModelAlias
@@ -1015,32 +968,27 @@ func ValidateProxy(value string) error {
 	return nil
 }
 
-// readEnvFile 读取 env 文件中的配置键，并返回文件是否含注释行
-func readEnvFile(path string) (map[string]string, bool, error) {
+// readEnvFile 读取 env 文件中的配置键
+func readEnvFile(path string) (map[string]string, error) {
 	values := make(map[string]string)
-	commented := false
 	file, err := os.Open(path)
 	if os.IsNotExist(err) {
-		return values, false, nil
+		return values, nil
 	}
 	if err != nil {
-		return nil, false, fmt.Errorf("读取配置文件: %w", err)
+		return nil, fmt.Errorf("读取配置文件: %w", err)
 	}
 	defer file.Close()
 
 	scanner := bufio.NewScanner(file)
 	for lineNumber := 1; scanner.Scan(); lineNumber++ {
 		line := strings.TrimSpace(scanner.Text())
-		if strings.HasPrefix(line, "#") {
-			commented = true
-			continue
-		}
-		if line == "" {
+		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
 		key, raw, ok := strings.Cut(line, "=")
 		if !ok {
-			return nil, false, fmt.Errorf("%s:%d 缺少等号", path, lineNumber)
+			return nil, fmt.Errorf("%s:%d 缺少等号", path, lineNumber)
 		}
 		key = strings.TrimSpace(key)
 		if !slices.Contains(configKeys[:], key) {
@@ -1048,14 +996,14 @@ func readEnvFile(path string) (map[string]string, bool, error) {
 		}
 		value, err := parseEnvValue(strings.TrimSpace(raw))
 		if err != nil {
-			return nil, false, fmt.Errorf("%s:%d: %w", path, lineNumber, err)
+			return nil, fmt.Errorf("%s:%d: %w", path, lineNumber, err)
 		}
 		values[key] = value
 	}
 	if err := scanner.Err(); err != nil {
-		return nil, false, fmt.Errorf("读取配置文件: %w", err)
+		return nil, fmt.Errorf("读取配置文件: %w", err)
 	}
-	return values, commented, nil
+	return values, nil
 }
 
 func parseEnvValue(value string) (string, error) {

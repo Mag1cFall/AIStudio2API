@@ -129,12 +129,14 @@ function saveAlias(index: number, event: Event): void {
         <button
           type="button"
           class="active-voice-card-trigger"
-          :aria-label="`${speech.speakerName(index)} - ${state.speakers[index]!.voice}`"
+          :aria-label="`${speech.speakerName(index)} - ${speech.voiceLabel(state.speakers[index]!.voice)}`"
           @click="emit('voice', index)"
         ></button>
         <div class="text-info">
           <div class="voice-speaker-name-row">
-            <span class="voice-display-name">{{ state.speakers[index]!.voice }}</span>
+            <span class="voice-display-name">{{
+              speech.voiceLabel(state.speakers[index]!.voice)
+            }}</span>
             <input
               v-if="editing === index"
               ref="aliasInput"

@@ -137,13 +137,76 @@ type goWAARuntime struct {
 	preferences      []byte
 	accessToken      string
 	tokenAt          time.Time
-	// mediaAcknowledged 表示页面已确认首次上传素材提示，skippedInserts 是空闲不够而没有做、尚未计入取 proof 跳过步数的插入附件操作步数
+	// mediaAcknowledged 表示页面已确认首次上传素材提示，appFolderCalled 表示本页已按官网 shareReplay(1) 发出过 GetAppFolder，skippedInserts 是空闲不够而没有做、尚未计入取 proof 跳过步数的插入附件操作步数
 	mediaAcknowledged atomic.Bool
+	appFolderCalled   atomic.Bool
 	skippedInserts    atomic.Int64
 	// attachedFiles 是页面上传后显示在输入框中、尚未随 GenerateContent 发出的附件，键为 Drive 文件 ID，值为读取它的 pageDrive
 	attachedFiles sync.Map
 	// surveys 是页面在回答结束后请求 HaTS 问卷的状态
 	surveys pageSurveys
+	// bgMu 保护页面后台任务的取消上下文、关闭状态与登记计数，Close 时取消并等待所有后台页面活动结束
+	bgMu     sync.Mutex
+	bgCtx    context.Context
+	bgCancel context.CancelFunc
+	bgClosed bool
+	bgGroup  sync.WaitGroup
+}
+
+// startBackground 在页面生命周期内启动后台任务，继承 parent 中的值但不随 parent 取消，页面已关闭时不启动并返回 false，Close 时取消并等待结束
+func (runtime *goWAARuntime) startBackground(parent context.Context, run func(context.Context)) bool {
+	runtime.bgMu.Lock()
+	if runtime.bgClosed {
+		runtime.bgMu.Unlock()
+		return false
+	}
+	if runtime.bgCtx == nil {
+		runtime.bgCtx, runtime.bgCancel = context.WithCancel(context.Background())
+	}
+	pageCtx := runtime.bgCtx
+	runtime.bgGroup.Add(1)
+	runtime.bgMu.Unlock()
+	go func() {
+		defer runtime.bgGroup.Done()
+		ctx := pageCtx
+		if parent != nil {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithCancel(context.WithoutCancel(parent))
+			stop := context.AfterFunc(pageCtx, cancel)
+			defer func() {
+				stop()
+				cancel()
+			}()
+		}
+		run(ctx)
+	}()
+	return true
+}
+
+// afterBackground 在页面生命周期内延迟 delay 后执行后台任务，页面关闭时立即取消并不执行
+func (runtime *goWAARuntime) afterBackground(parent context.Context, delay time.Duration, run func(context.Context)) {
+	runtime.startBackground(parent, func(bg context.Context) {
+		timer := time.NewTimer(delay)
+		defer timer.Stop()
+		select {
+		case <-bg.Done():
+			return
+		case <-timer.C:
+			run(bg)
+		}
+	})
+}
+
+// closeBackground 标记页面后台已关闭、取消后台上下文并等待已启动的后台任务结束
+func (runtime *goWAARuntime) closeBackground() {
+	runtime.bgMu.Lock()
+	runtime.bgClosed = true
+	cancel := runtime.bgCancel
+	runtime.bgMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	runtime.bgGroup.Wait()
 }
 
 // vmRefreshTimeout 是后台重建 VM 的期限
@@ -375,6 +438,7 @@ func (runtime *goWAARuntime) open(ctx context.Context, fingerprint map[string]an
 	defer func() {
 		if err != nil {
 			runtime.closeTelemetry()
+			runtime.closeBackground()
 		}
 	}()
 	options := runtime.options
@@ -395,7 +459,7 @@ func (runtime *goWAARuntime) open(ctx context.Context, fingerprint map[string]an
 	if runtime.storage, err = loadPageStorage(options.StorageStatePath); err != nil {
 		return err
 	}
-	maps.Copy(runtime.profile.LocalStorage, runtime.storage.items)
+	maps.Copy(runtime.profile.LocalStorage, runtime.storage.snapshot())
 	appVersion, _ := fingerprint["navigator.appVersion"].(string)
 	platform, _ := fingerprint["navigator.platform"].(string)
 	runtime.clientDetails = clientDetails(appVersion, platform, runtime.userAgent)
@@ -420,7 +484,7 @@ func (runtime *goWAARuntime) open(ctx context.Context, fingerprint map[string]an
 		return err
 	}
 	documentTiming(runtime.profile.Navigation, time.Since(runtime.profile.NavigationStart))
-	go runtime.loadPageScripts(context.WithoutCancel(ctx))
+	runtime.startBackground(ctx, runtime.loadPageScripts)
 	runtime.vitals = newPageVitals(runtime.sendClearcut, runtime.telemetry, runtime.uiLocale, runtime.location(), runtime.profile.NavigationStart, runtime.profile.Navigation, page.Path)
 	if runtime.windowID == "" {
 		runtime.windowID = pageWindowID()
@@ -429,21 +493,23 @@ func (runtime *goWAARuntime) open(ctx context.Context, fingerprint map[string]an
 	runtime.elements.viewport, _ = numberValue(runtime.profile.Window["innerHeight"])
 	runtime.elements.width, _ = numberValue(runtime.profile.Window["innerWidth"])
 	runtime.elements.render = func(part pageRenderPart, images []string) {
-		runtime.loadRenderedResources(context.WithoutCancel(ctx), document, part, images)
+		runtime.loadRenderedResources(ctx, document, part, images)
 	}
 	runtime.elements.load(runtime.profile.NavigationStart.Add(time.Duration(navigationInt(runtime.profile.Navigation, "domInteractive")) * time.Millisecond))
 	dependency, module, err := starterModuleURLs(document)
 	if err != nil {
 		return err
 	}
-	go runtime.loadStarters(context.WithoutCancel(ctx), dependency, module)
+	runtime.startBackground(ctx, func(bg context.Context) {
+		runtime.loadStarters(bg, dependency, module)
+	})
 	if runtime.scriptReport.policy != "" {
 		if runtime.scriptReport.loader, err = runtime.pageCache.loader(runtime.scriptReport.bundle); err != nil {
 			return err
 		}
 	}
 	runtime.loadPageIcons(ctx, document)
-	go runtime.authWarmup(context.WithoutCancel(ctx))
+	runtime.startBackground(ctx, runtime.authWarmup)
 	visitID, err := newVisitID()
 	if err != nil {
 		return err
@@ -480,7 +546,9 @@ func (runtime *goWAARuntime) open(ctx context.Context, fingerprint map[string]an
 		tierDone := make(chan []byte, 1)
 		go func() {
 			tier := runtime.sendPageRPCs(ctx, apiKey, visitID, "", pageCatalogStartupRPCs[:1])[0]
-			go runtime.requestGDPProfile(context.WithoutCancel(ctx), apiKey, visitID, tier, loggedExtension)
+			runtime.startBackground(ctx, func(bg context.Context) {
+				runtime.requestGDPProfile(bg, apiKey, visitID, tier, loggedExtension)
+			})
 			tierDone <- tier
 		}()
 		models := runtime.sendPageRPCs(ctx, apiKey, visitID, "", pageCatalogStartupRPCs[1:])[0]
@@ -488,7 +556,7 @@ func (runtime *goWAARuntime) open(ctx context.Context, fingerprint map[string]an
 		catalogAt = time.Now()
 		catalogDone <- bodies
 	}()
-	runtime.requestStartup(context.WithoutCancel(ctx), apiKey, visitID, pageStarted, offsets)
+	runtime.requestStartup(ctx, apiKey, visitID, pageStarted, offsets)
 	type startedVM struct {
 		vm  *waa.Runtime
 		err error
@@ -532,10 +600,12 @@ func (runtime *goWAARuntime) open(ctx context.Context, fingerprint map[string]an
 		runtime.headers.Set("x-goog-ext-519733851-bin", extension)
 	}
 	reportGoStartup(options, camoufoxnative.StartupBootstrappingWAA)
-	go func() {
-		<-runtime.startupDone
-		runtime.sendFollowupRPCs(context.WithoutCancel(ctx), apiKey, visitID, extension)
-	}()
+	runtime.startBackground(ctx, func(bg context.Context) {
+		if !closedBefore(bg, runtime.startupDone) {
+			return
+		}
+		runtime.sendFollowupRPCs(bg, apiKey, visitID, extension)
+	})
 	started := <-vmDone
 	if started.err != nil {
 		return started.err
@@ -546,7 +616,7 @@ func (runtime *goWAARuntime) open(ctx context.Context, fingerprint map[string]an
 		return err
 	}
 	runtime.vm = vm
-	go runtime.dismissOverlays(context.WithoutCancel(ctx))
+	runtime.startBackground(ctx, runtime.dismissOverlays)
 	runtime.scheduleRefresh()
 	runtime.scheduleIncidents(pageStarted.Add(incidentsPollInterval), apiKey, visitID, extension)
 	return nil
@@ -562,7 +632,9 @@ func (runtime *goWAARuntime) scheduleIncidents(at time.Time, apiKey string, visi
 		}
 		runtime.scheduleIncidents(at.Add(incidentsPollInterval), apiKey, visitID, extension)
 		runtime.vmMu.Unlock()
-		runtime.sendPageRPCs(context.Background(), apiKey, visitID, extension, []pageRPC{incidentsRPC})
+		runtime.startBackground(nil, func(bg context.Context) {
+			runtime.sendPageRPCs(bg, apiKey, visitID, extension, []pageRPC{incidentsRPC})
+		})
 	})
 }
 
@@ -881,7 +953,7 @@ func (runtime *goWAARuntime) loggingContextHeader(ctx context.Context, apiKey st
 		return "", nil, err
 	}
 	headers.Set("X-AIStudio-Visit-Id", visitID)
-	response, err := runtime.do(ctx, http.MethodPost, loggingContextURL, loggingContextRequest(runtime.storage.items, runtime.pageFlags.loggingContextMaxAge, time.Now()), headers)
+	response, err := runtime.do(ctx, http.MethodPost, loggingContextURL, loggingContextRequest(runtime.storage.snapshot(), runtime.pageFlags.loggingContextMaxAge, time.Now()), headers)
 	if err != nil {
 		return "", nil, fmt.Errorf("读取官网日志上下文: %w", err)
 	}
@@ -1499,8 +1571,8 @@ func (runtime *goWAARuntime) SendProtected(ctx context.Context, rawURL string, h
 	if counting {
 		companion := request.Clone()
 		companion.Del("Priority")
-		time.AfterFunc(followUp.Delay, func() {
-			counted := runtime.drain(runtime.do(context.WithoutCancel(ctx), http.MethodPost, followUp.URL, followUp.Body, companion))
+		runtime.afterBackground(ctx, followUp.Delay, func(bg context.Context) {
+			counted := runtime.drain(runtime.do(bg, http.MethodPost, followUp.URL, followUp.Body, companion))
 			if turn != nil {
 				count, _ := ParseTokenCount(bytes.NewReader(counted))
 				turn.count(time.Now(), int(count.InputTokens))
@@ -1686,10 +1758,9 @@ func (runtime *goWAARuntime) MergeSetCookieHeaders(_ context.Context, headers []
 	return runtime.session.state.MergeSetCookieHeaders(headers, requestURL, time.Now())
 }
 
-// Close 结束 VM 生命周期
+// Close 结束 VM 生命周期、停止遥测并取消等待所有页面后台任务退出
 func (runtime *goWAARuntime) Close() error {
 	runtime.vmMu.Lock()
-	defer runtime.vmMu.Unlock()
 	runtime.closed = true
 	if runtime.refreshTimer != nil {
 		runtime.refreshTimer.Stop()
@@ -1700,11 +1771,14 @@ func (runtime *goWAARuntime) Close() error {
 	if runtime.incidentsTimer != nil {
 		runtime.incidentsTimer.Stop()
 	}
-	if runtime.vm != nil {
-		runtime.closeVM(runtime.vm)
-		runtime.vm = nil
-	}
+	vm := runtime.vm
+	runtime.vm = nil
+	runtime.vmMu.Unlock()
 	runtime.surveys.close()
 	runtime.closeTelemetry()
+	runtime.closeBackground()
+	if vm != nil {
+		runtime.closeVM(vm)
+	}
 	return nil
 }

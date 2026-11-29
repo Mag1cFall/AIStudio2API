@@ -16,7 +16,14 @@ export type RangePreset =
   | (typeof calendarPresets)[number]
   | 'custom'
 
-export const dimensions: UsageDimension[] = ['model', 'account', 'channel', 'protocol', 'state']
+export const dimensions: UsageDimension[] = [
+  'model',
+  'account',
+  'channel',
+  'protocol',
+  'state',
+  'api_key',
+]
 
 // maxSpan 与服务端校验一致
 const maxSpan = 93 * 86_400_000

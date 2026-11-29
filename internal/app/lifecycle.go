@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"reflect"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -433,6 +434,8 @@ type requestSettings struct {
 	replyTool          bool
 	userMessageRewrite string
 	thinkingGuard      bool
+	// sillyTavernKeys 是 For SillyTavern 各项生效的 API key，为空时对全部请求生效
+	sillyTavernKeys []string
 }
 
 // requestSettingsOf 返回 cfg 中只决定新请求行为的设置
@@ -446,7 +449,13 @@ func requestSettingsOf(cfg config.Config) *requestSettings {
 		replyTool:          cfg.ReplyTool,
 		userMessageRewrite: cfg.UserMessageRewrite,
 		thinkingGuard:      cfg.ThinkingGuard,
+		sillyTavernKeys:    config.ScopedAPIKeys(cfg.SillyTavernAPIKeys, cfg.ProxyAPIKey),
 	}
+}
+
+// sillyTavern 判断请求所用的 API key 是否在 For SillyTavern 各项的生效范围内
+func (settings *requestSettings) sillyTavern(ctx context.Context) bool {
+	return len(settings.sillyTavernKeys) == 0 || slices.Contains(settings.sillyTavernKeys, aistudio.APIKeyFromContext(ctx))
 }
 
 // responseModes 返回已保存的非流式保活与假流式设置
@@ -498,7 +507,7 @@ func (manager *runtimeManager) CountTokens(ctx context.Context, request aistudio
 
 // Generate 由当前生成服务生成事件流
 func (manager *runtimeManager) Generate(ctx context.Context, request aistudio.GenerateRequest) (<-chan aistudio.Event, error) {
-	if settings := manager.settings.Load(); settings != nil {
+	if settings := manager.settings.Load(); settings != nil && settings.sillyTavern(ctx) {
 		request.ReplyTool = request.ReplyTool || settings.replyTool
 		if request.UserMessageRewrite == "" {
 			request.UserMessageRewrite = settings.userMessageRewrite
@@ -816,62 +825,6 @@ func (manager *runtimeManager) RuntimeConfig(ctx context.Context) (api.RuntimeCo
 	return value, err
 }
 
-// configFromDTO 把管理接口配置对象转换为内部 Config，供测试替身未落盘时使用
-func configFromDTO(value api.RuntimeConfig) config.Config {
-	initTimeout, _ := time.ParseDuration(value.InitTimeout)
-	requestTimeout, _ := time.ParseDuration(value.RequestTimeout)
-	return config.Config{
-		AutoStart:              value.AutoStart,
-		HideDockIcon:           value.HideDockIcon,
-		RequestBodyLog:         value.RequestBodyLog,
-		LogFile:                value.LogFile,
-		LogMaxTotalMB:          value.LogMaxTotalMB,
-		AdminAuthEnabled:       value.AdminAuthEnabled,
-		AdminUsername:          value.AdminUsername,
-		AdminPassword:          value.SavedAdminPassword,
-		BuildNativeNonstream:   value.BuildNativeNonstream,
-		NonstreamKeepalive:     value.NonstreamKeepalive,
-		FakeStream:             value.FakeStream,
-		YouTubeLinks:           value.YouTubeLinks,
-		SearchModelAliases:     value.SearchModelAliases,
-		DiscoverHiddenModels:   value.DiscoverHiddenModels,
-		GoogleSearch:           value.GoogleSearch,
-		StripThoughtSignatures: value.StripThoughtSignatures,
-		ContinuationRewrite:    value.ContinuationRewrite,
-		ContinuationPrompt:     value.ContinuationPrompt,
-		ReplyTool:              value.ReplyTool,
-		UserMessageRewrite:     value.UserMessageRewrite,
-		ThinkingGuard:          value.ThinkingGuard,
-		FirstEventHedge:        value.FirstEventHedge,
-		FirstEventHedgeModels:  value.FirstEventHedgeModels,
-		FirstEventTimeout:      value.FirstEventTimeout,
-		AuthStates:             value.AuthStates,
-		ListenAddr:             value.ListenAddr,
-		PreviewListenAddr:      value.PreviewListenAddr,
-		ProxyAPIKey:            value.APIKey,
-		Proxy:                  value.Proxy,
-		InitTimeout:            initTimeout,
-		RequestTimeout:         requestTimeout,
-		WarmWorkerLimit:        value.WarmWorkerLimit,
-		MaxActiveWorkers:       value.MaxActiveWorkers,
-		WarmStartupConcurrency: value.WarmStartupConcurrency,
-		PerAccountConcurrency:  value.PerAccountConcurrency,
-		RoutingStrategy:        value.RoutingStrategy,
-		AccountOrder:           value.AccountOrder,
-		MaxAccountSwitches:     value.MaxAccountSwitches,
-		AccountSwitchInterval:  value.AccountSwitchInterval,
-		MaxQuotaSwitches:       value.MaxQuotaSwitches,
-		UpstreamChannels:       value.UpstreamChannels,
-		ModelMapping:           value.ModelMapping,
-		ModelChannels:          value.ModelChannels,
-		ModelAccounts:          value.ModelAccounts,
-		APIKeyAccounts:         value.APIKeyAccounts,
-		WAABackend:             value.WAABackend,
-		MediaOutput:            value.MediaOutput,
-		MediaBaseURL:           value.MediaBaseURL,
-	}
-}
-
 // UpdateRuntimeConfig 保存生成服务配置，除必须重建生成服务或重启程序的极少数项外，其余设置均对下一次请求立即生效
 func (manager *runtimeManager) UpdateRuntimeConfig(ctx context.Context, value api.RuntimeConfig) (api.RuntimeConfig, error) {
 	manager.configMu.Lock()
@@ -882,15 +835,9 @@ func (manager *runtimeManager) UpdateRuntimeConfig(ctx context.Context, value ap
 	if err != nil {
 		return updated, err
 	}
-	var saved config.Config
-	if manager.configPath != "" {
-		var loadErr error
-		saved, loadErr = config.Load(manager.configPath)
-		if loadErr != nil {
-			return updated, loadErr
-		}
-	} else {
-		saved = configFromDTO(updated)
+	saved, err := config.Load(manager.configPath)
+	if err != nil {
+		return updated, err
 	}
 	manager.overrides.Apply(&saved)
 	manager.setAPIKey(saved.ProxyAPIKey)

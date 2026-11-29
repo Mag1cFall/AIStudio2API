@@ -4,14 +4,13 @@ import type { IconName } from '@/playground/ui/icons'
 import UiIcon from '@/playground/ui/UiIcon.vue'
 
 // SpeechCarouselSection 是语音页空白态的一组横向卡片：标题、翻页按钮、新建卡片与示例卡片
-const props = defineProps<{
+defineProps<{
   title: string
   icon: IconName
   regionLabel: string
   previousLabel: string
   nextLabel: string
   actionLabel: string
-  actionUnavailable?: string
 }>()
 const emit = defineEmits<{ action: [] }>()
 const carousel = ref<HTMLElement>()
@@ -32,11 +31,6 @@ function scrollCarousel(direction: -1 | 1): void {
     left: direction * element.clientWidth * 0.8,
     behavior: 'smooth',
   })
-}
-
-// runAction 在新建卡片可用时触发新建
-function runAction(): void {
-  if (!props.actionUnavailable) emit('action')
 }
 
 // resize 在轮播布局完成与尺寸变化后更新渐隐，挂载时不强制同步布局
@@ -83,13 +77,7 @@ onUnmounted(() => resize.disconnect())
       :aria-label="regionLabel"
       @scroll="updateFades"
     >
-      <button
-        v-tooltip.below="actionUnavailable"
-        type="button"
-        class="action-card"
-        :aria-disabled="Boolean(actionUnavailable)"
-        @click="runAction"
-      >
+      <button type="button" class="action-card" @click="emit('action')">
         <span class="action-card-icon"><UiIcon name="add" :size="20" /></span>
         <span class="action-card-label">{{ actionLabel }}</span>
       </button>
@@ -211,14 +199,10 @@ onUnmounted(() => resize.disconnect())
   transition: all 0.2s cubic-bezier(0.23, 1, 0.32, 1);
 }
 
-.action-card:not([aria-disabled='true']):hover {
+.action-card:hover {
   border-color: var(--color-v3-outline-active);
   background: var(--color-v3-surface-container-high);
   transform: translateY(-2px);
-}
-
-.action-card[aria-disabled='true'] {
-  cursor: default;
 }
 
 .action-card:focus-visible {

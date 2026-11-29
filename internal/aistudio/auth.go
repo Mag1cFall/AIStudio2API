@@ -483,14 +483,26 @@ func sameSiteText(value http.SameSite) string {
 }
 
 func atomicWriteFile(filePath string, data []byte, mode os.FileMode) error {
+	return atomicWrite(filePath, data, mode, true)
+}
+
+// atomicWriteExistingDirFile 原子写入已有目录中的文件，父目录不存在时返回错误而不重建目录
+func atomicWriteExistingDirFile(filePath string, data []byte, mode os.FileMode) error {
+	return atomicWrite(filePath, data, mode, false)
+}
+
+func atomicWrite(filePath string, data []byte, mode os.FileMode, createDir bool) error {
 	target, err := filepath.Abs(filePath)
 	if err != nil {
 		return fmt.Errorf("解析文件路径: %w", err)
 	}
-	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
-		return fmt.Errorf("创建文件目录: %w", err)
+	dir := filepath.Dir(target)
+	if createDir {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return fmt.Errorf("创建文件目录: %w", err)
+		}
 	}
-	temporary, err := os.CreateTemp(filepath.Dir(target), "."+filepath.Base(target)+"-*.tmp")
+	temporary, err := os.CreateTemp(dir, "."+filepath.Base(target)+"-*.tmp")
 	if err != nil {
 		return fmt.Errorf("创建临时文件: %w", err)
 	}

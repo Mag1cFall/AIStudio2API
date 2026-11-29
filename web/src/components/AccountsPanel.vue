@@ -619,6 +619,20 @@ function beginEdit(account: Account): void {
   showEditor.value = true
 }
 
+// overlayPressed 是按下时直接落在遮罩上的遮罩元素，在对话框内按下时为 null
+let overlayPressed: EventTarget | null = null
+
+// pressOverlay 记下这次按下是否直接落在遮罩上
+function pressOverlay(event: PointerEvent): void {
+  overlayPressed = event.target === event.currentTarget ? event.currentTarget : null
+}
+
+// dismissOverlay 在按下与松开都直接落在遮罩上时执行 close，对话框内开始的拖选在遮罩上松开不关闭
+function dismissOverlay(event: MouseEvent, close: () => void): void {
+  if (overlayPressed === event.currentTarget && event.target === event.currentTarget) close()
+  overlayPressed = null
+}
+
 function closeEditor(): void {
   saveController?.abort()
   showEditor.value = false
@@ -2154,7 +2168,12 @@ watch(
       />
 
       <Teleport to="body">
-        <div v-if="showEditor" class="modal-overlay" @click.self="closeEditor">
+        <div
+          v-if="showEditor"
+          class="modal-overlay"
+          @pointerdown="pressOverlay"
+          @click="dismissOverlay($event, closeEditor)"
+        >
           <form
             class="mx-4 w-full max-w-md rounded-lg border border-line bg-panel p-6 shadow-xl"
             @submit.prevent="saveAccount"
@@ -2162,6 +2181,7 @@ watch(
             <div class="mb-4 flex items-center justify-between">
               <h3 class="text-lg font-bold text-white">{{ t('accounts.editTitle') }}</h3>
               <button
+                v-tooltip="t('common.close')"
                 class="rounded p-1 text-gray-500 hover:bg-line hover:text-white"
                 type="button"
                 :aria-label="t('common.close')"
@@ -2221,7 +2241,12 @@ watch(
           </form>
         </div>
 
-        <div v-if="showBrowserLogin" class="modal-overlay" @click.self="closeBrowserLogin">
+        <div
+          v-if="showBrowserLogin"
+          class="modal-overlay"
+          @pointerdown="pressOverlay"
+          @click="dismissOverlay($event, closeBrowserLogin)"
+        >
           <form
             class="mx-4 w-full max-w-md rounded-lg border border-line bg-panel p-6 shadow-xl"
             @submit.prevent="beginBrowserLogin"
@@ -2229,6 +2254,7 @@ watch(
             <div class="mb-4 flex items-center justify-between">
               <h3 class="text-lg font-bold text-white">{{ t('accounts.browserLogin') }}</h3>
               <button
+                v-tooltip="t('common.close')"
                 class="rounded p-1 text-gray-500 hover:bg-line hover:text-white disabled:opacity-50"
                 type="button"
                 :disabled="pendingAction === 'browser-login'"
@@ -2262,7 +2288,12 @@ watch(
           </form>
         </div>
 
-        <div v-if="showChromeImport" class="modal-overlay" @click.self="closeChromeImport">
+        <div
+          v-if="showChromeImport"
+          class="modal-overlay"
+          @pointerdown="pressOverlay"
+          @click="dismissOverlay($event, closeChromeImport)"
+        >
           <form
             class="mx-4 flex max-h-[calc(100dvh-2rem)] w-full max-w-lg flex-col rounded-lg border border-line bg-panel p-6 shadow-xl"
             @submit.prevent="importChromeAccounts"
@@ -2270,6 +2301,7 @@ watch(
             <div class="mb-4 flex items-center justify-between">
               <h3 class="text-lg font-bold text-white">{{ t('accounts.chromeTitle') }}</h3>
               <button
+                v-tooltip="t('common.close')"
                 class="rounded p-1 text-gray-500 hover:bg-line hover:text-white disabled:opacity-50"
                 type="button"
                 :disabled="pendingAction === 'chrome-import'"
@@ -2427,7 +2459,12 @@ watch(
           </form>
         </div>
 
-        <div v-if="showCookieImport" class="modal-overlay" @click.self="closeCookieImport">
+        <div
+          v-if="showCookieImport"
+          class="modal-overlay"
+          @pointerdown="pressOverlay"
+          @click="dismissOverlay($event, closeCookieImport)"
+        >
           <form
             class="mx-4 max-h-[calc(100dvh-2rem)] w-full max-w-lg overflow-y-auto rounded-lg border border-line bg-panel p-6 shadow-xl"
             @submit.prevent="importCookieAccounts"
@@ -2435,6 +2472,7 @@ watch(
             <div class="mb-4 flex items-center justify-between">
               <h3 class="text-lg font-bold text-white">{{ t('accounts.pasteCookie') }}</h3>
               <button
+                v-tooltip="t('common.close')"
                 class="rounded p-1 text-gray-500 hover:bg-line hover:text-white disabled:opacity-50"
                 type="button"
                 :disabled="pendingAction === 'cookie-import'"
@@ -2664,7 +2702,12 @@ watch(
             </div>
           </form>
         </div>
-        <div v-if="showBrowserImport" class="modal-overlay" @click.self="closeBrowserImport">
+        <div
+          v-if="showBrowserImport"
+          class="modal-overlay"
+          @pointerdown="pressOverlay"
+          @click="dismissOverlay($event, closeBrowserImport)"
+        >
           <form
             class="mx-4 max-h-[calc(100dvh-2rem)] w-full max-w-lg overflow-y-auto rounded-lg border border-line bg-panel p-6 shadow-xl"
             @submit.prevent="importBrowserAccounts"
@@ -2672,6 +2715,7 @@ watch(
             <div class="mb-2 flex items-center justify-between">
               <h3 class="text-lg font-bold text-white">{{ t('accounts.readBrowser') }}</h3>
               <button
+                v-tooltip="t('common.close')"
                 class="rounded p-1 text-gray-500 hover:bg-line hover:text-white disabled:opacity-50"
                 type="button"
                 :disabled="pendingAction === 'browser-import'"
@@ -2870,7 +2914,12 @@ watch(
             </div>
           </form>
         </div>
-        <div v-if="pairing" class="modal-overlay" @click.self="closePairing">
+        <div
+          v-if="pairing"
+          class="modal-overlay"
+          @pointerdown="pressOverlay"
+          @click="dismissOverlay($event, closePairing)"
+        >
           <div
             class="mx-4 w-full max-w-lg rounded-lg border border-line bg-panel p-6 shadow-xl"
             role="dialog"
@@ -2882,6 +2931,7 @@ watch(
                 {{ t('accounts.remoteAdd') }}
               </h3>
               <button
+                v-tooltip="t('common.close')"
                 class="rounded p-1 text-gray-500 hover:bg-line hover:text-white"
                 type="button"
                 :aria-label="t('common.close')"

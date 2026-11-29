@@ -109,6 +109,7 @@ type geminiUploadSession struct {
 	name     string
 	mime     string
 	scope    context.Context
+	apiKey   string
 	received int64
 	buffer   *os.File
 	expires  time.Time
@@ -280,8 +281,9 @@ func (s *server) startGeminiUpload(w http.ResponseWriter, r *http.Request) {
 	}
 	session := &geminiUploadSession{
 		alias: alias, name: geminiUploadName(metadata, "", r),
-		mime:  firstMediaType(r.Header.Get("X-Goog-Upload-Header-Content-Type"), metadata.File.MIMEType),
-		scope: aistudio.ContextWithSelectionScope(context.Background(), r.Context()),
+		mime:   firstMediaType(r.Header.Get("X-Goog-Upload-Header-Content-Type"), metadata.File.MIMEType),
+		scope:  aistudio.ContextWithSelectionScope(context.Background(), r.Context()),
+		apiKey: accessLogAPIKey(r.Context()),
 	}
 	id := s.uploads.start(session)
 	w.Header().Set("X-Goog-Upload-URL", requestOrigin(r)+"/upload/v1beta/files?upload_id="+url.QueryEscape(id)+"&upload_protocol=resumable")
@@ -314,7 +316,7 @@ func (s *server) handleGeminiUploadChunk(w http.ResponseWriter, r *http.Request)
 		writeGeminiUploadError(w, http.StatusNotFound, "NOT_FOUND", "upload session was not found", "final")
 		return
 	}
-	markAccessLogAuthorized(r.Context())
+	markAccessLogAuthorized(r.Context(), session.apiKey)
 	session.mu.Lock()
 	defer session.mu.Unlock()
 	if session.done {

@@ -165,6 +165,11 @@ func assistantModelEntry(base modelEntry) modelEntry {
 	}}
 }
 
+// IsAssistantModelID 判断模型 ID 是否为经 Build 写代码助手回答的 -build 模型
+func IsAssistantModelID(modelID string) bool {
+	return strings.HasSuffix(strings.TrimPrefix(strings.TrimSpace(modelID), "models/"), assistantModelSuffix)
+}
+
 // assistantBaseModelID 返回 -build 模型对应的目录模型 ID
 func assistantBaseModelID(modelID string) string {
 	return strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(modelID), "models/"), assistantModelSuffix)

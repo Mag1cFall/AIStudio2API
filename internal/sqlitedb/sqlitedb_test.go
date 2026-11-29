@@ -28,7 +28,7 @@ INSERT INTO legacy SELECT zeroblob(4096) FROM (WITH RECURSIVE n(i) AS (SELECT 1 
 	}
 	schema := `CREATE TABLE IF NOT EXISTS items (id TEXT PRIMARY KEY, name TEXT NOT NULL, size INTEGER NOT NULL DEFAULT 0);
 CREATE INDEX IF NOT EXISTS items_size ON items(size);`
-	db, err := Open(path, schema, 0)
+	db, _, err := Open(path, schema, 0)
 	if err != nil {
 		t.Fatal(err)
 	}

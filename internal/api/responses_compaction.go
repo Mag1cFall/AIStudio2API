@@ -369,7 +369,7 @@ func (s *server) generateCompactionSummary(ctx context.Context, base aistudio.Ge
 	summarize.Config.ResponseJSONSchema = nil
 	summarize.Config.MaxOutputTokens = nil
 	summarize.Config.StopSequences = nil
-	events, err := s.service.Generate(ctx, summarize)
+	events, err := s.generate(ctx, summarize)
 	if err != nil {
 		return "", nil, err
 	}

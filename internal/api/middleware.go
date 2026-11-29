@@ -62,6 +62,7 @@ type accessLogMetadata struct {
 	proof                  ProofTiming
 	attempts               []RequestAttempt
 	authorized             bool
+	apiKey                 string
 }
 
 type accessLogResponseWriter struct {
@@ -144,7 +145,7 @@ func (metadata *accessLogMetadata) finished(status int, disconnected bool) Acces
 		Temperature: metadata.temperature, TopP: metadata.topP, Thinking: metadata.thinking, MaxOutputTokens: metadata.maxOutputTokens,
 		RequestID: metadata.requestID, Model: metadata.model, Account: metadata.account, Channel: metadata.channel,
 		FinishReason: metadata.finishReason, Error: metadata.err, Canceled: metadata.canceled, Generation: metadata.generation,
-		Attempts: slices.Clone(metadata.attempts), Authorized: metadata.authorized,
+		Attempts: slices.Clone(metadata.attempts), Authorized: metadata.authorized, APIKey: metadata.apiKey,
 	}
 }
 
@@ -175,13 +176,24 @@ func DetachAccessLog(ctx context.Context) {
 	}
 }
 
-// markAccessLogAuthorized 标记请求已通过公开 API key 校验
-func markAccessLogAuthorized(ctx context.Context) {
+// markAccessLogAuthorized 标记请求已通过公开 API key 校验，apiKey 是所用 key 的标识，没有配置 key 时为空
+func markAccessLogAuthorized(ctx context.Context, apiKey string) {
 	if metadata, ok := ctx.Value(accessLogContextKey{}).(*accessLogMetadata); ok {
 		metadata.mu.Lock()
 		metadata.authorized = true
+		metadata.apiKey = apiKey
 		metadata.mu.Unlock()
 	}
+}
+
+// accessLogAPIKey 返回请求已记下的 API key 标识
+func accessLogAPIKey(ctx context.Context) string {
+	if metadata, ok := ctx.Value(accessLogContextKey{}).(*accessLogMetadata); ok {
+		metadata.mu.Lock()
+		defer metadata.mu.Unlock()
+		return metadata.apiKey
+	}
+	return ""
 }
 
 // AddAccessLogAttempt 追加一次未成功的上游尝试
@@ -603,14 +615,21 @@ func sameOriginMiddleware(next http.Handler) http.Handler {
 	})
 }
 
+// authMiddleware 校验公开请求的 API key，成功后记下脱敏标识并把匹配的 key 放进请求上下文供账户池选号
 func authMiddleware(configuredKeys func() string, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		keys := apiKeys(configuredKeys())
-		if len(keys) > 0 && !checkAPIKeyMatches(r, keys) {
-			writeAuthError(w, r)
-			return
+		label := ""
+		if len(keys) > 0 {
+			key, ok := matchedAPIKey(r, keys)
+			if !ok {
+				writeAuthError(w, r)
+				return
+			}
+			label = apiKeyLabel(key)
+			r = r.WithContext(aistudio.ContextWithAPIKey(r.Context(), key))
 		}
-		markAccessLogAuthorized(r.Context())
+		markAccessLogAuthorized(r.Context(), label)
 		next.ServeHTTP(w, r)
 	})
 }
@@ -625,22 +644,6 @@ func accountContextMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if accountID := requestedAccount(r); accountID != "" {
 			r = r.WithContext(aistudio.ContextWithAccount(r.Context(), accountID))
-		}
-		next.ServeHTTP(w, r)
-	})
-}
-
-// apiKeyContextMiddleware 把请求所用的已配置 API key 放进请求上下文，供账户池按 key 绑定的账户选号
-func apiKeyContextMiddleware(configuredKeys func() string, next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		keys := apiKeys(configuredKeys())
-		if len(keys) > 0 {
-			for _, candidate := range apiKeyCandidates(r) {
-				if candidate != "" && slices.Contains(keys, candidate) {
-					r = r.WithContext(aistudio.ContextWithAPIKey(r.Context(), candidate))
-					break
-				}
-			}
 		}
 		next.ServeHTTP(w, r)
 	})
@@ -671,19 +674,25 @@ func apiKeyCandidates(r *http.Request) []string {
 	return candidates
 }
 
-// checkAPIKeyMatches 判断请求头或 URL 中任一 API key 是否与配置的某个 key 相同
-func checkAPIKeyMatches(r *http.Request, keys []string) bool {
+// matchedAPIKey 返回请求头或 URL 中与配置相同的第一个 API key
+func matchedAPIKey(r *http.Request, keys []string) (string, bool) {
 	for _, cand := range apiKeyCandidates(r) {
 		if cand == "" {
 			continue
 		}
 		for _, key := range keys {
 			if subtle.ConstantTimeCompare([]byte(cand), []byte(key)) == 1 {
-				return true
+				return key, true
 			}
 		}
 	}
-	return false
+	return "", false
+}
+
+// apiKeyLabel 返回请求记录中 API key 的标识：圆点加 key 的末 4 个字符，不足 8 个字符的 key 只取后一半；末几位相同的 key 为同一个标识
+func apiKeyLabel(key string) string {
+	runes := []rune(key)
+	return "••••" + string(runes[len(runes)-min(4, len(runes)/2):])
 }
 
 // bearerToken 返回 Authorization Bearer 凭据

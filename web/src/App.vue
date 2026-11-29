@@ -144,6 +144,7 @@ const {
   accountTasks,
   visibleAccounts,
   models,
+  catalogModels,
   cooldowns,
   requests,
   config,
@@ -507,7 +508,7 @@ onMounted(revealCurrentTab)
           :error="errors.accounts"
           :chrome-import="status?.chrome_import ?? false"
           :camoufox="status?.camoufox"
-          :models="models"
+          :models="catalogModels"
           :cooldowns="cooldowns"
           @refresh="loadAccountData"
           @updated="updateAccount"
@@ -522,7 +523,7 @@ onMounted(revealCurrentTab)
         />
         <ModelsTable
           v-else-if="currentTab === 'models'"
-          :models="models"
+          :models="catalogModels"
           :loading="loading.models"
           :error="errors.models"
           :config="config"
@@ -541,12 +542,17 @@ onMounted(revealCurrentTab)
           @refresh="loadRequestData"
           @notice="showNotice"
         />
-        <UsagePanel v-else-if="currentTab === 'usage'" :models="models" />
+        <UsagePanel
+          v-else-if="currentTab === 'usage'"
+          :models="catalogModels"
+          :accounts="accounts"
+          :cooldowns="cooldowns"
+        />
         <SettingsPanel
           v-else-if="currentTab === 'settings'"
           :config="config"
           :accounts="accounts"
-          :models="models"
+          :models="catalogModels"
           :loading="loading.config || loading.accounts"
           :error="errors.config"
           @saved="config = $event"

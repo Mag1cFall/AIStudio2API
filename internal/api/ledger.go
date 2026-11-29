@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 // requestBodyLimit 是单个请求或响应正文保存的最大字节数
@@ -39,7 +40,7 @@ type RequestLedger interface {
 }
 
 // UsageDimensions 是用量可筛选与分组的维度
-var UsageDimensions = []string{"model", "account", "channel", "protocol", "state"}
+var UsageDimensions = []string{"model", "account", "channel", "protocol", "state", "api_key"}
 
 // UsageFilters 按维度限定参与统计的请求，同一维度内多个取值为或关系
 type UsageFilters map[string][]string
@@ -115,7 +116,7 @@ type UsageRecent struct {
 	Tokens   int64 `json:"tokens"`
 }
 
-// UsageReport 返回用量看板的汇总、上一周期、当前吞吐、估算费用与未计价模型、逐桶趋势、堆叠序列、分项与筛选候选
+// UsageReport 返回用量看板的汇总、上一周期、当前吞吐、估算费用、各 API key 的估算费用与未计价模型、逐桶趋势、堆叠序列、分项与筛选候选
 type UsageReport struct {
 	From           time.Time               `json:"from"`
 	To             time.Time               `json:"to"`
@@ -126,6 +127,7 @@ type UsageReport struct {
 	Previous       UsageStats              `json:"previous"`
 	Cost           float64                 `json:"cost"`
 	PreviousCost   float64                 `json:"previous_cost"`
+	APIKeyCost     map[string]float64      `json:"api_key_cost"`
 	UnpricedModels []string                `json:"unpriced_models"`
 	Recent         UsageRecent             `json:"recent"`
 	Buckets        []UsageBucket           `json:"buckets"`
@@ -207,6 +209,7 @@ type UsageRecord struct {
 	Model                  string           `json:"model"`
 	Account                string           `json:"account"`
 	Channel                string           `json:"channel"`
+	APIKey                 string           `json:"api_key"`
 	Status                 int              `json:"status"`
 	State                  string           `json:"state"`
 	DurationMS             int64            `json:"duration_ms"`
@@ -332,7 +335,7 @@ func (s *server) handleUsage(w http.ResponseWriter, r *http.Request) {
 	}
 	if value := values.Get("stack"); value != "" {
 		if !slices.Contains(UsageDimensions, value) {
-			writeAdminError(w, http.StatusBadRequest, "invalid_request", "stack 必须是 model、account、channel、protocol 或 state")
+			writeAdminError(w, http.StatusBadRequest, "invalid_request", "stack 必须是 model、account、channel、protocol、state 或 api_key")
 			return
 		}
 		query.Stack = value
@@ -450,7 +453,26 @@ func (capture *bodyCapture) add(data []byte) {
 func (capture *bodyCapture) result() (string, int64) {
 	capture.mu.Lock()
 	defer capture.mu.Unlock()
-	return capture.data.String(), capture.size
+	text := capture.data.String()
+	if capture.size > int64(len(text)) {
+		text = trimIncompleteUTF8(text)
+	}
+	return text, capture.size
+}
+
+// trimIncompleteUTF8 截断字节前缀时去掉末尾不完整的 UTF-8 多字节序列，不产生 U+FFFD
+func trimIncompleteUTF8(text string) string {
+	end := len(text)
+	for cut := 1; cut < utf8.UTFMax && cut <= end; cut++ {
+		start := end - cut
+		if utf8.RuneStart(text[start]) {
+			if utf8.FullRuneInString(text[start:end]) {
+				return text
+			}
+			return text[:start]
+		}
+	}
+	return text
 }
 
 // captureReader 在读取请求正文时复制前缀

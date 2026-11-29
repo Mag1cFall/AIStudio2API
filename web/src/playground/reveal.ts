@@ -12,10 +12,20 @@ export function useReveal(text: () => string, live: () => boolean): ComputedRef<
   let ticks = 0
   let timer: number | undefined
 
+  // safeEnd 避开 UTF-16 代理对中间位置，不截出孤立高代理码元
+  function safeEnd(current: string, index: number): number {
+    if (index > 0 && index < current.length) {
+      const code = current.charCodeAt(index - 1)
+      if (code >= 0xd800 && code <= 0xdbff) return index + 1
+    }
+    return index
+  }
+
   // tick 揭示下一段并按剩余长度调整步长
   function tick(): void {
-    const length = text().length
-    shown.value = Math.min(shown.value + step, length)
+    const current = text()
+    const length = current.length
+    shown.value = safeEnd(current, Math.min(shown.value + step, length))
     ticks += 1
     const weight = 1 / (1 + ticks)
     step = Math.ceil(
@@ -36,5 +46,10 @@ export function useReveal(text: () => string, live: () => boolean): ComputedRef<
     { immediate: true },
   )
   onScopeDispose(() => window.clearTimeout(timer))
-  return computed(() => (animating.value ? text().slice(0, shown.value) : text()))
+  return computed(() => {
+    const current = text()
+    return animating.value
+      ? current.slice(0, safeEnd(current, Math.min(shown.value, current.length)))
+      : current
+  })
 }

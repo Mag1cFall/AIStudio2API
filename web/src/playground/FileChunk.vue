@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 import { useI18n } from '@/i18n'
+import { decodeUTF8Prefix, truncateCodePoints } from '@/text'
 import UiIcon from '@/playground/ui/UiIcon.vue'
 import { attachmentKind, attachmentName, attachmentURL, loadAttachmentBlob } from './attachment'
 import { base64Bytes } from './bytes'
@@ -39,18 +40,27 @@ onMounted(async () => {
         headers: { Range: 'bytes=0-5999' },
       }).catch(() => undefined)
       if (response?.ok) {
-        textPage.value = (await response.text()).replace(/\s+/g, ' ').slice(0, 5000)
+        textPage.value = truncateCodePoints(
+          decodeUTF8Prefix(new Uint8Array(await response.arrayBuffer())).replace(/\s+/g, ' '),
+          5000,
+        )
       }
     } else if (inline.data === '') {
       const blob = await loadAttachmentBlob(props.part).catch(() => undefined)
       if (blob) {
-        textPage.value = (await blob.slice(0, 6000).text()).replace(/\s+/g, ' ').slice(0, 5000)
+        textPage.value = truncateCodePoints(
+          decodeUTF8Prefix(new Uint8Array(await blob.slice(0, 6000).arrayBuffer())).replace(
+            /\s+/g,
+            ' ',
+          ),
+          5000,
+        )
       }
     } else {
-      textPage.value = new TextDecoder()
-        .decode(base64Bytes(inline.data.slice(0, 8000)))
-        .replace(/\s+/g, ' ')
-        .slice(0, 5000)
+      textPage.value = truncateCodePoints(
+        decodeUTF8Prefix(base64Bytes(inline.data.slice(0, 8000))).replace(/\s+/g, ' '),
+        5000,
+      )
     }
   }
 })

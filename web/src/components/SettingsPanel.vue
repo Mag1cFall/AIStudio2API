@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { parseAccountBindings } from '@/accountBindings'
 import { api } from '@/api'
@@ -102,6 +102,8 @@ const sections: {
       'waa_backend',
       'upstream_channels',
       'build_native_nonstream',
+      'build_chat_models',
+      'generate_content_accounts',
       'init_timeout',
       'request_timeout',
       'first_event_timeout',
@@ -132,7 +134,7 @@ const sections: {
     id: 'sillytavern',
     label: 'settings.section.sillytavern',
     icon: 'playground',
-    fields: ['reply_tool', 'thinking_guard', 'user_message_rewrite'],
+    fields: ['sillytavern_api_keys', 'reply_tool', 'thinking_guard', 'user_message_rewrite'],
   },
   {
     id: 'network',
@@ -266,6 +268,25 @@ const changedFields = computed(() => {
   )
 })
 const changedCount = computed(() => changedFields.value.size + (adminPassword.value ? 1 : 0))
+// formEl 是设置表单的滚动区域，contentEl 是其中的内容列
+const formEl = ref<HTMLFormElement>()
+const contentEl = ref<HTMLElement>()
+// contentFits 表示内容列不加底部留白时放得下滚动区域，放得下时不留底部留白
+const contentFits = ref(true)
+
+// measureFit 按去掉底部留白后的内容高度更新 contentFits
+function measureFit(): void {
+  const padding = parseFloat(getComputedStyle(contentEl.value!).paddingBottom)
+  contentFits.value = formEl.value!.scrollHeight - padding <= formEl.value!.clientHeight
+}
+
+watch(contentEl, (content, _, onCleanup) => {
+  if (!content) return
+  const observer = new ResizeObserver(measureFit)
+  observer.observe(formEl.value!)
+  observer.observe(content)
+  onCleanup(() => observer.disconnect())
+})
 
 // sectionChanged 判断分组是否有未保存的修改
 function sectionChanged(item: (typeof sections)[number]): boolean {
@@ -397,11 +418,67 @@ function setKeyAccounts(key: string, ids: string[]): void {
   writeKeyAccounts(bindings)
 }
 
-// focusKeyInput 把本地 API 密钥的输入框滚入视野并聚焦
-function focusKeyInput(): void {
+// focusKeyInput 切到服务分组，把本地 API 密钥的输入框滚入视野并聚焦
+async function focusKeyInput(): Promise<void> {
+  section.value = 'service'
+  await nextTick()
   const input = document.getElementById('setting-api-key')
   input?.scrollIntoView({ block: 'center' })
   input?.focus({ preventScroll: true })
+}
+
+// sillyTavernKeys 是 For SillyTavern 各项生效的 API key，只保留仍在密钥列表中的 key，为空时对全部 key 生效
+const sillyTavernKeys = computed(() =>
+  splitKeys(form.sillytavern_api_keys ?? '').filter((key) => apiKeyList.value.includes(key)),
+)
+
+// sillyTavernKeysLabel 是生效密钥下拉按钮的文字：未选时为全部密钥，选中时为第一个密钥
+const sillyTavernKeysLabel = computed(() => {
+  const first = sillyTavernKeys.value[0]
+  if (first === undefined) return t('settings.sillyTavernKeysAll')
+  return revealKey.value ? first : maskKey(first)
+})
+
+// migratedAccounts 是模型目录中有模型被 Google 迁移到任务接口的账户
+const migratedAccounts = computed(() =>
+  props.accounts.filter((account) => (account.migrated_models?.length ?? 0) > 0),
+)
+
+// generateContentAccounts 是表单中迁移模型改走 GenerateContent 的账户 ID
+const generateContentAccounts = computed(() =>
+  (form.generate_content_accounts ?? '')
+    .split(',')
+    .map((id) => id.trim())
+    .filter(Boolean),
+)
+
+// accountsMigratedFirst 是账户下拉的选项顺序：已迁移的账户排在前面
+const accountsMigratedFirst = computed(() => [
+  ...migratedAccounts.value,
+  ...props.accounts.filter((account) => !migratedAccounts.value.includes(account)),
+])
+
+// migratedMark 返回已迁移账户在下拉中的标记与它被迁移的模型
+function migratedMark(id: string): { text: string; tip: string } | undefined {
+  const models = props.accounts.find((account) => account.id === id)?.migrated_models ?? []
+  if (models.length === 0) return undefined
+  return {
+    text: t('settings.migratedTag'),
+    tip: t('settings.migratedTagHelp').replace('{models}', models.join(', ')),
+  }
+}
+
+// unselectedMigrated 是已识别为迁移、尚未选中的账户
+const unselectedMigrated = computed(() =>
+  migratedAccounts.value.filter((account) => !generateContentAccounts.value.includes(account.id)),
+)
+
+// selectMigrated 把全部已迁移的账户加入改走 GenerateContent 的账户
+function selectMigrated(): void {
+  form.generate_content_accounts = [
+    ...generateContentAccounts.value,
+    ...unselectedMigrated.value.map((account) => account.id),
+  ].join(',')
 }
 
 // modelIDs 是模型目录中的全部模型 ID
@@ -432,6 +509,8 @@ const hedgeModelsLabel = computed(() => {
 watch(apiKeyList, () => {
   if (form.api_key_accounts !== undefined)
     writeKeyAccounts(parseAccountBindings(form.api_key_accounts))
+  if (form.sillytavern_api_keys !== undefined)
+    form.sillytavern_api_keys = sillyTavernKeys.value.join(',')
 })
 
 const { status, serviceState } = useConsole()
@@ -577,6 +656,7 @@ async function saveConfig(): Promise<void> {
     </div>
     <form
       v-else
+      ref="formEl"
       class="min-h-0 flex-1 overflow-auto [scrollbar-gutter:stable]"
       novalidate
       @submit.prevent="saveConfig"
@@ -610,7 +690,11 @@ async function saveConfig(): Promise<void> {
           </button>
         </nav>
 
-        <div class="min-w-0 flex-1 px-4 pt-4 pb-28 @3xl:pt-8 @3xl:pr-0 @3xl:pl-8">
+        <div
+          ref="contentEl"
+          class="min-w-0 flex-1 px-4 pt-4 @3xl:pt-8 @3xl:pr-0 @3xl:pl-8"
+          :class="changedCount > 0 ? 'pb-28' : contentFits ? '' : 'pb-8'"
+        >
           <div
             v-if="restartPending"
             role="status"
@@ -1053,6 +1137,76 @@ async function saveConfig(): Promise<void> {
               <UiSwitch id="setting-build-native" v-model="form.build_native_nonstream" />
             </SettingRow>
             <SettingRow
+              :label="t('settings.buildChatModels')"
+              control-id="setting-build-chat-models"
+              :description="t('settings.buildChatModelsHelp')"
+              effect="immediate"
+              :changed="changedFields.has('build_chat_models')"
+              :env="environmentKey('build_chat_models')"
+            >
+              <template #tag>
+                <code class="text-xs text-gray-500">-build</code>
+              </template>
+              <template v-if="form.build_chat_models" #note>
+                <p class="mt-1 flex items-start gap-1.5 text-xs leading-5 text-gray-400">
+                  <UiIcon name="warning" :size="13" class="mt-1 shrink-0 text-amber-400" />
+                  {{ t('models.accountRisk') }}
+                </p>
+              </template>
+              <UiSwitch id="setting-build-chat-models" v-model="form.build_chat_models" />
+            </SettingRow>
+            <SettingRow
+              v-if="accounts.length > 0 || form.generate_content_accounts"
+              :label="t('settings.generateContentAccounts')"
+              group-id="setting-generate-content-accounts"
+              :description="t('settings.generateContentAccountsHelp')"
+              effect="immediate"
+              :changed="changedFields.has('generate_content_accounts')"
+              :env="environmentKey('generate_content_accounts')"
+            >
+              <template v-if="generateContentAccounts.length > 0" #note>
+                <p class="mt-1 flex items-start gap-1.5 text-xs leading-5 text-gray-400">
+                  <UiIcon name="warning" :size="13" class="mt-1 shrink-0 text-amber-400" />
+                  {{ t('models.accountRisk') }}
+                </p>
+              </template>
+              <div role="group" aria-labelledby="setting-generate-content-accounts-label">
+                <AccountFilterMenu
+                  field
+                  :class="inputClass"
+                  :accounts="accountsMigratedFirst"
+                  :selected="generateContentAccounts"
+                  :none-label="t('settings.generateContentAccountsNone')"
+                  :clear-label="t('settings.selectionClear')"
+                  :mark="migratedMark"
+                  :aria-label="t('settings.generateContentAccounts')"
+                  @change="form.generate_content_accounts = $event.join(',')"
+                />
+                <p
+                  class="mt-1.5 flex flex-wrap items-center gap-x-2 text-xs leading-5 text-gray-500"
+                  data-migrated-summary
+                >
+                  <span>{{
+                    migratedAccounts.length === 0
+                      ? t('settings.migratedNone')
+                      : t(
+                          migratedAccounts.length === 1
+                            ? 'settings.migratedCountOne'
+                            : 'settings.migratedCount',
+                        ).replace('{count}', String(migratedAccounts.length))
+                  }}</span>
+                  <button
+                    v-if="unselectedMigrated.length > 0"
+                    type="button"
+                    class="font-medium text-blue-400 hover:text-blue-300"
+                    @click="selectMigrated"
+                  >
+                    {{ t('settings.migratedSelect') }}
+                  </button>
+                </p>
+              </div>
+            </SettingRow>
+            <SettingRow
               :label="t('settings.initTimeout')"
               control-id="setting-init-timeout"
               :description="t('settings.initTimeoutHelp')"
@@ -1334,6 +1488,47 @@ async function saveConfig(): Promise<void> {
           </template>
 
           <template v-else-if="section === 'sillytavern'">
+            <SettingRow
+              :label="t('settings.sillyTavernKeys')"
+              group-id="setting-sillytavern-keys"
+              :description="t('settings.sillyTavernKeysHelp')"
+              effect="immediate"
+              :changed="changedFields.has('sillytavern_api_keys')"
+              :env="environmentKey('sillytavern_api_keys')"
+            >
+              <div
+                v-if="apiKeyList.length > 0"
+                role="group"
+                aria-labelledby="setting-sillytavern-keys-label"
+              >
+                <FilterMenu
+                  field
+                  :class="inputClass"
+                  :label="sillyTavernKeysLabel"
+                  :badge="sillyTavernKeys.length > 1 ? `+${sillyTavernKeys.length - 1}` : ''"
+                  :options="apiKeyList"
+                  :selected="sillyTavernKeys"
+                  :format="(key: string) => (revealKey ? key : maskKey(key))"
+                  :search-label="t('settings.keySearch')"
+                  :empty-label="t('settings.keyNone')"
+                  :clear-label="t('settings.sillyTavernKeysClear')"
+                  @change="form.sillytavern_api_keys = $event.join(',')"
+                />
+              </div>
+              <div
+                v-else
+                class="flex flex-wrap items-center gap-x-3 gap-y-1.5 rounded-md border border-dashed border-line px-3 py-2 text-xs leading-5 text-gray-400"
+              >
+                <span class="min-w-0 flex-1">{{ t('settings.sillyTavernKeysEmpty') }}</span>
+                <button
+                  type="button"
+                  class="shrink-0 font-medium text-blue-400 hover:text-blue-300"
+                  @click="focusKeyInput"
+                >
+                  {{ t('settings.apiKeyAdd') }}
+                </button>
+              </div>
+            </SettingRow>
             <SettingRow
               :label="t('settings.replyTool')"
               control-id="setting-reply-tool"

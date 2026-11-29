@@ -20,9 +20,14 @@ import UiSelect from '../UiSelect.vue'
 import ChartLegend from './ChartLegend.vue'
 import { useUsageFormat } from './format'
 import { readPreference, writePreference } from '@/preference'
-import { assignColors, dimensions, otherColor, successRate } from './model'
+import { assignColors, otherColor, successRate } from './model'
 
-const props = defineProps<{ report: UsageReport; stack: UsageDimension }>()
+const props = defineProps<{
+  report: UsageReport
+  stack: UsageDimension
+  // dimensions 是可选的堆叠维度
+  dimensions: UsageDimension[]
+}>()
 const emit = defineEmits<{ 'update:stack': [value: UsageDimension] }>()
 
 // chartModule 是随用量图表一同开始载入的 ECharts 块，载入与求值在之后的任务中完成
@@ -35,7 +40,7 @@ const { theme: uiTheme } = useTheme()
 const { compact, integer, duration, percent, bucketLabel, dimensionLabel } = useUsageFormat()
 const root = useTemplateRef<HTMLElement>('root')
 // visible 标记已进入视口的图表绘图区
-const visible = reactive({ traffic: false, outcomes: false, latency: false, tokens: false })
+const visible = reactive({ traffic: false, outcomes: false, latency: false })
 let observer: IntersectionObserver
 
 onMounted(() => {
@@ -56,19 +61,17 @@ const metric = ref<'requests' | 'tokens'>(
 )
 watch(metric, (value) => writePreference('usage.trafficMetric', value))
 
-type ChartKey = 'traffic' | 'outcomes' | 'latency' | 'tokens'
+type ChartKey = 'traffic' | 'outcomes' | 'latency'
 // hidden 是各图在图例中关闭的序列名
 const hidden = reactive<Record<ChartKey, string[]>>({
   traffic: [],
   outcomes: [],
   latency: [],
-  tokens: [],
 })
 const charts: Record<ChartKey, Readonly<{ value: Exposed | null }>> = {
   traffic: useTemplateRef<Exposed>('traffic'),
   outcomes: useTemplateRef<Exposed>('outcomes'),
   latency: useTemplateRef<Exposed>('latency'),
-  tokens: useTemplateRef<Exposed>('tokens'),
 }
 
 // Series 是图例需要的序列名与颜色
@@ -399,50 +402,12 @@ const latencyOption = computed(() => {
   })
 })
 
-const tokensOption = computed(() => {
-  const buckets = props.report.buckets
-  const area = (name: string, color: string, data: number[]) => ({
-    name,
-    type: 'line',
-    stack: 'tokens',
-    symbol: 'none',
-    color,
-    lineStyle: { width: 1 },
-    areaStyle: { opacity: 0.35 },
-    data,
-  })
-  return withLegend('tokens', {
-    ...base(compact),
-    tooltip: {
-      ...base(compact).tooltip,
-      formatter: (items: TooltipItem[]) => tooltipRows(items, compact, { total: true }),
-    },
-    series: [
-      area(
-        t('usage.input'),
-        '#60a5fa',
-        buckets.map((item) => item.input_tokens),
-      ),
-      area(
-        t('usage.reasoning'),
-        '#a78bfa',
-        buckets.map((item) => item.reasoning_tokens),
-      ),
-      area(
-        t('usage.reply'),
-        '#34d399',
-        buckets.map((item) => item.reply_tokens),
-      ),
-    ],
-  })
-})
 // shown 是各图表已交给 ECharts 的配置，进入视口或配置变化后每帧绘制之后只更新一张图，重绘不与页面更新及其布局挤在同一个长任务里
 const shown = shallowReactive<Partial<Record<ChartKey, EChartsCoreOption>>>({})
 const options: Record<ChartKey, Readonly<{ value: EChartsCoreOption }>> = {
   traffic: trafficOption,
   outcomes: outcomesOption,
   latency: latencyOption,
-  tokens: tokensOption,
 }
 let frame = 0
 let staging = 0
@@ -465,7 +430,7 @@ function stageCharts(): void {
   shown[key] = options[key].value
   scheduleStage()
 }
-watch([visible, trafficOption, outcomesOption, latencyOption, tokensOption], scheduleStage)
+watch([visible, trafficOption, outcomesOption, latencyOption], scheduleStage)
 onUnmounted(() => {
   cancelAnimationFrame(frame)
   clearTimeout(staging)
@@ -486,7 +451,7 @@ onUnmounted(() => {
           class="w-32 rounded-md border border-line bg-canvas px-2 py-1 text-xs text-gray-200"
           @update:model-value="emit('update:stack', $event as UsageDimension)"
         >
-          <option v-for="item in dimensions" :key="item" :value="item">
+          <option v-for="item in props.dimensions" :key="item" :value="item">
             {{ t(`usage.dimension.${item}`) }}
           </option>
         </UiSelect>
@@ -580,20 +545,6 @@ onUnmounted(() => {
       />
       <div data-chart="latency" class="min-h-60 flex-1">
         <VChart v-if="shown.latency" ref="latency" :option="shown.latency" autoresize />
-      </div>
-    </figure>
-    <figure class="min-w-0 rounded-lg border border-line bg-panel p-4 xl:col-span-2">
-      <figcaption class="mb-2 text-sm font-semibold text-gray-200">
-        {{ t('usage.chartTokens') }}
-      </figcaption>
-      <ChartLegend
-        :items="legendItems(tokensOption)"
-        :hidden="hidden.tokens"
-        @toggle="toggle('tokens', $event)"
-        @focus="focus('tokens', $event)"
-      />
-      <div data-chart="tokens" class="h-56">
-        <VChart v-if="shown.tokens" ref="tokens" :option="shown.tokens" autoresize />
       </div>
     </figure>
   </div>

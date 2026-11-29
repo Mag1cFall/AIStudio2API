@@ -13,6 +13,11 @@ const props = defineProps<{
   disabled?: boolean
   // field 表示触发器使用表单下拉框的样式
   field?: boolean
+  // noneLabel 与 clearLabel 是未选账户时的按钮文字与清除选择的文字，默认表示可用全部账户
+  noneLabel?: string
+  clearLabel?: string
+  // mark 返回账户名称后的标记文字与悬停说明，没有标记时返回 undefined
+  mark?: (id: string) => { text: string; tip: string } | undefined
 }>()
 const emit = defineEmits<{ change: [ids: string[]] }>()
 
@@ -44,7 +49,9 @@ function keywords(id: string): string {
 
 // triggerLabel 是按钮文字：未选时为全部账户，选中时为第一个账户
 const triggerLabel = computed(() =>
-  props.selected.length === 0 ? t('settings.keyAccountsAll') : label(props.selected[0]!),
+  props.selected.length === 0
+    ? (props.noneLabel ?? t('settings.keyAccountsAll'))
+    : label(props.selected[0]!),
 )
 
 // triggerBadge 是按钮上其余已选账户的数目，只选一个时不显示
@@ -65,7 +72,7 @@ const triggerBadge = computed(() =>
     :format="keywords"
     :search-label="t('settings.accountSearch')"
     :empty-label="t('settings.accountNone')"
-    :clear-label="t('settings.keyAccountsClear')"
+    :clear-label="clearLabel ?? t('settings.keyAccountsClear')"
     :disabled="disabled"
     @change="emit('change', $event)"
   >
@@ -78,6 +85,12 @@ const triggerBadge = computed(() =>
             class="shrink-0 rounded border px-1.5 text-xs font-medium"
             :class="tierBadgeClass(tier(value))"
             >{{ tier(value) }}</span
+          >
+          <span
+            v-if="props.mark?.(value)"
+            v-tooltip="props.mark!(value)!.tip"
+            class="shrink-0 text-xs text-gray-500"
+            >{{ props.mark!(value)!.text }}</span
           >
         </span>
         <span

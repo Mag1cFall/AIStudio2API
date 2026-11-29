@@ -17,7 +17,6 @@ import (
 	"os/user"
 	"path/filepath"
 	"reflect"
-	"regexp"
 	"runtime"
 	"slices"
 	"sort"
@@ -222,15 +221,12 @@ const bidiSessionRetention = 24 * time.Hour
 // temporaryFileRetention 是请求创建的临时 Drive 文件自上传起的保留时长，请求结束时删除，进程在请求进行中退出时由到期回收删除
 const temporaryFileRetention = 48 * time.Hour
 
-// expiresAt 返回绑定的到期时间，零值表示不按时间到期：内联附件按最近一次引用，上传文件按上传时确定的时间，旧版本请求上传的内联附件与 Omni 输入图片按上传时间，生成视频与任务按完成时间，Live 续接凭证按发放时间
+// expiresAt 返回绑定的到期时间，零值表示不按时间到期：内联附件按最近一次引用，上传文件按上传时确定的时间，生成视频与任务按完成时间，Live 续接凭证按发放时间
 func (binding ResourceBinding) expiresAt() time.Time {
 	switch binding.Kind {
 	case "inline-media":
 		return binding.UsedAt.Add(inlineMediaIdle)
 	case "drive-file":
-		if binding.ExpiresAt.IsZero() && binding.legacyTemporary() {
-			return binding.CreatedAt.Add(temporaryFileRetention)
-		}
 		return binding.ExpiresAt
 	case "video-file":
 		return binding.CreatedAt.Add(generatedVideoRetention)
@@ -248,35 +244,6 @@ func (binding ResourceBinding) expiresAt() time.Time {
 // driveFile 表示绑定对应 Drive 中的一个文件
 func (binding ResourceBinding) driveFile() bool {
 	return binding.Kind == "inline-media" || binding.Kind == "drive-file" || binding.Kind == "video-file"
-}
-
-// legacyInlineMediaName 匹配旧版本以 drive-file 记录的请求内联附件的文件名
-var legacyInlineMediaName = regexp.MustCompile(`^inline-media-\d+$`)
-
-// omniInputImageName 匹配 Omni 视频任务上传的输入图片的文件名
-var omniInputImageName = regexp.MustCompile(`^` + omniVideoPrefix + `[a-z2-7]{26}-image-\d+$`)
-
-// legacyTemporary 表示没有到期时间的 drive-file 是旧版本请求上传的内联附件或 Omni 输入图片
-func (binding ResourceBinding) legacyTemporary() bool {
-	return binding.Purpose == "assistants" &&
-		(binding.SHA256 == "" && legacyInlineMediaName.MatchString(binding.Name) || omniInputImageName.MatchString(binding.Name))
-}
-
-// copySourceKey 以文件名、类型、大小与用途标识一个上传文件
-type copySourceKey struct {
-	name    string
-	mime    string
-	purpose string
-	size    int64
-}
-
-// legacyCopy 表示 drive-file 是旧版本请求创建的跨账户临时副本：没有到期时间、摘要与别名，sources 中有更早上传的同名、同类型、同大小、同用途的文件
-func (binding ResourceBinding) legacyCopy(sources map[copySourceKey]time.Time) bool {
-	if binding.Kind != "drive-file" || !binding.ExpiresAt.IsZero() || binding.SHA256 != "" || binding.Alias != "" {
-		return false
-	}
-	uploadedAt, exists := sources[copySourceKey{name: binding.Name, mime: binding.MIME, purpose: binding.Purpose, size: binding.Size}]
-	return exists && uploadedAt.Before(binding.CreatedAt)
 }
 
 // VideoResourceMetadata 保存 OpenAI 视频对象的持久字段与可下载的结果文件
@@ -414,6 +381,8 @@ type AccountStatus struct {
 	VerificationRequired bool `json:"verification_required,omitempty"`
 	// DeviceBoundSession 表示账户会话带 __Secure-1PSIDRTS 且缺少本地续签材料，约 2 小时内失效
 	DeviceBoundSession bool `json:"device_bound_session,omitempty"`
+	// MigratedModels 是账户目录中被迁移到任务接口（ListModels field 79 为后台任务与模型目标）的模型 ID
+	MigratedModels []string `json:"-"`
 }
 
 // AccountTransition 是账户正在进行的后台操作
@@ -461,9 +430,13 @@ type AccountSelection struct {
 	AllowedAccountIDs []string
 	// PreferredAccountID 是可用时先于其他账户选择的账户
 	PreferredAccountID string
-	PlaygroundOnly     bool
-	Channel            Channel
-	PreferredChannel   Channel
+	// PreferredAccountIDs 是按优先级排序的偏好账户列表，非空时优先于 PreferredAccountID
+	PreferredAccountIDs []string
+	// PreferIdlePage 为 true 时偏好账户只在当前有空闲页面时优先生效，否则退回当前路由策略
+	PreferIdlePage   bool
+	PlaygroundOnly   bool
+	Channel          Channel
+	PreferredChannel Channel
 	// IgnoreQuotaCooldown 为 true 时套餐限额、每日限额与权限拒绝冷却中的账户照常参与选号，拒绝记录有效期内拒绝过不大于 RequestSize 的请求的账户除外，余量多的账户优先
 	IgnoreQuotaCooldown bool
 	// RequestSize 是请求输入正文的字节数，0 表示未知
@@ -636,6 +609,8 @@ type AccountPool struct {
 	changed               chan struct{}
 	// sessionCheck 以官网页面的方式打开 AI Studio 检查账户会话，为空时认证失败直接标记需要重新登录
 	sessionCheck func(context.Context, *Account) error
+	// generateContentAccounts 是被迁移到任务接口的模型改走 GenerateContent 的账户
+	generateContentAccounts map[string]bool
 	// sessions 合并同一账户并发的会话检查
 	sessions singleflight.Group
 	// fileBindMu 串行化文件绑定，使公开文件名的重名检查与绑定成为一步
@@ -827,7 +802,12 @@ func (s *AccountStore) Create(accountConfig AccountConfig, state StorageState) (
 	accountConfig.Label = id
 	directory := filepath.Join(root, id)
 	if _, err := os.Stat(directory); err == nil {
-		return nil, nil, fmt.Errorf("%w: %s", ErrAccountExists, id)
+		if !isStalePageCacheDirectory(directory) {
+			return nil, nil, fmt.Errorf("%w: %s", ErrAccountExists, id)
+		}
+		if err := os.RemoveAll(directory); err != nil {
+			return nil, nil, fmt.Errorf("删除账户目录: %w", err)
+		}
 	}
 	temporary, err := os.MkdirTemp(root, ".account-*.tmp")
 	if err != nil {
@@ -860,6 +840,29 @@ func (s *AccountStore) Create(accountConfig AccountConfig, state StorageState) (
 		return nil, nil, errors.Join(err, os.RemoveAll(directory), publishLease.Release())
 	}
 	return account, publishLease, nil
+}
+
+// isStalePageCacheDirectory 判断目录是否仅包含 SpiderMonkey 页面缓存或存储残留文件且不含账户数据与子目录
+func isStalePageCacheDirectory(directory string) bool {
+	entries, err := os.ReadDir(directory)
+	if err != nil || len(entries) == 0 {
+		return false
+	}
+	for _, entry := range entries {
+		if entry.IsDir() || !isPageCacheArtifactName(entry.Name()) {
+			return false
+		}
+	}
+	return true
+}
+
+// isPageCacheArtifactName 判断文件名是否为 SpiderMonkey 页面缓存或存储文件及其原子写临时文件
+func isPageCacheArtifactName(name string) bool {
+	switch name {
+	case pageCacheFile, pageStorageFile:
+		return true
+	}
+	return strings.HasSuffix(name, ".tmp") && (strings.HasPrefix(name, "."+pageCacheFile+"-") || strings.HasPrefix(name, "."+pageStorageFile+"-"))
 }
 
 // Delete 删除账户的稳定目录
@@ -1149,6 +1152,13 @@ func (p *AccountPool) Account(accountID string) (*Account, error) {
 		return nil, fmt.Errorf("%w: %s", ErrAccountNotFound, accountID)
 	}
 	return account, nil
+}
+
+// isCurrentAccount 判断 account 是否仍为池中该 ID 当前有效的账户实例
+func (p *AccountPool) isCurrentAccount(account *Account) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.byID[account.ID] == account
 }
 
 // Add 将新账户加入当前调度池
@@ -3189,10 +3199,15 @@ func (p *AccountPool) Status() []AccountStatus {
 			state = AccountCooldown
 		}
 		models := make([]string, 0, len(account.Models))
+		var migrated []string
 		for _, model := range account.Models {
 			models = append(models, model.ID)
+			if model.Capabilities["interaction_model"] && model.Capabilities["interaction_task"] {
+				migrated = append(migrated, model.ID)
+			}
 		}
 		sort.Strings(models)
+		sort.Strings(migrated)
 		tier := account.BenefitTier.String()
 		message := account.stateMessage
 		if account.runtime.CatalogFingerprint == "" {
@@ -3238,6 +3253,7 @@ func (p *AccountPool) Status() []AccountStatus {
 			HiddenModels:         len(account.hiddenModels),
 			VerificationRequired: state == AccountRestricted && verificationRestriction(account.runtime.Restricted),
 			DeviceBoundSession:   account.StorageState.DeviceBoundSession(),
+			MigratedModels:       migrated,
 		}
 		if !account.LastUsed.IsZero() {
 			status.LastUsed = timePointer(account.LastUsed)
@@ -3360,9 +3376,26 @@ func (p *AccountPool) tryAcquireLocked(selection AccountSelection, now time.Time
 			return p.quotaHeadroomLocked(candidates[left], selection, now) > p.quotaHeadroomLocked(candidates[right], selection, now)
 		})
 	}
-	sort.SliceStable(candidates, func(left, right int) bool {
-		return p.accounts[candidates[left].index].ID == selection.PreferredAccountID && p.accounts[candidates[right].index].ID != selection.PreferredAccountID
-	})
+	preferred := selection.PreferredAccountIDs
+	if len(preferred) == 0 && selection.PreferredAccountID != "" {
+		preferred = []string{selection.PreferredAccountID}
+	}
+	if len(preferred) > 0 {
+		rankOf := func(account *Account) int {
+			for index, accountID := range preferred {
+				if account.ID == accountID {
+					if selection.PreferIdlePage && !accountHasIdlePageLocked(account) {
+						return len(preferred)
+					}
+					return index
+				}
+			}
+			return len(preferred)
+		}
+		sort.SliceStable(candidates, func(left, right int) bool {
+			return rankOf(p.accounts[candidates[left].index]) < rankOf(p.accounts[candidates[right].index])
+		})
+	}
 	for _, candidate := range candidates {
 		account := p.accounts[candidate.index]
 		if !selection.anyState && (!account.Config.Enabled || account.State != AccountReady) {
@@ -3426,6 +3459,36 @@ func (p *AccountPool) tryAcquireLocked(selection AccountSelection, now time.Time
 		}, time.Time{}, true, nil
 	}
 	return nil, earliest, waitable, nil
+}
+
+// accountHasIdlePageLocked 无锁判断账户此刻是否有空闲页面；无常驻 WAA Worker 时按无进行中租约判断，调用方持有 pool.mu
+func accountHasIdlePageLocked(account *Account) bool {
+	if worker := pageWorker(account.ID); worker != nil {
+		return worker.HasIdlePage(account.active)
+	}
+	return account.active == 0
+}
+
+// HasPreferredIdlePage 判断 selection 的偏好账户中是否有任一账户位于 candidates 内且当前有空闲页面
+func (p *AccountPool) HasPreferredIdlePage(selection AccountSelection, candidates []string) bool {
+	preferred := selection.PreferredAccountIDs
+	if len(preferred) == 0 && selection.PreferredAccountID != "" {
+		preferred = []string{selection.PreferredAccountID}
+	}
+	if len(preferred) == 0 || len(candidates) == 0 {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, accountID := range preferred {
+		if !slices.Contains(candidates, accountID) {
+			continue
+		}
+		if account := p.byID[accountID]; account != nil && accountHasIdlePageLocked(account) {
+			return true
+		}
+	}
+	return false
 }
 
 func (p *AccountPool) hasModelLocked(modelID string) bool {
@@ -3915,7 +3978,7 @@ func (p *AccountPool) SaveCatalogCache(accountID string, source json.RawMessage)
 	if err != nil {
 		return fmt.Errorf("编码 %s: %w", catalogCacheName, err)
 	}
-	return atomicWriteFile(filePath, data, 0o600)
+	return atomicWriteExistingDirFile(filePath, data, 0o600)
 }
 
 // cachedBenefitTiers 返回已载入模型目录的账户的权益等级

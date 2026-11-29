@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/mattn/go-sqlite3"
@@ -31,19 +32,20 @@ func init() {
 	}})
 }
 
-// Open 打开或创建数据库，每个连接缓存最近用过的 statements 条预编译语句；新库与非增量收缩的已有库先整理为增量收缩，再为已有表补上缺少的列、执行 schema 并删除 schema 没有定义的对象
-func Open(path string, schema string, statements int) (*sql.DB, error) {
+// Open 打开或创建数据库，每个连接缓存最近用过的 statements 条预编译语句；新库与非增量收缩的已有库先整理为增量收缩，再按 schema 同步表结构；derived 是内容可由其他表重建的表，返回其中因定义改变而重建为空表的表名
+func Open(path string, schema string, statements int, derived ...string) (*sql.DB, []string, error) {
 	db, err := sql.Open(driverName, fmt.Sprintf("file:%s?_stmt_cache_size=%d", filepath.ToSlash(path), statements))
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if err := useIncrementalVacuum(db); err != nil {
-		return nil, errors.Join(err, db.Close())
+		return nil, nil, errors.Join(err, db.Close())
 	}
-	if err := applySchema(db, schema); err != nil {
-		return nil, errors.Join(fmt.Errorf("同步表结构: %w", err), db.Close())
+	recreated, err := applySchema(db, schema, derived)
+	if err != nil {
+		return nil, nil, errors.Join(fmt.Errorf("同步表结构: %w", err), db.Close())
 	}
-	return db, nil
+	return db, recreated, nil
 }
 
 // useIncrementalVacuum 在同一连接上把不是增量收缩的库设为增量收缩并整理一次
@@ -70,43 +72,75 @@ func useIncrementalVacuum(db *sql.DB) error {
 	return nil
 }
 
-// applySchema 为已有表补上 schema 定义而缺少的列，执行 schema，再删除 schema 没有定义的表、索引、视图与触发器
-func applySchema(db *sql.DB, schema string) error {
+// applySchema 删去定义与 schema 不同的索引和 derived 中的表，为其余已有表补上缺少的列，执行 schema，再删除 schema 没有定义的表、索引、视图与触发器；返回重建为空表的 derived 表名
+func applySchema(db *sql.DB, schema string, derived []string) ([]string, error) {
 	defined, err := sql.Open(driverName, ":memory:")
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer defined.Close()
 	defined.SetMaxOpenConns(1)
 	if _, err := defined.Exec(schema); err != nil {
-		return err
+		return nil, err
 	}
 	want, err := schemaObjects(defined)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	have, err := schemaObjects(db)
 	if err != nil {
-		return err
+		return nil, err
 	}
+	var recreated []string
 	for name, kind := range want {
-		if kind == "table" && have[name] == "table" {
+		if have[name] != kind {
+			continue
+		}
+		if kind == "index" || kind == "table" && slices.Contains(derived, name) {
+			changed, err := definitionChanged(defined, db, name)
+			if err != nil {
+				return nil, err
+			}
+			if changed {
+				if _, err := db.Exec(`DROP ` + strings.ToUpper(kind) + ` IF EXISTS ` + quoteIdentifier(name)); err != nil {
+					return nil, err
+				}
+				if kind == "table" {
+					recreated = append(recreated, name)
+				}
+				continue
+			}
+		}
+		if kind == "table" {
 			if err := addMissingColumns(defined, db, name); err != nil {
-				return err
+				return nil, err
 			}
 		}
 	}
 	if _, err := db.Exec(schema); err != nil {
-		return err
+		return nil, err
 	}
 	for name, kind := range have {
 		if _, ok := want[name]; !ok {
 			if _, err := db.Exec(`DROP ` + strings.ToUpper(kind) + ` IF EXISTS ` + quoteIdentifier(name)); err != nil {
-				return err
+				return nil, err
 			}
 		}
 	}
-	return nil
+	slices.Sort(recreated)
+	return recreated, nil
+}
+
+// definitionChanged 判断 db 中对象的建立语句与 defined 中的同名对象不同
+func definitionChanged(defined *sql.DB, db *sql.DB, name string) (bool, error) {
+	var want, have string
+	if err := defined.QueryRow(`SELECT sql FROM sqlite_master WHERE name = ?`, name).Scan(&want); err != nil {
+		return false, err
+	}
+	if err := db.QueryRow(`SELECT sql FROM sqlite_master WHERE name = ?`, name).Scan(&have); err != nil {
+		return false, err
+	}
+	return want != have, nil
 }
 
 // schemaObjects 返回库中除 SQLite 内部对象外的表、索引、视图与触发器的名称与类型
