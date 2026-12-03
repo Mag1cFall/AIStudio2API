@@ -871,11 +871,10 @@ func inlineSchemaRefs(raw json.RawMessage) json.RawMessage {
 	if len(definitions) == 0 {
 		return raw
 	}
+	delete(root, "$defs")
+	delete(root, "definitions")
 	budget := maxSchemaRefExpansions
-	resolved := resolveSchemaRefs(root, definitions, nil, &budget).(map[string]any)
-	delete(resolved, "$defs")
-	delete(resolved, "definitions")
-	encoded, _ := json.Marshal(resolved)
+	encoded, _ := json.Marshal(resolveSchemaRefs(root, definitions, nil, &budget))
 	return encoded
 }
 

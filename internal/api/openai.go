@@ -285,8 +285,8 @@ func (s *server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		s.streamChatCompletion(w, r, request, requestID, created, choices, media)
 		return
 	}
-	results, err := choices.run(func(_ int, events <-chan aistudio.Event) (generationResult, error) {
-		return consumeEvents(choices.ctx, events)
+	results, err := choices.run(func(_ int, stream eventStream) (generationResult, error) {
+		return collectStreamEvents(choices.ctx, stream, nil, false)
 	})
 	if err != nil {
 		choices.settle(r.Context())
@@ -1240,15 +1240,15 @@ func (s *server) streamChatCompletion(w http.ResponseWriter, r *http.Request, re
 		defer writing.Unlock()
 		return writeChatChunk(w, id, created, request.Model, index, delta, finish, request.StreamOptions.IncludeUsage)
 	}
-	for index := range choices.events {
+	for index := range choices.streams {
 		if err := write(index, map[string]any{"role": "assistant", "content": ""}, nil); err != nil {
 			return
 		}
 	}
 	format, _, _ := request.audioOutput()
-	results, err := choices.run(func(index int, events <-chan aistudio.Event) (generationResult, error) {
+	results, err := choices.run(func(index int, stream eventStream) (generationResult, error) {
 		choice := &chatStreamChoice{server: s, tools: request.Tools, index: index, write: write, media: media, audioFormat: format, audioID: newID("audio")}
-		result, err := consumeStreamEvents(choices.ctx, events, choice.emit)
+		result, err := collectStreamEvents(choices.ctx, stream, choice.emit, false)
 		if err == nil {
 			err = choice.finishAudio(result)
 		}
@@ -1375,8 +1375,12 @@ func (choice *chatStreamChoice) emit(event aistudio.Event) error {
 }
 
 func writeChatChunk(w http.ResponseWriter, id string, created int64, model string, index int, delta map[string]any, finish *string, includeUsage bool) error {
-	if content, ok := delta["content"].(string); ok && len(delta) == 1 && finish == nil {
-		return writeSSEFrame(w, chatTextChunk(id, created, model, index, content, includeUsage))
+	if len(delta) == 1 && finish == nil {
+		for field, value := range delta {
+			if text, ok := value.(string); ok && (field == "content" || field == "reasoning_content") {
+				return writeSSEFrame(w, chatDeltaChunk(id, created, model, index, field, text, includeUsage))
+			}
+		}
 	}
 	choice := map[string]any{
 		"index":         index,
@@ -1400,13 +1404,14 @@ func writeChatChunk(w http.ResponseWriter, id string, created int64, model strin
 	return writeSSE(w, "", officialOrder("chat", chunk))
 }
 
-// chatTextChunk 返回只含正文增量的 chat.completion.chunk SSE 帧，字节与按官方字段顺序编码的同一对象相同
-func chatTextChunk(id string, created int64, model string, index int, content string, includeUsage bool) []byte {
-	frame := appendJSONString(append(sseFrameStart("", 160+len(content)), `{"id":`...), id)
+// chatDeltaChunk 返回只含 content 或 reasoning_content 增量的 chat.completion.chunk SSE 帧，字节与按官方字段顺序编码的同一对象相同
+func chatDeltaChunk(id string, created int64, model string, index int, field, value string, includeUsage bool) []byte {
+	frame := appendJSONString(append(sseFrameStart("", 160+len(value)), `{"id":`...), id)
 	frame = strconv.AppendInt(append(frame, `,"object":"chat.completion.chunk","created":`...), created, 10)
 	frame = appendJSONString(append(frame, `,"model":`...), model)
 	frame = strconv.AppendInt(append(frame, `,"choices":[{"index":`...), int64(index), 10)
-	frame = append(appendJSONString(append(frame, `,"delta":{"content":`...), content), `},"finish_reason":null}]`...)
+	frame = appendJSONString(append(append(append(frame, `,"delta":{"`...), field...), `":`...), value)
+	frame = append(frame, `},"finish_reason":null}]`...)
 	if includeUsage {
 		frame = append(frame, `,"usage":null`...)
 	}

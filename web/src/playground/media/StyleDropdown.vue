@@ -72,7 +72,7 @@ function onDraft(event: Event): void {
               :aria-label="t('pg.customStyle')"
               :value="draft"
               @input="onDraft"
-              @keydown.enter.exact.prevent="open = false"
+              @keydown.enter.exact.prevent="!$event.isComposing && (open = false)"
             ></textarea>
           </div>
           <button

@@ -44,7 +44,8 @@ const rollupColumns = `
  start INTEGER NOT NULL, model TEXT NOT NULL, account TEXT NOT NULL, channel TEXT NOT NULL, protocol TEXT NOT NULL,
  api_key TEXT NOT NULL, state TEXT NOT NULL, status INTEGER NOT NULL, requests INTEGER NOT NULL,
  input_tokens INTEGER NOT NULL, cached_tokens INTEGER NOT NULL, reasoning_tokens INTEGER NOT NULL, reply_tokens INTEGER NOT NULL,
- total_tokens INTEGER NOT NULL, duration_ms INTEGER NOT NULL, first_event_ms INTEGER NOT NULL, first_events INTEGER NOT NULL,
+ total_tokens INTEGER NOT NULL, long_input_tokens INTEGER NOT NULL, long_cached_tokens INTEGER NOT NULL, long_output_tokens INTEGER NOT NULL,
+ duration_ms INTEGER NOT NULL, first_event_ms INTEGER NOT NULL, first_events INTEGER NOT NULL,
  queue_ms INTEGER NOT NULL, duration_hist BLOB NOT NULL, first_event_hist BLOB NOT NULL, last_time INTEGER NOT NULL,
  PRIMARY KEY (start, model, account, channel, protocol, api_key, state, status)`
 
@@ -63,7 +64,6 @@ CREATE TABLE IF NOT EXISTS requests (
  reply_tool INTEGER NOT NULL DEFAULT 0, reply_tool_calls INTEGER NOT NULL DEFAULT 0, reply_tool_continuations INTEGER NOT NULL DEFAULT 0,
  api_key TEXT NOT NULL DEFAULT '');
 CREATE INDEX IF NOT EXISTS requests_time ON requests(time);
-CREATE INDEX IF NOT EXISTS requests_cost ON requests(time, model, input_tokens, cached_tokens, reasoning_tokens, reply_tokens, api_key);
 CREATE INDEX IF NOT EXISTS requests_model_time ON requests(model, time);
 CREATE INDEX IF NOT EXISTS requests_account_time ON requests(account, time);
 CREATE INDEX IF NOT EXISTS requests_state_time ON requests(state, time);
@@ -371,12 +371,14 @@ func (store *Store) write(batch []write) (err error) {
 func mergeRollup(tx *sql.Tx, table string, key rollupKey, value *entry) error {
 	existing := &entry{}
 	var durations, firstEvents []byte
-	err := tx.QueryRow(`SELECT requests, input_tokens, cached_tokens, reasoning_tokens, reply_tokens, total_tokens, duration_ms,
+	err := tx.QueryRow(`SELECT requests, input_tokens, cached_tokens, reasoning_tokens, reply_tokens, total_tokens,
+ long_input_tokens, long_cached_tokens, long_output_tokens, duration_ms,
  first_event_ms, first_events, queue_ms, duration_hist, first_event_hist, last_time FROM `+table+`
  WHERE start=? AND model=? AND account=? AND channel=? AND protocol=? AND api_key=? AND state=? AND status=?`,
 		key.start, key.model, key.account, key.channel, key.protocol, key.apiKey, key.state, key.status).Scan(
 		&existing.requests, &existing.inputTokens, &existing.cachedTokens, &existing.reasoningTokens, &existing.replyTokens,
-		&existing.totalTokens, &existing.durationMS, &existing.firstEventMS, &existing.firstEvents, &existing.queueMS, &durations,
+		&existing.totalTokens, &existing.longInputTokens, &existing.longCachedTokens, &existing.longOutputTokens,
+		&existing.durationMS, &existing.firstEventMS, &existing.firstEvents, &existing.queueMS, &durations,
 		&firstEvents, &existing.lastTime)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
@@ -391,10 +393,10 @@ func mergeRollup(tx *sql.Tx, table string, key rollupKey, value *entry) error {
 		}
 		value.combine(existing)
 	}
-	_, err = tx.Exec(`INSERT OR REPLACE INTO `+table+` VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+	_, err = tx.Exec(`INSERT OR REPLACE INTO `+table+` VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		key.start, key.model, key.account, key.channel, key.protocol, key.apiKey, key.state, key.status, value.requests,
 		value.inputTokens, value.cachedTokens, value.reasoningTokens, value.replyTokens, value.totalTokens,
-		value.durationMS, value.firstEventMS, value.firstEvents, value.queueMS,
+		value.longInputTokens, value.longCachedTokens, value.longOutputTokens, value.durationMS, value.firstEventMS, value.firstEvents, value.queueMS,
 		value.duration.encode(), value.firstEvent.encode(), value.lastTime)
 	return err
 }

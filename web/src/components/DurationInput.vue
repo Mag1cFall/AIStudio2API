@@ -33,11 +33,11 @@ function write(value: number): void {
   model.value = `${value}${unit.value}`
 }
 
-// changeUnit 切换单位并按新单位写回同一时长
+// changeUnit 切换单位并按新单位取整写回，最小为 1
 function changeUnit(next: 'm' | 's'): void {
   const total = seconds(model.value)
   unit.value = next
-  write(next === 'm' ? total / 60 : total)
+  write(Math.max(1, Math.round(next === 'm' ? total / 60 : total)))
 }
 </script>
 

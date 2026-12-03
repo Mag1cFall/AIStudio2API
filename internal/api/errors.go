@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
 	"github.com/Mag1cFall/AIStudio2API/internal/i18n"
@@ -122,10 +123,57 @@ func writeSSEFrame(w http.ResponseWriter, frame []byte) error {
 	return http.NewResponseController(w).Flush()
 }
 
-// appendJSONString 追加按 json.Marshal 转义的 JSON 字符串
+// jsonHex 是 JSON 转义用的小写十六进制数字
+const jsonHex = "0123456789abcdef"
+
+// appendJSONString 追加与 json.Marshal 逐字节相同的 JSON 字符串：转义引号、反斜杠、控制字符、HTML 字符与 U+2028、U+2029，无效 UTF-8 替换为 U+FFFD
 func appendJSONString(buffer []byte, value string) []byte {
-	encoded, _ := json.Marshal(value)
-	return append(buffer, encoded...)
+	buffer = append(buffer, '"')
+	start := 0
+	for index := 0; index < len(value); {
+		if b := value[index]; b < utf8.RuneSelf {
+			if b >= 0x20 && b != '"' && b != '\\' && b != '<' && b != '>' && b != '&' {
+				index++
+				continue
+			}
+			buffer = append(buffer, value[start:index]...)
+			switch b {
+			case '"', '\\':
+				buffer = append(buffer, '\\', b)
+			case '\b':
+				buffer = append(buffer, '\\', 'b')
+			case '\f':
+				buffer = append(buffer, '\\', 'f')
+			case '\n':
+				buffer = append(buffer, '\\', 'n')
+			case '\r':
+				buffer = append(buffer, '\\', 'r')
+			case '\t':
+				buffer = append(buffer, '\\', 't')
+			default:
+				buffer = append(buffer, '\\', 'u', '0', '0', jsonHex[b>>4], jsonHex[b&0xF])
+			}
+			index++
+			start = index
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(value[index:])
+		if r == utf8.RuneError && size == 1 || r == '\u2028' || r == '\u2029' {
+			buffer = append(buffer, value[start:index]...)
+			if r == utf8.RuneError {
+				buffer = append(buffer, "\ufffd"...)
+			} else {
+				buffer = append(buffer, `\u202`...)
+				buffer = append(buffer, jsonHex[r&0xF])
+			}
+			index += size
+			start = index
+			continue
+		}
+		index += size
+	}
+	buffer = append(buffer, value[start:]...)
+	return append(buffer, '"')
 }
 
 // writeSSEText 写入文本事件并刷新网络缓冲
@@ -195,7 +243,7 @@ func codeFromError(err error, defaultCode string) string {
 // requestProtocol 返回请求路径与请求头所属的公开协议：gemini、anthropic 或 openai
 func requestProtocol(r *http.Request) string {
 	switch {
-	case strings.HasPrefix(r.URL.Path, "/v1beta/"), strings.HasPrefix(r.URL.Path, "/upload/"), interactionsPath(r.URL.Path), geminiV1Path(r):
+	case strings.HasPrefix(r.URL.Path, "/v1beta/"), strings.HasPrefix(r.URL.Path, "/upload/"), strings.HasPrefix(r.URL.Path, "/ws/"), interactionsPath(r.URL.Path), geminiV1Path(r):
 		return "gemini"
 	case strings.HasPrefix(r.URL.Path, "/v1/messages"), r.Header.Get("Anthropic-Version") != "":
 		return "anthropic"
@@ -609,49 +657,39 @@ func anthropicErrorType(err error) string {
 	return anthropicStatusErrorType(statusFromError(err))
 }
 
+var anthropicStatusTypes = map[int]string{
+	http.StatusBadRequest:            "invalid_request_error",
+	http.StatusUnauthorized:          "authentication_error",
+	http.StatusForbidden:             "permission_error",
+	http.StatusNotFound:              "not_found_error",
+	http.StatusRequestEntityTooLarge: "request_too_large",
+	http.StatusTooManyRequests:       "rate_limit_error",
+	http.StatusGatewayTimeout:        "timeout_error",
+	529:                              "overloaded_error",
+}
+
 // anthropicStatusErrorType 返回 HTTP 状态对应的 Anthropic 错误类型
 func anthropicStatusErrorType(status int) string {
-	switch status {
-	case http.StatusBadRequest:
-		return "invalid_request_error"
-	case http.StatusUnauthorized:
-		return "authentication_error"
-	case http.StatusForbidden:
-		return "permission_error"
-	case http.StatusNotFound:
-		return "not_found_error"
-	case http.StatusRequestEntityTooLarge:
-		return "request_too_large"
-	case http.StatusTooManyRequests:
-		return "rate_limit_error"
-	case http.StatusGatewayTimeout:
-		return "timeout_error"
-	case 529:
-		return "overloaded_error"
-	default:
-		return "api_error"
+	if kind, ok := anthropicStatusTypes[status]; ok {
+		return kind
 	}
+	return "api_error"
+}
+
+var geminiErrorStatuses = map[int]string{
+	http.StatusBadRequest:         "INVALID_ARGUMENT",
+	http.StatusUnauthorized:       "UNAUTHENTICATED",
+	http.StatusForbidden:          "PERMISSION_DENIED",
+	http.StatusNotFound:           "NOT_FOUND",
+	http.StatusConflict:           "ALREADY_EXISTS",
+	http.StatusTooManyRequests:    "RESOURCE_EXHAUSTED",
+	http.StatusServiceUnavailable: "UNAVAILABLE",
+	http.StatusGatewayTimeout:     "DEADLINE_EXCEEDED",
 }
 
 func geminiErrorStatus(err error) string {
-	switch statusFromError(err) {
-	case http.StatusBadRequest:
-		return "INVALID_ARGUMENT"
-	case http.StatusUnauthorized:
-		return "UNAUTHENTICATED"
-	case http.StatusForbidden:
-		return "PERMISSION_DENIED"
-	case http.StatusNotFound:
-		return "NOT_FOUND"
-	case http.StatusConflict:
-		return "ALREADY_EXISTS"
-	case http.StatusTooManyRequests:
-		return "RESOURCE_EXHAUSTED"
-	case http.StatusServiceUnavailable:
-		return "UNAVAILABLE"
-	case http.StatusGatewayTimeout:
-		return "DEADLINE_EXCEEDED"
-	default:
-		return "INTERNAL"
+	if status, ok := geminiErrorStatuses[statusFromError(err)]; ok {
+		return status
 	}
+	return "INTERNAL"
 }

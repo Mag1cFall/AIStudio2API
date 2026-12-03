@@ -4,7 +4,6 @@ void document.fonts.load('1em "Inter Tight Variable"').catch(() => [])
 </script>
 
 <script setup lang="ts">
-import '@fontsource-variable/inter'
 import '@fontsource-variable/inter-tight'
 import '@fontsource-variable/google-sans-code'
 import '@/playground/styles/tokens.css'
@@ -14,6 +13,7 @@ import { onActivated, onDeactivated, provide, ref, shallowReactive, watch } from
 import { RouterView, routeLocationKey, useRoute } from 'vue-router'
 import { useConsole } from '@/console'
 import { useI18n } from '@/i18n'
+import PageBoundary from '@/components/PageBoundary.vue'
 import UiIcon from '@/playground/ui/UiIcon.vue'
 import CommandPalette, { type PaletteMode } from '@/playground/shell/CommandPalette.vue'
 import LeftNav from '@/playground/shell/LeftNav.vue'
@@ -104,10 +104,23 @@ onDeactivated(() => {
       >
         <UiIcon name="menu" :size="20" />
       </button>
-      <RouterView
-        v-if="route.meta.studio || studioRoute.name === 'prompt' || studioRoute.name === 'saved'"
-        :route="studioRoute"
-      />
+      <PageBoundary v-slot="{ error: pageError }" :page="route.fullPath">
+        <div v-if="pageError" class="page-error" role="alert">
+          <UiIcon name="error" :size="20" class="icon" />
+          <div class="page-error-text">
+            <p>{{ t('app.panelCrashed') }}</p>
+            <p v-tooltip.overflow="pageError.message" class="page-error-detail">
+              {{ pageError.message }}
+            </p>
+          </div>
+        </div>
+        <RouterView
+          v-else-if="
+            route.meta.studio || studioRoute.name === 'prompt' || studioRoute.name === 'saved'
+          "
+          :route="studioRoute"
+        />
+      </PageBoundary>
     </main>
 
     <CommandPalette v-model:open="paletteOpen" v-model:mode="paletteMode" />
@@ -164,6 +177,38 @@ onDeactivated(() => {
 
 .layout-main.nav-hidden {
   --ms-header-padding-left: 56px;
+}
+
+/* page-error 在页面出错时代替页面内容，宽度固定、明细单行省略 */
+.page-error {
+  display: flex;
+  align-items: flex-start;
+  width: min(560px, calc(100% - 32px));
+  margin: 96px auto 0;
+  padding: 16px;
+  border: 1px solid var(--color-v3-outline);
+  border-radius: 6px;
+  background: var(--color-v3-surface-container);
+  color: var(--color-v3-text);
+  font-size: 14px;
+  line-height: 20px;
+}
+
+.page-error .icon {
+  flex: none;
+  color: var(--color-v3-accent-3);
+}
+
+.page-error-text {
+  min-width: 0;
+}
+
+.page-error-detail {
+  margin-top: 4px;
+  overflow: hidden;
+  color: var(--color-v3-text-var);
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .floating-toggle-button {

@@ -170,8 +170,9 @@ func (s *server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 	}
 	events, err := s.generate(r.Context(), generateRequest)
 	var startUsage *aistudio.Usage
+	var stream eventStream
 	if err == nil && request.Stream {
-		events, startUsage, err = awaitStreamStart(r.Context(), events)
+		stream, startUsage, err = awaitStreamStart(r.Context(), events)
 	}
 	if err != nil {
 		if shouldWriteRequestError(r, err) {
@@ -180,13 +181,13 @@ func (s *server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	if request.Stream {
-		stream, err := openStream(w, anthropicHeartbeat)
-		defer stream.stop()
+		out, err := openStream(w, anthropicHeartbeat)
+		defer out.stop()
 		if err != nil {
 			return
 		}
 		writer := &anthropicStreamWriter{
-			send: sseSender(stream), id: messageID, model: request.Model,
+			send: sseSender(out), id: messageID, model: request.Model,
 			inputTokens: <-estimate, startUsage: startUsage,
 			searchKey: s.config.APIKeys(), omitted: request.thinkingOmitted(),
 			media: media, context: contextResult, search: declaredSearch,
@@ -194,7 +195,7 @@ func (s *server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 		if err := writer.start(); err != nil {
 			return
 		}
-		s.streamAnthropic(r, writer, events)
+		s.streamAnthropic(r, writer, stream)
 		return
 	}
 	result, err := consumeEvents(r.Context(), events)
@@ -1132,24 +1133,33 @@ func anthropicBlocks(result generationResult, omitted bool, media mediaOutput, s
 // sseSender 返回把流式事件写成 SSE 的发送函数
 func sseSender(w http.ResponseWriter) func(string, any) error {
 	return func(eventType string, payload any) error {
-		if frame, ok := anthropicTextDelta(eventType, payload); ok {
+		if frame, ok := anthropicDelta(eventType, payload); ok {
 			return writeSSEFrame(w, frame)
 		}
 		return writeSSE(w, eventType, officialOrder("anthropic", payload))
 	}
 }
 
-// anthropicTextDelta 返回正文 text_delta 的 content_block_delta SSE 帧，字节与按官方字段顺序编码的同一事件相同；其他事件返回 false
-func anthropicTextDelta(eventType string, payload any) ([]byte, bool) {
+// anthropicDelta 返回正文 text_delta 或思考 thinking_delta 的 content_block_delta SSE 帧，字节与按官方字段顺序编码的同一事件相同；其他事件返回 false
+func anthropicDelta(eventType string, payload any) ([]byte, bool) {
 	event, _ := payload.(map[string]any)
 	delta, _ := event["delta"].(map[string]any)
 	index, indexed := event["index"].(int)
-	text, texted := delta["text"].(string)
-	if eventType != "content_block_delta" || len(event) != 3 || len(delta) != 2 || delta["type"] != "text_delta" || !indexed || !texted {
+	kind, _ := delta["type"].(string)
+	field := ""
+	switch kind {
+	case "text_delta":
+		field = "text"
+	case "thinking_delta":
+		field = "thinking"
+	}
+	value, valued := delta[field].(string)
+	if eventType != "content_block_delta" || field == "" || len(event) != 3 || len(delta) != 2 || !indexed || !valued {
 		return nil, false
 	}
-	frame := strconv.AppendInt(append(sseFrameStart(eventType, 96+len(text)), `{"type":"content_block_delta","index":`...), int64(index), 10)
-	frame = appendJSONString(append(frame, `,"delta":{"type":"text_delta","text":`...), text)
+	frame := strconv.AppendInt(append(sseFrameStart(eventType, 96+len(value)), `{"type":"content_block_delta","index":`...), int64(index), 10)
+	frame = append(append(append(append(frame, `,"delta":{"type":"`...), kind...), `","`...), field...)
+	frame = appendJSONString(append(frame, `":`...), value)
 	return append(frame, "}}\n\n"...), true
 }
 
@@ -1325,8 +1335,8 @@ type anthropicStreamWriter struct {
 }
 
 // streamAnthropic 写出流式事件
-func (s *server) streamAnthropic(r *http.Request, writer *anthropicStreamWriter, events <-chan aistudio.Event) {
-	result, err := consumeStreamEvents(r.Context(), events, writer.live)
+func (s *server) streamAnthropic(r *http.Request, writer *anthropicStreamWriter, events eventStream) {
+	result, err := collectStreamEvents(r.Context(), events, writer.live, false)
 	if err != nil {
 		if shouldWriteRequestError(r, err) {
 			_ = writer.error(err)

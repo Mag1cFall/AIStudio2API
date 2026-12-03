@@ -17,10 +17,10 @@ const accessTokenPath = "/$rpc/google.internal.alkali.applications.makersuite.v1
 // driveConsentTimeout 为一次 Drive 授权流程的最长耗时
 const driveConsentTimeout = 3 * time.Minute
 
-// driveAccessButtonExpression 返回 History 页未被遮挡的 Allow Drive access 按钮
-const driveAccessButtonExpression = `[...document.querySelectorAll('button[aria-label="Allow Drive access"]')].find(button => {
+// driveAccessButtonExpression 返回 History 页或授权对话框中未被遮挡的 Allow Drive access 按钮（优先语言无关结构选择，兼容英文 aria-label）
+const driveAccessButtonExpression = `[...document.querySelectorAll('ms-auth-request-dialog mat-dialog-actions button:not([variant="borderless"]), button[aria-label="Allow Drive access"]')].find(button => {
   const box = button.getBoundingClientRect();
-  return button.contains(document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2));
+  return box.width > 0 && box.height > 0 && button.contains(document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2));
 }) || null`
 
 // driveApproveExpression 返回 OAuth 同意页的 Allow 按钮

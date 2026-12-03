@@ -28,9 +28,7 @@ const { state, voices, daikon, styles } = speech
 const { playingSample, loadingSample, toggleSample, stopSample } = useSamplePlayer()
 const current = computed(() => state.speakers[props.speaker]!)
 const currentDetail = computed(() => speech.voiceDetail(current.value.voice))
-const { customVoices, customVoice, voiceSample, deleteVoice } = useCustomVoices()
-// customSamples 是已读取的自定义声音试听地址
-const customSamples = ref<Record<string, string>>({})
+const { customVoices, samples, customVoice, voiceSample, deleteVoice } = useCustomVoices()
 
 // FilterKey 是音色筛选项
 type FilterKey = 'locale' | 'gender' | 'pitch' | 'trait' | 'use_case'
@@ -145,8 +143,7 @@ const customShown = computed(() => {
 
 // playCustom 播放自定义声音的试听音频
 async function playCustom(id: string): Promise<void> {
-  customSamples.value[id] ??= await voiceSample(id)
-  await toggleSample(customSamples.value[id]!)
+  await toggleSample(await voiceSample(id))
 }
 
 // removeCustom 删除自定义声音，正在使用它的说话人都换回默认音色
@@ -253,9 +250,7 @@ watch(open, (value) => {
           </div>
           <button
             v-if="customVoice(current.voice)"
-            v-tooltip.left="
-              playingSample === customSamples[current.voice] ? t('pg.pause') : t('pg.play')
-            "
+            v-tooltip.left="playingSample === samples[current.voice] ? t('pg.pause') : t('pg.play')"
             type="button"
             class="play-pill"
             :aria-label="t('pg.playVoiceSample')"
@@ -263,9 +258,9 @@ watch(open, (value) => {
           >
             <UiIcon
               :name="
-                loadingSample && loadingSample === customSamples[current.voice]
+                loadingSample === samples[current.voice]
                   ? 'spinner'
-                  : playingSample && playingSample === customSamples[current.voice]
+                  : playingSample === samples[current.voice]
                     ? 'stopFill'
                     : 'playFill'
               "
@@ -418,9 +413,7 @@ watch(open, (value) => {
                   </button>
                   <button
                     v-tooltip.below="
-                      playingSample && playingSample === customSamples[voice.id]
-                        ? t('pg.pause')
-                        : t('pg.play')
+                      playingSample === samples[voice.id] ? t('pg.pause') : t('pg.play')
                     "
                     type="button"
                     class="play-pill"
@@ -429,9 +422,9 @@ watch(open, (value) => {
                   >
                     <UiIcon
                       :name="
-                        loadingSample && loadingSample === customSamples[voice.id]
+                        loadingSample === samples[voice.id]
                           ? 'spinner'
-                          : playingSample && playingSample === customSamples[voice.id]
+                          : playingSample === samples[voice.id]
                             ? 'stopFill'
                             : 'playFill'
                       "

@@ -15,6 +15,7 @@ import symbol_attach_money from '@material-symbols/svg-300/outlined/attach_money
 import symbol_audio_file from '@material-symbols/svg-300/outlined/audio_file.svg?raw'
 import symbol_bar_chart from '@material-symbols/svg-300/outlined/bar_chart.svg?raw'
 import symbol_cable from '@material-symbols/svg-300/outlined/cable.svg?raw'
+import symbol_casino from '@material-symbols/svg-300/outlined/casino.svg?raw'
 import symbol_chat from '@material-symbols/svg-300/outlined/chat.svg?raw'
 import symbol_chat_bubble from '@material-symbols/svg-300/outlined/chat_bubble.svg?raw'
 import symbol_check from '@material-symbols/svg-300/outlined/check.svg?raw'
@@ -68,12 +69,14 @@ import symbol_movie_edit from '@material-symbols/svg-300/outlined/movie_edit.svg
 import symbol_music_note from '@material-symbols/svg-300/outlined/music_note.svg?raw'
 import symbol_network_intelligence_history from '@material-symbols/svg-300/outlined/network_intelligence_history.svg?raw'
 import symbol_notifications from '@material-symbols/svg-300/outlined/notifications.svg?raw'
+import symbol_pause from '@material-symbols/svg-300/outlined/pause.svg?raw'
 import symbol_pause_circle from '@material-symbols/svg-300/outlined/pause_circle.svg?raw'
 import symbol_photo_camera from '@material-symbols/svg-300/outlined/photo_camera.svg?raw'
 import symbol_play_arrow from '@material-symbols/svg-300/outlined/play_arrow.svg?raw'
 import symbol_play_circle from '@material-symbols/svg-300/outlined/play_circle.svg?raw'
 import symbol_podcasts from '@material-symbols/svg-300/outlined/podcasts.svg?raw'
 import symbol_progress_activity from '@material-symbols/svg-300/outlined/progress_activity.svg?raw'
+import symbol_record_voice_over from '@material-symbols/svg-300/outlined/record_voice_over.svg?raw'
 import symbol_refresh from '@material-symbols/svg-300/outlined/refresh.svg?raw'
 import symbol_reset_settings from '@material-symbols/svg-300/outlined/reset_settings.svg?raw'
 import symbol_rocket_launch from '@material-symbols/svg-300/outlined/rocket_launch.svg?raw'
@@ -82,6 +85,7 @@ import symbol_save from '@material-symbols/svg-300/outlined/save.svg?raw'
 import symbol_search from '@material-symbols/svg-300/outlined/search.svg?raw'
 import symbol_settings from '@material-symbols/svg-300/outlined/settings.svg?raw'
 import symbol_share from '@material-symbols/svg-300/outlined/share.svg?raw'
+import symbol_shuffle from '@material-symbols/svg-300/outlined/shuffle.svg?raw'
 import symbol_speed from '@material-symbols/svg-300/outlined/speed.svg?raw'
 import symbol_sports_esports from '@material-symbols/svg-300/outlined/sports_esports.svg?raw'
 import symbol_star from '@material-symbols/svg-300/outlined/star.svg?raw'
@@ -96,6 +100,7 @@ import symbol_toll from '@material-symbols/svg-300/outlined/toll.svg?raw'
 import symbol_token from '@material-symbols/svg-300/outlined/token.svg?raw'
 import symbol_tune from '@material-symbols/svg-300/outlined/tune.svg?raw'
 import symbol_upload from '@material-symbols/svg-300/outlined/upload.svg?raw'
+import symbol_verified from '@material-symbols/svg-300/outlined/verified.svg?raw'
 import symbol_video_camera_front from '@material-symbols/svg-300/outlined/video_camera_front.svg?raw'
 import symbol_videocam from '@material-symbols/svg-300/outlined/videocam.svg?raw'
 import symbol_voice_selection from '@material-symbols/svg-300/outlined/voice_selection.svg?raw'
@@ -245,6 +250,11 @@ export const icons = {
   help: symbol_help,
   lightbulb: symbol_lightbulb,
   collapseContent: symbol_collapse_content,
+  casino: symbol_casino,
+  pause: symbol_pause,
+  recordVoiceOver: symbol_record_voice_over,
+  shuffle: symbol_shuffle,
+  verified: symbol_verified,
 } as const
 
 // IconName 是界面可用的图标语义名

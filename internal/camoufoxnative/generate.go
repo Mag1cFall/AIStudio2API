@@ -378,16 +378,21 @@ func (worker *Worker) generate(ctx context.Context, tab *chatTab, unboost func()
 	turned := make(chan error, 1)
 	go func() {
 		defer worker.inputMu.Unlock()
-		turnCtx, cancel := context.WithTimeoutCause(ctx, turnInputTimeout, errTurnInputTimeout)
+		// input 是界面操作使用的上下文，只在 turnInputTimeout 到期时结束；turnCtx 是它的子上下文，另随 ctx 结束
+		input, cancelInput := context.WithTimeoutCause(context.WithoutCancel(ctx), turnInputTimeout, errTurnInputTimeout)
+		turnCtx, cancelTurn := context.WithCancelCause(input)
+		stop := context.AfterFunc(ctx, func() { cancelTurn(context.Cause(ctx)) })
 		current := StepSelectTab
-		err := worker.startTurn(turnCtx, tab, turn, contents, prompt, requestID, func(step GenerateStep) {
+		err := worker.startTurn(turnCtx, input, tab, turn, contents, prompt, requestID, func(step GenerateStep) {
 			current = step
 			turn.report(step)
 		})
-		if err != nil && context.Cause(turnCtx) == errTurnInputTimeout {
+		if err != nil && context.Cause(input) == errTurnInputTimeout {
 			err = fmt.Errorf("%w: %w", stepTimeout(current, turnInputTimeout), err)
 		}
-		cancel()
+		stop()
+		cancelTurn(nil)
+		cancelInput()
 		turned <- err
 	}()
 	sent, err := worker.waitSent(ctx, tab, turn, requestID, channel, turned)
@@ -432,15 +437,9 @@ func (worker *Worker) generate(ctx context.Context, tab *chatTab, unboost func()
 var errTurnInputTimeout = errors.New("界面输入超时")
 
 // startTurn 在标签页上关闭页面启动后出现的已知弹层，完成本轮的界面输入（输入框没有焦点时先点击输入框；函数结果在最后一轮的函数调用块中输入并提交），安装一次性钩子后点击 Run 或 Rerun，指针仍停在 Run 上时原地点击，进入每个界面步骤时调用 step；调用方持有 inputMu
-func (worker *Worker) startTurn(ctx context.Context, tab *chatTab, turn GenerateTurn, contents []json.RawMessage, prompt string, requestID string, step func(GenerateStep)) error {
+// input 是界面操作使用的上下文：ctx 被取消只在两次操作之间生效，页面不会停在确认弹窗等操作中途
+func (worker *Worker) startTurn(ctx, input context.Context, tab *chatTab, turn GenerateTurn, contents []json.RawMessage, prompt string, requestID string, step func(GenerateStep)) error {
 	client := worker.client
-	// input 是界面操作使用的上下文：ctx 被取消只在两次操作之间生效，页面不会停在确认弹窗等操作中途；ctx 的期限照常约束每个操作
-	input := context.WithoutCancel(ctx)
-	if deadline, ok := ctx.Deadline(); ok {
-		var cancel context.CancelFunc
-		input, cancel = context.WithDeadline(input, deadline)
-		defer cancel()
-	}
 	step(StepSelectTab)
 	if err := worker.selectChat(input, tab); err != nil {
 		return err
@@ -700,11 +699,11 @@ func (worker *Worker) newChat(ctx context.Context, tab *chatTab) error {
 	if err := worker.click(ctx, tab.contextID, newChatButtonSelector, "", "官网 New chat 按钮", pointerMoveDuration); err != nil {
 		return err
 	}
-	discard := fmt.Sprintf(`[...document.querySelectorAll('button')].some(node => node.checkVisibility({visibilityProperty: true}) && new RegExp(%q, 'i').test(node.innerText.trim()))`, discardButtonPattern)
+	discard := fmt.Sprintf(`[...document.querySelectorAll(%q)].some(node => node.checkVisibility({visibilityProperty: true}))`, discardButtonSelector)
 	if err := client.waitFor(ctx, tab.contextID, discard, 5*time.Second); err != nil {
 		return fmt.Errorf("等待官网新对话确认: %w", err)
 	}
-	if err := worker.click(ctx, tab.contextID, "button", discardButtonPattern, "官网 Discard and continue 按钮", pointerMoveDuration); err != nil {
+	if err := worker.click(ctx, tab.contextID, discardButtonSelector, "", "官网 Discard and continue 按钮", pointerMoveDuration); err != nil {
 		return err
 	}
 	if err := client.waitFor(ctx, tab.contextID, chatEmptyExpression, 10*time.Second); err != nil {

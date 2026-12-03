@@ -99,11 +99,11 @@ type Client struct {
 	driveCacheMu      sync.Mutex
 	driveTokens       map[string]cachedDriveValue
 	appFolders        map[string]cachedDriveValue
-	driveTokenFlights map[string]*driveStringFlight
-	appFolderFlights  map[string]*driveStringFlight
+	driveTokenFlights map[string]*cancellableFlight[string]
+	appFolderFlights  map[string]*cancellableFlight[string]
 	// inlineUploadMu 保护同账户同新附件的在途上传去重表
 	inlineUploadMu sync.Mutex
-	inlineUploads  map[inlineUploadFlightKey]*inlineUploadFlight
+	inlineUploads  map[inlineUploadFlightKey]*cancellableFlight[FileRef]
 }
 
 // cachedDriveValue 保存按账户与认证代次缓存的 Drive 令牌或应用文件夹 ID
@@ -114,13 +114,13 @@ type cachedDriveValue struct {
 	at      time.Time
 }
 
-// driveStringFlight 合并同账户并发的 Drive 令牌或应用文件夹查询，所有等待方取消后立即中止底层调用
-// waiters 由 Client.driveCacheMu 保护
-type driveStringFlight struct {
+// cancellableFlight 合并同键并发请求，所有等待方取消后立即中止底层调用
+// waiters 由所在表的互斥锁保护，Drive 令牌与应用文件夹表为 Client.driveCacheMu，内联附件表为 Client.inlineUploadMu
+type cancellableFlight[V any] struct {
 	waiters int
 	cancel  context.CancelFunc
 	done    chan struct{}
-	value   string
+	value   V
 	err     error
 }
 
@@ -128,16 +128,6 @@ type driveStringFlight struct {
 type inlineUploadFlightKey struct {
 	accountID string
 	key       inlineMediaKey
-}
-
-// inlineUploadFlight 合并同账户同新附件的并发上传，所有等待方取消后才中止底层上传
-// waiters 由 Client.inlineUploadMu 保护
-type inlineUploadFlight struct {
-	waiters int
-	cancel  context.CancelFunc
-	done    chan struct{}
-	file    FileRef
-	err     error
 }
 
 // NewClient 创建协议客户端
@@ -157,7 +147,7 @@ func NewClient(options ClientOptions) *Client {
 		frontend:        make(map[string]frontendModels),
 		driveTokens:     make(map[string]cachedDriveValue),
 		appFolders:      make(map[string]cachedDriveValue),
-		inlineUploads:   make(map[inlineUploadFlightKey]*inlineUploadFlight),
+		inlineUploads:   make(map[inlineUploadFlightKey]*cancellableFlight[FileRef]),
 	}
 }
 

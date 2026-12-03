@@ -121,11 +121,13 @@ var (
 	stackSlack = 256 << 10
 )
 
-// Init 初始化进程内的 SpiderMonkey，只执行一次
+// Init 初始化进程内的 SpiderMonkey，只执行一次，并在后台预热 Windows TSC 频率标定
 func Init() error {
 	initOnce.Do(func() {
 		if reason := C.mz_init(); reason != nil {
 			initErr = fmt.Errorf("初始化 SpiderMonkey: %s", C.GoString(reason))
+		} else {
+			go func() { _ = CPU() }()
 		}
 	})
 	return initErr

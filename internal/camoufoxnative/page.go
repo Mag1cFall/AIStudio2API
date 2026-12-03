@@ -96,36 +96,27 @@ const proofFunction = `async (page, prompt, digest) => {
 // clipboardWriteFunction 把参数文本写入剪贴板，调用时带用户激活
 const clipboardWriteFunction = `text => navigator.clipboard.writeText(text)`
 
-// 官网现场中 Firefox 在 BiDi 停顿之外为各组事件多用的毫秒数：Control 到 V、V 按住、V 抬起到 Control 抬起、指针移到按下与按下到抬起
-const (
-	controlOverhead = 4.5
-	keyOverhead     = 9.5
-	releaseOverhead = 3
-	pressOverhead   = 8
-	holdOverhead    = 8
-)
-
 // pause 返回让 Firefox 派发的两组事件相隔 interval 毫秒的 BiDi 停顿动作
-func pause(interval, overhead float64) map[string]any {
-	return map[string]any{"type": "pause", "duration": int(math.Round(max(interval-overhead, 0)))}
+func pause(interval float64) map[string]any {
+	return map[string]any{"type": "pause", "duration": int(math.Round(interval))}
 }
 
 // pasteKeyActions 返回按账户节奏在官网输入框按 Ctrl+V 的可信键盘动作：按下 Control 与 V，按住后依次抬起；shift 为真时在 Control 之后按下 Shift、抬起 V 之后抬起 Shift，以 Ctrl+Shift+V 粘贴
 func pasteKeyActions(account rhythm.Rhythm, shift bool) []map[string]any {
 	if !shift {
 		return []map[string]any{
-			{"type": "keyDown", "value": "\uE009"}, pause(account.Control, controlOverhead),
-			{"type": "keyDown", "value": "v"}, pause(account.Key, keyOverhead),
-			{"type": "keyUp", "value": "v"}, pause(account.Release, releaseOverhead),
+			{"type": "keyDown", "value": "\uE009"}, pause(account.Control),
+			{"type": "keyDown", "value": "v"}, pause(account.Key),
+			{"type": "keyUp", "value": "v"}, pause(account.Release),
 			{"type": "keyUp", "value": "\uE009"},
 		}
 	}
 	return []map[string]any{
-		{"type": "keyDown", "value": "\uE009"}, pause(account.Control, controlOverhead),
-		{"type": "keyDown", "value": "\uE008"}, pause(account.Control, controlOverhead),
-		{"type": "keyDown", "value": "v"}, pause(account.Key, keyOverhead),
-		{"type": "keyUp", "value": "v"}, pause(account.Release, releaseOverhead),
-		{"type": "keyUp", "value": "\uE008"}, pause(account.Release, releaseOverhead),
+		{"type": "keyDown", "value": "\uE009"}, pause(account.Control),
+		{"type": "keyDown", "value": "\uE008"}, pause(account.Control),
+		{"type": "keyDown", "value": "v"}, pause(account.Key),
+		{"type": "keyUp", "value": "v"}, pause(account.Release),
+		{"type": "keyUp", "value": "\uE008"}, pause(account.Release),
 		{"type": "keyUp", "value": "\uE009"},
 	}
 }
@@ -277,13 +268,13 @@ const (
 	// runButtonSelector 是生成前显示 Run、生成中显示 Stop 的按钮
 	runButtonSelector = "ms-run-button button"
 	// newChatButtonSelector 是顶栏的 New chat 按钮
-	newChatButtonSelector = `ms-playground-toolbar button[aria-label="New chat"]`
-	// discardButtonPattern 是 New chat 确认弹窗中丢弃当前对话的按钮文字
-	discardButtonPattern = "^Discard and continue$"
+	newChatButtonSelector = `ms-playground-toolbar button[data-test-clear="outside"]`
+	// discardButtonSelector 是 New chat 确认弹窗中丢弃当前对话的按钮
+	discardButtonSelector = `ms-confirm-clear-dialog mat-dialog-actions button:not([variant="borderless"]), ms-confirm-clear-dialog button[cdkfocusinitial]`
 	// lastTurnSelector 是最后一个对话轮次，指针悬停其上时显示 Rerun 按钮
 	lastTurnSelector = "ms-chat-turn:last-of-type"
 	// rerunButtonSelector 是最后一个对话轮次的 Rerun 按钮
-	rerunButtonSelector = `ms-chat-turn:last-of-type button[aria-label^="Rerun" i]`
+	rerunButtonSelector = `ms-chat-turn:last-of-type button[name="rerun-button"], ms-chat-turn:last-of-type button.rerun-button`
 )
 
 // pointerTargetFunction 把 selector 匹配且文字或 aria-label 匹配 pattern 的第一个可见元素滚动到视口内，返回其中心坐标 JSON，没有时返回空字符串
@@ -314,7 +305,7 @@ func (client *bidiClient) pointer(ctx context.Context, contextID, selector, patt
 	}
 	actions := []map[string]any{{"type": "pointerMove", "x": target.X, "y": target.Y, "duration": move}}
 	if click {
-		actions = append(actions, pause(client.rhythm.Press, pressOverhead), map[string]any{"type": "pointerDown", "button": 0}, pause(client.rhythm.Hold, holdOverhead), map[string]any{"type": "pointerUp", "button": 0})
+		actions = append(actions, pause(client.rhythm.Press), map[string]any{"type": "pointerDown", "button": 0}, pause(client.rhythm.Hold), map[string]any{"type": "pointerUp", "button": 0})
 	}
 	_, err = client.command(ctx, "input.performActions", map[string]any{
 		"context": contextID,
@@ -323,7 +314,7 @@ func (client *bidiClient) pointer(ctx context.Context, contextID, selector, patt
 	return true, err
 }
 
-// dismissOverlaysExpression 关闭官网已知且可交互的启动弹层：G1 欢迎对话框、引导浏览浮层与 Cookie 提示条，提示条有拒绝按钮时拒绝，只有确认按钮时确认
+// dismissOverlaysExpression 返回当前可见且可交互的官网已知启动弹层按钮选择器列表：G1 欢迎对话框、引导浏览浮层与 Cookie 提示条，提示条有拒绝按钮时拒绝，只有确认按钮时确认
 const dismissOverlaysExpression = `(() => {` + pageDOMHelpers + `
   const selectors = [
     'ms-g1-welcome-dialog button',
@@ -331,23 +322,35 @@ const dismissOverlaysExpression = `(() => {` + pageDOMHelpers + `
     '#glue-cookie-notification-bar-1 .glue-cookie-notification-bar__reject',
     '#glue-cookie-notification-bar-1:not(:has(.glue-cookie-notification-bar__reject)) .glue-cookie-notification-bar__accept'
   ];
-  let clicked = 0;
+  const targets = [];
   for (const selector of selectors) {
     const button = uniqueVisible(selector, '启动弹层按钮');
     if (button && buttonEnabled(button)) {
-      button.click();
-      clicked++;
+      targets.push(selector);
     }
   }
-  return clicked;
+  return JSON.stringify(targets);
 })()`
 
-// dismissKnownOverlays 关闭官网已知启动弹层，返回点击的按钮数
+// dismissKnownOverlays 以可信指针点击关闭官网已知启动弹层，返回点击的按钮数
 func dismissKnownOverlays(ctx context.Context, client *bidiClient, contextID string) (int, error) {
-	clicked, err := client.evaluate(ctx, contextID, dismissOverlaysExpression)
+	raw, err := client.evaluateString(ctx, contextID, dismissOverlaysExpression)
 	if err != nil {
 		return 0, fmt.Errorf("处理 AI Studio 启动覆盖层: %w", err)
 	}
-	count, _ := number(clicked["value"])
-	return int(count), nil
+	var selectors []string
+	if err := json.Unmarshal([]byte(raw), &selectors); err != nil {
+		return 0, fmt.Errorf("解析 AI Studio 启动覆盖层: %w", err)
+	}
+	clicked := 0
+	for _, selector := range selectors {
+		found, err := client.pointer(ctx, contextID, selector, "", true, pointerMoveDuration)
+		if err != nil {
+			return clicked, fmt.Errorf("点击 AI Studio 启动覆盖层: %w", err)
+		}
+		if found {
+			clicked++
+		}
+	}
+	return clicked, nil
 }

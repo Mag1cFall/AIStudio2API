@@ -105,9 +105,15 @@ function buildOff(model: Model): boolean {
   return buildChatModel(model) && props.config?.build_chat_models !== true
 }
 
-// hiddenCount 是在公开 API 中不提供的模型数
+// apiState 是模型在公开 API 中的状态：shown 为提供，hidden 为被隐藏；本服务调用不了的模型没有这个状态
+function apiState(model: Model): 'shown' | 'hidden' | '' {
+  if (model.unavailable) return ''
+  return apiVisible(model, props.config) ? 'shown' : 'hidden'
+}
+
+// hiddenCount 是在公开 API 中被隐藏的模型数
 const hiddenCount = computed(
-  () => props.models.filter((model) => !apiVisible(model, props.config)).length,
+  () => props.models.filter((model) => apiState(model) === 'hidden').length,
 )
 
 // setShown 保存模型是否在公开 API 中提供，保存的是隐藏名单
@@ -156,8 +162,7 @@ const filteredModels = computed(() => {
       )
     const matchesMethod =
       selectedMethod.value === '' || model.methods.includes(selectedMethod.value)
-    const matchesVisibility =
-      visibility.value === '' || apiVisible(model, props.config) === (visibility.value === 'shown')
+    const matchesVisibility = visibility.value === '' || apiState(model) === visibility.value
     return matchesQuery && matchesMethod && matchesVisibility
   })
 })
@@ -167,6 +172,16 @@ function hiddenHelp(model: Model): TranslationKey | null {
   if (model.methods.includes('createDecision')) return 'models.decisionHiddenHelp'
   return model.hidden ? 'models.hiddenHelp' : null
 }
+
+// unavailableLabel 与 unavailableHelp 是本服务调用不了的模型的标注与悬停说明
+const unavailableLabel = {
+  paid_api_key: 'models.paidKeyOnly',
+  no_methods: 'models.noMethods',
+} as const
+const unavailableHelp = {
+  paid_api_key: 'models.paidKeyOnlyHelp',
+  no_methods: 'models.noMethodsHelp',
+} as const
 
 // accountRisk 判断模型是否经 Build 写代码助手回答，使用时有账户被限制的风险
 function accountRisk(model: Model): boolean {
@@ -338,10 +353,17 @@ function modelSummary(model: Model): string {
                   model.name
                 }}</span>
                 <span
-                  v-if="model.paid"
+                  v-if="model.paid && !model.unavailable"
                   class="shrink-0 rounded border border-amber-700/60 bg-amber-900/20 px-1.5 py-0.5 text-xs font-medium text-amber-300"
                 >
                   {{ t('models.paid') }}
+                </span>
+                <span
+                  v-if="model.unavailable"
+                  v-tooltip="t(unavailableHelp[model.unavailable])"
+                  class="shrink-0 rounded border border-line bg-canvas px-1.5 py-0.5 text-xs font-medium text-gray-400"
+                >
+                  {{ t(unavailableLabel[model.unavailable]) }}
                 </span>
                 <span
                   v-if="hiddenHelp(model)"
@@ -389,6 +411,7 @@ function modelSummary(model: Model): string {
             class="flex w-8 shrink-0 justify-center"
           >
             <UiSwitch
+              v-if="!model.unavailable"
               :id="`model-api-${model.id}`"
               :model-value="apiVisible(model, config)"
               :disabled="saving || buildOff(model)"
@@ -538,7 +561,13 @@ function modelSummary(model: Model): string {
             </span>
           </div>
         </div>
-        <div v-if="config && (accounts.length > 1 || modelAccounts(detail).length > 0)">
+        <div
+          v-if="
+            config &&
+            !detail.unavailable &&
+            (accounts.length > 1 || modelAccounts(detail).length > 0)
+          "
+        >
           <span class="mb-2 block text-xs text-gray-500">{{ t('models.accounts') }}</span>
           <AccountFilterMenu
             :accounts="accounts"
@@ -558,6 +587,9 @@ function modelSummary(model: Model): string {
             >
               {{ method }}
             </span>
+            <span v-if="detail.methods.length === 0" class="text-xs text-gray-500">{{
+              t('models.noMethodsHelp')
+            }}</span>
           </div>
         </div>
         <div>

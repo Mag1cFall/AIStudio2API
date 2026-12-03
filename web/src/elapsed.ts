@@ -1,21 +1,35 @@
 import { onScopeDispose, ref, watch, type Ref } from 'vue'
 import { formatLogNumber } from '@/logs'
 
-// useSecondClock 返回 active 为真期间每秒刷新的 Date.now() 毫秒时刻，active 变化时立即刷新一次
-export function useSecondClock(active: () => boolean): Readonly<Ref<number>> {
-  const now = ref(Date.now())
+// useIntervalClock 在 active 为真期间按 interval 毫秒刷新由 read 读取的时刻，作用域销毁时自动清理
+function useIntervalClock(
+  active: () => boolean,
+  interval: number,
+  read: () => number,
+): Readonly<Ref<number>> {
+  const now = ref(read())
   let timer: number | undefined
   watch(
     active,
     (running) => {
       window.clearInterval(timer)
-      now.value = Date.now()
-      timer = running ? window.setInterval(() => (now.value = Date.now()), 1000) : undefined
+      now.value = read()
+      timer = running ? window.setInterval(() => (now.value = read()), interval) : undefined
     },
     { immediate: true },
   )
   onScopeDispose(() => window.clearInterval(timer))
   return now
+}
+
+// useSecondClock 返回 active 为真期间每秒刷新的 Date.now() 毫秒时刻，active 变化时立即刷新一次
+export function useSecondClock(active: () => boolean): Readonly<Ref<number>> {
+  return useIntervalClock(active, 1000, () => Date.now())
+}
+
+// useRunningClock 返回生成期间每 100 ms 刷新的 performance.now() 时刻，轮次耗时与官网一样随之计数
+export function useRunningClock(running: () => boolean): Readonly<Ref<number>> {
+  return useIntervalClock(running, 100, () => performance.now())
 }
 
 // elapsedText 返回从 start 到 now 的已用整秒数按 locale 格式化的文字

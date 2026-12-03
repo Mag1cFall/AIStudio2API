@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"math"
 	"net/http"
 	"net/url"
@@ -327,7 +328,7 @@ func (runtime *goWAARuntime) fetchCached(ctx context.Context, target string, hea
 
 // empty 判断缓存条目没有记下任何正文内容
 func (notes pageCacheNotes) empty() bool {
-	return notes.Loader == nil && notes.Starters == nil && notes.Fonts == nil && notes.AuditKey == "" && notes.Consent == "" && !notes.ConsentOptional && notes.Gapi == "" && notes.GapiProxy == "" && notes.Tags == nil
+	return notes.Loader == nil && !notes.LoaderMissing && notes.Starters == nil && notes.Fonts == nil && notes.AuditKey == "" && notes.Consent == "" && !notes.ConsentOptional && notes.Gapi == "" && notes.GapiProxy == "" && notes.Tags == nil
 }
 
 // noteReader 返回从该资源正文读出缓存内容的函数，不需要读正文的资源返回 nil
@@ -336,7 +337,11 @@ func noteReader(address *url.URL) func([]byte) (pageCacheNotes, error) {
 	case camoufoxnative.FrontendBundle(address):
 		return func(body []byte) (pageCacheNotes, error) {
 			position, err := scriptLoaderPosition(body)
-			return pageCacheNotes{Loader: &position}, err
+			if err != nil {
+				slog.Warn("AI Studio 前端主程序缺少脚本加载调用，跳过 CSP 行列定位", "url", address.String(), "error", err)
+				return pageCacheNotes{LoaderMissing: true}, nil
+			}
+			return pageCacheNotes{Loader: &position}, nil
 		}
 	case strings.HasSuffix(address.Path, "/m="+starterModule):
 		return func(body []byte) (pageCacheNotes, error) {
@@ -449,7 +454,9 @@ type pageCache struct {
 // pageCacheEntry 是一个子资源最近一次响应的缓存元数据
 type pageCacheEntry struct {
 	// Received 是收到响应的时刻
-	Received     time.Time `json:"received"`
+	Received time.Time `json:"received"`
+	// LastUsed 是最近一次命中或写入缓存的时刻，条目数超限时按它淘汰最久未用的
+	LastUsed     time.Time `json:"lastUsed,omitempty"`
 	Date         string    `json:"date,omitempty"`
 	Age          string    `json:"age,omitempty"`
 	CacheControl string    `json:"cacheControl,omitempty"`
@@ -462,6 +469,8 @@ type pageCacheEntry struct {
 type pageCacheNotes struct {
 	// Loader 是前端主程序中脚本加载调用的位置
 	Loader *sourcePosition `json:"loader,omitempty"`
+	// LoaderMissing 表示已解析过前端主程序但未找到脚本加载调用，避免每次冷启动重复下载主程序
+	LoaderMissing bool `json:"loaderMissing,omitempty"`
 	// Starters 是入门卡片模块中各模型系列的入门卡片
 	Starters []starterSeries `json:"starters,omitempty"`
 	// Fonts 是 Google Fonts 样式表中拉丁字符子集的字体地址，按字体族名索引
@@ -496,16 +505,17 @@ func loadPageCache(storageStatePath string) (*pageCache, error) {
 	return cache, nil
 }
 
-// lookup 返回地址的缓存条目，以及它在 now 时刻按 max-age 是否仍新鲜
+// lookup 返回地址的缓存条目，以及它在 now 时刻按 max-age 是否仍新鲜；新鲜命中时在内存记录 LastUsed，随下次 store 落盘
 func (cache *pageCache) lookup(target string, now time.Time) (pageCacheEntry, bool) {
 	cache.mu.Lock()
 	entry, ok := cache.entries[target]
-	cache.mu.Unlock()
 	if !ok {
+		cache.mu.Unlock()
 		return entry, false
 	}
 	maxAge, cacheable := cacheMaxAge(entry.CacheControl)
 	if !cacheable {
+		cache.mu.Unlock()
 		return entry, false
 	}
 	age := time.Duration(0)
@@ -515,7 +525,13 @@ func (cache *pageCache) lookup(target string, now time.Time) (pageCacheEntry, bo
 	if seconds, err := strconv.Atoi(entry.Age); err == nil {
 		age = max(age, time.Duration(seconds)*time.Second)
 	}
-	return entry, age+now.Sub(entry.Received) < maxAge
+	fresh := age+now.Sub(entry.Received) < maxAge
+	if fresh {
+		entry.LastUsed = now
+		cache.entries[target] = entry
+	}
+	cache.mu.Unlock()
+	return entry, fresh
 }
 
 // loader 返回前端主程序缓存条目中脚本加载调用的位置
@@ -536,7 +552,10 @@ func (cache *pageCache) starters(target string) []starterSeries {
 	return cache.entries[target].Starters
 }
 
-// store 按响应更新地址的缓存条目并写回文件：304 刷新新鲜度，200 替换条目并记下从正文读出的内容，no-store 删除条目
+// pageCacheMaxEntries 是 spidermonkey-cache.json 保留的最大缓存条目数，超出时淘汰最久未用的条目
+const pageCacheMaxEntries = 64
+
+// store 按响应更新地址的缓存条目并写回文件：304 刷新新鲜度，200 替换条目并记下从正文读出的内容，no-store 删除条目；条目数超过 pageCacheMaxEntries 时先淘汰最久未用的条目
 func (cache *pageCache) store(target string, response *http.Response, received time.Time, notes pageCacheNotes) error {
 	cache.mu.Lock()
 	defer cache.mu.Unlock()
@@ -545,7 +564,7 @@ func (cache *pageCache) store(target string, response *http.Response, received t
 	if response.StatusCode == http.StatusOK {
 		entry = pageCacheEntry{LastModified: header.Get("Last-Modified"), ETag: header.Get("ETag"), pageCacheNotes: notes}
 	}
-	entry.Received, entry.Date, entry.Age = received, header.Get("Date"), header.Get("Age")
+	entry.Received, entry.LastUsed, entry.Date, entry.Age = received, received, header.Get("Date"), header.Get("Age")
 	if value := header.Get("Cache-Control"); value != "" || response.StatusCode == http.StatusOK {
 		entry.CacheControl = value
 	}
@@ -554,11 +573,47 @@ func (cache *pageCache) store(target string, response *http.Response, received t
 	} else {
 		cache.entries[target] = entry
 	}
+	cache.pruneLocked(target)
 	data, err := json.Marshal(cache.entries)
 	if err != nil {
 		return err
 	}
 	return atomicWriteExistingDirFile(cache.path, data, 0o600)
+}
+
+// pruneLocked 在条目数超过 pageCacheMaxEntries 时按 LastUsed（缺失时取 Received）从最久未用开始删除，保留刚写入的 keep；调用方持有 mu
+func (cache *pageCache) pruneLocked(keep string) {
+	if len(cache.entries) <= pageCacheMaxEntries {
+		return
+	}
+	type aged struct {
+		address string
+		used    time.Time
+	}
+	list := make([]aged, 0, len(cache.entries))
+	for address, entry := range cache.entries {
+		if address == keep {
+			continue
+		}
+		used := entry.LastUsed
+		if used.IsZero() {
+			used = entry.Received
+		}
+		list = append(list, aged{address: address, used: used})
+	}
+	slices.SortFunc(list, func(a, b aged) int {
+		if a.used.Before(b.used) {
+			return -1
+		}
+		if a.used.After(b.used) {
+			return 1
+		}
+		return strings.Compare(a.address, b.address)
+	})
+	excess := len(cache.entries) - pageCacheMaxEntries
+	for index := 0; index < excess && index < len(list); index++ {
+		delete(cache.entries, list[index].address)
+	}
 }
 
 // cacheMaxAge 返回 Cache-Control 的 max-age，no-cache、no-store 或没有 max-age 时不可直接使用缓存

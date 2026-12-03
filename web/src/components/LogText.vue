@@ -1,3 +1,47 @@
+<script lang="ts">
+// LogText 所有实例共享同一个 ResizeObserver 与单帧读写分离批处理队列，避免 N 行各自创建观察器与交错读写引发 N 次强制同步布局
+interface MeasureEntry {
+  read: () => boolean
+  apply: () => void
+}
+
+const entries = new Map<Element, MeasureEntry>()
+const queued = new Set<MeasureEntry>()
+let flushFrame = 0
+let sharedResize: ResizeObserver | undefined
+
+function flushMeasures(): void {
+  flushFrame = 0
+  if (queued.size === 0) return
+  const batch = [...queued]
+  queued.clear()
+  // 先统一读完所有待测行的布局尺寸，再统一写入响应式状态，整个队列最多触发一次布局
+  const overflowed: MeasureEntry[] = []
+  for (const item of batch) {
+    if (item.read()) overflowed.push(item)
+  }
+  for (const item of overflowed) item.apply()
+}
+
+function scheduleMeasure(item: MeasureEntry): void {
+  queued.add(item)
+  if (flushFrame === 0) flushFrame = requestAnimationFrame(flushMeasures)
+}
+
+function getSharedResize(): ResizeObserver {
+  if (sharedResize === undefined) {
+    sharedResize = new ResizeObserver((list) => {
+      for (const entry of list) {
+        const item = entries.get(entry.target)
+        if (item !== undefined) queued.add(item)
+      }
+      if (queued.size > 0 && flushFrame === 0) flushFrame = requestAnimationFrame(flushMeasures)
+    })
+  }
+  return sharedResize
+}
+</script>
+
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, useTemplateRef, watch } from 'vue'
 import { useClampToggle } from '@/clamp'
@@ -39,31 +83,66 @@ const fullTooltip = computed(() =>
   hasBlock.value ? '' : formatLine(props.entry, { duration: false }),
 )
 
-// measure 在折叠状态下判断两行之外是否还有内容，判断为有之后不再改回
-function measure(): void {
-  if (!clamped.value) return
+// readOverflow 只读 DOM 尺寸判断是否溢出，不触发写操作
+function readOverflow(): boolean {
+  if (clipped.value || !clamped.value) return false
   if (hasBlock.value) {
-    const mainEl = main.value!
-    const reasonEl = reason.value!
     if (
-      mainEl.scrollWidth > mainEl.clientWidth ||
-      reasonEl.scrollWidth > reasonEl.clientWidth ||
-      reasonEl.scrollHeight > reasonEl.clientHeight + 1 ||
       blockCount.value > 1 ||
       mainTooltip.value.includes('\n') ||
       reasonTooltip.value.includes('\n')
     )
-      clipped.value = true
-    return
+      return true
+    const mainEl = main.value!
+    const reasonEl = reason.value!
+    return (
+      mainEl.scrollWidth > mainEl.clientWidth ||
+      reasonEl.scrollWidth > reasonEl.clientWidth ||
+      reasonEl.scrollHeight > reasonEl.clientHeight + 1
+    )
   }
   const element = body.value!
-  if (element.scrollHeight > element.clientHeight + 1) clipped.value = true
+  return element.scrollHeight > element.clientHeight + 1
 }
 
-const resize = new ResizeObserver(measure)
-onMounted(() => resize.observe(root.value!))
-onUnmounted(() => resize.disconnect())
-watch(locale, measure, { flush: 'post' })
+let observedEl: Element | null = null
+function stopObserving(): void {
+  if (observedEl === null) return
+  entries.delete(observedEl)
+  sharedResize?.unobserve(observedEl)
+  observedEl = null
+}
+
+const measureEntry: MeasureEntry = {
+  read: readOverflow,
+  apply: () => {
+    clipped.value = true
+    stopObserving()
+  },
+}
+
+onMounted(() => {
+  if (clipped.value) return
+  if (
+    hasBlock.value &&
+    (blockCount.value > 1 || mainTooltip.value.includes('\n') || reasonTooltip.value.includes('\n'))
+  ) {
+    clipped.value = true
+    return
+  }
+  const el = root.value!
+  observedEl = el
+  entries.set(el, measureEntry)
+  getSharedResize().observe(el)
+  scheduleMeasure(measureEntry)
+})
+onUnmounted(() => {
+  queued.delete(measureEntry)
+  stopObserving()
+})
+watch(locale, () => {
+  if (!clipped.value) scheduleMeasure(measureEntry)
+})
 </script>
 
 <template>

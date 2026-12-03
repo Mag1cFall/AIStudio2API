@@ -5,14 +5,11 @@ import type { Part } from './types'
 
 export {
   attachmentURL,
-  blobToBase64,
-  cacheAttachmentBlob,
   copyAttachmentBlob,
   hasCachedAttachmentBlob,
   hasSameAttachmentBlob,
   loadAttachmentBlob,
   localAttachment,
-  promptMediaURL,
   revokeAttachmentURL,
   revokeTurnURLs,
   uploadAttachment,

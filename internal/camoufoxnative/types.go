@@ -123,6 +123,8 @@ type Options struct {
 	ReadyTimeout     time.Duration
 	Log              io.Writer
 	StartupProgress  func(StartupStage)
+	// PageReady 在 SpiderMonkey 后端的页面载入完成、公共协议头与目录可用而 WAA 尚未就绪时调用一次，调用前账户页面已登记到页面注册表，为空时跳过
+	PageReady func()
 	// RefreshCookies 在重建 WAA VM 前刷新即将到期的 DBSC 绑定 Cookie，为空时跳过
 	RefreshCookies func(context.Context) error
 	// liveView 表示无头画面实时显示在管理页登录窗口，页面保持 Firefox 默认刷新帧率
@@ -193,4 +195,6 @@ type PageCatalog struct {
 	Models  []byte
 	// Bundle 是页面载入的官网前端主程序地址
 	Bundle string
+	// BuildAgency 是页面启动数据 TSDtV 中标志 45831005 的取值，未出现或非布尔时为 nil
+	BuildAgency *bool
 }

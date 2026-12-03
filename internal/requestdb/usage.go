@@ -38,13 +38,25 @@ type entry struct {
 	reasoningTokens int64
 	replyTokens     int64
 	totalTokens     int64
-	durationMS      int64
-	firstEventMS    int64
-	firstEvents     int64
-	queueMS         int64
-	duration        counts
-	firstEvent      counts
-	lastTime        int64
+	// long*Tokens 是输入超过长上下文阈值的请求的输入、缓存与输出 token，按长上下文分档计费
+	longInputTokens  int64
+	longCachedTokens int64
+	longOutputTokens int64
+	durationMS       int64
+	firstEventMS     int64
+	firstEvents      int64
+	queueMS          int64
+	duration         counts
+	firstEvent       counts
+	lastTime         int64
+}
+
+// markLong 在单条请求的输入超过长上下文阈值时把它的全部 token 记入长上下文分档，否则清零
+func (value *entry) markLong() {
+	value.longInputTokens, value.longCachedTokens, value.longOutputTokens = 0, 0, 0
+	if value.inputTokens > pricing.LongContext {
+		value.longInputTokens, value.longCachedTokens, value.longOutputTokens = value.inputTokens, value.cachedTokens, value.reasoningTokens+value.replyTokens
+	}
 }
 
 // rowEntry 把一条用量记录转换为汇总条目
@@ -55,6 +67,7 @@ func rowEntry(row *Row) *entry {
 		replyTokens: row.ReplyTokens, totalTokens: row.TotalTokens, durationMS: row.Duration.Milliseconds(),
 		queueMS: row.Queue.Milliseconds(), duration: single(row.Duration.Milliseconds()), lastTime: row.Time.UnixMilli(),
 	}
+	value.markLong()
 	if first := row.FirstEvent.Milliseconds(); first > 0 {
 		value.firstEventMS, value.firstEvents, value.firstEvent = first, 1, single(first)
 	}
@@ -76,6 +89,9 @@ func (value *entry) combine(other *entry) {
 	value.reasoningTokens += other.reasoningTokens
 	value.replyTokens += other.replyTokens
 	value.totalTokens += other.totalTokens
+	value.longInputTokens += other.longInputTokens
+	value.longCachedTokens += other.longCachedTokens
+	value.longOutputTokens += other.longOutputTokens
 	value.durationMS += other.durationMS
 	value.firstEventMS += other.firstEventMS
 	value.firstEvents += other.firstEvents
@@ -261,27 +277,41 @@ func appendSegment(segments []segment, part segment) []segment {
 	return append(segments, part)
 }
 
-// plan 把 [from, to) 切成连续段：完整落在范围与单个分桶内的服务器本地日读取日汇总，其余部分按 planHours 切分
-func plan(from, to int64, starts []int64) []segment {
+// samePriceWindow 判断 (from, to) 开区间内没有单价切换时刻
+func samePriceWindow(cuts []int64, from, to int64) bool {
+	return !slices.ContainsFunc(cuts, func(cut int64) bool { return cut > from && cut < to })
+}
+
+// priceCuts 返回落在 [from, to] 内的单价切换毫秒时刻
+func priceCuts(from, to int64) []int64 {
+	var cuts []int64
+	for _, at := range pricing.Boundaries(time.UnixMilli(from), time.UnixMilli(to)) {
+		cuts = append(cuts, at.UnixMilli())
+	}
+	return cuts
+}
+
+// plan 把 [from, to) 切成连续段：完整落在范围、单个分桶与单个单价区间内的服务器本地日读取日汇总，其余部分按 planHours 切分；cuts 是单价切换时刻
+func plan(from, to int64, starts, cuts []int64) []segment {
 	var segments []segment
 	for start, end := localDay(from); start < to; start, end = localDay(end) {
-		if start >= from && end <= to && sameBucket(starts, start, end) {
+		if start >= from && end <= to && sameBucket(starts, start, end) && samePriceWindow(cuts, start, end) {
 			segments = appendSegment(segments, segment{from: start, to: end, source: fromDays})
 			continue
 		}
-		for _, part := range planHours(max(start, from), min(end, to), starts) {
+		for _, part := range planHours(max(start, from), min(end, to), starts, cuts) {
 			segments = appendSegment(segments, part)
 		}
 	}
 	return segments
 }
 
-// planHours 把 [from, to) 切成连续段：完整落在范围与单个分桶内的整小时读取小时汇总，其余读取原始记录
-func planHours(from, to int64, starts []int64) []segment {
+// planHours 把 [from, to) 切成连续段：完整落在范围、单个分桶与单个单价区间内的整小时读取小时汇总，其余读取原始记录
+func planHours(from, to int64, starts, cuts []int64) []segment {
 	var segments []segment
 	for hour := floorDiv(from, hourMS) * hourMS; hour < to; hour += hourMS {
 		end, part := hour+hourMS, segment{from: max(hour, from), to: min(hour+hourMS, to)}
-		if hour >= from && end <= to && sameBucket(starts, hour, end) {
+		if hour >= from && end <= to && sameBucket(starts, hour, end) && samePriceWindow(cuts, hour, end) {
 			part.source = fromHours
 		}
 		segments = appendSegment(segments, part)
@@ -314,7 +344,8 @@ func (store *Store) scan(ctx context.Context, part segment, filters api.UsageFil
 	value := &entry{}
 	if part.source != fromRequests {
 		rows, err := store.db.QueryContext(ctx, `SELECT start, model, account, channel, protocol, api_key, state, status, requests,
- input_tokens, cached_tokens, reasoning_tokens, reply_tokens, total_tokens, duration_ms, first_event_ms, first_events, queue_ms,
+ input_tokens, cached_tokens, reasoning_tokens, reply_tokens, total_tokens,
+ long_input_tokens, long_cached_tokens, long_output_tokens, duration_ms, first_event_ms, first_events, queue_ms,
  duration_hist, first_event_hist, last_time FROM `+table+` WHERE `+column+` >= ? AND `+column+` < ?`+clause, args...)
 		if err != nil {
 			return err
@@ -323,7 +354,8 @@ func (store *Store) scan(ctx context.Context, part segment, filters api.UsageFil
 		for rows.Next() {
 			if err := rows.Scan(&value.time, &value.model, &value.account, &value.channel, &value.protocol, &value.apiKey, &value.state,
 				&value.status, &value.requests, &value.inputTokens, &value.cachedTokens, &value.reasoningTokens, &value.replyTokens,
-				&value.totalTokens, &value.durationMS, &value.firstEventMS, &value.firstEvents, &value.queueMS, &durations, &firstEvents,
+				&value.totalTokens, &value.longInputTokens, &value.longCachedTokens, &value.longOutputTokens,
+				&value.durationMS, &value.firstEventMS, &value.firstEvents, &value.queueMS, &durations, &firstEvents,
 				&value.lastTime); err != nil {
 				return errors.Join(err, rows.Close())
 			}
@@ -351,6 +383,7 @@ func (store *Store) scan(ctx context.Context, part segment, filters api.UsageFil
 			&value.totalTokens, &value.cachedTokens); err != nil {
 			return errors.Join(err, rows.Close())
 		}
+		value.markLong()
 		value.lastTime = value.time
 		duration[0] = bucketCount{bucket: histogramBucket(value.durationMS), count: 1}
 		value.duration, value.firstEvent, value.firstEvents = duration[:], nil, 0
@@ -371,78 +404,22 @@ type cost struct {
 	unpriced map[string]bool
 }
 
-// scanCost 在 SQL 中按分桶、单价分段、模型、长上下文分档与 API key 汇总 [from, to) 内符合筛选的原始记录 token，再按单价累加费用，starts 非空时同时累加到各分桶
-func (store *Store) scanCost(ctx context.Context, from, to int64, starts []int64, filters api.UsageFilters) (cost, error) {
-	clause, filterArgs := filterSQL(filters)
-	boundaries := pricing.Boundaries(time.UnixMilli(from), time.UnixMilli(to))
-	cuts := make([]int64, len(boundaries))
-	for index, at := range boundaries {
-		cuts[index] = at.UnixMilli()
+// add 按条目的长上下文分档累加估算费用，bucket 不小于 0 时同时累加到该分桶；汇总条目由 plan 保证不跨分桶与单价切换，与逐条请求计价相同
+func (target *cost) add(value *entry, bucket int) {
+	output := value.reasoningTokens + value.replyTokens
+	if value.inputTokens+output > 0 && !pricing.Priced(value.model) {
+		target.unpriced[value.model] = true
 	}
-	var slots strings.Builder
-	var args []any
-	addSlot := func(index int, start, stop int64) {
-		if len(args) > 0 {
-			slots.WriteByte(',')
-		}
-		slots.WriteString("(?,?,?)")
-		args = append(args, index, start, stop)
+	at := time.UnixMilli(value.time)
+	amount := pricing.TierCost(value.model, at, false, value.inputTokens-value.longInputTokens, value.cachedTokens-value.longCachedTokens, output-value.longOutputTokens) +
+		pricing.TierCost(value.model, at, true, value.longInputTokens, value.longCachedTokens, value.longOutputTokens)
+	target.total += amount
+	if target.keys != nil {
+		target.keys[value.apiKey] += amount
 	}
-	for index := range max(len(starts), 1) {
-		start, stop := from, to
-		if starts != nil {
-			start = max(starts[index], from)
-			if index+1 < len(starts) {
-				stop = min(starts[index+1], to)
-			}
-		}
-		if start >= stop {
-			continue
-		}
-		for _, cut := range cuts {
-			if cut <= start {
-				continue
-			}
-			if cut >= stop {
-				break
-			}
-			addSlot(index, start, cut)
-			start = cut
-		}
-		addSlot(index, start, stop)
+	if bucket >= 0 {
+		target.buckets[bucket] += amount
 	}
-	result := cost{buckets: make([]float64, len(starts)), keys: map[string]float64{}, unpriced: map[string]bool{}}
-	if len(args) == 0 {
-		return result, nil
-	}
-	tier := "input_tokens > " + strconv.Itoa(pricing.LongContext)
-	rows, err := store.db.QueryContext(ctx, `WITH slots(slot, start, stop) AS (VALUES `+slots.String()+`)
- SELECT slot, start, model, `+tier+`, api_key, SUM(input_tokens), SUM(cached_tokens), SUM(reasoning_tokens + reply_tokens)
- FROM slots JOIN requests INDEXED BY requests_cost ON time >= start AND time < stop`+clause+`
- GROUP BY slot, start, model, `+tier+`, api_key`, append(args, filterArgs...)...)
-	if err != nil {
-		return cost{}, err
-	}
-	var slot int
-	var start int64
-	var long bool
-	var input, cached, output int64
-	var model, key string
-	for rows.Next() {
-		if err := rows.Scan(&slot, &start, &model, &long, &key, &input, &cached, &output); err != nil {
-			return cost{}, errors.Join(err, rows.Close())
-		}
-		if input+output > 0 && !pricing.Priced(model) {
-			result.unpriced[model] = true
-		}
-		value := pricing.TierCost(model, time.UnixMilli(start), long, input, cached, output)
-		result.total += value
-		result.keys[key] += value
-		if starts != nil {
-			result.buckets[slot] += value
-		}
-	}
-	return result, errors.Join(rows.Err(), rows.Close())
 }
 
 // usageDimensions 是报告分项包含的维度，比筛选维度多出 HTTP 状态码
@@ -469,10 +446,12 @@ func (store *Store) Usage(ctx context.Context, query api.UsageQuery) (api.UsageR
 		}
 		target[key].add(value)
 	}
+	current := cost{buckets: make([]float64, len(starts)), keys: map[string]float64{}, unpriced: map[string]bool{}}
 	visit := func(value *entry) {
 		index := bucketIndex(starts, value.time)
 		totals.add(value)
 		buckets[index].add(value)
+		current.add(value, index)
 		for _, dimension := range usageDimensions {
 			add(groups[dimension], value.dimension(dimension), value)
 		}
@@ -483,28 +462,24 @@ func (store *Store) Usage(ctx context.Context, query api.UsageQuery) (api.UsageR
 		stack[key][index][0] += value.requests
 		stack[key][index][1] += value.totalTokens
 	}
-	segments := plan(from, to, starts)
+	segments := plan(from, to, starts, priceCuts(from, to))
 	for _, part := range segments {
 		if err := store.scan(ctx, part, query.Filters, visit); err != nil {
 			return api.UsageReport{}, err
 		}
 	}
 	previous := &aggregate{}
-	for _, part := range plan(from-(to-from), from, nil) {
-		if err := store.scan(ctx, part, query.Filters, previous.add); err != nil {
+	before := cost{unpriced: map[string]bool{}}
+	for _, part := range plan(from-(to-from), from, nil, priceCuts(from-(to-from), from)) {
+		if err := store.scan(ctx, part, query.Filters, func(value *entry) {
+			previous.add(value)
+			before.add(value, -1)
+		}); err != nil {
 			return api.UsageReport{}, err
 		}
 	}
 	recent := &aggregate{}
 	if err := store.scan(ctx, segment{from: now.Add(-recentWindow).UnixMilli(), to: now.UnixMilli() + 1}, query.Filters, recent.add); err != nil {
-		return api.UsageReport{}, err
-	}
-	current, err := store.scanCost(ctx, from, to, starts, query.Filters)
-	if err != nil {
-		return api.UsageReport{}, err
-	}
-	before, err := store.scanCost(ctx, from-(to-from), from, nil, query.Filters)
-	if err != nil {
 		return api.UsageReport{}, err
 	}
 	unpriced := slices.AppendSeq([]string{}, maps.Keys(current.unpriced))
@@ -541,9 +516,17 @@ func (store *Store) Usage(ctx context.Context, query api.UsageQuery) (api.UsageR
 	}
 	report.Options = map[string][]string{}
 	for _, dimension := range api.UsageDimensions {
-		report.Options[dimension] = slices.Sorted(maps.Keys(groups[dimension]))
+		report.Options[dimension] = optionValues(groups[dimension])
 	}
 	return report, nil
+}
+
+// optionValues 返回维度取值的升序列表，没有取值时为空切片，输出 []
+func optionValues[V any](values map[string]V) []string {
+	if len(values) == 0 {
+		return []string{}
+	}
+	return slices.Sorted(maps.Keys(values))
 }
 
 // UsagePairs 返回时间范围内符合筛选的账户与模型组合汇总，按请求数降序、账户与模型升序排列
@@ -556,7 +539,7 @@ func (store *Store) UsagePairs(ctx context.Context, query api.UsageQuery) ([]api
 		}
 		totals[key].add(value)
 	}
-	for _, part := range plan(query.From.UnixMilli(), query.To.UnixMilli(), nil) {
+	for _, part := range plan(query.From.UnixMilli(), query.To.UnixMilli(), nil, nil) {
 		if err := store.scan(ctx, part, query.Filters, visit); err != nil {
 			return nil, err
 		}
@@ -633,7 +616,7 @@ func (store *Store) options(ctx context.Context, segments []segment) (map[string
 	}
 	options := map[string][]string{}
 	for dimension, values := range seen {
-		options[dimension] = slices.Sorted(maps.Keys(values))
+		options[dimension] = optionValues(values)
 	}
 	return options, nil
 }

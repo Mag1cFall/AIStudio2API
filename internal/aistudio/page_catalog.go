@@ -43,6 +43,7 @@ func (c *Client) ApplyPageCatalog(ctx context.Context, accountID string, page ca
 	catalog.bundle = page.Bundle
 	c.setBenefitTier(accountID, tier)
 	c.setModelCatalog(accountID, catalog)
+	c.assistants.setBuildAgencyFlag(accountID, page.BuildAgency)
 	return tier, cloneModels(catalog.models), nil
 }
 

@@ -9,15 +9,15 @@ import (
 	"mime"
 	"strconv"
 
-	mp3 "github.com/Mag1cFall/go-mp3"
-	mp3pcm "github.com/Mag1cFall/go-mp3/pcm"
 	"github.com/mewkiz/flac"
 	"github.com/mewkiz/flac/frame"
 	"github.com/mewkiz/flac/meta"
 	"github.com/thesyncim/gopus"
 	"github.com/thesyncim/gopus/container/ogg"
 	aacpcm "github.com/tphakala/go-aac/pcm"
-	"github.com/zaf/g711"
+	mp3 "github.com/tphakala/go-mp3"
+	mp3pcm "github.com/tphakala/go-mp3/pcm"
+	"github.com/zaf/g711/v2"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
 	"github.com/Mag1cFall/AIStudio2API/internal/resample"
@@ -141,7 +141,7 @@ func resamplePCM(audio audioPCM, rate int) audioPCM {
 // mp3DefaultBitRate 为未指定码率时的 MP3 码率
 const mp3DefaultBitRate = 192000
 
-// encodeMP3 以最接近目标码率的 CBR 码率编码 MPEG-1 Layer III，码率为零时使用 mp3DefaultBitRate，码率搜索使用快速模式
+// encodeMP3 以最接近目标码率的 CBR 码率编码 MPEG-1 Layer III，码率为零时使用 mp3DefaultBitRate
 func encodeMP3(audio audioPCM, bitRate int) ([]byte, error) {
 	if bitRate == 0 {
 		bitRate = mp3DefaultBitRate
@@ -153,7 +153,7 @@ func encodeMP3(audio audioPCM, bitRate int) ([]byte, error) {
 		}
 	}
 	bitRate = nearest
-	encoder, err := mp3.NewEncoder(mp3.EncoderConfig{SampleRate: audio.SampleRate, Channels: audio.Channels, Bitrate: bitRate, RateControl: mp3.RateControlFast})
+	encoder, err := mp3.NewEncoder(mp3.EncoderConfig{SampleRate: audio.SampleRate, Channels: audio.Channels, Bitrate: bitRate})
 	if err != nil {
 		return nil, err
 	}

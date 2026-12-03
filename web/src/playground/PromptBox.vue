@@ -809,7 +809,7 @@ defineExpose({ focus })
         v-model="youtubeURL"
         ms-input
         placeholder="https://www.youtube.com/watch?v="
-        @keydown.enter.prevent="addYouTube"
+        @keydown.enter.prevent="!$event.isComposing && addYouTube()"
       />
       <template #actions>
         <button type="button" ms-button class="ms-button-borderless" @click="youtubeOpen = false">

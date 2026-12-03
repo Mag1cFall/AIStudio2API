@@ -1,6 +1,7 @@
 package aistudio
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
@@ -31,6 +32,10 @@ type FrameDecoder struct {
 	systemRoleTokens int64
 	// generation 是同一流交错多条生成时保留的第一条生成的标记
 	generation string
+	// turnTokenRaw、turnToken 与 responseID 是最近一帧的轮次令牌原文及其解码结果，同一流中令牌不变时沿用
+	turnTokenRaw []byte
+	turnToken    string
+	responseID   string
 }
 
 // NewFrameDecoder 创建单次 GenerateContent 的有状态解码器
@@ -81,12 +86,14 @@ func (d *FrameDecoder) decodeValid(raw json.RawMessage) ([]Event, error) {
 		}
 		return nil, nil
 	}
-	var generation []json.RawMessage
-	if json.Unmarshal(rawAt(frame, 4), &generation) == nil && len(generation) > 0 {
-		if d.generation == "" {
-			d.generation = string(generation[0])
-		} else if string(generation[0]) != d.generation {
-			return nil, nil
+	if generationRaw := rawAt(frame, 4); !isJSONNull(generationRaw) {
+		var generation []json.RawMessage
+		if json.Unmarshal(generationRaw, &generation) == nil && len(generation) > 0 {
+			if d.generation == "" {
+				d.generation = string(generation[0])
+			} else if string(generation[0]) != d.generation {
+				return nil, nil
+			}
 		}
 	}
 	candidates, err := splitArray(frame[0], "$[0][][0]", raw, candidateList[:0])
@@ -101,8 +108,17 @@ func (d *FrameDecoder) decodeValid(raw json.RawMessage) ([]Event, error) {
 		return nil, withMethod(err, "GenerateContent")
 	}
 	finishRaw := rawAt(candidate, 1)
-	var turnToken string
-	_ = json.Unmarshal(rawAt(frame, 7), &turnToken)
+	var turnToken, responseID string
+	if tokenRaw := rawAt(frame, 7); !isJSONNull(tokenRaw) {
+		if !bytes.Equal(tokenRaw, d.turnTokenRaw) {
+			d.turnTokenRaw = append(d.turnTokenRaw[:0], tokenRaw...)
+			d.turnToken, d.responseID = "", ""
+			if token, err := rawString(tokenRaw, "", nil); err == nil {
+				d.turnToken, d.responseID = token, turnResponseID(token)
+			}
+		}
+		turnToken, responseID = d.turnToken, d.responseID
+	}
 	frameToken := ""
 	if d.continuable {
 		_ = json.Unmarshal(rawAt(candidate, 8), &frameToken)
@@ -159,11 +175,13 @@ func (d *FrameDecoder) decodeValid(raw json.RawMessage) ([]Event, error) {
 			d.continuationRequired = true
 			d.continuation = d.latestToken
 			d.finished = true
-			return withFrame(events, turnToken, frameUsage), nil
+			return withFrame(events, turnToken, responseID, frameUsage), nil
 		}
 		finishReason := decodeFinishReason(finishCode)
 		var finishMessage string
-		_ = json.Unmarshal(rawAt(candidate, 3), &finishMessage)
+		if messageRaw := rawAt(candidate, 3); !isJSONNull(messageRaw) {
+			_ = json.Unmarshal(messageRaw, &finishMessage)
+		}
 		if !d.finished {
 			for index := range events {
 				events[index].FinishFrame = true
@@ -176,12 +194,11 @@ func (d *FrameDecoder) decodeValid(raw json.RawMessage) ([]Event, error) {
 			d.finished = true
 		}
 	}
-	return withFrame(events, turnToken, frameUsage), nil
+	return withFrame(events, turnToken, responseID, frameUsage), nil
 }
 
 // withFrame 把流帧 field 8 的轮次令牌、令牌中的 responseId 与该帧用量写入该帧的全部事件
-func withFrame(events []Event, token string, usage *Usage) []Event {
-	responseID := turnResponseID(token)
+func withFrame(events []Event, token string, responseID string, usage *Usage) []Event {
 	for index := range events {
 		events[index].TurnToken = token
 		events[index].ResponseID = responseID
@@ -246,72 +263,29 @@ func decodePromptFeedback(raw json.RawMessage, evidence json.RawMessage) (*Promp
 	return &PromptFeedbackError{Reason: decodePromptBlockReason(reason), Message: message, SafetyRatings: ratings, Raw: append(json.RawMessage(nil), raw...)}, nil
 }
 
+var promptBlockReasons = []string{"unspecified", "safety", "other", "blocklist", "prohibited_content", "image_safety"}
+
 func decodePromptBlockReason(reason int64) string {
-	switch reason {
-	case 0:
-		return "unspecified"
-	case 1:
-		return "safety"
-	case 2:
-		return "other"
-	case 3:
-		return "blocklist"
-	case 4:
-		return "prohibited_content"
-	case 5:
-		return "image_safety"
-	default:
-		return fmt.Sprintf("provider_%d", reason)
+	if reason >= 0 && int(reason) < len(promptBlockReasons) {
+		return promptBlockReasons[reason]
 	}
+	return fmt.Sprintf("provider_%d", reason)
+}
+
+var finishReasons = map[int64]string{
+	0: "unspecified", 1: "stop", 2: "max_tokens", 3: "safety", 4: "recitation",
+	5: "other", 6: "language", 7: "blocklist", 8: "prohibited_content", 9: "spii",
+	10: "malformed_function_call", 11: "image_safety", 12: "unexpected_tool_call",
+	13: "too_many_tool_calls", 14: "image_prohibited_content", 15: "image_other",
+	16: "no_image", 17: "image_recitation", 18: "missing_thought_signature",
+	19: "malformed_response", 22: "continuation",
 }
 
 func decodeFinishReason(code int64) string {
-	switch code {
-	case 0:
-		return "unspecified"
-	case 1:
-		return "stop"
-	case 2:
-		return "max_tokens"
-	case 3:
-		return "safety"
-	case 4:
-		return "recitation"
-	case 5:
-		return "other"
-	case 6:
-		return "language"
-	case 7:
-		return "blocklist"
-	case 8:
-		return "prohibited_content"
-	case 9:
-		return "spii"
-	case 10:
-		return "malformed_function_call"
-	case 11:
-		return "image_safety"
-	case 12:
-		return "unexpected_tool_call"
-	case 13:
-		return "too_many_tool_calls"
-	case 14:
-		return "image_prohibited_content"
-	case 15:
-		return "image_other"
-	case 16:
-		return "no_image"
-	case 17:
-		return "image_recitation"
-	case 18:
-		return "missing_thought_signature"
-	case 19:
-		return "malformed_response"
-	case 22:
-		return "continuation"
-	default:
-		return fmt.Sprintf("provider_%d", code)
+	if name, ok := finishReasons[code]; ok {
+		return name
 	}
+	return fmt.Sprintf("provider_%d", code)
 }
 
 // End 校验流已经出现正常完成帧

@@ -129,7 +129,7 @@ func requestProtocol(path string) string {
 		return "interactions"
 	case strings.Contains(path, "/files"):
 		return "files"
-	case strings.HasPrefix(path, "/v1beta/"), strings.HasPrefix(path, "/v1/models/") && strings.Contains(path, ":"), strings.HasPrefix(path, "/v1/cachedContents"):
+	case strings.HasPrefix(path, "/v1beta/"), strings.HasPrefix(path, "/ws/"), strings.HasPrefix(path, "/v1/models/") && strings.Contains(path, ":"), strings.HasPrefix(path, "/v1/cachedContents"):
 		return "gemini"
 	case strings.HasPrefix(path, "/v1/images/"):
 		return "images"

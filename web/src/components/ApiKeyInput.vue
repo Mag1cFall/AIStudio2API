@@ -157,7 +157,7 @@ function pasted(event: ClipboardEvent): void {
           autocomplete="new-password"
           spellcheck="false"
           @input="typed"
-          @keydown.enter.prevent="commit"
+          @keydown.enter.prevent="!$event.isComposing && commit()"
           @paste="pasted"
           @blur="commit"
         />

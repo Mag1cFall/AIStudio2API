@@ -58,7 +58,7 @@ func (store *Store) AccountUsageSeed(ctx context.Context, quotaDayStart time.Tim
 	if from >= to {
 		return seed, nil
 	}
-	for _, part := range plan(from, to, nil) {
+	for _, part := range plan(from, to, nil, nil) {
 		if err := store.scan(ctx, part, nil, func(value *entry) {
 			if account := strings.TrimSpace(value.account); account != "" {
 				seed.QuotaDayRequests[account] += value.requests

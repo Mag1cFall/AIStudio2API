@@ -3,12 +3,10 @@ package aistudio
 import (
 	"cmp"
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
 	"slices"
-	"strconv"
 	"strings"
 )
 
@@ -200,11 +198,12 @@ func encodeContents(contents []Content) ([]any, error) {
 		return nil, err
 	}
 	wire := make([]any, 0, len(linked))
+	mediaIndex := 0
 	for index, content := range linked {
 		if len(content.Parts) == 0 {
 			continue
 		}
-		encoded, err := encodeContent(content)
+		encoded, err := encodeContent(content, &mediaIndex)
 		if err != nil {
 			return nil, fmt.Errorf("编码 content %d: %w", index, err)
 		}
@@ -277,7 +276,8 @@ func linkFunctionResults(content Content, pendingCalls *[]FunctionCall) (Content
 	return content, nil
 }
 
-func encodeContent(content Content) ([]any, error) {
+// encodeContent 编码一条对话轮，mediaIndex 是请求内各轮内联附件的累计序号
+func encodeContent(content Content, mediaIndex *int) ([]any, error) {
 	role := ""
 	switch content.Role {
 	case RoleUser:
@@ -291,6 +291,12 @@ func encodeContent(content Content) ([]any, error) {
 	}
 	parts := make([]any, 0, len(content.Parts))
 	for index, part := range content.Parts {
+		if part.InlineData != nil {
+			*mediaIndex++
+			if content.Role == RoleUser && part.DisplayName == "" {
+				part.DisplayName = fmt.Sprintf("inline-media-%d", *mediaIndex)
+			}
+		}
 		encoded, err := encodePart(part)
 		if err != nil {
 			return nil, fmt.Errorf("编码 part %d: %w", index, err)
@@ -360,7 +366,12 @@ func encodePart(part Part) ([]any, error) {
 		if part.InlineData.MIME == "" || len(part.InlineData.Data) == 0 {
 			return nil, fmt.Errorf("inline data 缺少 MIME 或数据")
 		}
-		wire := []any{nil, nil, []any{part.InlineData.MIME, base64.StdEncoding.EncodeToString(part.InlineData.Data)}}
+		blob := []any{part.InlineData.MIME, part.InlineData.Data}
+		if part.DisplayName != "" {
+			// Blob field 6 为文件显示名，与官网内联附件的 CountTokens / GenerateContent 一致
+			blob = append(blob, nil, nil, nil, part.DisplayName)
+		}
+		wire := []any{nil, nil, blob}
 		return encodeVideoPart(wire, part)
 	}
 	if part.ExternalMedia != nil {
@@ -385,7 +396,7 @@ func encodePart(part Part) ([]any, error) {
 	if upload := part.Upload; upload != nil {
 		// Part field 18 上传附件：MIME、上传路径、文件名、字节数
 		wire := make([]any, 18)
-		wire[17] = []any{upload.MIME, upload.Path, upload.Name, strconv.FormatInt(upload.Size, 10)}
+		wire[17] = []any{upload.MIME, upload.Path, upload.Name, upload.Size}
 		return encodeVideoPart(wire, part)
 	}
 	if part.FunctionCall != nil {

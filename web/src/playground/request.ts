@@ -309,12 +309,15 @@ export function apiKey(): string {
   return (useConsole().config.value?.proxy_api_key ?? '').split(',')[0]!.trim()
 }
 
-// errorMessage 读取 Gemini API 错误正文中的说明
+// errorMessage 读取 Gemini API 错误正文中的说明，Interactions 的错误正文是数组包装的
 export async function errorMessage(response: Response): Promise<string> {
   const text = await response.text()
   try {
-    const value = JSON.parse(text) as { error?: { message?: string } }
-    return value.error?.message ?? text
+    const parsed = JSON.parse(text) as
+      | { error?: { message?: string } }
+      | { error?: { message?: string } }[]
+    const value = Array.isArray(parsed) ? parsed[0] : parsed
+    return value?.error?.message ?? text
   } catch {
     return text || response.statusText
   }

@@ -66,6 +66,7 @@ type BidiSession struct {
 	mode                BidiMode
 	buildPath           string
 	modelAccessScope    string
+	capabilities        map[string]bool
 	accountID           string
 	modelAccessObserver func()
 	headerMu            sync.RWMutex
@@ -161,6 +162,8 @@ func (s *PooledService) OpenBidi(ctx context.Context, request BidiRequest) (*Bid
 				return nil, entryErr
 			}
 			request.generationDefaults = entry.defaults
+			request.defaultVoice = entry.model.DefaultVoice
+			request.capabilities = entry.model.Capabilities
 			if request.Mode == BidiModeLive {
 				request.variant = bidiVariantFor(entry.model)
 			}
@@ -335,6 +338,38 @@ func (s *BidiSession) SendToolResponses(ctx context.Context, results []FunctionR
 	return s.sendProtected(ctx, body, proofAt, binding, "", false, true)
 }
 
+// SendClientContent 发送官网 clientContent 帧
+func (s *BidiSession) SendClientContent(ctx context.Context, turns []BidiTurn, turnComplete bool) error {
+	body, proofAt, binding, err := s.liveFrame(
+		func() ([]byte, int, string, error) { return EncodeBidiClientContentRequest(turns, turnComplete) },
+		nil,
+	)
+	if err != nil {
+		return err
+	}
+	return s.sendProtected(
+		ctx, body, proofAt, binding, "",
+		turnComplete && s.modelAccessScope != "" && (s.mode == BidiModeRobotics || s.modelAccessScope == s.model), true,
+	)
+}
+
+// SendContextUpdate 发送官网 contextUpdate 帧，系统指令与工具的更新分别需要目录能力码 100 与 101
+func (s *BidiSession) SendContextUpdate(ctx context.Context, update BidiContextUpdate) error {
+	body, proofAt, binding, err := s.liveFrame(func() ([]byte, int, string, error) {
+		if update.SystemInstruction != nil && !s.capabilities["capability_code_100"] {
+			return nil, 0, "", fmt.Errorf("%w: 模型 %s 不支持 %s", ErrInvalidArgument, s.model, "context_update.system_instruction")
+		}
+		if update.UpdateTools && !s.capabilities["capability_code_101"] {
+			return nil, 0, "", fmt.Errorf("%w: 模型 %s 不支持 %s", ErrInvalidArgument, s.model, "context_update.tools")
+		}
+		return EncodeBidiContextUpdateRequest(update)
+	}, nil)
+	if err != nil {
+		return err
+	}
+	return s.sendProtected(ctx, body, proofAt, binding, "", false, true)
+}
+
 // Close 取消网络读取并等待账户租约释放
 func (s *BidiSession) Close() error {
 	s.closeOnce.Do(func() {
@@ -414,7 +449,7 @@ func (t *WorkerProtectedTransport) OpenBidiProtected(
 	session := &BidiSession{
 		ctx: requestCtx, cancel: cancel, lease: lease, release: release, worker: worker, client: client,
 		headers: webChannelHeaders(protocolHeaders), model: strings.TrimPrefix(strings.TrimSpace(request.Model), "models/"),
-		mode: request.Mode, buildPath: buildPath, modelAccessScope: strings.TrimSpace(request.ModelAccessScope),
+		mode: request.Mode, buildPath: buildPath, modelAccessScope: strings.TrimSpace(request.ModelAccessScope), capabilities: request.capabilities,
 		modelAccessObserver: request.ObserveModelAccessChange,
 		accountID:           lease.Account().ID, rid: newWebChannelRID(), latestResumptionToken: strings.TrimSpace(request.SessionToken),
 		events: make(chan BidiEvent, 32), wireEvents: make(chan BidiEvent, 32),

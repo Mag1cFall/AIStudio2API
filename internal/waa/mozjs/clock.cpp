@@ -33,15 +33,32 @@ extern "C" double mz_clock(void) { return clockBase + std::min(clockLimit, clock
 extern "C" double mz_clock_task(void) { return clockBase; }
 
 #ifdef _WIN32
-// CyclesPerMillisecond 返回线程周期计数（时间戳计数器）每毫秒的增量，进程内第一次调用时以 2 ms 单调时钟测定
+// CyclesPerMillisecond 返回线程周期计数（时间戳计数器）每毫秒的增量，进程内第一次调用时以高分辨率等待定时器（非忙等）配合单调时钟测定
 static double CyclesPerMillisecond() {
   static const double value = [] {
     auto started = std::chrono::steady_clock::now();
     unsigned long long counter = __rdtsc();
-    while (std::chrono::steady_clock::now() - started < std::chrono::milliseconds(2)) {
+#  ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#    define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#  endif
+    HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    bool waited = false;
+    if (timer != nullptr) {
+      LARGE_INTEGER due;
+      due.QuadPart = -20000LL; // 2 ms (100ns units)
+      if (SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE)) {
+        WaitForSingleObject(timer, 20);
+        waited = true;
+      }
+      CloseHandle(timer);
+    }
+    if (!waited) {
+      Sleep(2);
     }
     unsigned long long elapsed = __rdtsc() - counter;
-    return double(elapsed) / std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+    double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+    if (ms <= 0) ms = 2.0;
+    return double(elapsed) / ms;
   }();
   return value;
 }

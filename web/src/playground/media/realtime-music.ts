@@ -216,6 +216,8 @@ async function pause(): Promise<void> {
 
 // stop 停止播放并关闭会话
 function stop(): void {
+  window.clearTimeout(promptTimer)
+  window.clearTimeout(configTimer)
   send({ type: 'playback', playback_control: 'stop' })
   send({ type: 'close' })
   socket?.close()

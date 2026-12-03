@@ -788,7 +788,7 @@ watch(schemaOpen, (open) => {
                 class="small stop-input"
                 :disabled="!supports('stopSequences')"
                 :placeholder="t('pg.addStopPlaceholder')"
-                @keydown.enter.prevent="addStop"
+                @keydown.enter.prevent="!$event.isComposing && addStop()"
               />
             </div>
             <div v-if="settings.stopSequences.length" class="chips">
@@ -826,7 +826,7 @@ watch(schemaOpen, (open) => {
               :value="settings.maxOutputTokens ?? outputLimit(model)"
               @input="onOutputLengthInput"
               @change="setOutputLength"
-              @keydown.enter.prevent="setOutputLength"
+              @keydown.enter.prevent="!$event.isComposing && setOutputLength($event)"
             />
             <p v-if="model?.capabilities?.output_continuation" class="setting-hint">
               {{ t('pg.outputContinuation') }}

@@ -1,6 +1,6 @@
 import { apiVisible } from '@/apiModels'
 import { splitReason } from '@/cooldowns'
-import type { Account, Cooldown, Model, ServiceConfig, UsagePair } from '@/types'
+import type { Account, Cooldown, ServiceConfig, UsagePair } from '@/types'
 
 // QuotaStatus 是账户在一个模型上的额度状态：available 可以接收请求，cooling 短时冷却，exhausted 额度用尽，unavailable 账户本身不可用
 export type QuotaStatus = 'available' | 'cooling' | 'exhausted' | 'unavailable'
@@ -16,23 +16,9 @@ export function usableAccount(account: Account): boolean {
   return account.enabled && usableStates.has(account.state)
 }
 
-// callableModels 返回账户目录中公开 API 提供、按账户权益能调用的模型：access_modes 为空时任何权益可用，含 3 时 Pro 与 Ultra 可用，含 4 时 Ultra 可用
-function callableModels(
-  account: Account,
-  catalog: Model[],
-  config: ServiceConfig | null,
-): string[] {
-  const modes = new Map(catalog.map((model) => [model.id, model.access_modes ?? []]))
-  return account.models.filter((id) => {
-    if (!apiVisible({ id }, config)) return false
-    const access = modes.get(id) ?? []
-    return (
-      access.length === 0 ||
-      (access.includes(3) &&
-        (account.benefit_tier === 'Pro' || account.benefit_tier === 'Ultra')) ||
-      (access.includes(4) && account.benefit_tier === 'Ultra')
-    )
-  })
+// callableModels 返回账户可以调用且公开 API 提供的模型：能否调用由后端按选号的同一判定给出，公开 API 是否提供由设置决定
+function callableModels(account: Account, config: ServiceConfig | null): string[] {
+  return account.callable_models.filter((id) => apiVisible({ id }, config))
 }
 
 // QuotaEntry 是一个账户在一个模型上的额度状态与决定它的冷却
@@ -88,7 +74,6 @@ function quotaEntry(account: Account, cooldown: Cooldown | undefined): QuotaEntr
 export function poolModels(
   accounts: Account[],
   cooldowns: Cooldown[],
-  catalog: Model[],
   now: number,
   config: ServiceConfig | null,
 ): Map<string, PoolModel> {
@@ -96,7 +81,7 @@ export function poolModels(
   const pool = new Map<string, PoolModel>()
   for (const account of accounts) {
     const own = active.get(account.id)
-    for (const id of callableModels(account, catalog, config)) {
+    for (const id of callableModels(account, config)) {
       let model = pool.get(id)
       if (model === undefined) {
         model = {
@@ -154,14 +139,13 @@ export interface PoolAccount {
 export function poolAccounts(
   accounts: Account[],
   cooldowns: Cooldown[],
-  catalog: Model[],
   now: number,
   config: ServiceConfig | null,
 ): PoolAccount[] {
   const active = activeCooldowns(cooldowns, now)
   return accounts.map((account) => {
     const own = active.get(account.id)
-    const models = callableModels(account, catalog, config)
+    const models = callableModels(account, config)
     const row: PoolAccount = {
       account,
       total: models.length,

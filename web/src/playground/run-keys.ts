@@ -19,16 +19,16 @@ export function useRunTooltip(running: () => boolean): ComputedRef<string> {
   )
 }
 
-// appends 与官网 _.cjd 一致：不在输入法组合中的 Alt 加 Enter 追加
+// appends 与官网 _.cjd 一致：不在输入法组合与连按中的 Alt 加 Enter 追加
 export function appends(event: KeyboardEvent): boolean {
-  return event.key === 'Enter' && event.altKey && !event.isComposing
+  return event.key === 'Enter' && event.altKey && !event.isComposing && !event.repeat
 }
 
-// submits 与官网 _.uT 一致：手机上不带修饰键的 Enter 换行，输入法组合与追加不运行；Ctrl + Enter 模式下 Mac 用 ⌘、其他平台用 Ctrl 加 Enter 运行，Enter 模式下不带 Shift 与该修饰键的 Enter 运行
+// submits 与官网 _.uT 一致：手机上不带修饰键的 Enter 换行，输入法组合、连按与追加不运行；Ctrl + Enter 模式下 Mac 用 ⌘、其他平台用 Ctrl 加 Enter 运行，Enter 模式下不带 Shift 与该修饰键的 Enter 运行
 export function submits(event: KeyboardEvent): boolean {
   const plain =
     event.key === 'Enter' && !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey
-  if ((phone && plain) || event.isComposing || appends(event)) return false
+  if ((phone && plain) || event.isComposing || event.repeat || appends(event)) return false
   const command = mac ? event.metaKey : event.ctrlKey
   return submitKey.value === 'ctrl-enter'
     ? event.key === 'Enter' && command

@@ -95,7 +95,6 @@ onScopeDispose(() => document.removeEventListener('keydown', onKeydown))
             type="button"
             ms-button
             class="ms-button-borderless ms-button-icon"
-            data-test-id="mermaid-toggle-code-button"
             :aria-label="toggleLabel"
             @click="showCode = !showCode"
           >
@@ -106,7 +105,6 @@ onScopeDispose(() => document.removeEventListener('keydown', onKeydown))
             type="button"
             ms-button
             class="ms-button-borderless ms-button-icon"
-            data-test-id="mermaid-copy-button"
             :aria-label="t('pg.copyCode')"
             @click="copyToClipboard(code)"
           >
@@ -117,7 +115,6 @@ onScopeDispose(() => document.removeEventListener('keydown', onKeydown))
             type="button"
             ms-button
             class="fullscreen-button ms-button-borderless ms-button-icon"
-            data-test-id="mermaid-fullscreen-button"
             :aria-label="fullscreenLabel"
             @click="fullscreen = !fullscreen"
           >
@@ -129,7 +126,6 @@ onScopeDispose(() => document.removeEventListener('keydown', onKeydown))
             type="button"
             ms-button
             class="ms-button-borderless ms-button-icon"
-            data-test-id="mermaid-expand-button"
             :aria-label="expandLabel"
             :aria-expanded="expanded"
             @click="expanded = !expanded"
@@ -168,6 +164,7 @@ onScopeDispose(() => document.removeEventListener('keydown', onKeydown))
   position: fixed;
   z-index: 1000;
   inset: 2.5vh 2.5vw;
+  top: calc(var(--desktop-titlebar, 0px) + 2.5vh);
   display: flex;
   flex-direction: column;
   border-radius: 20px;

@@ -52,14 +52,13 @@ type TranscriptionRequest struct {
 
 // TranscriptionResult 表示完整转录及其上游元数据
 type TranscriptionResult struct {
-	Text            string
-	Segments        []TranscriptMetadata
-	Usage           Usage
-	FinishReason    string
-	ProviderModel   string
-	FirstEvent      time.Duration
-	FirstContent    time.Duration
-	accessCheckedAt time.Time
+	Text          string
+	Segments      []TranscriptMetadata
+	Usage         Usage
+	FinishReason  string
+	ProviderModel string
+	FirstEvent    time.Duration
+	FirstContent  time.Duration
 }
 
 // TranscriptionService 定义音频转录公开端点所需能力
@@ -103,7 +102,6 @@ func (s *PooledService) Transcribe(ctx context.Context, request TranscriptionReq
 		checkedAt := lease.CheckedAt()
 		attempted[accountID] = struct{}{}
 		result, requestErr = s.transcribeWithLease(ctx, lease, request, startedAt)
-		result.accessCheckedAt = checkedAt
 		var releaseErr error
 		if owned {
 			releaseErr = lease.Release()

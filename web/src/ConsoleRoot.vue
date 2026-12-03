@@ -86,7 +86,7 @@ onMounted(() => {
       <div
         v-if="error"
         role="alert"
-        class="fixed top-4 right-4 z-50 max-w-sm rounded border border-red-500/40 bg-panel p-4 text-red-300"
+        class="fixed top-[calc(var(--desktop-titlebar,0px)+1rem)] right-4 z-50 max-w-sm rounded border border-red-500/40 bg-panel p-4 text-red-300"
       >
         {{ error }}
         <button type="button" class="ml-3 underline" @click="loadSession()">

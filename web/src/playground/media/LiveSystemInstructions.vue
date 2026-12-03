@@ -8,8 +8,9 @@ import { useInstructionPresets } from '@/playground/session'
 
 const open = defineModel<boolean>('open', { required: true })
 const text = defineModel<string>('text', { required: true })
-// locked 表示会话进行中，指令只读
-const props = defineProps<{ locked: boolean }>()
+// locked 表示会话进行中，指令只读；updatable 表示进行中的会话可以更新指令，面板显示更新按钮
+const props = defineProps<{ locked: boolean; updatable?: boolean }>()
+const emit = defineEmits<{ update: [] }>()
 const { t } = useI18n()
 // lockedTip 是会话进行中编辑区的官网提示
 const lockedTip = computed(() => (props.locked ? t('pg.liveSystemLocked') : ''))
@@ -74,6 +75,11 @@ const { presets, selected, title, saved, saveError, currentPreset, remember, cho
         :aria-label="t('pg.systemInstructions')"
         @input="remember"
       ></textarea>
+      <div v-if="updatable" class="update-row">
+        <button type="button" ms-button class="ms-button-primary" @click="emit('update')">
+          {{ t('pg.liveUpdateSession') }}
+        </button>
+      </div>
     </div>
   </UiSlidingPanel>
 </template>
@@ -104,6 +110,11 @@ const { presets, selected, title, saved, saveError, currentPreset, remember, cho
 .instructions {
   flex: 1;
   min-height: 200px;
+}
+
+.update-row {
+  display: flex;
+  justify-content: flex-end;
 }
 
 .saving-status {

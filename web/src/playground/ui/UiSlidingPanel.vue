@@ -83,7 +83,7 @@ function focusInitial(event: Event): void {
 .ms-panel {
   position: fixed;
   z-index: 901;
-  top: 0;
+  top: var(--desktop-titlebar, 0px);
   right: 0;
   bottom: 0;
   display: flex;

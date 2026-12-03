@@ -103,6 +103,7 @@ const sections: {
       'upstream_channels',
       'build_native_nonstream',
       'build_chat_models',
+      'build_chat_protocol',
       'generate_content_accounts',
       'init_timeout',
       'request_timeout',
@@ -1154,6 +1155,25 @@ async function saveConfig(): Promise<void> {
                 </p>
               </template>
               <UiSwitch id="setting-build-chat-models" v-model="form.build_chat_models" />
+            </SettingRow>
+            <SettingRow
+              v-if="form.build_chat_models"
+              :label="t('settings.buildChatProtocol')"
+              control-id="setting-build-chat-protocol"
+              :description="t('settings.buildChatProtocolHelp')"
+              effect="immediate"
+              :changed="changedFields.has('build_chat_protocol')"
+              :env="environmentKey('build_chat_protocol')"
+            >
+              <UiSelect
+                id="setting-build-chat-protocol"
+                v-model="form.build_chat_protocol"
+                :class="inputClass"
+              >
+                <option value="auto">{{ t('settings.buildChatProtocolAuto') }}</option>
+                <option value="agency">{{ t('settings.buildChatProtocolAgency') }}</option>
+                <option value="legacy">{{ t('settings.buildChatProtocolLegacy') }}</option>
+              </UiSelect>
             </SettingRow>
             <SettingRow
               v-if="accounts.length > 0 || form.generate_content_accounts"

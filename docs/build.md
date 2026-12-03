@@ -2,8 +2,8 @@
 
 AI Studio Build 页面的对话面板由写代码助手回复。服务把它作为生成通道 `assistant`，经模型名后缀 `-build` 调用，例如 `gemini-3.8-flash-build`。这是 Build 当前可用的通道，第 1 至 8 节定义：
 
-- 写代码助手的 RPC 与 `-build` 模型的目录与调度
-- 规范请求到 `CodeAssistantOffline` 的映射、对话历史转录与说明文件
+- 写代码助手的 RPC、协议选择（`agency` 与 `legacy`）与 `-build` 模型的目录与调度
+- 规范请求到 `StreamRunAgentTask`（`agency`）与 `CodeAssistantOffline`（`legacy`）的映射、对话历史转录与说明文件
 - 每轮的 RPC 顺序、应用与 trajectory 的续接
 - 任务流解码与错误处理
 
@@ -13,14 +13,23 @@ AI Studio Build 页面的对话面板由写代码助手回复。服务把它作�
 
 助手带有服务端的系统提示词，用量计入 Build 对话的额度：免费账户为免费请求，Google AI 订阅账户为订阅额度，与 Playground、Build 应用代理分别计算。`assistant` 是 `playground`、`build` 之外的第三个通道。
 
-第 1 至 8 节的 RPC 地址为 `https://alkalimakersuite-pa.clients6.google.com/$rpc/google.internal.alkali.applications.makersuite.v1.MakerSuiteService/<RPC>`，以下两个除外：
+第 1 至 8 节的 RPC 地址为 `https://alkalimakersuite-pa.clients6.google.com/$rpc/google.internal.alkali.applications.makersuite.v1.MakerSuiteService/<RPC>`，以下除外：
 
 | RPC | 服务 |
 | --- | --- |
+| `StreamRunAgentTask`、`CancelAgentTask` | `https://alkalimakersuiteapplets.pa.clients6.google.com/$rpc/google.internal.alkali.applications.makersuite.v1.applets.AppletGenerationService` |
 | `ApplyFileSystemOperation`、`GetBufferedLogs`、`StreamLogs` | 同一主机的 `google.alkali.boq.makersuite.makersuiteappletcontrol.proto.MakersuiteAppletControlService` |
 | `MintAppletAuthToken` | `https://alkalimakersuiteapplets.pa.clients6.google.com/$rpc/google.internal.alkali.applications.makersuite.v1.applets.AppletAuthService` |
 
 方法为 `POST`，正文为 `application/json+protobuf` 稀疏数组：protobuf field N 对应 JSON 索引 N-1，中间未设置的 field 写 `null`。
+
+### 协议选择（`BUILD_CHAT_PROTOCOL`）
+
+官网 Build 前端按账户页面启动数据 `TSDtV` 中的布尔标志 `45831005`（`_.SOc`，缺省为 `false`）选择上游协议：`true` 走新版 `agency`（`AppletGenerationService/StreamRunAgentTask` 与 `CancelAgentTask`），`false` 或缺失走旧版 `legacy`（`MakerSuiteService/CodeAssistantOffline` 等四接口）。
+
+- `BUILD_CHAT_PROTOCOL` 取值 `auto`（默认）、`agency` 或 `legacy`，保存后下一次请求生效；无效值记录校验错误并按 `auto` 运行
+- `auto` 模式下，两种 WAA 后端都在页面载入与重新载入时按官网 `TSDtV` `%.@.` 结构（`root[0][0][1]` 中 `[flagID, ..., boolVal]`）读取标志 `45831005` 并按账户刷新；缺失时按 `legacy` 运行，并在账户取值变化时记一次告警日志，协议或依据变化时记服务日志
+- 两条协议路径出错都不回退到另一套协议
 
 ## 2. 目录与调度
 
@@ -58,17 +67,18 @@ ListModels: gemini-3.8-flash（主能力码含 48）
 
 ## 3. 请求映射
 
-| 规范请求 | `CodeAssistantOffline` |
-| --- | --- |
-| contents | field 1，续接 trajectory 时只含续接位置之后的轮次 |
-| system | field 9 自定义指令；超过上限时为 field 1 第一轮开头的说明文件 |
-| 内置工具禁止说明 | field 9 开头 |
-| 函数声明 | field 9 中系统提示之前的函数调用说明；超过上限且函数调用说明也放不下时为说明文件 |
-| 思考强度或思考预算 | field 19 的 thinking level |
+| 规范请求 | `StreamRunAgentTask`（`agency`） | `CodeAssistantOffline`（`legacy`） |
+| --- | --- | --- |
+| contents | field 3，续接 trajectory 时只含续接位置之后的轮次 | field 1，续接 trajectory 时只含续接位置之后的轮次 |
+| system | field 5（`[null, null, <自定义指令>, null, null, 2]`）；超过上限时为 contents 第一轮开头的说明文件 | field 9 自定义指令；超过上限时为 field 1 第一轮开头的说明文件 |
+| 内置工具禁止说明 | 自定义指令开头 | field 9 开头 |
+| 函数声明 | 自定义指令中系统提示之前的函数调用说明；放不下时为说明文件 | field 9 中系统提示之前的函数调用说明；放不下时为说明文件 |
+| 思考强度或思考预算 | field 7 的 thinking level（`[1, null, null, <level>]`） | field 19 的 thinking level |
 
 - 上游请求只携带对话轮、系统提示、函数调用说明与思考强度；生成参数、结构化输出与安全设置使用助手的服务端设置
-- 内联附件按官网对话面板上传，对话轮中以 Part field 18 `[mime, 上传路径, 文件名, 字节数]` 引用：文件名为 `attachment-<序号>`，序号按附件在 field 1 中的顺序从 1 开始；上传见“附件上传”
-- 附件与说明文件的上传与新建应用、开启新 trajectory 的请求（`ListAppletTrajectories`、`ListCodeAssistantOfflineGenerations`）同时进行
+- 内联附件按官网对话面板上传，对话轮中以 Part field 18 `[mime, 上传路径, 文件名, 字节数]` 引用：文件名为 `attachment-<序号>` 加按 MIME 取的扩展名（常见的图片、PDF、文本、音频与视频类型，其余没有扩展名），序号按附件在 contents 中的顺序从 1 开始，字节数为 JSON 数字；上传见“附件上传”
+- 附件与说明文件的上传与新建应用、开启新 trajectory 的请求同时进行
+- 本节其余部分与第 5 节以 `legacy` 的字段号指称这些位置：field 1 为对话轮，field 9 为自定义指令，field 19 为 thinking level，field 21 为 trajectory ID；`agency` 中依次是 field 3、field 5 的第 3 项、field 7 的第 4 项与 field 2
 
 ### 自定义指令（field 9）
 
@@ -233,52 +243,65 @@ field 19 的 thinking level 取值：
 账户没有应用或应用已不存在（官网从 Build 首页输入第一条提示）：
   ListImportedProjects → ListCloudProjects → ListCloudApiKeys（WAA proof）
   [GenerateCloudApiKey（WAA proof）] → [CreateCloudProject（WAA proof） → GenerateCloudApiKey（WAA proof）]    （见“CreateApplet”的 API key）
-  CreateApplet（WAA proof） → StoreRecentApplet
+  CreateApplet（WAA proof）      （响应 field 4 为新建应用的初始 trajectory ID；StoreRecentApplet 在 CreateApplet 返回后异步发出，不阻塞首字）
 本进程第一次使用账户的应用（官网从 My apps 打开应用）：
-  GetApplet
-  GetCodeAssistantSnapshot、StoreRecentApplet、ProvisionAndInitializeApplet（WAA proof）、ListCodeAssistantFeatures、GetPendingArenaInteraction、
-  ListUnsetAppletSecrets、LoadCodeAssistantInteractionHistory、ListCodeAssistantOfflineGenerations、ListAppletTrajectories、ListAppletSecrets
+  GetApplet                      （响应 field 2 为服务端当前活跃 trajectory ID）
+  GetCodeAssistantSnapshot、ProvisionAndInitializeApplet（WAA proof）、ListCodeAssistantFeatures、GetPendingArenaInteraction、
+  ListUnsetAppletSecrets、LoadCodeAssistantInteractionHistory（field 6 传 GetApplet field 2）、ListAppletTrajectories、ListAppletSecrets
+  （legacy 模式另发 ListCodeAssistantOfflineGenerations；StoreRecentApplet 在后台异步发出）
   在后台与本轮同时进行：ApplyFileSystemOperation、GetBufferedLogs → StreamLogs、MintAppletAuthToken（生成服务停止时结束）
 开启新 trajectory（官网点 New chat）：
-  ListAppletTrajectories、ListCodeAssistantOfflineGenerations
-每轮：
-  /_/upload（field 1 中每个内联附件一次，与上面新建应用或开启新 trajectory 的请求同时进行）
-  CodeAssistantOffline（WAA proof）           → 任务 ID 与 trajectory ID
-  StreamCodeAssistantOfflineGeneration        → 步骤快照流，读到本轮回复结束或上游关闭
-  StreamCodeAssistantOfflineGeneration        （消息列表在回复完成前结束时再请求一次）
-  CodeAssistantOffline、StreamCodeAssistantOfflineGeneration（还没有输出正文与函数调用时回复为空、调用代码块缺失或无法解码、调用了被禁止的工作区工具，追加用户轮，最多 3 次）
+  agency：ListAppletTrajectories（客户端生成新 UUIDv4 作为 trajectory ID）
+  legacy：ListAppletTrajectories、ListCodeAssistantOfflineGenerations
+每轮（下一轮开始前如上一轮后置伴随任务仍在运行，先取消并等待其收尾，避免并发重叠）：
+  /_/upload（本轮每个内联附件一次，与上面新建应用或开启新 trajectory 的请求同时进行）
+  agency：
+    StreamRunAgentTask（WAA proof，Priority: u=0） → 步骤快照流，完整读至末尾游标哨兵帧与 EOF
+    StreamRunAgentTask（续接同 trajectory 与最新 cursor；仅在未输出正文与函数调用且回复为空/格式错/调用禁止工具时追加用户轮，最多 3 次）
+  legacy：
+    CodeAssistantOffline（WAA proof，Priority: u=0） → 任务 ID 与 trajectory ID
+    StreamCodeAssistantOfflineGeneration            → 步骤快照流，读到本轮回复结束或上游关闭（未完成前结束时再请求一次）
 新应用的第一段对话提交后：
   ListUnsetAppletSecrets、ListAppletTrajectories、ListAppletSecrets
+每轮结束在后台（含成功、取消与失败）：
+  MakerSuiteService/Log（携带本轮 runId、首字耗时、总耗时、轮次类型与工作区基础元数据）
 回复完整结束后在后台：
   新应用的第一段对话：ProvisionAndInitializeApplet（WAA proof）、ListAppletSecrets、ListUnsetAppletSecrets
                       → ApplyFileSystemOperation、SaveApplet、MintAppletAuthToken、GenerateCodeAssistantSuggestionChips（WAA proof）
   其余各轮：          ApplyFileSystemOperation、SaveApplet、ListAppletSecrets、ListUnsetAppletSecrets、GenerateCodeAssistantSuggestionChips（WAA proof）
   → StoreRecentApplet
 回复没有完整结束时在后台：
-  CancelCodeAssistantOfflineGeneration        （已取得任务 ID、流没有正常解码完成且任务没有以失败步骤结束时）
+  agency：CancelAgentTask（Priority: u=0，带 X-AIStudio-G1-Tier） → ListAppletSecrets
+  legacy：CancelCodeAssistantOfflineGeneration
 ```
 
-- 请求头的集合、顺序与取值和 Playground 文本请求的 `GenerateContent` 相同；权益头 `X-AIStudio-G1-Tier` 只随 `CodeAssistantOffline` 发送（Pro 为 `TIER1`、Ultra 为 `TIER2`、Plus 为 `TIER0`，Free 不带）
-- `CodeAssistantOffline` 由账户 WAA Worker 发送；标注 WAA proof 的应用与云项目 RPC 经账户 Worker 写入 fresh proof 后由账户的 MakerSuite Go HTTP transport 发送；其余 RPC 与附件上传经同一 transport，使用同一账户的 Cookie、UA 与出口
+- 请求头的集合、顺序与取值和 Playground 文本请求的 `GenerateContent` 相同；`StreamRunAgentTask`、`CodeAssistantOffline` 与 `CancelAgentTask` 携带 `Priority: u=0`；权益头 `X-AIStudio-G1-Tier` 随 `StreamRunAgentTask`、`CancelAgentTask` 与 `CodeAssistantOffline` 发送（Pro 为 `TIER1`、Ultra 为 `TIER2`，Free 与 Plus 不带）
+- `StreamRunAgentTask` 与 `CodeAssistantOffline` 由账户 WAA Worker 经可信输入 `RunProof`（不触发 Playground 的 New chat 与 2712/GA4 点击上报）生成 proof 并发送；标注 WAA proof 的应用与云项目 RPC 经账户 Worker 写入 fresh proof 后由账户的 MakerSuite Go HTTP transport 发送；其余 RPC 与附件上传经同一 transport，使用同一账户的 Cookie、UA 与出口
 - 伴随请求失败时以 WARN 记录 “Build 写代码助手伴随请求失败”，字段为 `account`、`method` 与 `error`，不影响本轮回复
-- 非流式请求同样读取任务流，收齐后输出；日志的“上游调用”记录 `stream` 模式、RPC `CodeAssistantOffline` 与原因 “Build 写代码助手使用服务端流，收集完成后返回”
+- 非流式请求同样读取任务流，收齐后输出；日志的“上游调用”记录 `stream` 模式与实际 RPC（`StreamRunAgentTask` 或 `CodeAssistantOffline`）及原因 “Build 写代码助手使用服务端流，收集完成后返回”
 
 ## 5. 对话与应用
 
 上游在应用的 trajectory 中保存对话：
 
-- 官网新建应用时，第一段对话的 trajectory ID 即应用 ID
-- 点 New chat 后，第一轮 `CodeAssistantOffline` 的 field 23 为 `1`，响应带新的 trajectory ID
-- 同一 trajectory 的后续轮次：field 1 只有新的 user 轮，field 6 为 `2`、field 14 为 `[2]`、field 21 为 trajectory ID
+- `agency` 协议下：
+  - 新建应用时，`CreateApplet` 响应 field 4 返回初始 `trajectoryId`（与 `appletId` 不同），首轮 `StreamRunAgentTask` 直接传入该 `trajectoryId`、field 8 为 `null`、省略 field 13，避免新建应用首轮分裂两条 trajectory
+  - 开启新对话（点 New chat）时，客户端生成随机大写 UUID v4 写入 `StreamRunAgentTask` field 2、field 8 为 `null`、省略 field 13
+  - 同一 trajectory 的后续轮次：field 3 只含新的 user 轮，field 2 为原 `trajectoryId`，field 8 为上一轮末尾游标哨兵帧返回的整数 `cursor`，field 13 为 `[interactionId, cursor]`
+  - 重开应用时读取 `GetApplet` 响应 field 2（服务端当前活跃 `trajectoryId`）传给 `LoadCodeAssistantInteractionHistory` field 6，并用响应 field 4、field 5 回填或更新活跃轨迹的游标与 `interactionId`
+  - 取消按钮发送 `AppletGenerationService/CancelAgentTask`（`[appletId, trajectoryId, stepId?]`）并补发 `ListAppletSecrets`
+- `legacy` 协议下：
+  - 官网新建应用时，第一段对话的 trajectory ID 即应用 ID；点 New chat 后第一轮 `CodeAssistantOffline` field 23 为 `1`，响应带新的 trajectory ID
+  - 同一 trajectory 的后续轮次：field 1 只有新的 user 轮，field 6 为 `2`、field 14 为 `[2]`、field 21 为 trajectory ID
+  - 停止按钮发送 `CancelCodeAssistantOfflineGeneration`
 - 之后的生成按原角色读取该 trajectory 以前的 user 轮与 model 轮（含思考与函数调用代码块）；取消的回复保存到取消处
-- 官网对话面板的回复没有重新生成按钮；停止按钮发送 `CancelCodeAssistantOfflineGeneration`，回复显示为已取消
 
 每个账户使用一个应用，应用 ID 与可续接的 trajectory 写在账户 `runtime-state.json` 的 `assistant` 中：
 
 ```json
 "assistant": {
   "id": "<APPLET_ID>",
-  "trajectories": [{"tip": "<续接位置>", "id": "<TRAJECTORY_ID>", "history_groups": 2}]
+  "trajectories": [{"tip": "<续接位置>", "id": "<TRAJECTORY_ID>", "cursor": 116, "interaction_id": "v1/default/aistudio_build/...", "protocol": "agency", "history_groups": 2}]
 }
 ```
 
@@ -287,7 +310,10 @@ field 19 的 thinking level 取值：
 | `id` | 账户的应用 ID |
 | `trajectories[].tip` | 请求所用 API key 与到本轮回复为止的对话摘要合成的 SHA-256，不含明文 key |
 | `trajectories[].id` | trajectory ID |
-| `trajectories[].history_groups` | 开启 trajectory 时转录在 field 9 中的开头分组数，没有转录时省略 |
+| `trajectories[].cursor` | `agency` 协议最近一轮末尾哨兵帧的游标整数，无游标时省略 |
+| `trajectories[].interaction_id` | `agency` 协议该 trajectory 对应的 `interactionId`，缺失时省略 |
+| `trajectories[].protocol` | 创建或最后续接该轨迹使用的协议（`agency` 或 `legacy`），缺失时省略 |
+| `trajectories[].history_groups` | 开启 trajectory 时转录在自定义指令中的开头分组数，没有转录时省略 |
 | `trajectories[].context` | trajectory 中最近一个说明文件的系统提示与函数声明的 SHA-256，没有说明文件时省略 |
 
 - 对话轮按连续的 model 轮与其余轮次分组，逐组累积 SHA-256 摘要。每组计入非思考正文 Part 直接连接后按空白归一的结果、函数调用的名称与键排序的参数、函数结果键排序的内容，其余 Part 去掉思考签名计入，内联数据以其 SHA-256 计入；调用 ID 不计入，客户端以不同格式回传同一回复时摘要相同
@@ -296,8 +322,9 @@ field 19 的 thinking level 取值：
 - 找不到时在账户的应用中开启新 trajectory，最后一组之前的对话轮转录在 field 9 或说明文件中，见第 3 节；包括新对话、重新生成、编辑或压缩过的历史、回到较早的回复另起分支、另一个 API key、上一轮回复没有完整结束或最后一组是 model 轮
 - 账户没有应用时照官网新建应用，新应用的应用 ID 写入 `assistant.id` 并清空 trajectory；之后该账户的全部对话都在这个应用中，应用保留在该 Google 账户的 My apps 中
 - 应用与续接位置保存在账户目录的运行状态中：同一 Google 账户在多个服务实例或账户目录中使用时，每份运行状态各自新建一个应用、各自续接；管理端删除账户时账户目录与运行状态一并删除，应用留在该 Google 账户的 My apps 中，再次导入该账户后新建应用
-- 本进程第一次使用账户的应用时照官网打开它，见“RPC 顺序”；`GetApplet` 返回 404 时新建应用。应用已被删除或续接的 trajectory 不存在时，`CodeAssistantOffline` 返回 404 code 5；已打开的应用上 `CodeAssistantOffline` 返回 404 且还没有取得任务 ID 时，删除本轮续接的续接位置，重新打开应用（应用已不存在时新建）后重新提交本轮一次
+- 本进程第一次使用账户的应用时照官网打开它，见“RPC 顺序”；`GetApplet` 返回 404 时新建应用。应用已被删除或续接的 trajectory 不存在时，`CodeAssistantOffline` 返回 404 code 5；已打开的应用上生成请求（`StreamRunAgentTask` 或 `CodeAssistantOffline`）返回 404 且还没有取得任务 ID 时，删除本轮续接的续接位置，重新打开应用（应用已不存在时新建）后重新提交本轮一次
 - 服务重启后从 `runtime-state.json` 读取应用与续接位置，打开应用后续接同一 trajectory
+- 同一应用在 `legacy` 与 `agency` 之间切换协议时：若原轨迹由 `legacy` 创建且重开 `LoadCodeAssistantInteractionHistory` 未返回有效游标，或在 `legacy` 模式下命中了 `agency` 创建的轨迹，服务在同一应用中按新协议开启新 trajectory 并完整转录先前对话历史，不跨协议混用轨迹游标
 
 ### 附件上传
 
@@ -310,9 +337,11 @@ field 19 的 thinking level 取值：
 
 两次请求都不带 `Authorization` 与 `X-Goog-Api-Key`。
 
+请求头顺序与官网一致：start 依次为 `user-agent`、`accept`、`accept-language`、`accept-encoding`、`referer`、`x-goog-hash`、`x-goog-upload-header-content-length`、`x-goog-upload-header-content-type`、`x-goog-upload-protocol`、`x-goog-upload-command`、`content-type`、`content-length: 0`、`origin`、`cookie`、`sec-fetch-*`、`te`；upload 依次为 `user-agent`、`accept`、`accept-language`、`accept-encoding`、`referer`、`content-type`、`x-goog-hash`、`x-goog-upload-command`、`x-goog-upload-offset`、`content-length`、`origin`、`cookie`、`sec-fetch-*`、`te`。
+
 | 步骤 | 地址 | 请求头 | 正文 | 响应 |
 | --- | --- | --- | --- | --- |
-| start | `https://aistudio.google.com/_/upload` | `X-Goog-Upload-Protocol: resumable`、`X-Goog-Upload-Command: start`、`X-Goog-Upload-Header-Content-Length`、`X-Goog-Upload-Header-Content-Type`、`X-Goog-Hash` | 空 | 200，`X-Goog-Upload-URL` 为上传地址 |
+| start | `https://aistudio.google.com/_/upload` | `Content-Type: application/x-www-form-urlencoded;charset=utf-8`、`X-Goog-Upload-Protocol: resumable`、`X-Goog-Upload-Command: start`、`X-Goog-Upload-Header-Content-Length`、`X-Goog-Upload-Header-Content-Type`、`X-Goog-Hash` | 空 | 200，`X-Goog-Upload-URL` 为上传地址 |
 | upload | `X-Goog-Upload-URL` | `Content-Type`、`X-Goog-Hash`、`X-Goog-Upload-Command: upload, finalize`、`X-Goog-Upload-Offset: 0` | 附件字节 | 200，`X-Goog-Upload-Status: final`，正文为上传路径 |
 
 ```text
@@ -325,14 +354,14 @@ field 19 的 thinking level 取值：
 
 | RPC | 正文 | 响应 |
 | --- | --- | --- |
-| `GetApplet` | `["<APPLET_ID>"]` | field 1 为应用 `[应用 ID, 创建时间, 修改时间, 元数据, ...]`，应用 field 7 为最近一次快照时间、field 12 为 `[开发环境地址]` |
+| `GetApplet` | `["<APPLET_ID>"]` | field 1 为应用 `[应用 ID, 创建时间, 修改时间, 元数据, ...]`，应用 field 7 为最近一次快照时间、field 12 为 `[开发环境地址]`；field 2 为当前活跃 `trajectoryId` |
 | `GetCodeAssistantSnapshot` | 有快照时 `["<APPLET_ID>",null,<快照时间>]`，没有快照时 `["<APPLET_ID>",true]` | 丢弃 |
-| `StoreRecentApplet` | `[[null,null,<应用引用>,"<标题>","<描述>",null,1]]` | `[]` |
+| `StoreRecentApplet` | `[[null,null,<应用引用>,"<标题>","<描述>",null,1]]`（后台异步） | `[]` |
 | `ProvisionAndInitializeApplet` | `["<APPLET_ID>",1,null,"<WAA_PROOF>"]`，proof 写入 field 4，binding 为应用 ID | field 1 为 `[开发环境地址]` |
 | `ListUnsetAppletSecrets`、`ListAppletTrajectories`、`GetPendingArenaInteraction` | `["<APPLET_ID>"]` | 丢弃 |
 | `ListCodeAssistantFeatures` | `[1]` | 丢弃 |
-| `LoadCodeAssistantInteractionHistory` | `["<APPLET_ID>",100,null,null,null,"<APPLET_ID>"]` | 丢弃 |
-| `ListCodeAssistantOfflineGenerations` | `[null,null,[1,2],["<APPLET_ID>"]]` | 丢弃 |
+| `LoadCodeAssistantInteractionHistory` | `["<APPLET_ID>",100,null,null,null,"<ACTIVE_TRAJECTORY_ID>"]`（`GetApplet` 无 field 2 时退回 `<APPLET_ID>`） | 读取 field 4（`cursor`）与 field 5（`[interactionId, cursor]`）回填活跃轨迹 |
+| `ListCodeAssistantOfflineGenerations` | `[null,null,[1,2],["<APPLET_ID>"]]`（仅 `legacy` 模式发送） | 丢弃 |
 | `ListAppletSecrets` | `["applets/<APPLET_ID>",100]` | 丢弃 |
 | `ApplyFileSystemOperation` | `[[[null,null,null,null,["."]]],null,null,null,"<APPLET_ID>"]` | 丢弃 |
 | `GetBufferedLogs`、`StreamLogs` | `[null,null,null,"<APPLET_ID>"]` | 丢弃 |
@@ -375,12 +404,41 @@ field 19 的 thinking level 取值：
 上游据首条提示生成应用的标题与描述。响应：
 
 ```json
-["<APPLET_ID>",["<APPLET_ID>",["1794569358",319443000],["1794569358",319443000],["<标题>","<描述>","<首条提示>",null,"default",null,null,null,[1],null,[1]],...]]
+["<APPLET_ID>",["<APPLET_ID>",["1794569358",319443000],["1794569358",319443000],["<标题>","<描述>","<首条提示>",null,"default",null,null,null,[1],null,[1]],...],null,"<INITIAL_TRAJECTORY_ID>"]
 ```
 
-服务读取 field 2 中的应用；缺少应用 ID 或元数据时返回协议错误 “缺少应用 ID 或元数据”。随后发送 `StoreRecentApplet`，正文为 `[[[<秒>,<纳秒>],null,<应用引用>,"Untitled","Generated by Gemini."]]`，时间戳为开始新建应用的时刻、精确到毫秒。
+服务读取 field 2 中的应用与 field 4 中的初始 `trajectoryId`；缺少应用 ID 或元数据时返回协议错误 “缺少应用 ID 或元数据”。`StoreRecentApplet` 在 `CreateApplet` 返回后记录当前时刻（精确到毫秒），以 `[[[<秒>,<纳秒>],null,<应用引用>,"Untitled","Generated by Gemini."]]` 在后台异步发送，不阻塞首轮生成。
 
-### CodeAssistantOffline
+### StreamRunAgentTask（`agency`）
+
+新应用首轮与开启新对话（9 元数组）：
+
+```json
+["<APPLET_ID>","<TRAJECTORY_ID>",[[[[null,"What is 6*7?"]],"user"]],"<WAA_PROOF>",[null,null,"<SYSTEM>",null,null,2],"models/gemini-4-hydrogen",[1,null,null,3],null,"<UUID>"]
+```
+
+续接已有 trajectory（13 元数组）：
+
+```json
+["<APPLET_ID>","<TRAJECTORY_ID>",[[[[null,"<新的 user 轮>"]],"user"]],"<WAA_PROOF>",[null,null,"<SYSTEM>",null,null,2],"models/gemini-4-hydrogen",[1,null,null,3],116,"<UUID>",null,null,null,["<INTERACTION_ID>",116]]
+```
+
+| field | 内容 |
+| ---: | --- |
+| 1 | 应用 ID |
+| 2 | `trajectoryId`（新应用首轮为 `CreateApplet` field 4；新对话为客户端生成的大写 UUID v4；续接为原 `trajectoryId`） |
+| 3 | 对话轮，编码与 Playground `GenerateContent` 的 contents 相同 |
+| 4 | WAA proof，binding 为 `<APPLET_ID>` 与 contents 各 Part（按 `_.$n` 取文本/Base64/Drive ID，Upload 取空）以空格连接 |
+| 5 | 选项数组 `[null,null,"<自定义指令>",null,null,2]`（`2` 为默认 React 框架） |
+| 6 | `models/<基础模型 ID>` |
+| 7 | 思考配置 `[1,null,null,<thinking level>]` |
+| 8 | 续接游标整数（首轮与新对话为 `null`） |
+| 9 | 每个请求新生成的大写 UUID v4（`runId`） |
+| 13 | 续接上下文 `["<INTERACTION_ID>", <cursor>]`（首轮与新对话省略） |
+
+响应为单次流式正文，每条消息为 `[步骤列表, trajectoryId, cursorStr, null, [interactionId, cursorStr]]`，末尾含 `step[11]=null, status=1` 游标哨兵帧。服务完整读完消息流与 EOF，避免向服务端发 `RST_STREAM(CANCEL)`。
+
+### CodeAssistantOffline（`legacy`）
 
 ```json
 [[[[[null,"What is 6*7?"]],"user"]],"<WAA_PROOF>",null,null,null,1,null,"models/gemini-3.8-flash","<SYSTEM>",null,null,"<APPLET_ID>",null,[2,null,2],null,1,null,null,[1,null,null,3],null,null,null,null,null,null,null,null,null,"<UUID>"]
@@ -430,27 +488,28 @@ WAA binding 与 Playground `GenerateContent` 相同：contents 各 Part 依次�
 
 | RPC | 正文 |
 | --- | --- |
+| `Log` | `[[["<RUN_ID>",[[null,<USER_CONTENT>,<TTFT_OR_NULL>,<TOTAL_DUR>,<MODEL_SUMMARY>,<TURN_TYPE>]],"<APPLET_ID>",[<元数据>,[["metadata.json","<BASE64>",null]]]]]]`（每轮成功/取消/失败均在后台发送） |
 | `SaveApplet` | `["<APPLET_ID>",<元数据>]` |
 | `StoreRecentApplet` | `[[[<秒>,<纳秒>],null,<应用引用>,"<标题>","<描述>"]]` |
 | `GenerateCodeAssistantSuggestionChips` | `[<对话>,"<WAA_PROOF>","<标题>","<描述>",null,"<APPLET_ID>"]` |
 
-- `SaveApplet` 的元数据取打开或新建应用时读到的元数据并补齐到 11 项，field 6 为应用 ID、field 8 为 `null`
+- `SaveApplet` 的元数据取打开或新建应用时读到的元数据并补齐到 11 项，field 6 为应用 ID、field 7 与 field 8 清空为 `null`
 - `GenerateCodeAssistantSuggestionChips` 的对话为请求的对话加本轮回复中各轮的非思考正文，每轮为 `[[[null,"<正文>"]...],"user"|"model"]`；proof 写入 field 2，binding 为这些正文以空格连接
+- 同一账户的下一轮 `-build` 请求发出前，如上一轮后置伴随任务仍在运行，先取消并等待其收尾，避免后置写操作与下一轮生成并发重叠
 
 其余伴随请求的正文见“打开应用”。
 
 ### 取消
 
-```json
-["<GENERATION_ID>","<APPLET_ID>"]
-```
+- `agency`：`AppletGenerationService/CancelAgentTask`，正文 `["<APPLET_ID>","<TRAJECTORY_ID>",<STEP_ID?>]`（携带 `Priority: u=0` 与 `X-AIStudio-G1-Tier`），随后补发 `ListAppletSecrets`
+- `legacy`：`MakerSuiteService/CancelCodeAssistantOfflineGeneration`，正文 `["<GENERATION_ID>","<APPLET_ID>"]`
 
-- 任务流正文关闭时结束请求，包括正常读完、客户端断开与停止序列截断；回复完整结束时写入续接位置并发送回复后的伴随请求，否则删除本轮续接的续接位置；生成服务停止时尚未发出的伴随请求不再发送
-- 已取得任务 ID、流没有正常解码完成且任务没有以失败步骤结束时，在后台以独立的 1 分钟期限发送一次 `CancelCodeAssistantOfflineGeneration`；任务已在上游结束时上游返回 400 `FAILED_PRECONDITION`，视为已停止；其他失败以 WARN 记录 “Build 写代码助手取消任务失败”，字段为 `account`、`method`、`applet` 与 `error`
+- 任务流正文关闭时结束请求，包括正常读完、客户端断开与停止序列截断；回复完整结束时写入续接位置并发送回复后的伴随请求，否则删除本轮续接的续接位置；每轮无论成功、取消或失败都在后台发送 `MakerSuiteService/Log`；生成服务停止时尚未发出的伴随请求不再发送
+- 已启动任务、流没有正常解码完成且任务没有以失败步骤结束时，在后台以独立的 1 分钟期限发送取消请求；任务已在上游结束（`FAILED_PRECONDITION` 或 `NOT_FOUND`）视为已停止；其他失败以 WARN 记录 “Build 写代码助手取消任务失败”，字段为 `account`、`method`、`applet` 与 `error`
 
 ## 6. 任务流
 
-响应根数组的 field 1 是消息列表，之后可带 google.rpc 状态 `[code, message, details?]`。下例为一次完整的纯问答，消息 1 是用户轮回显，消息 2 是完成的模型轮：
+响应根数组的 field 1 是消息列表，之后可带 google.rpc 状态 `[code, message, details?]`。下例为 `legacy` 的一次完整纯问答，消息 1 是用户轮回显，消息 2 是完成的模型轮：
 
 ```json
 [[
@@ -459,7 +518,7 @@ WAA binding 与 Playground `GenerateContent` 相同：contents 各 Part 依次�
 ]]
 ```
 
-消息为 `[null, null, [步骤...], trajectory ID]`。每条消息带若干步骤的当前快照，同一条消息可以同时含用户轮回显与模型轮。步骤字段：
+`legacy` 的消息为 `[null, null, [步骤...], trajectory ID]`，`agency` 的消息为 `[[步骤...], trajectory ID, 游标, 是否还有后续分段, [交互 ID, 游标]]`，两者的步骤字段相同。每条消息带若干步骤的当前快照，同一条消息可以同时含用户轮回显与模型轮。步骤字段：
 
 | field | 内容 |
 | ---: | --- |
@@ -479,8 +538,8 @@ Part 的 field 2 为文本，field 13 为 `1` 或 `true` 时是思考。只修�
 
 解码：
 
-1. 消息列表中每出现一个完整元素立即解码；消息 field 3 为 `null` 时跳过
-2. 每个步骤读取序号与状态，二者缺失或类型不符时返回带路径的协议错误。field 6 非空时：
+1. 消息列表中每出现一个完整元素立即解码；消息的步骤列表为 `null` 时跳过
+2. 每个步骤读取序号与状态，缺失或类型不符时返回带路径的协议错误；`agency` 的步骤可以没有序号，其中状态为 `1`、没有对话轮与工具动作的是流末尾的游标帧，跳过。field 6 非空时：
    - 状态为 `3` 的步骤跳过
    - 其余步骤在本轮已输出函数调用时，回复在调用处结束
    - 否则返回上游错误 “生成步骤失败: <消息>”，详情中与消息不同的文字以 `；` 接在后面，带额度标记时为 HTTP 429
@@ -503,11 +562,11 @@ Part 的 field 2 为文本，field 13 为 `1` 或 `true` 时是思考。只修�
    - `ask_question` 的问题为说明中交回函数调用的那句时不输出；此时本轮还没有输出函数调用且没有待闭合的调用代码块，则记为 `malformed_function_call`
    - 请求声明了函数且本轮还没有输出函数调用时，步骤执行了 `search_web` 与 `ask_question` 以外的工作区内置工具，则停止读取该任务后续步骤
 8. 状态为 `1` 的步骤含模型轮时，回复记为已完成。本轮在以下情况结束，之后不再读取后续消息与流尾状态：
-   - 消息中最后一个步骤状态为 `1`、含非思考正文且 field 10 为空：本轮回复结束
+   - `legacy` 的消息中最后一个步骤状态为 `1`、含非思考正文且 field 10 为空：本轮回复结束；`agency` 读到游标帧与流结束
    - 输出函数调用之后模型继续输出非空白正文、调用了被禁止的工作区内置工具、或发出交回函数调用的 `ask_question` 而没有函数调用：本轮任务在该步骤处结束，任务流关闭后取消生成任务
    - 输出函数调用之后的步骤失败：本轮回复同样在调用处结束；任务已经结束，不再取消
 9. 消息列表结束后读取流尾状态：code 0 为成功，其他 code 按“错误正文与状态码”的表换算 HTTP 状态。上游有时在模型步骤仍为状态 `2` 时正常结束消息列表：
-   - 此时以同一任务 ID 与应用再请求一次 `StreamCodeAssistantOfflineGeneration`；已完成的任务立即返回状态为 `1` 的最终快照与用量，按同一组规则继续解码，已输出的正文与函数调用不重复输出
+   - 此时重连任务流一次：`legacy` 以同一任务 ID 与应用再请求 `StreamCodeAssistantOfflineGeneration`，`agency` 以同一 trajectory、最新游标与空的对话轮再请求 `StreamRunAgentTask`；`agency` 的消息标明还有后续分段时同样重连，最多 3 次。已完成的任务立即返回状态为 `1` 的最终快照与用量，按同一组规则继续解码，已输出的正文与函数调用不重复输出
    - 重新打开的任务流仍在模型步骤完成前结束时，已解出函数调用或写出正文则以已有内容结束本轮，任务流关闭后取消生成任务
    - 这种情况下本轮不写入续接位置，下一轮开启新 trajectory 并转录历史
 10. 本轮回复结束或流关闭时回复已完成：依次输出暂缓的文本、记录的搜索 grounding、用量之和，再以 `stop` 结束（无法解码的 `function_calls` 块或调用了被禁止的工作区内置工具且没有解出函数调用时为 `malformed_function_call`）；回复没有完成、也没有函数调用与正文时返回协议错误 “流结束前没有完成的模型回复”
@@ -560,36 +619,34 @@ HTTP 非 200 响应解码为协议错误，保留 HTTP 状态、google.rpc code�
 | 上游 RPC 或附件上传返回非 200 | 换号与冷却 |
 | 流尾状态非 0 | 换号与冷却 |
 | 伴随请求失败 | WARN 日志 |
-| 步骤失败 | HTTP 502 或 429 |
+| 步骤失败 | HTTP 502、429 或 403 |
 | 应用 ID、任务 ID、trajectory ID 缺失 | 协议错误，HTTP 502 |
 | 流结构不符 | 协议错误，HTTP 502 |
 | 流关闭时没有完成的回复、函数调用与正文 | 协议错误，HTTP 502 |
 
-- 上游 RPC 指应用与云项目 RPC、`CodeAssistantOffline` 与任务流。非 200 响应与流尾状态按“错误正文与状态码”解码与换算，冷却 scope 为 `-build` 模型 ID；首个语义事件之后的错误以流内 error 结束
-- `CodeAssistantOffline` 返回 404 时，先按“对话与应用”重新打开或新建应用
+- 上游 RPC 指应用与云项目 RPC、`StreamRunAgentTask`、`CodeAssistantOffline` 与任务流。非 200 响应与流尾状态按“错误正文与状态码”解码与换算，冷却 scope 为 `-build` 模型 ID；首个语义事件之后的错误以流内 error 结束
+- `StreamRunAgentTask` 或 `CodeAssistantOffline` 返回 404 时，先按“对话与应用”重新打开或新建应用
 - 伴随请求失败只记录日志，本轮回复照常返回
-- 步骤失败指步骤 field 6 非空、状态不是 `3` 且本轮还没有输出函数调用：返回 HTTP 502，消息为 “生成步骤失败: <上游消息>”，按 5xx 处理
+- 步骤失败指步骤 field 6 非空、状态不是 `3` 且本轮还没有输出函数调用：默认返回 HTTP 502，消息为 “生成步骤失败: <上游消息>”，按 5xx 处理；`agency` 流中出现先发通用失败帧、后续帧（`step[11]=null`）带 `detail[5]=="ACCOUNT_VERIFICATION_REQUIRED"` 与验证链接时，合并两帧并映射为 HTTP 403 / google.rpc code 7（`Metadata["link"]` 保留验证页地址），按账户需要验证处理而不报 502
 - 步骤失败带额度标记时为 HTTP 429：通用额度按短期限额冷却，每用户额度按无恢复时间的套餐限额递增冷却
 
 ## 8. 实现位置
 
 | 路径 | 职责 |
 | --- | --- |
-| `internal/aistudio/assistant.go` | 写代码助手请求 |
-| `internal/aistudio/assistant_stream.go` | 写代码助手任务流解码 |
-| `internal/aistudio/assistant_applet.go` | 写代码助手应用 RPC |
-| `internal/aistudio/assistant_session.go` | 应用与续接位置 |
+| `internal/aistudio/assistant.go` | 写代码助手的目录条目派生、附件改写、双协议请求编码、协议选择、提交目标、追加用户轮与取消 |
+| `internal/aistudio/assistant_stream.go` | 写代码助手 `agency`/`legacy` 任务流解码（含函数调用代码块、提问与网页搜索步骤）与验证错误映射 |
+| `internal/aistudio/assistant_applet.go` | 账户应用的打开、新建、云项目与 API key、应用 RPC 的 proof、每轮 `Log` 与后置伴随让位 |
+| `internal/aistudio/assistant_session.go` | 账户运行状态中的应用与续接位置（含 `cursor`、`interaction_id`、`protocol`）、对话所在账户 |
+| `internal/camoufoxnative/page_flags.go` | 官网页面 `TSDtV` 布尔标志 `45831005` 官方结构解析 |
+| `internal/aistudio/runtime_native.go` | Build 受保护生成 RPC 的 `RunProof` 与 `Priority: u=0` |
 | `internal/aistudio/transport_http.go` | 写代码助手附件上传 |
 | `internal/aistudio/models.go` | 能力码 48 与 `-build` 条目追加 |
 | `internal/aistudio/channel.go` | `assistant` 通道与单账户串行 |
-| `internal/aistudio/service.go` | binding 与 proof field |
+| `internal/aistudio/service.go` | binding、proof field 与热更新协议模式 |
 | `internal/aistudio/upload.go` | 保留内联附件 |
-| `internal/app/runtime.go` | 对话所在账户优先 |
-
-- `assistant.go`：写代码助手的目录条目派生、附件改写、`CodeAssistantOffline` 编码、提交目标、追加用户轮与取消
-- `assistant_stream.go`：写代码助手任务流的解码，含函数调用代码块、提问与网页搜索步骤
-- `assistant_applet.go`：账户应用的打开、新建、云项目与 API key、伴随请求与应用 RPC 的 proof
-- `assistant_session.go`：账户运行状态中的应用与 trajectory 续接位置、对话所在账户
+| `internal/app/runtime.go` | 对话所在账户优先与 `BUILD_CHAT_PROTOCOL` 热配置传递 |
+| `internal/config/config.go` | `BUILD_CHAT_PROTOCOL` 解析与校验 |
 
 ## 9. Build 应用代理通道（已停用）
 

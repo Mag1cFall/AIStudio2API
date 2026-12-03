@@ -47,10 +47,11 @@ func New() Rhythm {
 	}
 }
 
-// sample 取 values 中的一个值加上 ±1.5 ms 的均匀抖动，限制在 values 的最小与最大值之间
+// sample 取 values 中的一个值，在 values 的最小与最大值之间、该值 ±1.5 ms 的范围内均匀采样
 func sample(values []float64) float64 {
-	value := values[rand.IntN(len(values))] + rand.Float64()*3 - 1.5
-	return min(max(value, slices.Min(values)), slices.Max(values))
+	base := values[rand.IntN(len(values))]
+	low, high := max(slices.Min(values), base-1.5), min(slices.Max(values), base+1.5)
+	return low + rand.Float64()*(high-low)
 }
 
 // Duration 返回毫秒间隔对应的时长

@@ -9,19 +9,31 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/Mag1cFall/AIStudio2API/internal/camoufoxnative"
 	"github.com/google/uuid"
 )
 
-// AssistantStreamDecoder 把写代码助手的步骤快照解码为增量事件
+// AssistantStreamDecoder 把写代码助手 StreamRunAgentTask 或旧版 StreamCodeAssistantOfflineGeneration 的步骤快照解码为增量事件
 type AssistantStreamDecoder struct {
+	// Legacy 为真时解码旧版 StreamCodeAssistantOfflineGeneration 帧（步骤在 msg[2]）；为假时解码 agency StreamRunAgentTask 帧（步骤在 msg[0]）
+	Legacy bool
 	// Functions 是请求声明的函数名，不为空时正文中的调用代码块解码为函数调用
 	Functions []string
-	// Reopen 以同一任务重新打开任务流
-	Reopen    func() (io.ReadCloser, error)
-	emitted   map[int64][]string
-	usage     map[int64]Usage
-	searched  map[int64]bool
-	grounding *GroundingMetadata
+	// Reopen 在流分段（hasMore）或回复完成前正常结束时重连同一任务
+	Reopen func() (io.ReadCloser, error)
+	// OnMeta 在 agency 流收到 trajectory、游标、交互 ID 或首个用户步骤号时通知调用方
+	OnMeta        func(trajectory string, cursor int64, interactionID string, cancelStep *int64)
+	emitted       map[int64][]string
+	usage         map[int64]Usage
+	searched      map[int64]bool
+	grounding     *GroundingMetadata
+	trajectory    string
+	cursor        int64
+	interactionID string
+	hasMore       bool
+	cancelStep    *int64
+	// pendingErr 暂存不带详情的泛化失败步骤，以便继续读取紧随其后的详因错误步骤
+	pendingErr *RPCError
 	// searches 是已完成的 search_web 的查询与摘要，供下一轮补回对话历史
 	searches []string
 	// held 是扣下的正文：可能的代码块围栏开头，或尚未结束的调用候选代码块
@@ -36,7 +48,7 @@ type AssistantStreamDecoder struct {
 	lastStep    int64
 	wroteText   bool
 	finished    bool
-	// answered 表示最近解码的步骤是已完成、含正文且没有工具动作的模型步骤，即本轮回复结束
+	// answered 仅用于旧版 StreamCodeAssistantOfflineGeneration：表示最近解码的步骤是已完成、含正文且没有工具动作的模型步骤，即本轮回复结束
 	answered bool
 	// stopped 表示不再读取本任务后续步骤：函数调用之后模型继续输出正文、上游后续步骤失败，或模型调用了被禁止的工作区工具、交回的提问缺少调用块
 	stopped bool
@@ -44,16 +56,26 @@ type AssistantStreamDecoder struct {
 	failed bool
 }
 
-// DecodeAssistantStream 解码 StreamCodeAssistantOfflineGeneration 响应并把事件交给 emit
-// 消息列表在回复完成前正常结束时经 Reopen 重新打开一次任务流继续读取
+// DecodeAssistantStream 解码 StreamRunAgentTask 或 StreamCodeAssistantOfflineGeneration 的响应并把事件交给 emit
+// 响应带 hasMore 或消息列表在回复完成前正常结束时经 Reopen 重连任务流继续读取
 // 停止读取与以已有内容结束本轮的条件见 docs/build.md 的“任务流”一节
 func DecodeAssistantStream(source io.Reader, decoder *AssistantStreamDecoder, emit func(Event) error) error {
 	err := decodeAssistantMessages(source, decoder, emit)
-	if err == nil && !decoder.finished && !decoder.stopped && decoder.Reopen != nil {
-		var reopened io.ReadCloser
-		if reopened, err = decoder.Reopen(); err == nil {
-			err = errors.Join(decodeAssistantMessages(reopened, decoder, emit), reopened.Close())
+	for reopened := 0; err == nil && !decoder.stopped && decoder.pendingErr == nil && decoder.Reopen != nil; reopened++ {
+		if !decoder.hasMore && (decoder.finished || reopened >= 1) {
+			break
 		}
+		if reopened >= 3 {
+			break
+		}
+		decoder.hasMore = false
+		decoder.answered = false
+		var next io.ReadCloser
+		next, err = decoder.Reopen()
+		if err != nil {
+			break
+		}
+		err = errors.Join(decodeAssistantMessages(next, decoder, emit), next.Close())
 	}
 	if err != nil {
 		return err
@@ -70,14 +92,23 @@ func DecodeAssistantStream(source io.Reader, decoder *AssistantStreamDecoder, em
 	return nil
 }
 
+// streamMethod 返回当前解码器对应的上游流式 RPC 名称
+func (d *AssistantStreamDecoder) streamMethod() string {
+	if d.Legacy {
+		return assistantLegacyStreamMethod
+	}
+	return assistantStreamMethod
+}
+
 // decodeAssistantMessages 读取一条任务流的消息列表与流尾状态
 func decodeAssistantMessages(source io.Reader, decoder *AssistantStreamDecoder, emit func(Event) error) error {
+	method := decoder.streamMethod()
 	reader := &streamReadRecorder{source: source}
 	stream := json.NewDecoder(newSparseJSONReader(reader))
 	stream.UseNumber()
 	index := 0
 	fail := func(path string, detail string) error {
-		return reader.failure(assistantStreamMethod, index, &ProtocolEvidenceError{Method: assistantStreamMethod, Path: path, Detail: detail})
+		return reader.failure(method, index, &ProtocolEvidenceError{Method: method, Path: path, Detail: detail})
 	}
 	if token, err := stream.Token(); err != nil || token != json.Delim('[') {
 		return fail("$", "根值不是数组")
@@ -112,36 +143,115 @@ func decodeAssistantMessages(source io.Reader, decoder *AssistantStreamDecoder, 
 			if err := stream.Decode(&raw); err != nil {
 				return fail("$", err.Error())
 			}
-			if err := trailerError(assistantStreamMethod, raw); err != nil {
+			if err := trailerError(method, raw); err != nil {
 				return err
 			}
 		}
+		_, _ = stream.Token()
+		if !decoder.Legacy {
+			_, _ = io.Copy(io.Discard, source)
+		}
 	}
-	return reader.failure(assistantStreamMethod, index, nil)
+	return reader.failure(method, index, nil)
 }
 
-// Decode 解码一条消息 [null, null, [步骤...], trajectory ID]：步骤 field 1 为对话轮、6 为错误（状态为 3 时不终止任务）、10 为工具动作、12 为序号、13 为状态（1 完成、2 进行中、4 失败）、16 为用量
+// notifyMeta 把当前已收到的 trajectory、游标、交互 ID 与取消步骤号通知调用方
+func (d *AssistantStreamDecoder) notifyMeta() {
+	if d.OnMeta != nil {
+		d.OnMeta(d.trajectory, d.cursor, d.interactionID, d.cancelStep)
+	}
+}
+
+// Decode 解码一条任务流消息：
+// agency 模式为 [[步骤...], trajectory ID, 游标字符串, hasMore, [交互 ID, 游标字符串]]；
+// legacy 模式为 [null, null, [步骤...], trajectory ID]
 func (d *AssistantStreamDecoder) Decode(raw json.RawMessage, path string) ([]Event, error) {
 	if d.emitted == nil {
 		d.emitted = make(map[int64][]string)
 		d.usage = make(map[int64]Usage)
 		d.searched = make(map[int64]bool)
 	}
+	method := d.streamMethod()
 	message, err := rawArray(raw, path, raw)
 	if err != nil {
-		return nil, withMethod(err, assistantStreamMethod)
+		return nil, withMethod(err, method)
 	}
-	stepsRaw := rawAt(message, 2)
+	stepsIndex := 0
+	if d.Legacy {
+		stepsIndex = 2
+	} else {
+		metaChanged := false
+		if trajRaw := rawAt(message, 1); !isJSONNull(trajRaw) {
+			traj, err := rawString(trajRaw, path+"[1]", raw)
+			if err != nil {
+				return nil, withMethod(err, method)
+			}
+			if traj != "" && traj != d.trajectory {
+				d.trajectory = traj
+				metaChanged = true
+			}
+		}
+		if cursorRaw := rawAt(message, 2); !isJSONNull(cursorRaw) {
+			cursor, err := rawInt64(cursorRaw, path+"[2]", raw)
+			if err != nil {
+				return nil, withMethod(err, method)
+			}
+			if cursor > d.cursor {
+				d.cursor = cursor
+				metaChanged = true
+			}
+		}
+		if moreRaw := rawAt(message, 3); !isJSONNull(moreRaw) {
+			more, err := rawBool(moreRaw, path+"[3]", raw)
+			if err != nil {
+				return nil, withMethod(err, method)
+			}
+			if more {
+				d.hasMore = true
+			}
+		}
+		if pairRaw := rawAt(message, 4); !isJSONNull(pairRaw) {
+			pair, err := rawArray(pairRaw, path+"[4]", raw)
+			if err != nil {
+				return nil, withMethod(err, method)
+			}
+			if idRaw := rawAt(pair, 0); !isJSONNull(idRaw) {
+				id, err := rawString(idRaw, path+"[4][0]", raw)
+				if err != nil {
+					return nil, withMethod(err, method)
+				}
+				if id != "" && id != d.interactionID {
+					d.interactionID = id
+					metaChanged = true
+				}
+			}
+			if pairCursorRaw := rawAt(pair, 1); !isJSONNull(pairCursorRaw) {
+				pairCursor, err := rawInt64(pairCursorRaw, path+"[4][1]", raw)
+				if err != nil {
+					return nil, withMethod(err, method)
+				}
+				if pairCursor > d.cursor {
+					d.cursor = pairCursor
+					metaChanged = true
+				}
+			}
+		}
+		if metaChanged {
+			d.notifyMeta()
+		}
+	}
+	stepsRaw := rawAt(message, stepsIndex)
 	if isJSONNull(stepsRaw) {
 		return nil, nil
 	}
-	steps, err := rawArray(stepsRaw, path+"[2]", raw)
+	stepsPath := fmt.Sprintf("%s[%d]", path, stepsIndex)
+	steps, err := rawArray(stepsRaw, stepsPath, raw)
 	if err != nil {
-		return nil, withMethod(err, assistantStreamMethod)
+		return nil, withMethod(err, method)
 	}
 	var events []Event
 	for stepIndex, stepRaw := range steps {
-		stepPath := fmt.Sprintf("%s[2][%d]", path, stepIndex)
+		stepPath := fmt.Sprintf("%s[%d]", stepsPath, stepIndex)
 		stepEvents, err := d.decodeStep(stepRaw, stepPath, raw)
 		if err != nil {
 			return nil, err
@@ -155,21 +265,29 @@ func (d *AssistantStreamDecoder) Decode(raw json.RawMessage, path string) ([]Eve
 }
 
 func (d *AssistantStreamDecoder) decodeStep(raw json.RawMessage, path string, evidence json.RawMessage) ([]Event, error) {
+	method := d.streamMethod()
 	d.answered = false
 	step, err := rawArray(raw, path, evidence)
 	if err != nil {
-		return nil, withMethod(err, assistantStreamMethod)
+		return nil, withMethod(err, method)
 	}
-	number, err := rawInt64(rawAt(step, 11), path+"[11]", evidence)
-	if err != nil {
-		return nil, withMethod(err, assistantStreamMethod)
+	var number int64
+	hasNumber := false
+	if numberRaw := rawAt(step, 11); !isJSONNull(numberRaw) {
+		number, err = rawInt64(numberRaw, path+"[11]", evidence)
+		if err != nil {
+			return nil, withMethod(err, method)
+		}
+		hasNumber = true
+	} else if d.Legacy {
+		return nil, withMethod(&ProtocolEvidenceError{Method: method, Path: path + "[11]", Detail: "缺少步骤序号", Raw: cloneRaw(evidence)}, method)
 	}
 	status, err := rawInt64(rawAt(step, 12), path+"[12]", evidence)
 	if err != nil {
-		return nil, withMethod(err, assistantStreamMethod)
+		return nil, withMethod(err, method)
 	}
 	if failure := rawAt(step, 5); !isJSONNull(failure) {
-		failed, err := decodeAssistantFailure(failure, path+"[5]", evidence)
+		failed, hasDetail, err := decodeAssistantFailure(method, failure, path+"[5]", evidence)
 		if err != nil {
 			return nil, err
 		}
@@ -181,10 +299,19 @@ func (d *AssistantStreamDecoder) decodeStep(raw json.RawMessage, path string, ev
 			d.stopped = true
 			return nil, nil
 		}
-		return nil, failed
+		if hasDetail || d.Legacy {
+			d.pendingErr = nil
+			return nil, failed
+		}
+		d.pendingErr = failed
+		return nil, nil
+	}
+	// StreamRunAgentTask 在本轮正常结束时以序号为 null、状态为 1 的空步骤携带最终游标；继续读完流尾 ]] 与 EOF，不提前断流
+	if !d.Legacy && !hasNumber && status == 1 && isJSONNull(rawAt(step, 0)) && isJSONNull(rawAt(step, 9)) {
+		return nil, nil
 	}
 	if usageRaw := rawAt(step, 15); !isJSONNull(usageRaw) && status == 1 {
-		usage, err := decodeAssistantUsage(usageRaw, path+"[15]", evidence)
+		usage, err := decodeAssistantUsage(method, usageRaw, path+"[15]", evidence)
 		if err != nil {
 			return nil, err
 		}
@@ -196,7 +323,7 @@ func (d *AssistantStreamDecoder) decodeStep(raw json.RawMessage, path string, ev
 	if actionRaw := rawAt(step, 9); !isJSONNull(actionRaw) && status == 1 && !d.searched[number] {
 		action, err := rawArray(actionRaw, path+"[9]", evidence)
 		if err != nil {
-			return nil, withMethod(err, assistantStreamMethod)
+			return nil, withMethod(err, method)
 		}
 		if err := d.decodeSearch(action, path+"[9]", evidence); err != nil {
 			return nil, err
@@ -213,25 +340,33 @@ func (d *AssistantStreamDecoder) decodeStep(raw json.RawMessage, path string, ev
 	if !isJSONNull(contentsRaw) {
 		contents, err := rawArray(contentsRaw, path+"[0]", evidence)
 		if err != nil {
-			return nil, withMethod(err, assistantStreamMethod)
+			return nil, withMethod(err, method)
 		}
 		partOffset := 0
 		for contentIndex, contentRaw := range contents {
 			contentPath := fmt.Sprintf("%s[0][%d]", path, contentIndex)
 			content, err := rawArray(contentRaw, contentPath, evidence)
 			if err != nil {
-				return nil, withMethod(err, assistantStreamMethod)
+				return nil, withMethod(err, method)
 			}
 			role, err := rawString(rawAt(content, 1), contentPath+"[1]", evidence)
 			if err != nil {
-				return nil, withMethod(err, assistantStreamMethod)
+				return nil, withMethod(err, method)
+			}
+			if role == "user" {
+				if !d.Legacy && d.cancelStep == nil && hasNumber && number > 0 {
+					stepIndex := number - 1
+					d.cancelStep = &stepIndex
+					d.notifyMeta()
+				}
+				continue
 			}
 			if role != "model" {
 				continue
 			}
 			parts, err := rawArray(rawAt(content, 0), contentPath+"[0]", evidence)
 			if err != nil {
-				return nil, withMethod(err, assistantStreamMethod)
+				return nil, withMethod(err, method)
 			}
 			for partIndex, partRaw := range parts {
 				partEvents, err := d.decodePart(number, partOffset+partIndex, partRaw, fmt.Sprintf("%s[0][%d]", contentPath, partIndex), evidence)
@@ -243,9 +378,11 @@ func (d *AssistantStreamDecoder) decodeStep(raw json.RawMessage, path string, ev
 			partOffset += len(parts)
 			if status == 1 {
 				d.finished = true
+				if d.Legacy && d.wroteText && !d.called && !d.malformed && !d.invalidTool && isJSONNull(rawAt(step, 9)) {
+					d.answered = true
+				}
 			}
 		}
-		d.answered = status == 1 && isJSONNull(rawAt(step, 9)) && d.wroteText && d.lastStep == number
 	}
 	if invalidAction && len(d.Functions) > 0 && !d.called {
 		d.invalidTool = true
@@ -257,32 +394,37 @@ func (d *AssistantStreamDecoder) decodeStep(raw json.RawMessage, path string, ev
 	return events, nil
 }
 
-// decodeAssistantFailure 解码错误步骤 field 6：field 1 为错误文字，field 2 为详情（1 消息、2 调试信息、3 内部错误详情、4 通用额度、5 每用户额度）；带额度标记时为 HTTP 429 与协议错误码 8，否则为 HTTP 502
-func decodeAssistantFailure(raw json.RawMessage, path string, evidence json.RawMessage) (*RPCError, error) {
+// decodeAssistantFailure 解码错误步骤 field 6：field 1 为错误文字，field 2 为详情（1 消息、2 调试信息、3 内部错误详情、4 通用额度、5 每用户额度、6 错误原因码、7 键值元数据）；
+// 账户验证门控（ACCOUNT_VERIFICATION_REQUIRED 或官网验证提示）映射为 HTTP 403、协议错误码 7，带额度标记时为 HTTP 429 与协议错误码 8，否则为 HTTP 502；第二个返回值表示是否带有详情
+func decodeAssistantFailure(method string, raw json.RawMessage, path string, evidence json.RawMessage) (*RPCError, bool, error) {
 	values, err := rawArray(raw, path, evidence)
 	if err != nil {
-		return nil, withMethod(err, assistantStreamMethod)
+		return nil, false, withMethod(err, method)
 	}
 	message, err := rawString(rawAt(values, 0), path+"[0]", evidence)
 	if err != nil {
-		return nil, withMethod(err, assistantStreamMethod)
+		return nil, false, withMethod(err, method)
 	}
-	failure := &RPCError{Method: assistantStreamMethod, StatusCode: http.StatusBadGateway, Message: "生成步骤失败: " + message}
+	failure := &RPCError{Method: method, StatusCode: http.StatusBadGateway, Message: "生成步骤失败: " + message}
+	denied := camoufoxnative.DenialForMessage(message) != nil
+	if denied {
+		failure.StatusCode, failure.Code, failure.Message = http.StatusForbidden, 7, message
+	}
 	detailRaw := rawAt(values, 1)
 	if isJSONNull(detailRaw) {
-		return failure, nil
+		return failure, false, nil
 	}
 	detail, err := rawArray(detailRaw, path+"[1]", evidence)
 	if err != nil {
-		return nil, withMethod(err, assistantStreamMethod)
+		return nil, false, withMethod(err, method)
 	}
 	for index := range 3 {
 		if text := rawAt(detail, index); !isJSONNull(text) {
 			value, err := rawString(text, fmt.Sprintf("%s[1][%d]", path, index), evidence)
 			if err != nil {
-				return nil, withMethod(err, assistantStreamMethod)
+				return nil, false, withMethod(err, method)
 			}
-			if value != "" && value != message {
+			if value != "" && value != message && !denied {
 				failure.Message += "；" + value
 			}
 		}
@@ -291,7 +433,7 @@ func decodeAssistantFailure(raw json.RawMessage, path string, evidence json.RawM
 		if flag := rawAt(detail, index); !isJSONNull(flag) {
 			quota, err := rawBool(flag, fmt.Sprintf("%s[1][%d]", path, index), evidence)
 			if err != nil {
-				return nil, withMethod(err, assistantStreamMethod)
+				return nil, false, withMethod(err, method)
 			}
 			if quota {
 				failure.StatusCode, failure.Code = http.StatusTooManyRequests, 8
@@ -301,14 +443,49 @@ func decodeAssistantFailure(raw json.RawMessage, path string, evidence json.RawM
 			}
 		}
 	}
-	return failure, nil
+	if reasonRaw := rawAt(detail, 5); !isJSONNull(reasonRaw) {
+		reason, err := rawString(reasonRaw, path+"[1][5]", evidence)
+		if err != nil {
+			return nil, false, withMethod(err, method)
+		}
+		if reason == "ACCOUNT_VERIFICATION_REQUIRED" {
+			failure.StatusCode, failure.Code = http.StatusForbidden, 7
+			if camoufoxnative.DenialForMessage(message) != nil {
+				failure.Message = message
+			} else if message != "" {
+				failure.Message = "Your account must be verified before it can continue using the Gemini API. " + message
+			} else {
+				failure.Message = "Your account must be verified before it can continue using the Gemini API."
+			}
+		}
+	}
+	if metaRaw := rawAt(detail, 6); !isJSONNull(metaRaw) {
+		if entries, err := rawArray(metaRaw, path+"[1][6]", evidence); err == nil {
+			for idx, entryRaw := range entries {
+				entry, err := rawArray(entryRaw, fmt.Sprintf("%s[1][6][%d]", path, idx), evidence)
+				if err != nil {
+					continue
+				}
+				k, kErr := rawString(rawAt(entry, 0), fmt.Sprintf("%s[1][6][%d][0]", path, idx), evidence)
+				v, vErr := rawString(rawAt(entry, 1), fmt.Sprintf("%s[1][6][%d][1]", path, idx), evidence)
+				if kErr == nil && vErr == nil && k != "" {
+					if failure.Metadata == nil {
+						failure.Metadata = map[string]string{}
+					}
+					failure.Metadata[k] = v
+				}
+			}
+		}
+	}
+	return failure, true, nil
 }
 
 // decodePart 返回模型 part 文本相对上一次快照新增的部分
 func (d *AssistantStreamDecoder) decodePart(step int64, index int, raw json.RawMessage, path string, evidence json.RawMessage) ([]Event, error) {
+	method := d.streamMethod()
 	part, err := rawArray(raw, path, evidence)
 	if err != nil {
-		return nil, withMethod(err, assistantStreamMethod)
+		return nil, withMethod(err, method)
 	}
 	textRaw := rawAt(part, 1)
 	if isJSONNull(textRaw) {
@@ -316,13 +493,13 @@ func (d *AssistantStreamDecoder) decodePart(step int64, index int, raw json.RawM
 	}
 	text, err := rawString(textRaw, path+"[1]", evidence)
 	if err != nil {
-		return nil, withMethod(err, assistantStreamMethod)
+		return nil, withMethod(err, method)
 	}
 	thought := false
 	if thoughtRaw := rawAt(part, 12); !isJSONNull(thoughtRaw) {
 		thought, err = rawBool(thoughtRaw, path+"[12]", evidence)
 		if err != nil {
-			return nil, withMethod(err, assistantStreamMethod)
+			return nil, withMethod(err, method)
 		}
 	}
 	emitted := d.emitted[step]
@@ -331,7 +508,7 @@ func (d *AssistantStreamDecoder) decodePart(step int64, index int, raw json.RawM
 	}
 	previous := emitted[index]
 	if !strings.HasPrefix(text, previous) {
-		return nil, &ProtocolEvidenceError{Method: assistantStreamMethod, Path: path + "[1]", Detail: "步骤正文不是上一次快照的延续", Raw: cloneRaw(raw)}
+		return nil, &ProtocolEvidenceError{Method: method, Path: path + "[1]", Detail: "步骤正文不是上一次快照的延续", Raw: cloneRaw(raw)}
 	}
 	emitted[index] = text
 	d.emitted[step] = emitted
@@ -533,25 +710,25 @@ func (d *AssistantStreamDecoder) decodeQuestion(action []json.RawMessage, path s
 	}
 	tool, err := rawArray(toolRaw, path+"[21]", evidence)
 	if err != nil {
-		return nil, false, withMethod(err, assistantStreamMethod)
+		return nil, false, withMethod(err, d.streamMethod())
 	}
 	pairs, err := rawArray(rawAt(tool, 3), path+"[21][3]", evidence)
 	if err != nil {
-		return nil, false, withMethod(err, assistantStreamMethod)
+		return nil, false, withMethod(err, d.streamMethod())
 	}
 	arguments := map[string]string{}
 	for index, pairRaw := range pairs {
 		pairPath := fmt.Sprintf("%s[21][3][%d]", path, index)
 		pair, err := rawArray(pairRaw, pairPath, evidence)
 		if err != nil {
-			return nil, false, withMethod(err, assistantStreamMethod)
+			return nil, false, withMethod(err, d.streamMethod())
 		}
 		name, err := rawString(rawAt(pair, 0), pairPath+"[0]", evidence)
 		if err != nil {
-			return nil, false, withMethod(err, assistantStreamMethod)
+			return nil, false, withMethod(err, d.streamMethod())
 		}
 		if arguments[name], err = rawString(rawAt(pair, 1), pairPath+"[1]", evidence); err != nil {
-			return nil, false, withMethod(err, assistantStreamMethod)
+			return nil, false, withMethod(err, d.streamMethod())
 		}
 	}
 	if arguments["tag"] != assistantQuestionTool {
@@ -562,7 +739,7 @@ func (d *AssistantStreamDecoder) decodeQuestion(action []json.RawMessage, path s
 		Options  []string `json:"options"`
 	}
 	if err := json.Unmarshal([]byte(arguments["questions"]), &questions); err != nil {
-		return nil, true, &ProtocolEvidenceError{Method: assistantStreamMethod, Path: path + "[21][3]", Detail: "ask_question 的 questions 不是问题列表: " + err.Error(), Raw: cloneRaw(evidence)}
+		return nil, true, &ProtocolEvidenceError{Method: d.streamMethod(), Path: path + "[21][3]", Detail: "ask_question 的 questions 不是问题列表: " + err.Error(), Raw: cloneRaw(evidence)}
 	}
 	var text strings.Builder
 	for _, question := range questions {
@@ -592,11 +769,11 @@ func (d *AssistantStreamDecoder) decodeSearch(action []json.RawMessage, path str
 	}
 	search, err := rawArray(searchRaw, path+"[18]", evidence)
 	if err != nil {
-		return withMethod(err, assistantStreamMethod)
+		return withMethod(err, d.streamMethod())
 	}
 	query, err := rawString(rawAt(search, 0), path+"[18][0]", evidence)
 	if err != nil {
-		return withMethod(err, assistantStreamMethod)
+		return withMethod(err, d.streamMethod())
 	}
 	if d.grounding == nil {
 		d.grounding = &GroundingMetadata{}
@@ -605,28 +782,28 @@ func (d *AssistantStreamDecoder) decodeSearch(action []json.RawMessage, path str
 	if summaryRaw := rawAt(search, 2); !isJSONNull(summaryRaw) {
 		summary, err := rawString(summaryRaw, path+"[18][2]", evidence)
 		if err != nil {
-			return withMethod(err, assistantStreamMethod)
+			return withMethod(err, d.streamMethod())
 		}
 		d.searches = append(d.searches, fmt.Sprintf(assistantSearchTranscript, query, summary))
 	}
 	if resultsRaw := rawAt(search, 3); !isJSONNull(resultsRaw) {
 		results, err := rawArray(resultsRaw, path+"[18][3]", evidence)
 		if err != nil {
-			return withMethod(err, assistantStreamMethod)
+			return withMethod(err, d.streamMethod())
 		}
 		for index, resultRaw := range results {
 			resultPath := fmt.Sprintf("%s[18][3][%d]", path, index)
 			result, err := rawArray(resultRaw, resultPath, evidence)
 			if err != nil {
-				return withMethod(err, assistantStreamMethod)
+				return withMethod(err, d.streamMethod())
 			}
 			title, err := rawString(rawAt(result, 0), resultPath+"[0]", evidence)
 			if err != nil {
-				return withMethod(err, assistantStreamMethod)
+				return withMethod(err, d.streamMethod())
 			}
 			uri, err := rawString(rawAt(result, 1), resultPath+"[1]", evidence)
 			if err != nil {
-				return withMethod(err, assistantStreamMethod)
+				return withMethod(err, d.streamMethod())
 			}
 			d.grounding.Chunks = append(d.grounding.Chunks, GroundingChunk{Source: "web", URI: uri, Title: title})
 		}
@@ -655,8 +832,11 @@ func (d *AssistantStreamDecoder) recorded() []Event {
 
 // End 在本轮回复结束、函数调用之后模型继续输出正文或流结束时返回扣下的正文或函数调用、搜索来源、各步骤用量之和与完成事件
 func (d *AssistantStreamDecoder) End() ([]Event, error) {
+	if d.pendingErr != nil {
+		return nil, d.pendingErr
+	}
 	if !d.finished && !d.stopped && !d.called && !d.wroteText {
-		return nil, &ProtocolEvidenceError{Method: assistantStreamMethod, Path: "$", Detail: "流结束前没有完成的模型回复"}
+		return nil, &ProtocolEvidenceError{Method: d.streamMethod(), Path: "$", Detail: "流结束前没有完成的模型回复"}
 	}
 	var events []Event
 	switch {
@@ -674,17 +854,17 @@ func (d *AssistantStreamDecoder) End() ([]Event, error) {
 }
 
 // decodeAssistantUsage 解码步骤用量 [未命中缓存的输入, 输出, 缓存命中]
-func decodeAssistantUsage(raw json.RawMessage, path string, evidence json.RawMessage) (Usage, error) {
+func decodeAssistantUsage(method string, raw json.RawMessage, path string, evidence json.RawMessage) (Usage, error) {
 	values, err := rawArray(raw, path, evidence)
 	if err != nil {
-		return Usage{}, withMethod(err, assistantStreamMethod)
+		return Usage{}, withMethod(err, method)
 	}
 	numbers := make([]int64, 3)
 	for index := range numbers {
 		if value := rawAt(values, index); !isJSONNull(value) {
 			numbers[index], err = rawInt64(value, fmt.Sprintf("%s[%d]", path, index), evidence)
 			if err != nil {
-				return Usage{}, withMethod(err, assistantStreamMethod)
+				return Usage{}, withMethod(err, method)
 			}
 		}
 	}

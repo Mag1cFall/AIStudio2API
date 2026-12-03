@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { computed, onUnmounted, ref, watch } from 'vue'
+import { computed, ref } from 'vue'
 import { api, ApiError } from '@/api'
+import { useSecondClock } from '@/elapsed'
 import { channelLabelKey, useI18n, type TranslationKey } from '@/i18n'
 import {
   byteLength,
@@ -31,19 +32,8 @@ const { duration } = useUsageFormat()
 const request = computed(() => props.row.entry.request!)
 const running = computed(() => request.value.state === 'running')
 
-// now 是运行中请求每秒更新的当前时间
-const now = ref(Date.now())
-let ticker: number | undefined
-watch(
-  running,
-  (active) => {
-    window.clearInterval(ticker)
-    ticker = active ? window.setInterval(() => (now.value = Date.now()), 1000) : undefined
-    now.value = Date.now()
-  },
-  { immediate: true },
-)
-onUnmounted(() => window.clearInterval(ticker))
+// now 是请求运行期间每秒刷新的毫秒时刻
+const now = useSecondClock(() => running.value)
 
 // runningSeconds 是运行中请求自开始起经过的秒数
 const runningSeconds = computed(() =>

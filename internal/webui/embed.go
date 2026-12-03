@@ -70,7 +70,7 @@ func cacheControl(requestPath string) string {
 
 // reservedPath 判断路径是否属于服务 API
 func reservedPath(requestPath string) bool {
-	for _, prefix := range []string{"/api", "/v1", "/v1beta", "/health"} {
+	for _, prefix := range []string{"/api", "/v1", "/v1beta", "/ws", "/health"} {
 		if requestPath == prefix || strings.HasPrefix(requestPath, prefix+"/") {
 			return true
 		}

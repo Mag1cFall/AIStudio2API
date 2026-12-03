@@ -152,7 +152,7 @@ func (p *AccountPool) ScopedSelection(ctx context.Context, selection AccountSele
 	key, _ := ctx.Value(apiKeyContextKey{}).(string)
 	p.mu.Lock()
 	keyScope, keyBound := p.apiKeyAccounts[key]
-	modelScope, modelBound := p.modelAccounts[strings.TrimPrefix(strings.TrimSpace(selection.ModelID), "models/")]
+	modelScope, modelBound := p.modelScopeLocked(selection.ModelID)
 	p.mu.Unlock()
 	if keyBound {
 		selection.AllowedAccountIDs = narrowedAccounts(selection.AllowedAccountIDs, keyScope)
@@ -161,6 +161,12 @@ func (p *AccountPool) ScopedSelection(ctx context.Context, selection AccountSele
 		selection.AllowedAccountIDs = narrowedAccounts(selection.AllowedAccountIDs, modelScope)
 	}
 	return selection
+}
+
+// modelScopeLocked 返回模型绑定的账户 ID，没有绑定时 bound 为 false，调用方持有 p.mu
+func (p *AccountPool) modelScopeLocked(modelID string) (scope []string, bound bool) {
+	scope, bound = p.modelAccounts[strings.TrimPrefix(strings.TrimSpace(modelID), "models/")]
+	return scope, bound
 }
 
 // narrowedAccounts 返回 allowed 中属于 scope 的账户，allowed 为 nil 时返回 scope
@@ -322,7 +328,12 @@ func (p *AccountPool) channelSupportsLocked(account *Account, channel Channel, s
 
 // accountSupportsAnyChannelLocked 判断账户至少有一个通道支持选择
 func (p *AccountPool) accountSupportsAnyChannelLocked(account *Account, selection AccountSelection) bool {
-	for _, channel := range p.selectionChannelsLocked(selection) {
+	return p.accountSupportsChannelsLocked(account, p.selectionChannelsLocked(selection), selection)
+}
+
+// accountSupportsChannelsLocked 判断账户在 channels 中至少有一个通道支持选择
+func (p *AccountPool) accountSupportsChannelsLocked(account *Account, channels []Channel, selection AccountSelection) bool {
+	for _, channel := range channels {
 		if p.channelSupportsLocked(account, channel, selection) {
 			return true
 		}
@@ -506,7 +517,7 @@ func (p *AccountPool) buildOnlyModelsLocked() []Model {
 			if _, exists := seen[model.ID]; exists || p.hasPlaygroundModelLocked(model.ID) {
 				continue
 			}
-			listed := cloneModels([]Model{model})[0]
+			listed := cloneModel(model)
 			if !hasMethod(model, "generateContent") {
 				listed.Methods = buildPublicMethods(model)
 			} else if !p.buildSupportsModelLocked(account, model.ID, false) {
@@ -587,14 +598,104 @@ func (p *AccountPool) hasBuildModelLocked(modelID string, method string) bool {
 	return false
 }
 
-// modelChannelsLocked 返回至少一个启用账户可以调用模型的通道，anyTier 为 true 时不检查账户权益
-func (p *AccountPool) modelChannelsLocked(model Model, anyTier bool) []string {
-	selection := AccountSelection{ModelID: model.ID, anyTier: anyTier}
-	if hasMethod(model, "generateContent") {
+// modelSelection 返回目录按模型方法发起的选择：有 generateContent 的按生成，其余按 Build 代理方法，anyTier 为 true 时不检查账户权益
+func modelSelection(modelID string, methods []string, anyTier bool) AccountSelection {
+	selection := AccountSelection{ModelID: modelID, anyTier: anyTier}
+	if slices.Contains(methods, "generateContent") {
 		selection.Method = "generateContent"
-	} else if index := slices.IndexFunc(buildMethods, func(method string) bool { return hasMethod(model, method) }); index >= 0 {
+	} else if index := slices.IndexFunc(buildMethods, func(method string) bool { return slices.Contains(methods, method) }); index >= 0 {
 		selection.Method = buildMethods[index]
 	}
+	return selection
+}
+
+// preferredSelectionMethod 返回 current 与 methods 中按 modelSelection 优先级更高的路由方法
+func preferredSelectionMethod(current string, methods []string) string {
+	if current == "generateContent" || slices.Contains(methods, "generateContent") {
+		return "generateContent"
+	}
+	for _, method := range buildMethods {
+		if current == method || slices.Contains(methods, method) {
+			return method
+		}
+	}
+	return current
+}
+
+// callableModelsLocked 返回 targets 中各账户按选号的同一判定可以调用的模型 ID，按 ID 排序，不看账户的启用、状态与冷却
+// 与选号共用模型绑定的账户、selectionChannelsLocked 与 channelSupportsLocked，启用 Build 通道时同步纳入账户的 Build 目录
+func (p *AccountPool) callableModelsLocked(targets []*Account) map[string][]string {
+	buildEnabled := p.channelEnabledLocked(ChannelBuild)
+	methodByID := make(map[string]string)
+	for _, account := range p.accounts {
+		for _, model := range account.Models {
+			methodByID[model.ID] = preferredSelectionMethod(methodByID[model.ID], model.Methods)
+		}
+		if buildEnabled {
+			for _, model := range account.buildModels {
+				methodByID[model.ID] = preferredSelectionMethod(methodByID[model.ID], model.Methods)
+			}
+		}
+	}
+	type route struct {
+		selection AccountSelection
+		channels  []Channel
+	}
+	routes := make(map[string]route, len(methodByID))
+	routeFor := func(id string) route {
+		if cached, ok := routes[id]; ok {
+			return cached
+		}
+		selection := AccountSelection{ModelID: id, Method: methodByID[id]}
+		resolved := route{selection: selection, channels: p.selectionChannelsLocked(selection)}
+		routes[id] = resolved
+		return resolved
+	}
+	callable := make(map[string][]string, len(targets))
+	for _, account := range targets {
+		ids := []string{}
+		var added map[string]struct{}
+		if buildEnabled && len(account.buildModels) > 0 {
+			added = make(map[string]struct{}, len(account.Models)+len(account.buildModels))
+		}
+		for index := range account.Models {
+			model := &account.Models[index]
+			if scope, bound := p.modelScopeLocked(model.ID); modelUnavailableReason(*model) != "" || bound && !slices.Contains(scope, account.ID) {
+				continue
+			}
+			resolved := routeFor(model.ID)
+			resolved.selection.accountModel = model
+			if p.accountSupportsChannelsLocked(account, resolved.channels, resolved.selection) {
+				ids = append(ids, model.ID)
+				if added != nil {
+					added[model.ID] = struct{}{}
+				}
+			}
+		}
+		if added != nil {
+			for _, model := range account.buildModels {
+				if _, ok := added[model.ID]; ok || modelUnavailableReason(model) != "" {
+					continue
+				}
+				if scope, bound := p.modelScopeLocked(model.ID); bound && !slices.Contains(scope, account.ID) {
+					continue
+				}
+				resolved := routeFor(model.ID)
+				if slices.Contains(resolved.channels, ChannelBuild) && p.channelSupportsLocked(account, ChannelBuild, resolved.selection) {
+					ids = append(ids, model.ID)
+					added[model.ID] = struct{}{}
+				}
+			}
+		}
+		slices.Sort(ids)
+		callable[account.ID] = ids
+	}
+	return callable
+}
+
+// modelChannelsLocked 返回至少一个启用账户可以调用模型的通道，anyTier 为 true 时不检查账户权益
+func (p *AccountPool) modelChannelsLocked(model Model, anyTier bool) []string {
+	selection := modelSelection(model.ID, model.Methods, anyTier)
 	var channels []string
 	for _, channel := range p.selectionChannelsLocked(selection) {
 		for _, account := range p.accounts {

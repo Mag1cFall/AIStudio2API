@@ -36,7 +36,7 @@ function save(): void {
       v-model="titleDraft"
       ms-input
       maxlength="120"
-      @keydown.enter.prevent="save"
+      @keydown.enter.prevent="!$event.isComposing && save()"
     />
     <label class="save-dialog-label description-label" for="save-prompt-description">{{
       t('pg.promptDescription')

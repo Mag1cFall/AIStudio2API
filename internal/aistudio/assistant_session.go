@@ -12,7 +12,7 @@ const assistantTrajectoryLimit = 200
 
 // assistantApplet 是账户的 Build 写代码助手应用与其中可续接的 trajectory
 type assistantApplet struct {
-	// ID 是应用 ID，也是应用第一段对话的 trajectory ID
+	// ID 是应用 ID
 	ID string `json:"id"`
 	// Trajectories 是可续接的 trajectory，最近续接的排在末尾
 	Trajectories []assistantTrajectory `json:"trajectories,omitempty"`
@@ -24,6 +24,12 @@ type assistantTrajectory struct {
 	Tip string `json:"tip"`
 	// ID 是 trajectory ID
 	ID string `json:"id"`
+	// Cursor 是 StreamRunAgentTask 返回的最新游标，用于续接时的 field 8 与 field 13
+	Cursor int64 `json:"cursor,omitempty"`
+	// InteractionID 是 StreamRunAgentTask 返回的交互 ID，用于续接时的 field 13
+	InteractionID string `json:"interaction_id,omitempty"`
+	// Protocol 是创建或最近续接该 trajectory 所用的协议（agency 或 legacy）
+	Protocol string `json:"protocol,omitempty"`
 	// HistoryGroups 是开启 trajectory 时转录在自定义指令中的开头分组数
 	HistoryGroups int `json:"history_groups,omitempty"`
 	// Context 是 trajectory 中最近一个说明文件的系统提示词与函数声明摘要，trajectory 没有说明文件时为空

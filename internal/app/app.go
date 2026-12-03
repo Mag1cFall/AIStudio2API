@@ -376,10 +376,21 @@ func rootHandler(apiHandler http.Handler) http.Handler {
 	root.Handle("/api/", compressAdmin(apiHandler))
 	root.Handle("/v1/", apiHandler)
 	root.Handle("/v1beta/", apiHandler)
+	root.Handle("/ws/", apiHandler)
 	root.Handle("/upload/", apiHandler)
 	root.Handle("/media/", apiHandler)
 	root.Handle("/", webui.Handler())
-	return securityHeaders(root)
+	return securityHeaders(cleanLivePath(root))
+}
+
+// cleanLivePath 去掉 //ws/ 开头路径多出的斜杠，官方 SDK 以带尾斜杠的基础地址拼出这样的 Live 路径，ServeMux 对它返回重定向而 WebSocket 客户端不跟随
+func cleanLivePath(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "//ws/") {
+			r.URL.Path, r.URL.RawPath = r.URL.Path[1:], ""
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 // compressAdmin 以 gzip 压缩管理接口发给接受 gzip 的客户端的 JSON、CSV 与事件流响应，媒体流原样输出以支持 Range

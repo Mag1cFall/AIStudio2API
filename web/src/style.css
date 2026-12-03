@@ -35,14 +35,10 @@
   --text-xs--line-height: calc(1.125 / 0.8125);
   --text-sm: 0.9375rem;
   --text-sm--line-height: calc(1.375 / 0.9375);
-  --radius-xs: 1px;
   --radius-sm: 2px;
   --radius-md: 3px;
   --radius-lg: 4px;
   --radius-xl: 6px;
-  --radius-2xl: 6px;
-  --radius-3xl: 8px;
-  --radius-4xl: 8px;
 }
 
 @utility page-x {
@@ -102,14 +98,12 @@
   --color-green-300: #15803d;
   --color-green-400: #1a7f37;
   --color-green-900: #22c55e;
-  --color-yellow-100: #854d0e;
   --color-yellow-300: #a16207;
   --color-yellow-400: #b45309;
   --color-amber-200: #92400e;
   --color-amber-300: #b45309;
   --color-amber-700: #d97706;
   --color-amber-900: #f59e0b;
-  --color-red-100: #991b1b;
   --color-red-200: #b91c1c;
   --color-red-300: #dc2626;
   --color-red-400: #dc2626;

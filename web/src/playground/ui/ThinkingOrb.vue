@@ -4,12 +4,17 @@ import { onMounted, onUnmounted, ref, watch } from 'vue'
 import { useTheme } from '@/theme'
 
 // ThinkingOrb 是官网 thinking-orb 的点阵球动画
-const props = defineProps<{ state: OrbState }>()
+// speed 是动画速度的倍数，默认 1
+const props = withDefaults(defineProps<{ state: OrbState; speed?: number }>(), { speed: 1 })
 // size 是点阵球的边长
 const size = 64
 const canvas = ref<HTMLCanvasElement>()
 const { theme } = useTheme()
 let stop: (() => void) | undefined
+// presetSpeed 是当前状态预设的动画速度
+let presetSpeed = 1
+// offset 抵消倍数变化前后的时间差，切换倍数时画面连续，单位秒
+let offset = 0
 
 // start 按状态、尺寸与配色逐帧绘制，首帧在进入视口后的动画帧中绘制，离开视口或页面隐藏时暂停
 function start(): void {
@@ -22,6 +27,7 @@ function start(): void {
   element.width = Math.round(size * ratio)
   element.height = Math.round(size * ratio)
   const { mode, speed, opts } = resolvePreset(props.state, size)
+  presetSpeed = speed
   const dark = theme.value === 'dark'
   const paint = (time: number): void => {
     context.setTransform(ratio, 0, 0, ratio, 0, 0)
@@ -36,7 +42,7 @@ function start(): void {
   let running = false
   let visible = true
   const tick = (): void => {
-    paint((performance.now() / 1000) * speed)
+    paint((performance.now() / 1000) * speed * props.speed + offset)
     if (running) frame = requestAnimationFrame(tick)
   }
   const resume = (): void => {
@@ -68,6 +74,12 @@ function start(): void {
 
 onMounted(start)
 watch([() => props.state, theme], start)
+watch(
+  () => props.speed,
+  (next, previous) => {
+    offset += (performance.now() / 1000) * presetSpeed * (previous - next)
+  },
+)
 onUnmounted(() => stop?.())
 </script>
 

@@ -1,8 +1,8 @@
-import { computed, reactive } from 'vue'
+import { computed, reactive, watch } from 'vue'
 import { jsonBody } from '@/api'
 import { useConsole } from '@/console'
 import { keepPage } from '@/desktop'
-import { useI18n } from '@/i18n'
+import { useI18n, type TranslationKey } from '@/i18n'
 import { readPreference, writePreference } from '@/preference'
 import type { Model, ThinkingLevel } from '@/types'
 import { Capability, defaultChatModel, hasCode } from '../catalog'
@@ -33,6 +33,7 @@ export interface LiveSettings {
   voice: string
   mediaResolution: 'low' | 'medium'
   thinkingLevel: ThinkingLevel | ''
+  proactiveVideo: boolean
   maxContext: number
   targetContext: number
   functionCalling: boolean
@@ -156,14 +157,14 @@ const defaultTargetContext = 52428
 
 // defaultSettings 返回模型的默认运行设置
 function defaultSettings(model: Model | undefined): LiveSettings {
-  const voices = model?.voice_details?.map((voice) => voice.name) ?? []
   return {
     systemInstruction: '',
-    voice: voices.includes('Zephyr') ? 'Zephyr' : (voices[0] ?? 'Zephyr'),
+    voice: model?.default_voice ?? '',
     mediaResolution: 'medium',
     thinkingLevel: model?.capabilities?.thinking_level
       ? (model.default_thinking_level ?? 'MINIMAL')
       : '',
+    proactiveVideo: false,
     maxContext: defaultMaxContext,
     targetContext: defaultTargetContext,
     functionCalling: false,
@@ -232,6 +233,18 @@ const currentModel = computed(() =>
   useConsole().models.value.find((model) => model.id === state.model),
 )
 const variant = computed(() => liveVariantOf(currentModel.value))
+
+// canUpdate 返回进行中的对话会话能否在会话中更新，要求模型目录带有对应的能力码
+function canUpdate(code: number) {
+  return computed(
+    () =>
+      state.status === 'live' &&
+      variant.value === 'conversation' &&
+      hasCode(currentModel.value, code),
+  )
+}
+const canUpdateInstructions = canUpdate(Capability.UpdateInstructions)
+const canUpdateTools = canUpdate(Capability.UpdateTools)
 
 // selectModel 切换模型并恢复该模型的默认运行设置
 function selectModel(id: string): void {
@@ -313,10 +326,47 @@ function clearTranscripts(): void {
   outputOpen = false
 }
 
-// send 发送一帧客户端消息
-function send(frame: Record<string, unknown>): void {
-  if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify(frame))
+// send 发送一帧客户端消息，连接已打开时返回 true
+function send(frame: Record<string, unknown>): boolean {
+  if (socket?.readyState !== WebSocket.OPEN) return false
+  socket.send(JSON.stringify(frame))
+  return true
 }
+
+// notifyUpdate 显示会话中更新的结果
+function notifyUpdate(ok: boolean, done: TranslationKey, failed: TranslationKey): void {
+  useConsole().showNotice(useI18n().t(ok ? done : failed), ok ? 'success' : 'error')
+}
+
+// updateInstructions 把运行设置中的系统指令更新到进行中的会话，成功时返回 true
+function updateInstructions(): boolean {
+  const ok = send({ type: 'context_update', system_instruction: state.settings.systemInstruction })
+  notifyUpdate(ok, 'pg.liveInstructionsUpdated', 'pg.liveInstructionsUpdateFailed')
+  return ok
+}
+
+// toolsUpdate 返回运行设置中的工具，会话中变化时整体更新给模型
+function toolsUpdate(): { tools: unknown; google_search: boolean } {
+  const settings = state.settings
+  return {
+    tools: settings.functionCalling ? JSON.parse(settings.functionDeclarations || '[]') : [],
+    google_search: settings.googleSearch,
+  }
+}
+
+// sentTools 是会话最近一次发给上游的工具设置
+let sentTools = ''
+
+// 进行中的会话修改函数声明与 Google 搜索后，把工具整体更新给模型
+watch(
+  () => (canUpdateTools.value ? JSON.stringify(toolsUpdate()) : sentTools),
+  (key) => {
+    if (key === sentTools) return
+    sentTools = key
+    const ok = send({ type: 'context_update', ...(JSON.parse(key) as object) })
+    notifyUpdate(ok, 'pg.liveToolsUpdated', 'pg.liveToolsUpdateFailed')
+  },
+)
 
 // setupFrame 按运行设置生成 /v1/live 的 setup 帧
 function setupFrame(): Record<string, unknown> {
@@ -330,6 +380,7 @@ function setupFrame(): Record<string, unknown> {
       target_language_code: settings.targetLanguage,
       echo_target_language: settings.echoTargetLanguage,
     }
+    if (settings.voice) frame.voice = settings.voice
   } else if (variant.value === 'transcription') {
     frame.input_modalities = ['audio']
     frame.output_modalities = ['text']
@@ -342,9 +393,10 @@ function setupFrame(): Record<string, unknown> {
   } else {
     frame.input_modalities = ['text', 'audio', 'image']
     frame.output_modalities = ['audio']
-    frame.voice = settings.voice
+    if (settings.voice) frame.voice = settings.voice
     frame.media_resolution = settings.mediaResolution
     if (settings.thinkingLevel) frame.thinking_level = settings.thinkingLevel.toLowerCase()
+    if (settings.proactiveVideo) frame.proactive_video = true
     frame.context_window_compression = {
       trigger_tokens: settings.maxContext,
       target_tokens: settings.targetContext,
@@ -546,6 +598,7 @@ function connect(): Promise<boolean> {
   state.error = ''
   state.status = 'connecting'
   const frame = setupFrame()
+  sentTools = JSON.stringify(toolsUpdate())
   ready = new Promise<boolean>((resolve) => {
     settleReady = resolve
     const current = openLiveSocket()
@@ -767,7 +820,8 @@ async function toggleSource(source: LiveSource): Promise<void> {
         hasCode(currentModel.value, Capability.LiveMicrophone)
       ) {
         const mic = await openSource('mic')
-        if (mic) await startAudio(mic, 'mic')
+        if (mic && epoch !== sessionEpoch) mic.getTracks().forEach((track) => track.stop())
+        else if (mic) await startAudio(mic, 'mic')
       }
     }
   } catch (error) {
@@ -781,6 +835,9 @@ export function useLive() {
     state,
     currentModel,
     variant,
+    canUpdateInstructions,
+    canUpdateTools,
+    updateInstructions,
     selectModel,
     resetSettings,
     sendText,

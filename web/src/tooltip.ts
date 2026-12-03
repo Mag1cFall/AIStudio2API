@@ -9,6 +9,40 @@ let timer = 0
 let shown: HTMLElement | null = null
 // pending 是等待显示提示的元素
 let pending: HTMLElement | null = null
+// hovered 是当前指针悬停的带提示元素
+let hovered: HTMLElement | null = null
+// delegated 表示文档级委托监听器已注册
+let delegated = false
+
+// ensureDelegation 在文档上注册一次提示的悬停与聚焦委托监听器
+function ensureDelegation(): void {
+  if (delegated) return
+  delegated = true
+  document.addEventListener('pointerover', (event) => {
+    const target =
+      event.target instanceof Element ? event.target.closest<HTMLElement>('[data-tooltip]') : null
+    if (target === hovered) return
+    if (hovered !== null) hideTooltip()
+    hovered = target
+    if (target && target.dataset.tooltip) showTooltip(target)
+  })
+  document.addEventListener('pointerout', (event) => {
+    if (hovered === null) return
+    const related = event.relatedTarget
+    if (related instanceof Node && hovered.contains(related)) return
+    hovered = null
+    hideTooltip()
+  })
+  document.addEventListener('focusin', (event) => {
+    const target = event.target
+    if (target instanceof HTMLElement && target.dataset.tooltip) showTooltip(target)
+  })
+  document.addEventListener('focusout', (event) => {
+    const target = event.target
+    if (target === shown || target === pending) hideTooltip()
+  })
+  document.addEventListener('pointerdown', hideTooltip, true)
+}
 
 // tooltipElement 返回全局共用的提示浮层
 function tooltipElement(): HTMLDivElement {
@@ -64,18 +98,18 @@ function place(element: HTMLDivElement, rect: DOMRect, position: string, gap: nu
 // showTooltip 在目标元素旁显示其 data-tooltip 文字，API 试用页用官网样式，管理端用站内样式
 export function showTooltip(target: HTMLElement): void {
   if (!target.dataset.tooltip) return
-  if (
-    target.dataset.tooltipOverflow !== undefined &&
-    target.scrollWidth <= target.clientWidth &&
-    target.scrollHeight <= target.clientHeight + 1
-  )
-    return
   window.clearTimeout(timer)
   pending = target
   timer = window.setTimeout(() => {
     pending = null
     const text = target.dataset.tooltip
     if (!text) return
+    if (
+      target.dataset.tooltipOverflow !== undefined &&
+      target.scrollWidth <= target.clientWidth &&
+      target.scrollHeight <= target.clientHeight + 1
+    )
+      return
     const studio = document.documentElement.classList.contains('studio')
     const element = tooltipElement()
     element.className = studio ? 'ms-tooltip visible' : 'ui-tooltip visible'
@@ -90,26 +124,23 @@ export function showTooltip(target: HTMLElement): void {
   }, 300)
 }
 
-// hideTooltip 隐藏提示
+// hideTooltip 隐藏提示，提示没有显示时不修改浮层
 function hideTooltip(): void {
   window.clearTimeout(timer)
+  pending = null
+  if (shown === null) return
   tip?.classList.remove('visible')
   shown = null
-  pending = null
 }
 
 // vTooltip 显示悬停与键盘聚焦提示，值为空时不显示
 export const vTooltip: Directive<HTMLElement, string | undefined, TooltipModifier> = {
   mounted(element, binding) {
+    ensureDelegation()
     element.dataset.tooltip = binding.value ?? ''
     if (binding.modifiers.overflow) element.dataset.tooltipOverflow = ''
     const position = (['below', 'left', 'right'] as const).find((name) => binding.modifiers[name])
     if (position) element.dataset.tooltipPosition = position
-    element.addEventListener('pointerenter', () => showTooltip(element))
-    element.addEventListener('pointerleave', hideTooltip)
-    element.addEventListener('focus', () => showTooltip(element))
-    element.addEventListener('blur', hideTooltip)
-    element.addEventListener('pointerdown', hideTooltip)
   },
   updated(element, binding) {
     if (binding.value === binding.oldValue) return
@@ -119,6 +150,7 @@ export const vTooltip: Directive<HTMLElement, string | undefined, TooltipModifie
     else hideTooltip()
   },
   beforeUnmount(element) {
+    if (element === hovered) hovered = null
     if (element === shown || element === pending) hideTooltip()
   },
 }

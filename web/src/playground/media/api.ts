@@ -19,15 +19,14 @@ interface GenerateResponse {
 }
 
 // headers 返回带本服务 API key 的请求头
-function headers(json = true): Headers {
-  const result = new Headers()
-  if (json) result.set('Content-Type', 'application/json')
+function headers(): Headers {
+  const result = new Headers({ 'Content-Type': 'application/json' })
   const key = apiKey()
   if (key !== '') result.set('x-goog-api-key', key)
   return result
 }
 
-// post 以 JSON 调用本服务公开接口，非 2xx 时抛出上游说明
+// post 以 JSON 调用本服务公开接口，非 2xx 或保活 200 返回错误体时抛出上游说明
 async function post<T>(path: string, body: unknown, signal: AbortSignal): Promise<T> {
   const response = await fetch(path, {
     method: 'POST',
@@ -36,7 +35,9 @@ async function post<T>(path: string, body: unknown, signal: AbortSignal): Promis
     signal,
   })
   if (!response.ok) throw new Error(await errorMessage(response))
-  return (await response.json()) as T
+  const result = (await response.json()) as T & { error?: { message?: string } }
+  if (result.error) throw new Error(result.error.message)
+  return result
 }
 
 // generateContent 调用 generateContent
@@ -80,13 +81,6 @@ export async function predictImages(
       predictions.find((item) => item.raiFilteredReason)?.raiFilteredReason ?? t('pg.noImages'),
     )
   return images
-}
-
-// downloadMedia 下载本服务返回的媒体地址
-export async function downloadMedia(url: string, signal?: AbortSignal): Promise<Blob> {
-  const response = await fetch(url, { headers: headers(false), signal: signal ?? null })
-  if (!response.ok) throw new Error(await errorMessage(response))
-  return response.blob()
 }
 
 // readImage 把图片文件读为内联图片

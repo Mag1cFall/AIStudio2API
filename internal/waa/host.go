@@ -288,25 +288,26 @@ type realmHost struct {
 
 // agent 保存一个 SpiderMonkey 上下文内各 Realm 共享的宿主数据
 type agent struct {
-	cx              *mozjs.Context
-	loop            *eventLoop
-	profile         Profile
-	loadImage       func(string) bool
-	loadFrame       func(string) bool
-	pending         int
-	settled         []chan struct{}
-	timezone        string
-	navigationStart time.Time
-	depth           int
-	shared          mozjs.Handle
-	track           mozjs.Handle
-	notify          mozjs.Handle
-	activate        mozjs.Handle
-	mouseInput      mozjs.Handle
-	keyInput        mozjs.Handle
-	array           mozjs.Handle
-	top             *realmHost
-	realms          []*realmHost
+	cx                  *mozjs.Context
+	loop                *eventLoop
+	profile             Profile
+	loadImage           func(string) bool
+	loadFrame           func(string) bool
+	pending             int
+	settled             []chan struct{}
+	timezone            string
+	navigationStart     time.Time
+	defaultLastModified string
+	depth               int
+	shared              mozjs.Handle
+	track               mozjs.Handle
+	notify              mozjs.Handle
+	activate            mozjs.Handle
+	mouseInput          mozjs.Handle
+	keyInput            mozjs.Handle
+	array               mozjs.Handle
+	top                 *realmHost
+	realms              []*realmHost
 }
 
 // invoke 调用 JS 函数，最外层调用返回后执行微任务检查点
@@ -687,13 +688,28 @@ func (state *agent) realmProfile(realm string) map[string]any {
 		values["screen"] = profile.Screen
 	}
 	window := map[string]any{}
+	if state.defaultLastModified == "" {
+		loc, _ := time.LoadLocation(state.timezone)
+		at := state.navigationStart
+		if at.IsZero() {
+			at = time.Now()
+		}
+		state.defaultLastModified = at.In(loc).Format("01/02/2006 15:04:05")
+	}
+	lastMod, _ := profile.Document["lastModified"].(string)
+	if lastMod == "" {
+		lastMod = state.defaultLastModified
+	}
 	if realm == "top" {
 		for name, value := range profile.Window {
 			window[name] = value
 		}
-		if len(profile.Document) > 0 {
-			values["document"] = profile.Document
+		document := map[string]any{}
+		for name, value := range profile.Document {
+			document[name] = value
 		}
+		document["lastModified"] = lastMod
+		values["document"] = document
 		if width, ok := profile.Window["innerWidth"]; ok {
 			values["visualViewport"] = map[string]any{"width": width, "height": profile.Window["innerHeight"]}
 		}
@@ -706,14 +722,33 @@ func (state *agent) realmProfile(realm string) map[string]any {
 				window[name] = value
 			}
 		}
-		document := map[string]any{}
-		for _, name := range []string{"cookie", "lastModified"} {
-			if value, ok := profile.Document[name]; ok {
-				document[name] = value
-			}
+		document := map[string]any{"lastModified": lastMod}
+		if value, ok := profile.Document["cookie"]; ok {
+			document["cookie"] = value
 		}
-		if len(document) > 0 {
-			values["document"] = document
+		values["document"] = document
+		reqStart := 2 + rand.IntN(4)
+		respStart := 40 + rand.IntN(140)
+		domInt := respStart + 2 + rand.IntN(6)
+		domDone := domInt + 1 + rand.IntN(4)
+		values["performance.navigationEntry"] = map[string]any{
+			"requestStart":               reqStart,
+			"finalResponseHeadersStart":  respStart,
+			"responseStart":              respStart,
+			"responseEnd":                respStart,
+			"domInteractive":             domInt,
+			"domContentLoadedEventStart": domInt,
+			"domContentLoadedEventEnd":   domInt,
+			"domComplete":                domDone,
+			"loadEventStart":             domDone,
+			"loadEventEnd":               domDone,
+			"duration":                   domDone,
+		}
+	}
+	// screenLeft 与 screenTop 在 Firefox 中是 screenX 与 screenY 的别名
+	for alias, name := range map[string]string{"screenLeft": "screenX", "screenTop": "screenY"} {
+		if value, ok := profile.Window[name]; ok {
+			window[alias] = value
 		}
 	}
 	result := map[string]any{"hasFocus": profile.HasFocus, "window": window, "values": values, "mediaInputs": append([]string{}, profile.MediaInputs...)}

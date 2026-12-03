@@ -3,6 +3,7 @@ import { computed, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { useConsole } from '@/console'
 import { useI18n } from '@/i18n'
+import { truncateCodePoints } from '@/text'
 import UiIcon from '@/playground/ui/UiIcon.vue'
 import UiSelect from '@/playground/ui/UiSelect.vue'
 import UiSlider from '@/playground/ui/UiSlider.vue'
@@ -13,7 +14,7 @@ import MediaLayout from './MediaLayout.vue'
 import MediaPromptBox from './MediaPromptBox.vue'
 import PaidUsageZeroState, { type Suggestion } from './PaidUsageZeroState.vue'
 import { imagenCode, imagenCodeOptions, useImagen, type ImagenLanguage } from './imagen'
-import { useRunningClock } from '../clock'
+import { useRunningClock } from '@/elapsed'
 import { useMediaQuery } from '../media-query'
 import { failureText } from '../request'
 
@@ -28,10 +29,7 @@ const handset = useMediaQuery('(max-width: 768px)')
 
 // short 与官网示例卡片一致截取提示词开头，引号按界面语言
 function short(prompt: string): string {
-  return t('pg.quotedText').replace(
-    '{text}',
-    prompt.length > 100 ? `${prompt.slice(0, 100)}...` : prompt,
-  )
+  return t('pg.quotedText').replace('{text}', truncateCodePoints(prompt, 100, '...'))
 }
 
 // suggestions 是当前界面语言的官网 Imagen 页空态四个示例

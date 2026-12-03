@@ -28,10 +28,11 @@ const autoScroll = ref(true)
 const output = ref<HTMLElement>()
 // levelRuler 叠放三个级别文字，宽度为当前语言最宽的级别文字
 const levelRuler = ref<HTMLElement>()
-// levelWidth 是级别列宽度，单位 px
+// levelWidth 是级别列宽度，单位 px；页面停用时观察到的 0 宽度不记录
 const levelWidth = ref(0)
 const levelResize = new ResizeObserver(([entry]) => {
-  levelWidth.value = Math.ceil(entry!.borderBoxSize[0]!.inlineSize)
+  const width = Math.ceil(entry!.borderBoxSize[0]!.inlineSize)
+  if (width > 0) levelWidth.value = width
 })
 watch(levelRuler, (element) => {
   levelResize.disconnect()
@@ -44,8 +45,9 @@ const minSourceWidth = 96
 const metricsWidth = 694
 // messageMinWidth 是拖动来源列时保留给消息列的最小宽度，单位 px
 const messageMinWidth = 360
-// outputWidth 是日志区的 clientWidth，由尺寸观察在每次布局之后记录
+// outputWidth 是日志区的 clientWidth，outputHeight 是可视高度，由尺寸观察在每次布局之后记录
 const outputWidth = ref(0)
+const outputHeight = ref(800)
 // maxSourceWidth 返回来源列可拖到的最大宽度：当前日志区宽度减去时间、级别、列间距与消息列保留的宽度
 function maxSourceWidth(): number {
   return Math.max(minSourceWidth, outputWidth.value - 200 - messageMinWidth)
@@ -55,10 +57,13 @@ function maxSourceWidth(): number {
 let sourceResized = false
 // fitPending 表示页面激活后尚未按日志区宽度设定来源列的默认宽度
 let fitPending = false
-// outputResize 在布局之后记录日志区宽度，激活后的首次记录设定来源列默认宽度，激活与挂载时不强制同步布局
+// outputResize 在布局之后记录日志区宽度与高度，页面停用时观察到的 0 宽度不记录，激活后的首次记录设定来源列默认宽度
 const outputResize = new ResizeObserver(() => {
-  outputWidth.value = output.value!.clientWidth
-  if (!fitPending || outputWidth.value === 0) return
+  const el = output.value
+  if (!el || el.clientWidth === 0) return
+  outputWidth.value = el.clientWidth
+  if (el.clientHeight > 0) outputHeight.value = el.clientHeight
+  if (!fitPending) return
   fitPending = false
   if (!sourceResized) sourceWidth.value = fittedSourceWidth()
 })
@@ -160,20 +165,143 @@ const firstVisible = computed(() => {
 })
 const visibleLogs = computed(() => filteredLogs.value.slice(firstVisible.value))
 
+// 虚拟窗口：超过 virtualThreshold 行时只挂载视口附近行，避免首屏与长日志 DOM 爆炸
+const virtualThreshold = 60
+const estimatedRowHeight = 32
+const virtualOverscan = 14
+// rowHeights 是已测量行的高度，单位 px；条目比当前列表多出 1000 条时删去已不在列表中的行
+const rowHeights = new Map<string, number>()
+const rowHeightsVersion = ref(0)
+const scrollTop = ref(0)
+
+// virtualState 计算视口可见区间及上下占位高度，仅在超出阈值时启用
+const virtualState = computed(() => {
+  const list = visibleLogs.value
+  const n = list.length
+  if (n <= virtualThreshold) {
+    return {
+      rows: list,
+      topSpacer: 0,
+      bottomSpacer: 0,
+      virtual: false,
+    }
+  }
+  // 依赖版本号使测量更新后重新计算占位
+  void rowHeightsVersion.value
+  const viewH = Math.max(400, outputHeight.value)
+  if (autoScroll.value) {
+    // 跟随末尾时从最后一行倒推填满视口 + overscan
+    let acc = 0
+    const targetH = viewH + virtualOverscan * estimatedRowHeight
+    let start = n
+    while (start > 0 && acc < targetH) {
+      start--
+      acc += rowHeights.get(list[start]!.key) ?? estimatedRowHeight
+    }
+    let topSpacer = 0
+    for (let i = 0; i < start; i++) topSpacer += rowHeights.get(list[i]!.key) ?? estimatedRowHeight
+    return {
+      rows: list.slice(start),
+      topSpacer,
+      bottomSpacer: 0,
+      virtual: true,
+    }
+  }
+  // 自由滚动时按累计高度计算视口可见区间
+  const offsets = new Float64Array(n + 1)
+  for (let i = 0; i < n; i++) {
+    offsets[i + 1] = offsets[i]! + (rowHeights.get(list[i]!.key) ?? estimatedRowHeight)
+  }
+  const totalH = offsets[n]!
+  const top = Math.max(0, scrollTop.value)
+  const bottom = top + viewH
+  // 二分查找首行
+  let lo = 0
+  let hi = n
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1
+    if (offsets[mid + 1]! <= top) lo = mid + 1
+    else hi = mid
+  }
+  const start = Math.max(0, lo - virtualOverscan)
+  let end = lo
+  while (end < n && offsets[end]! < bottom) end++
+  end = Math.min(n, end + virtualOverscan)
+  return {
+    rows: list.slice(start, end),
+    topSpacer: offsets[start]!,
+    bottomSpacer: Math.max(0, totalH - offsets[end]!),
+    virtual: true,
+  }
+})
+
+let heightMeasureFrame = 0
+// syncRowHeights 在绘制后批量读取当前已渲染行的真实高度，更新估算缓存；自由滚动时以视口内第一行为锚点补偿滚动位置，屏幕上已有的行不移动
+function syncRowHeights(): void {
+  if (!virtualState.value.virtual) return
+  if (heightMeasureFrame !== 0) return
+  heightMeasureFrame = requestAnimationFrame(() => {
+    heightMeasureFrame = 0
+    const el = output.value
+    if (!el) return
+    const domRows = el.querySelectorAll<HTMLElement>('.log-entry')
+    const viewTop = el.getBoundingClientRect().top
+    let anchor: HTMLElement | undefined
+    let anchorTop = 0
+    let changed = false
+    for (const node of domRows) {
+      const key = node.dataset.logKey
+      if (!key) continue
+      if (anchor === undefined) {
+        const rect = node.getBoundingClientRect()
+        if (rect.bottom > viewTop) {
+          anchor = node
+          anchorTop = rect.top
+        }
+      }
+      const h = node.offsetHeight
+      if (h > 0 && rowHeights.get(key) !== h) {
+        rowHeights.set(key, h)
+        changed = true
+      }
+    }
+    if (!changed) return
+    const list = visibleLogs.value
+    if (rowHeights.size > list.length + 1000) {
+      const live = new Set(list.map((row) => row.key))
+      for (const key of rowHeights.keys()) if (!live.has(key)) rowHeights.delete(key)
+    }
+    rowHeightsVersion.value++
+    if (autoScroll.value) {
+      scrollToBottom()
+      return
+    }
+    if (anchor === undefined) return
+    const row = anchor
+    void nextTick(() => {
+      if (!row.isConnected) return
+      const delta = row.getBoundingClientRect().top - anchorTop
+      if (Math.abs(delta) >= 0.5) {
+        el.scrollTop += delta
+        scrollTop.value = el.scrollTop
+      }
+    })
+  })
+}
+watch(() => virtualState.value.rows, syncRowHeights, { flush: 'post' })
+
 // pinWindow 自动滚动关闭时固定当前窗口首行，开启时恢复跟随末尾
 function pinWindow(): void {
   pinnedKey.value = autoScroll.value ? undefined : visibleLogs.value[0]?.key
 }
 
 function loadOlder(): void {
-  trimmed.value = 0
   displayLimit.value = visibleLogs.value.length + 200
   pinnedKey.value = undefined
   pinWindow()
 }
 
 watch([level, source, search], () => {
-  trimmed.value = 0
   displayLimit.value = 200
   pinnedKey.value = undefined
   pinWindow()
@@ -208,40 +336,13 @@ function scrollToBottom(): void {
   })
 }
 
-// trimmed 是跟随末尾时从窗口顶部移出的日志行的总高度，窗口顶部的占位保持这个高度，其余行位置不变，跟随只靠滚动
-const trimmed = ref(0)
-// maxTrimmed 是占位高度的上限，超过时清零，留在浏览器的布局尺寸上限之内
-const maxTrimmed = 1_000_000
-
-// trackTrimmed 在新日志挤出窗口顶部的行之前，把这些行的高度计入占位
-function trackTrimmed(): void {
-  if (!autoScroll.value || trimmed.value > maxTrimmed) {
-    trimmed.value = 0
-    return
-  }
-  const rows = output.value?.querySelectorAll<HTMLElement>('.log-entry')
-  const first = rows?.[0]
-  if (first === undefined) {
-    trimmed.value = 0
-    return
-  }
-  const kept = new Set(visibleLogs.value.map((row) => row.key))
-  if (kept.has(first.dataset.logKey!)) return
-  for (const row of rows!) {
-    if (kept.has(row.dataset.logKey!)) {
-      trimmed.value += row.offsetTop - first.offsetTop
-      return
-    }
-  }
-}
-
-// glideToBottom 从最多一屏之外以先快后慢的缓动滚到末尾，减少动态效果时直接到底
+// glideToBottom 从最多一屏之外以先快后慢的缓动滚到末尾，距末尾不超过 followScroll 恢复跟随的 10 px 或减少动态效果时直接到底
 function glideToBottom(): void {
   const element = output.value!
   cancelAnimationFrame(glide)
   glide = 0
   const end = element.scrollHeight - element.clientHeight
-  if (end - element.scrollTop <= 1 || reducedMotion()) {
+  if (end - element.scrollTop <= 10 || reducedMotion()) {
     element.scrollTop = end
     return
   }
@@ -327,10 +428,17 @@ function followDetails(event: Event): void {
   if (shift !== 0) scrollAlong(shift, duration)
 }
 
+// cancelGlide 在用户滚轮或按下指针时取消进行中的缓动滚动
+function cancelGlide(): void {
+  cancelAnimationFrame(glide)
+  glide = 0
+}
+
 // followScroll 在日志区离开末尾时关闭自动滚动，回到末尾时开启；新日志已撑高内容而跟随的滚动尚未执行时不判断
 function followScroll(): void {
-  if (glide !== 0 || pinFrame !== 0) return
   const element = output.value!
+  scrollTop.value = element.scrollTop
+  if (glide !== 0 || pinFrame !== 0) return
   const distance = element.scrollHeight - element.scrollTop - element.clientHeight
   if (autoScroll.value && distance > 40) autoScroll.value = false
   else if (!autoScroll.value && distance <= 10) autoScroll.value = true
@@ -378,26 +486,24 @@ function resizeSourceWithKeyboard(event: KeyboardEvent): void {
 
 watch(
   () => props.logs,
-  () => {
-    trackTrimmed()
-    scrollToBottom()
-  },
+  () => scrollToBottom(),
 )
 watch(autoScroll, (enabled) => {
-  trimmed.value = 0
   displayLimit.value = Math.max(200, visibleLogs.value.length)
   pinWindow()
   if (enabled) void nextTick(glideToBottom)
 })
 onMounted(() => outputResize.observe(output.value!))
 onActivated(() => {
-  trimmed.value = 0
   fitPending = true
+  const element = output.value!
+  element.scrollTop = autoScroll.value ? element.scrollHeight : scrollTop.value
   scrollToBottom()
 })
 onUnmounted(() => {
   cancelAnimationFrame(glide)
   cancelAnimationFrame(pinFrame)
+  cancelAnimationFrame(heightMeasureFrame)
   levelResize.disconnect()
   outputResize.disconnect()
 })
@@ -483,6 +589,8 @@ onUnmounted(() => {
       ref="output"
       class="min-h-0 flex-1 overflow-auto [scrollbar-gutter:stable] bg-canvas p-2 text-[13px] leading-5"
       @scroll.passive="followScroll"
+      @wheel.passive="cancelGlide"
+      @pointerdown.passive="cancelGlide"
       @collapse-resize="followDetails"
     >
       <div v-if="filteredLogs.length === 0" class="mt-10 text-center text-gray-600 italic">
@@ -514,7 +622,6 @@ onUnmounted(() => {
           @pointercancel="resizingSource = false"
           @keydown="resizeSourceWithKeyboard"
         ></div>
-        <div v-if="trimmed > 0" :style="{ height: `${trimmed}px` }" aria-hidden="true"></div>
         <div
           v-if="firstVisible > 0"
           class="flex items-center justify-center py-2 border-b border-line bg-panel/60 text-xs my-1 rounded"
@@ -528,7 +635,12 @@ onUnmounted(() => {
           </button>
         </div>
         <div
-          v-for="row in visibleLogs"
+          v-if="virtualState.topSpacer > 0"
+          :style="{ height: `${virtualState.topSpacer}px` }"
+          aria-hidden="true"
+        ></div>
+        <div
+          v-for="row in virtualState.rows"
           :key="row.key"
           v-memo="[row, openRows.has(row.key), clippedRows.has(row.key), locale]"
           :data-log-key="row.key"
@@ -571,6 +683,11 @@ onUnmounted(() => {
             />
           </div>
         </div>
+        <div
+          v-if="virtualState.bottomSpacer > 0"
+          :style="{ height: `${virtualState.bottomSpacer}px` }"
+          aria-hidden="true"
+        ></div>
       </div>
     </div>
   </section>
@@ -588,6 +705,7 @@ onUnmounted(() => {
 
 .log-entry {
   border-bottom: 1px solid color-mix(in oklab, var(--color-line) 50%, transparent);
+  contain: layout style paint;
 }
 
 .log-entry:hover {

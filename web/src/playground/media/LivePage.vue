@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { showTooltip } from '@/tooltip'
-import { computed, nextTick, onUnmounted, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onDeactivated, onUnmounted, reactive, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { PopoverContent, PopoverPortal, PopoverRoot, PopoverTrigger } from 'reka-ui'
 import { useConsole } from '@/console'
@@ -15,6 +15,7 @@ import ThoughtChunk from '../ThoughtChunk.vue'
 import { Capability, hasCode, modelMatches } from '../catalog'
 import { copyToClipboard } from '../clipboard'
 import LiveSettings from './LiveSettings.vue'
+import LiveStreamButtons from './LiveStreamButtons.vue'
 import MediaLayout from './MediaLayout.vue'
 import MediaPromptBox from './MediaPromptBox.vue'
 import ModelEmptyState, { type Example, type Starter } from './ModelEmptyState.vue'
@@ -89,6 +90,8 @@ const geminiConfig = computed(
 )
 // connected 表示会话连接中或进行中
 const connected = computed(() => state.status === 'connecting' || state.status === 'live')
+// toolsLocked 表示工具不可修改：会话进行中且模型不支持会话中更新工具
+const toolsLocked = computed(() => connected.value && !live.canUpdateTools.value)
 // can 返回模型能否使用一种能力：66 麦克风、67 摄像头、68 屏幕、78 转写中间结果
 const can = (code: number) => hasCode(currentModel.value, code)
 // inputs 与 outputs 是翻译与转录面板的段落
@@ -190,9 +193,9 @@ function submit(): void {
   void live.sendText(text)
 }
 
-// setTool 开关一个工具，会话进行中保持不变
+// setTool 开关一个工具，不能在会话中更新工具时保持不变
 function setTool(id: 'functionCalling' | 'googleSearch', enabled: boolean): void {
-  if (!connected.value) state.settings[id] = enabled
+  if (!toolsLocked.value) state.settings[id] = enabled
 }
 
 // separated 表示该轮前显示分隔线：第一轮之后的用户轮次
@@ -295,7 +298,7 @@ watch(
   () => [state.turns.length, state.turns.at(-1)?.parts.length, state.interim],
   () => {
     const element = scroller.value
-    if (element === undefined) return
+    if (!element) return
     const atBottom = element.scrollHeight - element.scrollTop - element.clientHeight < 80
     if (atBottom) void nextTick(() => element.scrollTo({ top: element.scrollHeight }))
   },
@@ -307,6 +310,7 @@ watch([inputs, outputs, () => state.interim], () =>
   }),
 )
 
+onDeactivated(() => live.disconnect())
 onUnmounted(() => live.disconnect())
 </script>
 
@@ -546,10 +550,10 @@ onUnmounted(() => live.disconnect())
             @run="submit"
           >
             <template #left>
-              <PopoverRoot :open="toolsOpen" @update:open="toolsOpen = $event && !connected">
+              <PopoverRoot :open="toolsOpen" @update:open="toolsOpen = $event && !toolsLocked">
                 <PopoverTrigger
                   v-tooltip.below="
-                    connected
+                    toolsLocked
                       ? t('pg.liveToolsLocked')
                       : handset
                         ? enabledTools.map((tool) => tool.label).join(', ')
@@ -562,7 +566,7 @@ onUnmounted(() => live.disconnect())
                     'ms-button-active': handset && enabledTools.length,
                   }"
                   :aria-label="t('pg.openTools')"
-                  :aria-disabled="connected"
+                  :aria-disabled="toolsLocked"
                 >
                   <UiIcon name="tools" :size="18" />
                   <template v-if="!handset">{{ t('pg.tools') }}</template>
@@ -596,7 +600,7 @@ onUnmounted(() => live.disconnect())
                   </span>
                   <button
                     v-tooltip.below="
-                      connected
+                      toolsLocked
                         ? t('pg.liveToolsLocked')
                         : t('pg.removeTool').replace('{tool}', tool.label)
                     "
@@ -604,7 +608,7 @@ onUnmounted(() => live.disconnect())
                     ms-button
                     class="ms-button-borderless ms-button-icon ms-button-small"
                     :aria-label="t('pg.removeTool').replace('{tool}', tool.label)"
-                    :aria-disabled="connected"
+                    :aria-disabled="toolsLocked"
                     @click="setTool(tool.id, false)"
                   >
                     <UiIcon name="close" :size="16" />
@@ -613,88 +617,25 @@ onUnmounted(() => live.disconnect())
               </div>
             </template>
             <template #right>
-              <div class="streaming-buttons-container">
-                <template v-for="button in streamButtons" :key="button.source">
-                  <div v-if="button.source === 'mic'" class="audio-button-wrapper">
-                    <UiIcon
-                      v-if="state.sources.includes('mic')"
-                      class="audio-enabled-icon"
-                      name="audioEnabled"
-                      :size="18"
-                    />
-                    <button
-                      v-tooltip.below="sourceTip('mic')"
-                      type="button"
-                      ms-button
-                      class="ms-button-icon ms-button-primary"
-                      :class="{ 'ms-button-active': state.sources.includes('mic') }"
-                      :aria-label="button.label"
-                      :aria-pressed="state.sources.includes('mic')"
-                      :aria-disabled="failed('mic')"
-                      @click="clickSource('mic', $event)"
-                    >
-                      <UiIcon :name="button.icon" :size="18" />
-                    </button>
-                  </div>
-                  <button
-                    v-else
-                    v-tooltip.below="sourceTip(button.source)"
-                    type="button"
-                    ms-button
-                    class="ms-button-icon ms-button-primary"
-                    :class="{ 'ms-button-active': state.sources.includes(button.source) }"
-                    :aria-label="button.label"
-                    :aria-pressed="state.sources.includes(button.source)"
-                    :aria-disabled="videoLocked(button.source)"
-                    @click="videoLocked(button.source) || clickSource(button.source, $event)"
-                  >
-                    <UiIcon :name="button.icon" :size="18" />
-                  </button>
-                </template>
-              </div>
+              <LiveStreamButtons
+                :buttons="streamButtons"
+                :sources="state.sources"
+                :tip="sourceTip"
+                :disabled="(source) => (source === 'mic' ? failed('mic') : videoLocked(source))"
+                below
+                @select="clickSource"
+              />
             </template>
           </MediaPromptBox>
 
           <div v-else class="buttons-container">
-            <div class="streaming-buttons-container">
-              <template v-for="button in streamButtons" :key="button.source">
-                <div v-if="button.source === 'mic'" class="audio-button-wrapper">
-                  <UiIcon
-                    v-if="state.sources.includes('mic')"
-                    class="audio-enabled-icon"
-                    name="audioEnabled"
-                    :size="18"
-                  />
-                  <button
-                    v-tooltip="sourceTip('mic')"
-                    type="button"
-                    ms-button
-                    class="ms-button-icon ms-button-primary"
-                    :class="{ 'ms-button-active': state.sources.includes('mic') }"
-                    :aria-label="button.label"
-                    :aria-pressed="state.sources.includes('mic')"
-                    :aria-disabled="failed('mic')"
-                    @click="clickSource('mic', $event)"
-                  >
-                    <UiIcon :name="button.icon" :size="18" />
-                  </button>
-                </div>
-                <button
-                  v-else
-                  v-tooltip="sourceTip(button.source)"
-                  type="button"
-                  ms-button
-                  class="ms-button-icon ms-button-primary"
-                  :class="{ 'ms-button-active': state.sources.includes(button.source) }"
-                  :aria-label="button.label"
-                  :aria-pressed="state.sources.includes(button.source)"
-                  :aria-disabled="videoLocked(button.source)"
-                  @click="videoLocked(button.source) || clickSource(button.source, $event)"
-                >
-                  <UiIcon :name="button.icon" :size="18" />
-                </button>
-              </template>
-            </div>
+            <LiveStreamButtons
+              :buttons="streamButtons"
+              :sources="state.sources"
+              :tip="sourceTip"
+              :disabled="(source) => (source === 'mic' ? failed('mic') : videoLocked(source))"
+              @select="clickSource"
+            />
           </div>
 
           <div
@@ -1222,36 +1163,6 @@ onUnmounted(() => live.disconnect())
   align-items: center;
   justify-content: center;
   gap: 28px;
-}
-
-.streaming-buttons-container {
-  display: flex;
-  align-items: flex-end;
-  gap: 12px;
-}
-
-.audio-button-wrapper {
-  position: relative;
-  display: flex;
-  align-items: center;
-  box-sizing: border-box;
-  height: 32px;
-  border: 1px solid var(--color-v3-outline);
-  border-radius: 12px;
-  background-color: var(--color-v3-button-container);
-}
-
-.audio-button-wrapper > button {
-  height: 100%;
-  border: none;
-}
-
-.audio-enabled-icon {
-  box-sizing: content-box;
-  padding-right: 4px;
-  padding-left: 8px;
-  color: var(--color-v3-text-link);
-  cursor: default;
 }
 
 .tools-button {

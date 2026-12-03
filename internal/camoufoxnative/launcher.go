@@ -675,6 +675,8 @@ func firefoxPreferences(proxyValue, bypass string) (map[string]any, error) {
 		"media.sanity-test.disabled": true,
 		// browser.opaqueResponseBlocking.javascriptValidator 为 false 时不单独启动校验不透明响应的 JS 校验 utility 进程
 		"browser.opaqueResponseBlocking.javascriptValidator": false,
+		// media.gmp-manager.updateEnabled 为 false 时关闭 GMP 插件自动更新，避免后台请求 aus5 并重复下载 OpenH264 与 Widevine 插件
+		"media.gmp-manager.updateEnabled": false,
 	}
 	proxyValue = strings.TrimSpace(proxyValue)
 	if proxyValue == "" {

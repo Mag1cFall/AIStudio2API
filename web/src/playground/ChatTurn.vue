@@ -28,13 +28,6 @@ import {
   ref,
   type FunctionalComponent,
 } from 'vue'
-import {
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuPortal,
-  DropdownMenuRoot,
-  DropdownMenuTrigger,
-} from 'reka-ui'
 import { useRouter } from 'vue-router'
 import DisclosureChevron from '@/components/DisclosureChevron.vue'
 import UiCollapse from '@/components/UiCollapse.vue'
@@ -48,7 +41,7 @@ import {
   useAttachmentPreview,
 } from './attachment'
 import { copyToClipboard } from './clipboard'
-import { useRunningClock } from './clock'
+import { useRunningClock } from '@/elapsed'
 import CodeExecutionChunk from './CodeExecutionChunk.vue'
 import FileChunk from './FileChunk.vue'
 import FunctionCallChunk from './FunctionCallChunk.vue'
@@ -58,6 +51,7 @@ import MarkdownView from './MarkdownView.vue'
 import RunStats from './RunStats.vue'
 import ServerToolChunk from './ServerToolChunk.vue'
 import ThoughtChunk from './ThoughtChunk.vue'
+import TurnActionsMenu from './TurnActionsMenu.vue'
 import ThoughtStep from './ThoughtStep.vue'
 import MediaViewDialog from './media/MediaViewDialog.vue'
 import VideoResult from './media/VideoResult.vue'
@@ -609,49 +603,12 @@ onActivated(observe)
     <template v-else>
       <div v-if="hasThoughtSegment" tabindex="-1" class="chat-turn-container model">
         <div class="actions-container">
-          <div class="actions hover-or-edit">
-            <button
-              v-tooltip.below="t('pg.rerun')"
-              type="button"
-              ms-button
-              class="ms-button-borderless ms-button-icon"
-              :aria-label="t('pg.rerun')"
-              :aria-disabled="session.running"
-              @click="playground.rerun(index)"
-            >
-              <UiIcon name="spark" :size="20" />
-            </button>
-            <DropdownMenuRoot :modal="false">
-              <DropdownMenuTrigger
-                v-tooltip.below="t('pg.moreOptions')"
-                ms-button
-                class="ms-button-borderless ms-button-icon"
-                :aria-label="t('pg.moreOptions')"
-              >
-                <UiIcon name="more" :size="20" />
-              </DropdownMenuTrigger>
-              <DropdownMenuPortal>
-                <DropdownMenuContent align="end" :side-offset="4" class="ms-menu-panel">
-                  <DropdownMenuItem
-                    class="ms-menu-item"
-                    :disabled="session.running"
-                    @select="playground.deleteTurn(index)"
-                  >
-                    <UiIcon name="delete" :size="18" />
-                    <span class="ms-menu-item-text">{{ t('common.delete') }}</span>
-                  </DropdownMenuItem>
-                  <DropdownMenuItem
-                    class="ms-menu-item"
-                    :disabled="session.running"
-                    @select="branch"
-                  >
-                    <UiIcon name="branch" :size="18" />
-                    <span class="ms-menu-item-text">{{ t('pg.branch') }}</span>
-                  </DropdownMenuItem>
-                </DropdownMenuContent>
-              </DropdownMenuPortal>
-            </DropdownMenuRoot>
-          </div>
+          <TurnActionsMenu
+            :running="session.running"
+            @rerun="playground.rerun(index)"
+            @delete="playground.deleteTurn(index)"
+            @branch="branch"
+          />
         </div>
         <div class="turn-content">
           <div v-if="showLabel" role="heading" aria-level="3" class="author-label">
@@ -678,74 +635,19 @@ onActivated(observe)
         :class="[turn.role, { edit: editing, 'has-code': hasStickyCode }]"
       >
         <div class="actions-container">
-          <div class="actions hover-or-edit">
-            <button
-              v-if="turn.error === undefined"
-              v-tooltip.below="editing ? t('pg.stopEditing') : t('pg.edit')"
-              type="button"
-              ms-button
-              class="toggle-edit-button ms-button-borderless ms-button-icon"
-              :style="{ visibility: waiting ? 'hidden' : undefined }"
-              :aria-label="editing ? t('pg.stopEditing') : t('pg.edit')"
-              :aria-disabled="session.running"
-              @mousedown.prevent
-              @click="!session.running && startEdit()"
-            >
-              <UiIcon :name="editing ? 'check' : 'edit'" :size="20" />
-            </button>
-            <button
-              v-tooltip.below="t('pg.rerun')"
-              type="button"
-              ms-button
-              class="ms-button-borderless ms-button-icon"
-              :aria-label="t('pg.rerun')"
-              :aria-disabled="session.running"
-              @click="!session.running && playground.rerun(index)"
-            >
-              <UiIcon name="spark" :size="20" />
-            </button>
-            <DropdownMenuRoot :modal="false">
-              <DropdownMenuTrigger
-                v-tooltip.below="t('pg.moreOptions')"
-                ms-button
-                class="ms-button-borderless ms-button-icon"
-                :aria-label="t('pg.moreOptions')"
-              >
-                <UiIcon name="more" :size="20" />
-              </DropdownMenuTrigger>
-              <DropdownMenuPortal>
-                <DropdownMenuContent align="end" :side-offset="4" class="ms-menu-panel">
-                  <DropdownMenuItem
-                    class="ms-menu-item"
-                    :disabled="session.running"
-                    @select="playground.deleteTurn(index)"
-                  >
-                    <UiIcon name="delete" :size="18" />
-                    <span class="ms-menu-item-text">{{ t('common.delete') }}</span>
-                  </DropdownMenuItem>
-                  <DropdownMenuItem
-                    class="ms-menu-item"
-                    :disabled="session.running"
-                    @select="branch"
-                  >
-                    <UiIcon name="branch" :size="18" />
-                    <span class="ms-menu-item-text">{{ t('pg.branch') }}</span>
-                  </DropdownMenuItem>
-                  <DropdownMenuItem
-                    class="ms-menu-item"
-                    @select="copyToClipboard(renderedText() || plainText())"
-                  >
-                    <UiIcon name="copy" :size="18" />
-                    <span class="ms-menu-item-text">{{ t('pg.copyText') }}</span>
-                  </DropdownMenuItem>
-                  <DropdownMenuItem class="ms-menu-item" @select="copyToClipboard(plainText())">
-                    <UiIcon name="markdownCopy" :size="18" />
-                    <span class="ms-menu-item-text">{{ t('pg.copyMarkdown') }}</span>
-                  </DropdownMenuItem>
-                </DropdownMenuContent>
-              </DropdownMenuPortal>
-            </DropdownMenuRoot>
-          </div>
+          <TurnActionsMenu
+            :running="session.running"
+            :editable="turn.error === undefined"
+            :editing="editing"
+            :hide-edit="waiting"
+            copyable
+            @edit="startEdit"
+            @rerun="playground.rerun(index)"
+            @delete="playground.deleteTurn(index)"
+            @branch="branch"
+            @copy-text="copyToClipboard(renderedText() || plainText())"
+            @copy-markdown="copyToClipboard(plainText())"
+          />
         </div>
         <div class="turn-content">
           <div

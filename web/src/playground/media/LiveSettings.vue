@@ -18,7 +18,7 @@ import UiSwitch from '@/playground/ui/UiSwitch.vue'
 import JsonEditorDialog from '../JsonEditorDialog.vue'
 import ModelCard from '../ModelCard.vue'
 import RunSettingsFrame from '../RunSettingsFrame.vue'
-import { thinkingLevelLabels } from '../catalog'
+import { Capability, hasCode, thinkingLevelLabels } from '../catalog'
 import LiveSystemInstructions from './LiveSystemInstructions.vue'
 import LiveVoiceSelect from './LiveVoiceSelect.vue'
 import { minContext, useLive } from './live'
@@ -39,6 +39,10 @@ const vocabularyDraft = ref('')
 const locked = computed(() => state.status === 'connecting' || state.status === 'live')
 // lockedTip 在会话进行中的说明后附加官网提示
 const lockedTip = (tip: string) => (locked.value ? `${tip} (${t('pg.liveLocked')})` : tip)
+// toolsLocked 表示工具设置不可修改：会话进行中且模型不支持会话中更新工具
+const toolsLocked = computed(() => locked.value && !live.canUpdateTools.value)
+// toolsTip 在工具设置不可修改时附加官网提示
+const toolsTip = (tip: string) => (toolsLocked.value ? `${tip} (${t('pg.liveLocked')})` : tip)
 // maxContextLimit 是 Max context size 的上限：模型输入上限
 const maxContextLimit = computed(() => currentModel.value?.input_token_limit ?? 131072)
 // systemSubtitle 是系统指令卡片的副标题
@@ -180,6 +184,20 @@ function addVocabulary(): void {
           </option>
         </UiSelect>
       </div>
+      <div
+        v-if="hasCode(currentModel, Capability.ProactiveVideo)"
+        v-tooltip.left="locked ? t('pg.liveLocked') : ''"
+        class="toggle-row"
+      >
+        <div class="label-container">
+          <p class="label">{{ t('pg.liveProactiveVideo') }}</p>
+        </div>
+        <UiSwitch
+          v-model="settings.proactiveVideo"
+          :disabled="locked"
+          :label="t('pg.liveProactiveVideo')"
+        />
+      </div>
     </div>
 
     <div v-if="variant === 'conversation'" class="field-group">
@@ -268,7 +286,7 @@ function addVocabulary(): void {
         /></DisclosureChevron>
       </button>
       <UiCollapse :open="toolsOpen">
-        <div v-tooltip.left="lockedTip(t('pg.functionCallingTip'))" class="toggle-row">
+        <div v-tooltip.left="toolsTip(t('pg.functionCallingTip'))" class="toggle-row">
           <div class="label-container">
             <p class="label">{{ t('pg.functionCalling') }}</p>
           </div>
@@ -278,21 +296,21 @@ function addVocabulary(): void {
               ms-button
               class="edit-button ms-button-borderless"
               :aria-label="t('pg.editFunctions')"
-              :aria-disabled="!settings.functionCalling || locked"
-              @click="settings.functionCalling && !locked && (functionsOpen = true)"
+              :aria-disabled="!settings.functionCalling || toolsLocked"
+              @click="settings.functionCalling && !toolsLocked && (functionsOpen = true)"
             >
               {{ t('pg.edit') }}
             </button>
             <UiSwitch
               v-model="settings.functionCalling"
-              :disabled="locked"
+              :disabled="toolsLocked"
               :label="t('pg.functionCalling')"
             />
           </div>
         </div>
         <div
           v-tooltip.left="
-            lockedTip(
+            toolsTip(
               settings.functionCalling
                 ? t('pg.automaticResponseTip')
                 : t('pg.automaticResponseOffTip'),
@@ -305,11 +323,11 @@ function addVocabulary(): void {
           </div>
           <UiSwitch
             v-model="settings.automaticResponse"
-            :disabled="locked || !settings.functionCalling"
+            :disabled="toolsLocked || !settings.functionCalling"
             :label="t('pg.automaticResponse')"
           />
         </div>
-        <div v-tooltip.left="lockedTip(t('pg.liveSearchTip'))" class="toggle-row">
+        <div v-tooltip.left="toolsTip(t('pg.liveSearchTip'))" class="toggle-row">
           <div class="label-container">
             <p class="label">{{ t('pg.googleSearch') }}</p>
             <p v-if="settings.googleSearch" class="search-source">
@@ -318,7 +336,7 @@ function addVocabulary(): void {
           </div>
           <UiSwitch
             v-model="settings.googleSearch"
-            :disabled="locked"
+            :disabled="toolsLocked"
             :label="t('pg.googleSearch')"
           />
         </div>
@@ -326,6 +344,19 @@ function addVocabulary(): void {
     </div>
 
     <div v-if="variant === 'translation'" class="field-group">
+      <div
+        v-if="currentModel?.voice_details?.length"
+        v-tooltip.left="lockedTip(t('pg.liveVoiceTip'))"
+        class="settings-item-column"
+      >
+        <h3 class="item-description-title">{{ t('pg.voice') }}</h3>
+        <LiveVoiceSelect
+          v-model="settings.voice"
+          :voices="currentModel.voice_details"
+          none
+          :disabled="locked"
+        />
+      </div>
       <div v-tooltip.left="lockedTip(t('pg.targetLanguageTip'))" class="settings-item-column">
         <h3 class="item-description-title">{{ t('pg.targetLanguage') }}</h3>
         <UiSelect
@@ -469,7 +500,9 @@ function addVocabulary(): void {
   <LiveSystemInstructions
     v-model:open="systemOpen"
     v-model:text="settings.systemInstruction"
-    :locked="locked"
+    :locked="locked && !live.canUpdateInstructions.value"
+    :updatable="live.canUpdateInstructions.value"
+    @update="live.updateInstructions() && (systemOpen = false)"
   />
   <JsonEditorDialog
     v-model:open="functionsOpen"

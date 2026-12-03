@@ -16,9 +16,19 @@ import { useSamplePlayer } from './sample'
 import { voiceTraits } from './speech-voices'
 
 const model = defineModel<string>({ required: true })
-const props = defineProps<{ voices: readonly VoiceDetail[]; disabled?: boolean }>()
+// none 为真时列表首项为“无”，对应空字符串
+const props = defineProps<{ voices: readonly VoiceDetail[]; disabled?: boolean; none?: boolean }>()
 const { t } = useI18n()
 const { playingSample, toggleSample, stopSample } = useSamplePlayer()
+
+// noneValue 是“无”选项在选择框中的值，选项值不能是空字符串
+const noneValue = '__none__'
+const selected = computed({
+  get: () => model.value || (props.none ? noneValue : ''),
+  set: (value: string) => {
+    model.value = value === noneValue ? '' : value
+  },
+})
 
 // options 是带官网说明的音色：描述与音高
 const options = computed(() =>
@@ -35,19 +45,24 @@ const primed = ref(false)
 </script>
 
 <template>
-  <SelectRoot v-model="model" :disabled="disabled" @update:open="primed = true">
+  <SelectRoot v-model="selected" :disabled="disabled" @update:open="primed = true">
     <SelectTrigger
       class="ms-select-trigger w-full"
       :aria-label="t('pg.voice')"
       @focus="primed = true"
     >
       <UiIcon name="voiceSelection" :size="18" />
-      <span class="ms-select-value">{{ model }}</span>
+      <span class="ms-select-value">{{ model || t('pg.none') }}</span>
       <UiIcon name="chevronDown" :size="20" class="ms-select-arrow" />
     </SelectTrigger>
     <SelectPortal v-if="primed">
       <SelectContent position="popper" :side-offset="0" class="ms-select-panel">
         <SelectViewport>
+          <SelectItem v-if="none" :value="noneValue" class="ms-select-option voice-option">
+            <span class="voice-text">
+              <SelectItemText class="voice-name">{{ t('pg.none') }}</SelectItemText>
+            </span>
+          </SelectItem>
           <SelectItem
             v-for="option in options"
             :key="option.name"

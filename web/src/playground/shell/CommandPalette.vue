@@ -253,7 +253,7 @@ function onKeydown(event: KeyboardEvent): void {
     void nextTick(() =>
       list.value?.querySelector('.result-item.selected')?.scrollIntoView({ block: 'nearest' }),
     )
-  } else if (event.key === 'Enter') {
+  } else if (event.key === 'Enter' && !event.isComposing) {
     event.preventDefault()
     if (mode.value === 'prompt' && chosen.value) void sendPrompt(chosen.value, query.value)
     else items.value[Math.max(selected.value, 0)]?.run()
