@@ -585,7 +585,7 @@ export const messages: Record<TranslationKey, string> = {
   'settings.accountOrderRest': '나머지 {count}개 계정은 ID 순서로 뒤따릅니다',
   'settings.maxAccountSwitches': '계정 전환 상한',
   'settings.maxAccountSwitchesHelp':
-    '403, 5xx 등 할당량과 무관한 업스트림 오류가 나면 한 요청이 다른 계정으로 전환하는 최대 횟수입니다. 0이면 전환하지 않으며 할당량 초과는 세지 않습니다',
+    '403, 500 등 할당량과 무관한 업스트림 오류가 나면 한 요청이 다른 계정으로 전환하는 최대 횟수입니다. 0이면 전환하지 않으며 할당량 초과는 세지 않습니다',
   'settings.maxQuotaSwitches': '할당량 초과 시 전환 상한',
   'settings.maxQuotaSwitchesHelp':
     '계정의 할당량이 소진되면 한 요청이 다른 계정으로 전환하는 최대 횟수이며, 다 쓰면 할당량 오류를 반환합니다. 0이면 전환하지 않습니다',

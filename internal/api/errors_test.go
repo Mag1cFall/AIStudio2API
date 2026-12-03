@@ -83,3 +83,55 @@ func TestPublicErrorReason(t *testing.T) {
 		})
 	}
 }
+
+// TestUpstreamUnavailableRetryHeaders 验证三种协议的上游 503 带 X-Should-Retry: false，上游给出重试时长时带 Retry-After，其他错误两者都不带
+func TestUpstreamUnavailableRetryHeaders(t *testing.T) {
+	writers := map[string]func(http.ResponseWriter, error){
+		"openai": writeOpenAIRequestError, "anthropic": writeAnthropicRequestError, "gemini": writeGeminiRequestError,
+	}
+	cases := []struct {
+		name        string
+		err         error
+		status      int
+		shouldRetry string
+		retryAfter  string
+	}{
+		{
+			name:   "上游 503",
+			err:    &aistudio.RPCError{Method: "GenerateContent", StatusCode: http.StatusServiceUnavailable, Code: 14, Message: "high demand"},
+			status: http.StatusServiceUnavailable, shouldRetry: "false",
+		},
+		{
+			name:   "上游 503 带重试时长",
+			err:    &aistudio.RPCError{Method: "GenerateContent", StatusCode: http.StatusServiceUnavailable, Code: 14, Message: "high demand", RetryDelay: time.Hour},
+			status: http.StatusServiceUnavailable, retryAfter: "3600",
+		},
+		{
+			name:   "上游 500",
+			err:    &aistudio.RPCError{Method: "GenerateContent", StatusCode: http.StatusInternalServerError, Code: 13, Message: "internal"},
+			status: http.StatusInternalServerError,
+		},
+		{
+			name:   "账户都不可调度",
+			err:    &aistudio.AccountsNotReadyError{Reasons: []string{"a@example.com 需要重新登录"}, States: []aistudio.AccountState{aistudio.AccountAuthRequired}},
+			status: http.StatusServiceUnavailable,
+		},
+	}
+	for protocol, write := range writers {
+		for _, test := range cases {
+			t.Run(protocol+"/"+test.name, func(t *testing.T) {
+				recorder := httptest.NewRecorder()
+				write(recorder, fmt.Errorf("发送 AI Studio GenerateContent: %w", test.err))
+				if recorder.Code != test.status {
+					t.Fatalf("状态码 %d，应为 %d", recorder.Code, test.status)
+				}
+				if got := recorder.Header().Get("X-Should-Retry"); got != test.shouldRetry {
+					t.Fatalf("X-Should-Retry %q，应为 %q", got, test.shouldRetry)
+				}
+				if got := recorder.Header().Get("Retry-After"); got != test.retryAfter {
+					t.Fatalf("Retry-After %q，应为 %q", got, test.retryAfter)
+				}
+			})
+		}
+	}
+}

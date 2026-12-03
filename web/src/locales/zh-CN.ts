@@ -559,7 +559,7 @@ export const messages = {
   'settings.accountOrderRest': '其余 {count} 个账户按 ID 排在后面',
   'settings.maxAccountSwitches': '换号次数上限',
   'settings.maxAccountSwitchesHelp':
-    '上游返回 403、5xx 等非额度错误时，一个请求最多换几次账户重试；0 表示不换号，额度用尽不计入',
+    '上游返回 403、500 等非额度错误时，一个请求最多换几次账户重试；0 表示不换号，额度用尽不计入',
   'settings.maxQuotaSwitches': '额度用尽换号上限',
   'settings.maxQuotaSwitchesHelp':
     '账户额度用尽时，一个请求最多换几次账户，用完后返回额度错误；0 表示不换号',

@@ -589,7 +589,7 @@ export const messages: Record<TranslationKey, string> = {
   'settings.accountOrderRest': '残りの {count} 個のアカウントは ID 順に続きます',
   'settings.maxAccountSwitches': 'アカウント切り替え上限',
   'settings.maxAccountSwitchesHelp':
-    '403 や 5xx などクォータ以外の上流エラーで、1 つのリクエストが別のアカウントに切り替える最大回数です。0 で切り替えず、クォータ超過は数えません',
+    '403 や 500 などクォータ以外の上流エラーで、1 つのリクエストが別のアカウントに切り替える最大回数です。0 で切り替えず、クォータ超過は数えません',
   'settings.maxQuotaSwitches': 'クォータ超過時の切り替え上限',
   'settings.maxQuotaSwitchesHelp':
     'アカウントのクォータを使い切ったとき、1 つのリクエストが別のアカウントに切り替える最大回数です。上限に達するとクォータエラーを返し、0 で切り替えません',

@@ -594,7 +594,7 @@ export const messages: Record<TranslationKey, string> = {
   'settings.accountOrderRest': "Les {count} autres comptes suivent dans l'ordre des ID",
   'settings.maxAccountSwitches': 'Changements de compte max.',
   'settings.maxAccountSwitchesHelp':
-    "Nombre de fois qu'une requête passe à un autre compte après une erreur amont hors quota, comme 403 ou 5xx ; 0 désactive le changement et les erreurs de quota ne comptent pas",
+    "Nombre de fois qu'une requête passe à un autre compte après une erreur amont hors quota, comme 403 ou 500 ; 0 désactive le changement et les erreurs de quota ne comptent pas",
   'settings.maxQuotaSwitches': 'Changements max. sur quota épuisé',
   'settings.maxQuotaSwitchesHelp':
     'Nombre de fois qu’une requête passe à un autre compte quand un compte a épuisé son quota, avant de renvoyer l’erreur de quota ; 0 désactive le changement',

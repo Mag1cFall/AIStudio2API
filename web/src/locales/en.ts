@@ -586,7 +586,7 @@ export const messages: Record<TranslationKey, string> = {
   'settings.accountOrderRest': 'The other {count} accounts follow in ID order',
   'settings.maxAccountSwitches': 'Max account switches',
   'settings.maxAccountSwitchesHelp':
-    'How many times a request moves to another account after a non-quota upstream error such as 403 or 5xx; 0 disables switching, and quota errors do not count',
+    'How many times a request moves to another account after a non-quota upstream error such as 403 or 500; 0 disables switching, and quota errors do not count',
   'settings.maxQuotaSwitches': 'Max switches on quota errors',
   'settings.maxQuotaSwitchesHelp':
     'How many times a request moves to another account when an account runs out of quota before it returns the quota error; 0 disables switching',

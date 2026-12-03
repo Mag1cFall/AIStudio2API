@@ -591,7 +591,7 @@ export const messages: Record<TranslationKey, string> = {
   'settings.accountOrderRest': 'Die übrigen {count} Konten folgen in ID-Reihenfolge',
   'settings.maxAccountSwitches': 'Maximale Kontowechsel',
   'settings.maxAccountSwitchesHelp':
-    'Wie oft eine Anfrage nach einem Upstream-Fehler ohne Kontingentbezug wie 403 oder 5xx zu einem anderen Konto wechselt; 0 deaktiviert den Wechsel, Kontingentfehler zählen nicht',
+    'Wie oft eine Anfrage nach einem Upstream-Fehler ohne Kontingentbezug wie 403 oder 500 zu einem anderen Konto wechselt; 0 deaktiviert den Wechsel, Kontingentfehler zählen nicht',
   'settings.maxQuotaSwitches': 'Maximale Wechsel bei Kontingentfehlern',
   'settings.maxQuotaSwitchesHelp':
     'Wie oft eine Anfrage zu einem anderen Konto wechselt, wenn ein Konto sein Kontingent aufgebraucht hat, bevor sie den Kontingentfehler zurückgibt; 0 deaktiviert den Wechsel',

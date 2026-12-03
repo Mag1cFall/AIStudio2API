@@ -524,7 +524,7 @@ func writeOpenAIRequestError(w http.ResponseWriter, err error) {
 
 // writeOpenAIFailure 以给定状态与错误码写出请求失败的公开原因，可重试时带 Retry-After，请求记录保留完整原因
 func writeOpenAIFailure(w http.ResponseWriter, status int, code string, err error) {
-	seconds := setRetryAfter(w, err)
+	seconds := setRetryHeaders(w, err)
 	writeOpenAIError(w, status, code, retryMessage(publicReason(err), seconds))
 	setAccessLogResponseError(w, err.Error())
 }
@@ -540,7 +540,7 @@ func writeOpenAISSEError(w http.ResponseWriter, err error) {
 
 // writeAnthropicRequestError 以 Anthropic 错误体写出请求失败，可重试时带 Retry-After 并在消息末尾写明重试时间
 func writeAnthropicRequestError(w http.ResponseWriter, err error) {
-	seconds := setRetryAfter(w, err)
+	seconds := setRetryHeaders(w, err)
 	writeAnthropicError(w, statusFromError(err), anthropicErrorType(err), retryMessage(anthropicErrorMessage(err), seconds))
 	setAccessLogResponseError(w, err.Error())
 }
@@ -572,7 +572,7 @@ func anthropicErrorMessage(err error) string {
 
 // writeGeminiRequestError 以 Gemini 错误体写出请求失败，可重试时带 Retry-After 与 RetryInfo
 func writeGeminiRequestError(w http.ResponseWriter, err error) {
-	payload := geminiErrorPayload(err, setRetryAfter(w, err))
+	payload := geminiErrorPayload(err, setRetryHeaders(w, err))
 	setAccessLogResponseError(w, err.Error())
 	writeJSON(w, statusFromError(err), officialOrder("gemini", map[string]any{"error": payload}))
 }
@@ -586,11 +586,15 @@ func geminiErrorPayload(err error, seconds int64) map[string]any {
 	return payload
 }
 
-// setRetryAfter 在错误给出可重试时刻时写入 Retry-After 秒数并返回它，否则返回 0
-func setRetryAfter(w http.ResponseWriter, err error) int64 {
+// setRetryHeaders 在错误给出可重试时刻时写入 Retry-After 秒数并返回它，否则返回 0，此时上游 503 写入 X-Should-Retry: false
+func setRetryHeaders(w http.ResponseWriter, err error) int64 {
 	seconds := retryAfterSeconds(err)
-	if seconds > 0 {
+	var rpc *aistudio.RPCError
+	switch {
+	case seconds > 0:
 		w.Header().Set("Retry-After", strconv.FormatInt(seconds, 10))
+	case errors.As(err, &rpc) && rpc.StatusCode == http.StatusServiceUnavailable:
+		w.Header().Set("X-Should-Retry", "false")
 	}
 	return seconds
 }

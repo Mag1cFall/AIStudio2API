@@ -3407,6 +3407,7 @@ func collectGenerateEvents(ctx context.Context, source <-chan aistudio.Event, on
 	}
 }
 
+// retryableGenerateAccountError 判断生成请求的失败能否换号重试，上游 503 直接结束请求
 func retryableGenerateAccountError(ctx context.Context, err error) bool {
 	if errors.Is(err, errStreamClosedBeforeFirstEvent) || errors.Is(err, aistudio.ErrAccountCoolingDown) {
 		return true
@@ -3435,7 +3436,8 @@ func retryableGenerateAccountError(ctx context.Context, err error) bool {
 		return false
 	}
 	return rpcError.StatusCode == http.StatusUnauthorized || rpcError.StatusCode == http.StatusForbidden || rpcError.StatusCode == http.StatusNotFound ||
-		rpcError.StatusCode == http.StatusTooManyRequests || rpcError.StatusCode >= http.StatusInternalServerError
+		rpcError.StatusCode == http.StatusTooManyRequests ||
+		rpcError.StatusCode >= http.StatusInternalServerError && rpcError.StatusCode != http.StatusServiceUnavailable
 }
 
 func (service *trackedService) lifecycleRequestContext(ctx context.Context) (context.Context, context.CancelFunc) {

@@ -566,7 +566,7 @@ export const messages: Record<TranslationKey, string> = {
   'settings.accountOrderRest': '其餘 {count} 個帳號按 ID 排在後面',
   'settings.maxAccountSwitches': '換號次數上限',
   'settings.maxAccountSwitchesHelp':
-    '上游回傳 403、5xx 等非額度錯誤時，一個請求最多換幾次帳號重試；0 表示不換號，額度用盡不計入',
+    '上游回傳 403、500 等非額度錯誤時，一個請求最多換幾次帳號重試；0 表示不換號，額度用盡不計入',
   'settings.maxQuotaSwitches': '額度用盡換號上限',
   'settings.maxQuotaSwitchesHelp':
     '帳號額度用盡時，一個請求最多換幾次帳號，用完後回傳額度錯誤；0 表示不換號',
