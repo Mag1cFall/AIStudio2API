@@ -168,10 +168,11 @@ function consoleTab(tab: string): RouteLocationRaw {
 
 .nav-content.narrow {
   position: fixed;
-  top: 0;
+  top: var(--desktop-titlebar, 0px);
   bottom: 0;
   left: 0;
   width: 220px;
+  height: auto;
   padding: 0 8px;
   background-color: var(--color-v3-surface-container);
   transform: translate(-100%);

@@ -67,7 +67,7 @@ func ModelsWithSearchAliases(models []Model) []Model {
 		if _, exists := knownIDs[aliasID]; exists {
 			continue
 		}
-		alias := cloneModels([]Model{model})[0]
+		alias := cloneModel(model)
 		alias.ID = aliasID
 		alias.Name = model.Name + " (Search)"
 		alias.Description = searchAliasDescription(model.Description)

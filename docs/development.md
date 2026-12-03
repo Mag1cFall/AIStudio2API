@@ -371,6 +371,7 @@ Camoufox 运行中与服务的 WebDriver BiDi 连接断开时，服务最多等 
 | `GENERATE_CONTENT_ACCOUNTS` | 迁移模型改走 GenerateContent 的账户 | 空 |
 | `BUILD_NATIVE_NONSTREAM` | Build 非流式优先原生单次调用 | `true` |
 | `BUILD_CHAT_MODELS` | 提供 `-build` 对话模型 | `true` |
+| `BUILD_CHAT_PROTOCOL` | `-build` 对话模型使用的上游协议 | `auto` |
 | `NONSTREAM_KEEPALIVE` | 非流式请求保活 | `true` |
 | `FAKE_STREAM` | 假流式输出 | `false` |
 | `YOUTUBE_LINKS` | YouTube 链接作为视频发送 | `false` |
@@ -414,6 +415,7 @@ Camoufox 运行中与服务的 WebDriver BiDi 连接断开时，服务最多等 
 - `GENERATE_CONTENT_ACCOUNTS`：逗号分隔的账户 ID；模型目录 field 79 为 kind `2` 且 background 为真（`interaction_model` 与 `interaction_task`）的模型在这些账户上改走 `GenerateContent`，其余模型与账户不变；保存后立即生效
 - `BUILD_NATIVE_NONSTREAM`：启用 Build 通道时，非流式请求优先选择 Build 原生单次调用
 - `BUILD_CHAT_MODELS`：为 `false` 时公开目录不列出 `-build` 条目，`-build` 模型的请求返回 404；管理端目录照常列出；保存后立即生效
+- `BUILD_CHAT_PROTOCOL`：`-build` 对话模型使用的上游协议，取值 `auto`（默认，按账户页面启动数据 `TSDtV` 标志 `45831005` 自适应选择，缺省走 `legacy` 并告警一次）、`agency`（固定走 `AppletGenerationService/StreamRunAgentTask`）或 `legacy`（固定走 `MakerSuiteService/CodeAssistantOffline`）；无效值提示并按 `auto` 运行，出错不回退到另一套协议；保存后下一次请求生效
 - `NONSTREAM_KEEPALIVE`：非流式请求等待结果期间每 10 秒写出一个换行
 - `FAKE_STREAM`：流式请求按非流式取得完整结果后再以流式输出
 - `YOUTUBE_LINKS`：用户消息文本中的 YouTube 链接作为视频外部媒体发送
@@ -760,6 +762,7 @@ Worker 容量由热池目标、活动上限和单账户并发共同约束。
 | Gemini | `GET /v1beta/models`、`GET /v1beta/models/{model}`、`POST /v1beta/models/{model}:generateContent`、`:streamGenerateContent`、`:countTokens`、`:embedContent`、`:batchEmbedContents`、`:predictLongRunning`、`GET /v1beta/operations/{id}` |
 | Gemini Files | `POST /upload/v1beta/files`、`GET /v1beta/files`、`GET/DELETE /v1beta/files/{file}` |
 | Realtime | `GET /v1/live`、`GET /v1/robotics/stream` |
+| Gemini Live | `GET /ws/google.ai.generativelanguage.<版本>.GenerativeService.BidiGenerateContent` |
 
 管理端路由：
 
@@ -874,7 +877,7 @@ API 试用页位于 `web/src/playground/`，路由与官网相同（`/prompts/ne
 
 Gemini 端点返回的语音 `audio/L16` 在页面封装为 WAV。
 
-日志页保留最近 2000 条事件，按请求与运行阶段合并后先显示最近 200 行。关闭自动滚动时，当前首行保持固定，新日志追加在末尾。请求详情与阶段步骤在首次展开时渲染。
+日志页保留最近 10000 条事件，按请求与运行阶段合并后先显示最近 200 行。关闭自动滚动时，当前首行保持固定，新日志追加在末尾。请求详情与阶段步骤在首次展开时渲染。
 
 ## 5. 协议实现
 

@@ -256,12 +256,20 @@ func (worker *NativeWorker) deferOnPage(ctx context.Context, lease *AccountLease
 	}
 }
 
-// pageForRPC 非阻塞返回发送页面伴随 RPC 使用的页面：租约已持有页面时返回该页面，否则直接返回当前主页面，不等待也不新开页面
+// pageForRPC 非阻塞返回发送页面伴随 RPC 使用的页面：租约已持有页面时返回该页面，上下文不带租约而带共享调用发起请求的页面时返回该页面，否则直接返回当前主页面，不等待也不新开页面
 func (worker *NativeWorker) pageForRPC(ctx context.Context) workerRuntime {
-	lease, ok := AccountLeaseFromContext(ctx)
-	if !ok {
-		return worker.current()
+	if lease, ok := AccountLeaseFromContext(ctx); ok {
+		if page := worker.heldPage(lease); page != nil {
+			return page
+		}
+	} else if page, ok := flightPageFromContext(ctx); ok {
+		return page
 	}
+	return worker.current()
+}
+
+// heldPage 返回 lease 已持有的页面，没有时返回 nil
+func (worker *NativeWorker) heldPage(lease *AccountLease) workerRuntime {
 	worker.tabsMu.Lock()
 	var held *pageTab
 	for _, tab := range worker.tabs {
@@ -271,10 +279,10 @@ func (worker *NativeWorker) pageForRPC(ctx context.Context) workerRuntime {
 		}
 	}
 	worker.tabsMu.Unlock()
-	if held != nil {
-		return worker.tabPage(held)
+	if held == nil {
+		return nil
 	}
-	return worker.current()
+	return worker.tabPage(held)
 }
 
 // notifyTabs 唤醒等待页面空出或新开结束的请求；调用方持有 tabsMu

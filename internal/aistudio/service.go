@@ -22,6 +22,7 @@ import (
 // RequestOptions 保存单次请求与目录同步可热替换的行为选项
 type RequestOptions struct {
 	BuildNativeNonstream   bool
+	BuildChatProtocol      string
 	YouTubeLinks           bool
 	DiscoverHiddenModels   bool
 	StripThoughtSignatures bool
@@ -47,6 +48,9 @@ type PooledService struct {
 func (s *PooledService) SetRequestOptions(opts RequestOptions) {
 	copyOpts := opts
 	s.options.Store(&copyOpts)
+	if s.client != nil {
+		s.client.SetBuildChatProtocol(opts.BuildChatProtocol)
+	}
 }
 
 // requestOptions 返回当前生效的行为选项快照，未设置时为零值
@@ -339,22 +343,42 @@ func bindingPrompt(request GenerateRequest) (string, error) {
 	if len(request.Contents) == 0 {
 		return "", fmt.Errorf("GenerateContent contents 不能为空")
 	}
-	values := make([]string, 0)
+	size, parts := 0, 0
 	for _, content := range request.Contents {
 		for _, part := range content.Parts {
+			parts++
 			switch {
 			case part.Text != "":
-				values = append(values, part.Text)
+				size += len(part.Text)
 			case part.InlineData != nil:
-				values = append(values, base64.StdEncoding.EncodeToString(part.InlineData.Data))
+				size += base64.StdEncoding.EncodedLen(len(part.InlineData.Data))
 			case part.File != nil:
-				values = append(values, part.File.ID)
-			default:
-				values = append(values, "")
+				size += len(part.File.ID)
 			}
 		}
 	}
-	return strings.Join(values, " "), nil
+	var binding strings.Builder
+	binding.Grow(size + parts)
+	written := 0
+	for _, content := range request.Contents {
+		for _, part := range content.Parts {
+			if written > 0 {
+				binding.WriteByte(' ')
+			}
+			written++
+			switch {
+			case part.Text != "":
+				binding.WriteString(part.Text)
+			case part.InlineData != nil:
+				encoder := base64.NewEncoder(base64.StdEncoding, &binding)
+				_, _ = encoder.Write(part.InlineData.Data)
+				_ = encoder.Close()
+			case part.File != nil:
+				binding.WriteString(part.File.ID)
+			}
+		}
+	}
+	return binding.String(), nil
 }
 
 // contentsText 返回各 Part 的文本以空格连接，作为写入页面输入框的提示词
@@ -393,11 +417,11 @@ func (s *PooledService) Models(ctx context.Context) ([]Model, error) {
 			targets = append(targets, status)
 		}
 	}
-	models := make([]Model, 0)
+	var lists [][]Model
 	available := 0
 	var failures GroupedErrors
 	for _, result := range s.refreshModelCatalogs(ctx, targets) {
-		models = mergeModels(models, result.models)
+		lists = append(lists, result.models)
 		if result.available {
 			available++
 		}
@@ -414,7 +438,7 @@ func (s *PooledService) Models(ctx context.Context) ([]Model, error) {
 		}
 		return nil, ErrNoEligibleAccount
 	}
-	return models, nil
+	return mergeModels(lists...), nil
 }
 
 // RefreshAccountModels 占用指定账户的一个普通槽位刷新其权益与模型目录，不受账户启用、调度状态与冷却限制；reload 为 true 时重新载入账户页面
@@ -603,13 +627,13 @@ func (s *PooledService) verificationGeneration(ctx context.Context, lease *Accou
 func (s *PooledService) CachedModels() []Model {
 	s.pool.mu.Lock()
 	defer s.pool.mu.Unlock()
-	models := make([]Model, 0)
+	lists := make([][]Model, 0, len(s.pool.accounts)+1)
 	for _, account := range s.pool.accounts {
 		if account != nil && account.Config.Enabled {
-			models = mergeModels(models, account.Models)
+			lists = append(lists, account.Models)
 		}
 	}
-	return mergeModels(models, s.pool.buildOnlyModelsLocked())
+	return mergeModels(append(lists, s.pool.buildOnlyModelsLocked())...)
 }
 
 type accountModelsResult struct {
@@ -619,25 +643,23 @@ type accountModelsResult struct {
 	err       error
 }
 
+// modelCatalogRefreshConcurrency 是同时刷新模型目录的账户数上限
+const modelCatalogRefreshConcurrency = 32
+
+// refreshModelCatalogs 并发刷新各账户的模型目录，结果按 statuses 的顺序排列
 func (s *PooledService) refreshModelCatalogs(ctx context.Context, statuses []AccountStatus) []accountModelsResult {
-	results := make(chan accountModelsResult, len(statuses))
+	results := make([]accountModelsResult, len(statuses))
+	limit := make(chan struct{}, modelCatalogRefreshConcurrency)
 	var refreshes sync.WaitGroup
-	for _, status := range statuses {
-		refreshes.Add(1)
-		go func(status AccountStatus) {
-			defer refreshes.Done()
-			results <- s.modelsForStatus(ctx, status)
-		}(status)
+	for index, status := range statuses {
+		limit <- struct{}{}
+		refreshes.Go(func() {
+			defer func() { <-limit }()
+			results[index] = s.modelsForStatus(ctx, status)
+		})
 	}
-	go func() {
-		refreshes.Wait()
-		close(results)
-	}()
-	collected := make([]accountModelsResult, 0, len(statuses))
-	for result := range results {
-		collected = append(collected, result)
-	}
-	return collected
+	refreshes.Wait()
+	return results
 }
 
 func (s *PooledService) modelsForStatus(ctx context.Context, status AccountStatus) accountModelsResult {
@@ -690,7 +712,7 @@ func (l *AccountLease) Model(modelID string) (Model, bool) {
 	defer l.pool.mu.Unlock()
 	for _, model := range l.account.Models {
 		if modelMatchesID(model, modelID) {
-			return cloneModels([]Model{model})[0], true
+			return cloneModel(model), true
 		}
 	}
 	return Model{}, false
@@ -1121,47 +1143,53 @@ func forwardEventsWithLease(
 	}
 }
 
-func mergeModels(base []Model, additions []Model) []Model {
-	merged := make(map[string]Model, len(base)+len(additions))
-	for _, model := range append(cloneModels(base), cloneModels(additions)...) {
-		current, exists := merged[model.ID]
-		if !exists {
-			merged[model.ID] = model
-			continue
+// mergeModels 依次合并多个目录，同一 ID 的模型合并方法、能力与选项，顺序按各目录的上游顺序，每个模型只复制一次
+func mergeModels(lists ...[]Model) []Model {
+	merged := make(map[string]Model)
+	for _, models := range lists {
+		for _, model := range models {
+			current, exists := merged[model.ID]
+			if !exists {
+				merged[model.ID] = cloneModel(model)
+				continue
+			}
+			current.Methods = unionOrdered(current.Methods, model.Methods)
+			if current.Name == "" {
+				current.Name = model.Name
+			}
+			if current.Description == "" {
+				current.Description = model.Description
+			}
+			current.InputTokenLimit = minimumPositive(current.InputTokenLimit, model.InputTokenLimit)
+			current.OutputTokenLimit = minimumPositive(current.OutputTokenLimit, model.OutputTokenLimit)
+			if current.Capabilities == nil && len(model.Capabilities) > 0 {
+				current.Capabilities = make(map[string]bool, len(model.Capabilities))
+			}
+			for name, enabled := range model.Capabilities {
+				current.Capabilities[name] = current.Capabilities[name] || enabled
+			}
+			if current.CapabilityOptions == nil && len(model.CapabilityOptions) > 0 {
+				current.CapabilityOptions = make(map[string][]string, len(model.CapabilityOptions))
+			}
+			for name, values := range model.CapabilityOptions {
+				current.CapabilityOptions[name] = unionOrdered(current.CapabilityOptions[name], values)
+			}
+			if len(current.VoiceDetails) == 0 {
+				current.VoiceDetails = model.VoiceDetails
+			}
+			if current.DefaultVoice == "" {
+				current.DefaultVoice = model.DefaultVoice
+			}
+			if len(current.Languages) == 0 {
+				current.Languages = model.Languages
+			}
+			current.AccessModes = unionInt64(current.AccessModes, model.AccessModes)
+			current.Paid = current.Paid || model.Paid
+			merged[model.ID] = current
 		}
-		current.Methods = unionOrdered(current.Methods, model.Methods)
-		if current.Name == "" {
-			current.Name = model.Name
-		}
-		if current.Description == "" {
-			current.Description = model.Description
-		}
-		current.InputTokenLimit = minimumPositive(current.InputTokenLimit, model.InputTokenLimit)
-		current.OutputTokenLimit = minimumPositive(current.OutputTokenLimit, model.OutputTokenLimit)
-		if current.Capabilities == nil && len(model.Capabilities) > 0 {
-			current.Capabilities = make(map[string]bool, len(model.Capabilities))
-		}
-		for name, enabled := range model.Capabilities {
-			current.Capabilities[name] = current.Capabilities[name] || enabled
-		}
-		if current.CapabilityOptions == nil && len(model.CapabilityOptions) > 0 {
-			current.CapabilityOptions = make(map[string][]string, len(model.CapabilityOptions))
-		}
-		for name, values := range model.CapabilityOptions {
-			current.CapabilityOptions[name] = unionOrdered(current.CapabilityOptions[name], values)
-		}
-		if len(current.VoiceDetails) == 0 {
-			current.VoiceDetails = model.VoiceDetails
-		}
-		if len(current.Languages) == 0 {
-			current.Languages = model.Languages
-		}
-		current.AccessModes = unionInt64(current.AccessModes, model.AccessModes)
-		current.Paid = current.Paid || model.Paid
-		merged[model.ID] = current
 	}
 	result := make([]Model, 0, len(merged))
-	for _, id := range upstreamModelOrder(base, additions) {
+	for _, id := range upstreamModelOrder(lists...) {
 		model := merged[id]
 		model.Methods = unionOrdered(nil, model.Methods)
 		result = append(result, model)
@@ -1207,9 +1235,12 @@ func unionInt64(left []int64, right []int64) []int64 {
 
 // unionOrdered 按首次出现的顺序合并两组取值并去重
 func unionOrdered(left []string, right []string) []string {
-	result := slices.Clone(left)
+	result := left
 	for _, value := range right {
 		if !slices.Contains(result, value) {
+			if len(result) == len(left) {
+				result = slices.Clone(left)
+			}
 			result = append(result, value)
 		}
 	}

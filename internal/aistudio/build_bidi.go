@@ -163,12 +163,15 @@ func (s *BidiSession) webChannelURL() string {
 // bidiProofField 是 Playground 实时客户端帧中 WAA proof 的字段号
 const bidiProofField = 6
 
-// liveFrame 按会话通道编码 Live 客户端帧：Playground 会话用 playground，Build Live 会话用 build，实时音乐会话返回参数错误
+// liveFrame 按会话通道编码 Live 客户端帧：Playground 会话用 playground，Build Live 会话用 build（为空表示 Build Live 不支持该帧），实时音乐会话返回参数错误
 func (s *BidiSession) liveFrame(playground, build func() ([]byte, int, string, error)) ([]byte, int, string, error) {
 	switch s.buildPath {
 	case "":
 		return playground()
 	case buildLivePath:
+		if build == nil {
+			return nil, 0, "", fmt.Errorf("%w: Build 通道的 Live 会话不支持 client_content 与 context_update", ErrInvalidArgument)
+		}
 		return build()
 	default:
 		return nil, 0, "", fmt.Errorf("%w: 实时音乐会话只接受 music_prompts、music_config 与 playback", ErrInvalidArgument)

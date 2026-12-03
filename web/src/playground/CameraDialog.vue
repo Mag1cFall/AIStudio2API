@@ -11,15 +11,23 @@ const { showNotice } = useConsole()
 const open = ref(false)
 const video = ref<HTMLVideoElement>()
 let stream: MediaStream | undefined
+// disposed 表示组件已卸载，授权返回后不再打开预览
+let disposed = false
 
 // start 打开摄像头预览，没有权限时提示
 async function start(): Promise<void> {
+  let next: MediaStream
   try {
-    stream = await navigator.mediaDevices.getUserMedia({ video: true })
+    next = await navigator.mediaDevices.getUserMedia({ video: true })
   } catch {
     showNotice(t('pg.cameraDenied'), 'error')
     return
   }
+  if (disposed) {
+    next.getTracks().forEach((track) => track.stop())
+    return
+  }
+  stream = next
   open.value = true
   await nextTick()
   video.value!.srcObject = stream
@@ -48,7 +56,10 @@ function stopStream(): void {
 watch(open, (value) => {
   if (!value) stopStream()
 })
-onUnmounted(stopStream)
+onUnmounted(() => {
+  disposed = true
+  stopStream()
+})
 
 defineExpose({ start })
 </script>

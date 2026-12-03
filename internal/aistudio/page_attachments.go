@@ -120,6 +120,21 @@ func (runtime *goWAARuntime) beforeUploadNonBlocking(ctx context.Context, rerun 
 	}
 }
 
+// markAppFolderCalled 记下共享查询发出 GetAppFolder 的页面已按官网 shareReplay(1) 发出过 GetAppFolder，该页面为 ctx 中发起请求所在的页面，没有时为当前主页面
+func markAppFolderCalled(ctx context.Context, accountID string) {
+	worker := pageWorker(accountID)
+	if worker == nil {
+		return
+	}
+	page, ok := flightPageFromContext(ctx)
+	if !ok {
+		page = worker.current()
+	}
+	if runtime, ok := page.(*goWAARuntime); ok {
+		runtime.appFolderCalled.Store(true)
+	}
+}
+
 // refreshAppFolderAsync 在本页面还没发过 GetAppFolder 时于后台发出一次，返回的文件夹 ID 交给 onFresh
 func (runtime *goWAARuntime) refreshAppFolderAsync(ctx context.Context, onFresh func(string)) {
 	if runtime.client == nil || runtime.session == nil || !runtime.appFolderCalled.CompareAndSwap(false, true) {

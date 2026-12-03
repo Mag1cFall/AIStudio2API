@@ -1074,6 +1074,17 @@ function interactionsDecoder(): Decoder {
   let answerBytes = 0
   let textStart = 0
   let inText = false
+  let pendingCall:
+    | { name: string; id: string; args: Record<string, unknown>; argsText: string }
+    | undefined
+  // flushCall 把流式累加完成的 function_call 步骤写出为单个片段，避免参数丢失或重复卡片
+  const flushCall = (update: StreamUpdate) => {
+    if (pendingCall === undefined) return
+    const args =
+      pendingCall.argsText !== '' ? parseArguments(pendingCall.argsText) : pendingCall.args
+    emit(update, { functionCall: { name: pendingCall.name, args, id: pendingCall.id } })
+    pendingCall = undefined
+  }
   // emit 写入一个片段：待用的思考签名附到非思考片段，回答正文计入字节位置
   const emit = (update: StreamUpdate, part: Part) => {
     if (signature !== '' && !part.thought) {
@@ -1139,11 +1150,20 @@ function interactionsDecoder(): Decoder {
       const update: StreamUpdate = { parts: [] }
       switch (value.event_type) {
         case 'step.start': {
+          flushCall(update)
           const start = record(value.step)
           kind = stringOf(start.type)
           inText = false
-          if (kind !== 'thought' && kind !== 'model_output')
+          if (kind === 'function_call') {
+            pendingCall = {
+              name: stringOf(start.name),
+              id: stringOf(start.id),
+              args: record(start.arguments),
+              argsText: typeof start.arguments === 'string' ? start.arguments : '',
+            }
+          } else if (kind !== 'thought' && kind !== 'model_output') {
             for (const part of interactionToolParts(start)) emit(update, part)
+          }
           break
         }
         case 'step.delta': {
@@ -1154,7 +1174,11 @@ function interactionsDecoder(): Decoder {
             if (part) emit(update, part)
           } else if (delta.type === 'text_annotation_delta')
             cite(update, delta.annotations, textStart)
-          else if (kind === 'model_output') {
+          else if (delta.type === 'arguments_delta' && pendingCall !== undefined) {
+            if (typeof delta.arguments === 'string') pendingCall.argsText += delta.arguments
+            else if (delta.arguments && typeof delta.arguments === 'object')
+              pendingCall.args = { ...pendingCall.args, ...record(delta.arguments) }
+          } else if (kind === 'model_output') {
             if (delta.type === 'text' && !inText) textStart = answerBytes
             inText = delta.type === 'text'
             const part = interactionContentPart(delta, false)
@@ -1163,7 +1187,11 @@ function interactionsDecoder(): Decoder {
             update.parts.push({ text: '', thoughtSignature: delta.signature })
           break
         }
+        case 'step.stop':
+          flushCall(update)
+          break
         case 'interaction.completed':
+          flushCall(update)
           finish(update, record(value.interaction))
           break
         case undefined:

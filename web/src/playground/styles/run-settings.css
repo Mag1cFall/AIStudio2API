@@ -107,12 +107,3 @@
 .ms-run-settings .settings-group-header + .ui-collapse > .toggle-row:first-child {
   margin-top: 4px;
 }
-
-.ms-run-settings .settings-note {
-  margin: 8px 0 0;
-  padding-top: 16px;
-  border-top: 1px solid var(--color-v3-outline-var);
-  color: var(--color-v3-text-var);
-  font-size: 12px;
-  line-height: 18px;
-}

@@ -120,9 +120,10 @@ watch([locale, () => props.title], refit)
 .ms-run-settings.narrow {
   position: fixed;
   z-index: 5;
-  top: 0;
+  top: var(--desktop-titlebar, 0px);
   right: 0;
   bottom: 0;
+  height: auto;
   backdrop-filter: blur(3px);
   background: var(--color-v3-surface-container);
   opacity: 0;

@@ -28,60 +28,86 @@ const (
 	defaultAccountConcurrency = 2
 )
 
-var configKeys = [...]string{
-	"AISTUDIO_AUTH_STATES",
-	"LISTEN_ADDR",
-	"PREVIEW_LISTEN_ADDR",
-	"PROXY_API_KEY",
-	"API_KEY_ACCOUNTS",
-	"PROXY",
-	"INIT_TIMEOUT",
-	"REQUEST_TIMEOUT",
-	"WARM_WORKER_LIMIT",
-	"MAX_ACTIVE_WORKERS",
-	"WARM_STARTUP_CONCURRENCY",
-	"PER_ACCOUNT_CONCURRENCY",
-	"ROUTING_STRATEGY",
-	"ACCOUNT_ORDER",
-	"MAX_ACCOUNT_SWITCHES",
-	"ACCOUNT_SWITCH_INTERVAL",
-	"MAX_QUOTA_SWITCHES",
-	"UPSTREAM_CHANNELS",
-	"MODEL_MAPPING",
-	"MODEL_CHANNELS",
-	"MODEL_ACCOUNTS",
-	"HIDE_MODELS",
-	"GENERATE_CONTENT_ACCOUNTS",
-	"WAA_BACKEND",
-	"MEDIA_OUTPUT",
-	"MEDIA_BASE_URL",
-	"AUTO_START",
-	"HIDE_DOCK_ICON",
-	"REQUEST_BODY_LOG",
-	"LOG_FILE",
-	"LOG_MAX_TOTAL_MB",
-	"ADMIN_AUTH_ENABLED",
-	"ADMIN_USERNAME",
-	"ADMIN_PASSWORD",
-	"BUILD_NATIVE_NONSTREAM",
-	"BUILD_CHAT_MODELS",
-	"NONSTREAM_KEEPALIVE",
-	"FAKE_STREAM",
-	"YOUTUBE_LINKS",
-	"STRIP_THOUGHT_SIGNATURES",
-	"SEARCH_MODEL_ALIASES",
-	"DISCOVER_HIDDEN_MODELS",
-	"GOOGLE_SEARCH",
-	"FIRST_EVENT_HEDGE",
-	"FIRST_EVENT_HEDGE_MODELS",
-	"FIRST_EVENT_TIMEOUT",
-	"CONTINUATION_REWRITE",
-	"CONTINUATION_PROMPT",
-	"REPLY_TOOL",
-	"USER_MESSAGE_REWRITE",
-	"THINKING_GUARD",
-	"SILLYTAVERN_API_KEYS",
+// configField 描述一个配置键在 Config 中的读写方式
+type configField struct {
+	key string
+	set func(*Config, string) error
+	get func(Config) string
 }
+
+// configFields 按写入 .env 的固定顺序列出全部配置键
+var configFields = []configField{
+	textField("AISTUDIO_AUTH_STATES", func(c *Config) *string { return &c.AuthStates }, strings.TrimSpace),
+	textField("LISTEN_ADDR", func(c *Config) *string { return &c.ListenAddr }, strings.TrimSpace),
+	textField("PREVIEW_LISTEN_ADDR", func(c *Config) *string { return &c.PreviewListenAddr }, strings.TrimSpace),
+	textField("PROXY_API_KEY", func(c *Config) *string { return &c.ProxyAPIKey }, strings.TrimSpace),
+	textField("API_KEY_ACCOUNTS", func(c *Config) *string { return &c.APIKeyAccounts }, strings.TrimSpace),
+	textField("PROXY", func(c *Config) *string { return &c.Proxy }, strings.TrimSpace),
+	durationField("INIT_TIMEOUT", func(c *Config) *time.Duration { return &c.InitTimeout }),
+	durationField("REQUEST_TIMEOUT", func(c *Config) *time.Duration { return &c.RequestTimeout }),
+	intField("WARM_WORKER_LIMIT", func(c *Config) *int { return &c.WarmWorkerLimit }),
+	intField("MAX_ACTIVE_WORKERS", func(c *Config) *int { return &c.MaxActiveWorkers }),
+	intField("WARM_STARTUP_CONCURRENCY", func(c *Config) *int { return &c.WarmStartupConcurrency }),
+	intField("PER_ACCOUNT_CONCURRENCY", func(c *Config) *int { return &c.PerAccountConcurrency }),
+	textField("ROUTING_STRATEGY", func(c *Config) *string { return &c.RoutingStrategy }, strings.TrimSpace),
+	textField("ACCOUNT_ORDER", func(c *Config) *string { return &c.AccountOrder }, strings.TrimSpace),
+	{
+		key: "MAX_ACCOUNT_SWITCHES",
+		set: setMaxAccountSwitches,
+		get: func(c Config) string { return strconv.Itoa(c.MaxAccountSwitches) },
+	},
+	textField("ACCOUNT_SWITCH_INTERVAL", func(c *Config) *string { return &c.AccountSwitchInterval }, lowerTrim),
+	textField("MAX_QUOTA_SWITCHES", func(c *Config) *string { return &c.MaxQuotaSwitches }, lowerTrim),
+	{
+		key: "UPSTREAM_CHANNELS",
+		set: func(c *Config, value string) error { c.UpstreamChannels = parseUpstreamChannels(value); return nil },
+		get: func(c Config) string { return strings.Join(c.UpstreamChannels, ",") },
+	},
+	textField("MODEL_MAPPING", func(c *Config) *string { return &c.ModelMapping }, strings.TrimSpace),
+	textField("MODEL_CHANNELS", func(c *Config) *string { return &c.ModelChannels }, strings.TrimSpace),
+	textField("MODEL_ACCOUNTS", func(c *Config) *string { return &c.ModelAccounts }, strings.TrimSpace),
+	textField("HIDE_MODELS", func(c *Config) *string { return &c.HideModels }, strings.TrimSpace),
+	textField("GENERATE_CONTENT_ACCOUNTS", func(c *Config) *string { return &c.GenerateContentAccounts }, strings.TrimSpace),
+	textField("WAA_BACKEND", func(c *Config) *string { return &c.WAABackend }, lowerTrim),
+	textField("MEDIA_OUTPUT", func(c *Config) *string { return &c.MediaOutput }, lowerTrim),
+	textField("MEDIA_BASE_URL", func(c *Config) *string { return &c.MediaBaseURL }, strings.TrimSpace),
+	boolField("AUTO_START", func(c *Config) *bool { return &c.AutoStart }),
+	boolField("HIDE_DOCK_ICON", func(c *Config) *bool { return &c.HideDockIcon }),
+	boolField("REQUEST_BODY_LOG", func(c *Config) *bool { return &c.RequestBodyLog }),
+	boolField("LOG_FILE", func(c *Config) *bool { return &c.LogFile }),
+	intField("LOG_MAX_TOTAL_MB", func(c *Config) *int { return &c.LogMaxTotalMB }),
+	boolField("ADMIN_AUTH_ENABLED", func(c *Config) *bool { return &c.AdminAuthEnabled }),
+	textField("ADMIN_USERNAME", func(c *Config) *string { return &c.AdminUsername }, strings.TrimSpace),
+	textField("ADMIN_PASSWORD", func(c *Config) *string { return &c.AdminPassword }, nil),
+	boolField("BUILD_NATIVE_NONSTREAM", func(c *Config) *bool { return &c.BuildNativeNonstream }),
+	boolField("BUILD_CHAT_MODELS", func(c *Config) *bool { return &c.BuildChatModels }),
+	textField("BUILD_CHAT_PROTOCOL", func(c *Config) *string { return &c.BuildChatProtocol }, lowerTrim),
+	boolField("NONSTREAM_KEEPALIVE", func(c *Config) *bool { return &c.NonstreamKeepalive }),
+	boolField("FAKE_STREAM", func(c *Config) *bool { return &c.FakeStream }),
+	boolField("YOUTUBE_LINKS", func(c *Config) *bool { return &c.YouTubeLinks }),
+	boolField("STRIP_THOUGHT_SIGNATURES", func(c *Config) *bool { return &c.StripThoughtSignatures }),
+	boolField("SEARCH_MODEL_ALIASES", func(c *Config) *bool { return &c.SearchModelAliases }),
+	boolField("DISCOVER_HIDDEN_MODELS", func(c *Config) *bool { return &c.DiscoverHiddenModels }),
+	boolField("GOOGLE_SEARCH", func(c *Config) *bool { return &c.GoogleSearch }),
+	textField("FIRST_EVENT_HEDGE", func(c *Config) *string { return &c.FirstEventHedge }, lowerTrim),
+	textField("FIRST_EVENT_HEDGE_MODELS", func(c *Config) *string { return &c.FirstEventHedgeModels }, strings.TrimSpace),
+	textField("FIRST_EVENT_TIMEOUT", func(c *Config) *string { return &c.FirstEventTimeout }, lowerTrim),
+	boolField("CONTINUATION_REWRITE", func(c *Config) *bool { return &c.ContinuationRewrite }),
+	textField("CONTINUATION_PROMPT", func(c *Config) *string { return &c.ContinuationPrompt }, strings.TrimSpace),
+	boolField("REPLY_TOOL", func(c *Config) *bool { return &c.ReplyTool }),
+	textField("USER_MESSAGE_REWRITE", func(c *Config) *string { return &c.UserMessageRewrite }, lowerTrim),
+	boolField("THINKING_GUARD", func(c *Config) *bool { return &c.ThinkingGuard }),
+	textField("SILLYTAVERN_API_KEYS", func(c *Config) *string { return &c.SillyTavernAPIKeys }, strings.TrimSpace),
+}
+
+// configFieldByKey 按键名索引配置字段
+var configFieldByKey = func() map[string]configField {
+	byKey := make(map[string]configField, len(configFields))
+	for _, field := range configFields {
+		byKey[field.key] = field
+	}
+	return byKey
+}()
 
 // LogFileMB 是单个日志文件的轮转大小
 const LogFileMB = 10
@@ -133,6 +159,15 @@ const UserMessageRewriteTraditional = "traditional"
 
 // UserMessageRewriteMartian 表示发送前将用户消息中的中文转为火星文
 const UserMessageRewriteMartian = "martian"
+
+// BuildChatProtocolAuto 表示按账户页面启动数据标志 45831005 自适应选择 Build 对话协议
+const BuildChatProtocolAuto = "auto"
+
+// BuildChatProtocolAgency 表示固定使用新版 agency 协议（StreamRunAgentTask）
+const BuildChatProtocolAgency = "agency"
+
+// BuildChatProtocolLegacy 表示固定使用旧版接口（CodeAssistantOffline）
+const BuildChatProtocolLegacy = "legacy"
 
 // DefaultContinuationPrompt 是 CONTINUATION_PROMPT 未设置时改写末尾 assistant 轮所用的续写提示词
 const DefaultContinuationPrompt = "Continue the assistant response after the following prefix. Return only the continuation, without repeating the prefix."
@@ -193,6 +228,8 @@ type Config struct {
 	Environment []string
 	// BuildChatModels 让公开 API 提供并接受 Build 对话模型（-build）
 	BuildChatModels bool
+	// BuildChatProtocol 控制 -build 对话模型使用的上游协议：auto（默认，按账户页面标志 45831005 选择）、agency 或 legacy
+	BuildChatProtocol string
 	// HideModels 是不在公开 API 中提供的目录模型 ID，逗号分隔
 	HideModels string
 	// GenerateContentAccounts 是被迁移到任务接口的模型改走 GenerateContent 的账户 ID，逗号分隔
@@ -221,6 +258,7 @@ func Default() Config {
 		LogMaxTotalMB:          500,
 		BuildNativeNonstream:   true,
 		BuildChatModels:        true,
+		BuildChatProtocol:      BuildChatProtocolAuto,
 		NonstreamKeepalive:     true,
 		SearchModelAliases:     true,
 		FirstEventHedge:        FirstEventHedgeOff,
@@ -266,102 +304,66 @@ func invalidValue(key, value string, err error) InvalidValue {
 	return InvalidValue{Key: key, Value: value, Reason: err.Error()}
 }
 
-// configSetters 把每个配置键的文本值解析到 Config
-var configSetters = map[string]func(*Config, string) error{
-	"AUTO_START":               boolSetter("AUTO_START", func(c *Config) *bool { return &c.AutoStart }),
-	"HIDE_DOCK_ICON":           boolSetter("HIDE_DOCK_ICON", func(c *Config) *bool { return &c.HideDockIcon }),
-	"REQUEST_BODY_LOG":         boolSetter("REQUEST_BODY_LOG", func(c *Config) *bool { return &c.RequestBodyLog }),
-	"LOG_FILE":                 boolSetter("LOG_FILE", func(c *Config) *bool { return &c.LogFile }),
-	"ADMIN_AUTH_ENABLED":       boolSetter("ADMIN_AUTH_ENABLED", func(c *Config) *bool { return &c.AdminAuthEnabled }),
-	"BUILD_NATIVE_NONSTREAM":   boolSetter("BUILD_NATIVE_NONSTREAM", func(c *Config) *bool { return &c.BuildNativeNonstream }),
-	"NONSTREAM_KEEPALIVE":      boolSetter("NONSTREAM_KEEPALIVE", func(c *Config) *bool { return &c.NonstreamKeepalive }),
-	"FAKE_STREAM":              boolSetter("FAKE_STREAM", func(c *Config) *bool { return &c.FakeStream }),
-	"SEARCH_MODEL_ALIASES":     boolSetter("SEARCH_MODEL_ALIASES", func(c *Config) *bool { return &c.SearchModelAliases }),
-	"DISCOVER_HIDDEN_MODELS":   boolSetter("DISCOVER_HIDDEN_MODELS", func(c *Config) *bool { return &c.DiscoverHiddenModels }),
-	"GOOGLE_SEARCH":            boolSetter("GOOGLE_SEARCH", func(c *Config) *bool { return &c.GoogleSearch }),
-	"YOUTUBE_LINKS":            boolSetter("YOUTUBE_LINKS", func(c *Config) *bool { return &c.YouTubeLinks }),
-	"STRIP_THOUGHT_SIGNATURES": boolSetter("STRIP_THOUGHT_SIGNATURES", func(c *Config) *bool { return &c.StripThoughtSignatures }),
-	"CONTINUATION_REWRITE":     boolSetter("CONTINUATION_REWRITE", func(c *Config) *bool { return &c.ContinuationRewrite }),
-	"REPLY_TOOL":               boolSetter("REPLY_TOOL", func(c *Config) *bool { return &c.ReplyTool }),
-	"USER_MESSAGE_REWRITE":     textSetter(func(c *Config) *string { return &c.UserMessageRewrite }, lowerTrim),
-	"THINKING_GUARD":           boolSetter("THINKING_GUARD", func(c *Config) *bool { return &c.ThinkingGuard }),
-	"LOG_MAX_TOTAL_MB":         intSetter("LOG_MAX_TOTAL_MB", func(c *Config) *int { return &c.LogMaxTotalMB }),
-	"WARM_WORKER_LIMIT":        intSetter("WARM_WORKER_LIMIT", func(c *Config) *int { return &c.WarmWorkerLimit }),
-	"MAX_ACTIVE_WORKERS":       intSetter("MAX_ACTIVE_WORKERS", func(c *Config) *int { return &c.MaxActiveWorkers }),
-	"WARM_STARTUP_CONCURRENCY": intSetter("WARM_STARTUP_CONCURRENCY", func(c *Config) *int { return &c.WarmStartupConcurrency }),
-	"PER_ACCOUNT_CONCURRENCY":  intSetter("PER_ACCOUNT_CONCURRENCY", func(c *Config) *int { return &c.PerAccountConcurrency }),
-	"MAX_ACCOUNT_SWITCHES":     setMaxAccountSwitches,
-	"ACCOUNT_SWITCH_INTERVAL":  textSetter(func(c *Config) *string { return &c.AccountSwitchInterval }, lowerTrim),
-	"MAX_QUOTA_SWITCHES":       textSetter(func(c *Config) *string { return &c.MaxQuotaSwitches }, lowerTrim),
-	"INIT_TIMEOUT":             durationSetter("INIT_TIMEOUT", func(c *Config) *time.Duration { return &c.InitTimeout }),
-	"REQUEST_TIMEOUT":          durationSetter("REQUEST_TIMEOUT", func(c *Config) *time.Duration { return &c.RequestTimeout }),
-	"ADMIN_USERNAME":           textSetter(func(c *Config) *string { return &c.AdminUsername }, strings.TrimSpace),
-	"ADMIN_PASSWORD":           textSetter(func(c *Config) *string { return &c.AdminPassword }, func(value string) string { return value }),
-	"FIRST_EVENT_HEDGE":        textSetter(func(c *Config) *string { return &c.FirstEventHedge }, lowerTrim),
-	"FIRST_EVENT_HEDGE_MODELS": textSetter(func(c *Config) *string { return &c.FirstEventHedgeModels }, strings.TrimSpace),
-	"FIRST_EVENT_TIMEOUT":      textSetter(func(c *Config) *string { return &c.FirstEventTimeout }, lowerTrim),
-	"CONTINUATION_PROMPT":      textSetter(func(c *Config) *string { return &c.ContinuationPrompt }, strings.TrimSpace),
-	"AISTUDIO_AUTH_STATES":     textSetter(func(c *Config) *string { return &c.AuthStates }, strings.TrimSpace),
-	"LISTEN_ADDR":              textSetter(func(c *Config) *string { return &c.ListenAddr }, strings.TrimSpace),
-	"PREVIEW_LISTEN_ADDR":      textSetter(func(c *Config) *string { return &c.PreviewListenAddr }, strings.TrimSpace),
-	"PROXY_API_KEY":            textSetter(func(c *Config) *string { return &c.ProxyAPIKey }, strings.TrimSpace),
-	"PROXY":                    textSetter(func(c *Config) *string { return &c.Proxy }, strings.TrimSpace),
-	"ROUTING_STRATEGY":         textSetter(func(c *Config) *string { return &c.RoutingStrategy }, strings.TrimSpace),
-	"ACCOUNT_ORDER":            textSetter(func(c *Config) *string { return &c.AccountOrder }, strings.TrimSpace),
-	"MODEL_MAPPING":            textSetter(func(c *Config) *string { return &c.ModelMapping }, strings.TrimSpace),
-	"MODEL_CHANNELS":           textSetter(func(c *Config) *string { return &c.ModelChannels }, strings.TrimSpace),
-	"MODEL_ACCOUNTS":           textSetter(func(c *Config) *string { return &c.ModelAccounts }, strings.TrimSpace),
-	"API_KEY_ACCOUNTS":         textSetter(func(c *Config) *string { return &c.APIKeyAccounts }, strings.TrimSpace),
-	"WAA_BACKEND":              textSetter(func(c *Config) *string { return &c.WAABackend }, lowerTrim),
-	"MEDIA_OUTPUT":             textSetter(func(c *Config) *string { return &c.MediaOutput }, lowerTrim),
-	"MEDIA_BASE_URL":           textSetter(func(c *Config) *string { return &c.MediaBaseURL }, strings.TrimSpace),
-	"UPSTREAM_CHANNELS": func(c *Config, value string) error {
-		c.UpstreamChannels = parseUpstreamChannels(value)
-		return nil
-	},
-	"BUILD_CHAT_MODELS":         boolSetter("BUILD_CHAT_MODELS", func(c *Config) *bool { return &c.BuildChatModels }),
-	"HIDE_MODELS":               textSetter(func(c *Config) *string { return &c.HideModels }, strings.TrimSpace),
-	"GENERATE_CONTENT_ACCOUNTS": textSetter(func(c *Config) *string { return &c.GenerateContentAccounts }, strings.TrimSpace),
-	"SILLYTAVERN_API_KEYS":      textSetter(func(c *Config) *string { return &c.SillyTavernAPIKeys }, strings.TrimSpace),
-}
-
-func boolSetter(key string, field func(*Config) *bool) func(*Config, string) error {
-	return func(c *Config, value string) error {
-		parsed, err := strconv.ParseBool(strings.TrimSpace(value))
-		if err != nil {
-			return fmt.Errorf("%s 必须是 true 或 false", key)
-		}
-		*field(c) = parsed
-		return nil
+// boolField 返回布尔配置键的读写方式
+func boolField(key string, field func(*Config) *bool) configField {
+	return configField{
+		key: key,
+		set: func(c *Config, value string) error {
+			parsed, err := strconv.ParseBool(strings.TrimSpace(value))
+			if err != nil {
+				return fmt.Errorf("%s 必须是 true 或 false", key)
+			}
+			*field(c) = parsed
+			return nil
+		},
+		get: func(c Config) string { return strconv.FormatBool(*field(&c)) },
 	}
 }
 
-func intSetter(key string, field func(*Config) *int) func(*Config, string) error {
-	return func(c *Config, value string) error {
-		parsed, err := parsePositiveInt(key, value)
-		if err != nil {
-			return err
-		}
-		*field(c) = parsed
-		return nil
+// intField 返回正整数配置键的读写方式
+func intField(key string, field func(*Config) *int) configField {
+	return configField{
+		key: key,
+		set: func(c *Config, value string) error {
+			parsed, err := parsePositiveInt(key, value)
+			if err != nil {
+				return err
+			}
+			*field(c) = parsed
+			return nil
+		},
+		get: func(c Config) string { return strconv.Itoa(*field(&c)) },
 	}
 }
 
-func durationSetter(key string, field func(*Config) *time.Duration) func(*Config, string) error {
-	return func(c *Config, value string) error {
-		parsed, err := parsePositiveDuration(key, value)
-		if err != nil {
-			return err
-		}
-		*field(c) = parsed
-		return nil
+// durationField 返回正时长配置键的读写方式
+func durationField(key string, field func(*Config) *time.Duration) configField {
+	return configField{
+		key: key,
+		set: func(c *Config, value string) error {
+			parsed, err := parsePositiveDuration(key, value)
+			if err != nil {
+				return err
+			}
+			*field(c) = parsed
+			return nil
+		},
+		get: func(c Config) string { return (*field(&c)).String() },
 	}
 }
 
-func textSetter(field func(*Config) *string, normalize func(string) string) func(*Config, string) error {
-	return func(c *Config, value string) error {
-		*field(c) = normalize(value)
-		return nil
+// textField 返回文本配置键的读写方式，normalize 为空时保留原文
+func textField(key string, field func(*Config) *string, normalize func(string) string) configField {
+	return configField{
+		key: key,
+		set: func(c *Config, value string) error {
+			if normalize != nil {
+				value = normalize(value)
+			}
+			*field(c) = value
+			return nil
+		},
+		get: func(c Config) string { return *field(&c) },
 	}
 }
 
@@ -510,6 +512,14 @@ var configChecks = []configCheck{
 			return fmt.Errorf("USER_MESSAGE_REWRITE 必须是 off、traditional 或 martian")
 		}
 	}},
+	{[]string{"BUILD_CHAT_PROTOCOL"}, func(c Config) error {
+		switch c.BuildChatProtocol {
+		case BuildChatProtocolAuto, BuildChatProtocolAgency, BuildChatProtocolLegacy:
+			return nil
+		default:
+			return fmt.Errorf("BUILD_CHAT_PROTOCOL 必须是 auto、agency 或 legacy")
+		}
+	}},
 	{[]string{"MEDIA_BASE_URL"}, func(c Config) error {
 		if c.MediaBaseURL == "" {
 			return nil
@@ -535,23 +545,23 @@ func Load(path string) (Config, error) {
 		return Config{}, err
 	}
 	cfg := Default()
-	for _, key := range configKeys {
-		if value, ok := os.LookupEnv(key); ok {
-			values[key] = value
-			cfg.Environment = append(cfg.Environment, key)
+	for _, field := range configFields {
+		if value, ok := os.LookupEnv(field.key); ok {
+			values[field.key] = value
+			cfg.Environment = append(cfg.Environment, field.key)
 		}
 	}
-	for _, key := range configKeys {
-		if value, ok := values[key]; ok {
-			if err := configSetters[key](&cfg, value); err != nil {
-				cfg.Invalid = append(cfg.Invalid, invalidValue(key, value, err))
+	for _, field := range configFields {
+		if value, ok := values[field.key]; ok {
+			if err := field.set(&cfg, value); err != nil {
+				cfg.Invalid = append(cfg.Invalid, invalidValue(field.key, value, err))
 			}
 		}
 	}
 	defaults := defaultsFor(cfg.WAABackend).envValues()
 	for _, key := range workerDefaultKeys {
 		if _, ok := values[key]; !ok {
-			configSetters[key](&cfg, defaults[key])
+			configFieldByKey[key].set(&cfg, defaults[key])
 		}
 	}
 	if _, ok := values["WARM_WORKER_LIMIT"]; !ok {
@@ -569,7 +579,7 @@ func Load(path string) (Config, error) {
 			}
 			failed = true
 			for _, key := range check.keys {
-				configSetters[key](&cfg, defaults[key])
+				configFieldByKey[key].set(&cfg, defaults[key])
 				value, ok := values[key]
 				if ok && !slices.ContainsFunc(cfg.Invalid, func(item InvalidValue) bool { return item.Key == key }) {
 					cfg.Invalid = append(cfg.Invalid, invalidValue(key, value, err))
@@ -587,7 +597,7 @@ func Load(path string) (Config, error) {
 func (c Config) KeepEnvironment(saved Config) Config {
 	values := saved.envValues()
 	for _, key := range saved.Environment {
-		configSetters[key](&c, values[key])
+		configFieldByKey[key].set(&c, values[key])
 	}
 	c.Environment = saved.Environment
 	c.Invalid = slices.DeleteFunc(slices.Clone(saved.Invalid), func(item InvalidValue) bool { return !slices.Contains(saved.Environment, item.Key) })
@@ -596,61 +606,11 @@ func (c Config) KeepEnvironment(saved Config) Config {
 
 // envValues 返回每个配置键在 .env 中的文本值
 func (c Config) envValues() map[string]string {
-	return map[string]string{
-		"AUTO_START":               strconv.FormatBool(c.AutoStart),
-		"HIDE_DOCK_ICON":           strconv.FormatBool(c.HideDockIcon),
-		"REQUEST_BODY_LOG":         strconv.FormatBool(c.RequestBodyLog),
-		"LOG_FILE":                 strconv.FormatBool(c.LogFile),
-		"LOG_MAX_TOTAL_MB":         strconv.Itoa(c.LogMaxTotalMB),
-		"ADMIN_AUTH_ENABLED":       strconv.FormatBool(c.AdminAuthEnabled),
-		"ADMIN_USERNAME":           c.AdminUsername,
-		"ADMIN_PASSWORD":           c.AdminPassword,
-		"BUILD_NATIVE_NONSTREAM":   strconv.FormatBool(c.BuildNativeNonstream),
-		"NONSTREAM_KEEPALIVE":      strconv.FormatBool(c.NonstreamKeepalive),
-		"FAKE_STREAM":              strconv.FormatBool(c.FakeStream),
-		"YOUTUBE_LINKS":            strconv.FormatBool(c.YouTubeLinks),
-		"STRIP_THOUGHT_SIGNATURES": strconv.FormatBool(c.StripThoughtSignatures),
-		"SEARCH_MODEL_ALIASES":     strconv.FormatBool(c.SearchModelAliases),
-		"DISCOVER_HIDDEN_MODELS":   strconv.FormatBool(c.DiscoverHiddenModels),
-		"GOOGLE_SEARCH":            strconv.FormatBool(c.GoogleSearch),
-		"FIRST_EVENT_HEDGE":        c.FirstEventHedge,
-		"FIRST_EVENT_HEDGE_MODELS": c.FirstEventHedgeModels,
-		"FIRST_EVENT_TIMEOUT":      c.FirstEventTimeout,
-		"CONTINUATION_REWRITE":     strconv.FormatBool(c.ContinuationRewrite),
-		"CONTINUATION_PROMPT":      c.ContinuationPrompt,
-		"REPLY_TOOL":               strconv.FormatBool(c.ReplyTool),
-		"USER_MESSAGE_REWRITE":     c.UserMessageRewrite,
-		"THINKING_GUARD":           strconv.FormatBool(c.ThinkingGuard),
-		"AISTUDIO_AUTH_STATES":     c.AuthStates,
-		"LISTEN_ADDR":              c.ListenAddr,
-		"PREVIEW_LISTEN_ADDR":      c.PreviewListenAddr,
-		"PROXY_API_KEY":            c.ProxyAPIKey,
-		"PROXY":                    c.Proxy,
-		"INIT_TIMEOUT":             c.InitTimeout.String(),
-		"REQUEST_TIMEOUT":          c.RequestTimeout.String(),
-		"WARM_WORKER_LIMIT":        strconv.Itoa(c.WarmWorkerLimit),
-		"MAX_ACTIVE_WORKERS":       strconv.Itoa(c.MaxActiveWorkers),
-		"WARM_STARTUP_CONCURRENCY": strconv.Itoa(c.WarmStartupConcurrency),
-		"PER_ACCOUNT_CONCURRENCY":  strconv.Itoa(c.PerAccountConcurrency),
-		"ROUTING_STRATEGY":         c.RoutingStrategy,
-		"ACCOUNT_ORDER":            c.AccountOrder,
-		"MAX_ACCOUNT_SWITCHES":     strconv.Itoa(c.MaxAccountSwitches),
-		"ACCOUNT_SWITCH_INTERVAL":  c.AccountSwitchInterval,
-		"MAX_QUOTA_SWITCHES":       c.MaxQuotaSwitches,
-		"UPSTREAM_CHANNELS":        strings.Join(c.UpstreamChannels, ","),
-		"MODEL_MAPPING":            c.ModelMapping,
-		"MODEL_CHANNELS":           c.ModelChannels,
-		"MODEL_ACCOUNTS":           c.ModelAccounts,
-		"API_KEY_ACCOUNTS":         c.APIKeyAccounts,
-		"WAA_BACKEND":              c.WAABackend,
-		"MEDIA_OUTPUT":             c.MediaOutput,
-		"MEDIA_BASE_URL":           c.MediaBaseURL,
-
-		"BUILD_CHAT_MODELS":         strconv.FormatBool(c.BuildChatModels),
-		"HIDE_MODELS":               c.HideModels,
-		"GENERATE_CONTENT_ACCOUNTS": c.GenerateContentAccounts,
-		"SILLYTAVERN_API_KEYS":      c.SillyTavernAPIKeys,
+	values := make(map[string]string, len(configFields))
+	for _, field := range configFields {
+		values[field.key] = field.get(c)
 	}
+	return values
 }
 
 // Save 将与默认值不同的配置原子写入指定 env 文件，进程环境变量决定的项保留文件中原有的值；文件中没有的常驻预热账户数与活动 Worker 上限仍等于原后端的默认值时不写入，随后端取默认值
@@ -665,11 +625,12 @@ func (c Config) Save(path string) error {
 	values, defaults := c.envValues(), defaultsFor(c.WAABackend).envValues()
 	previous := Default()
 	if value, ok := saved["WAA_BACKEND"]; ok {
-		_ = configSetters["WAA_BACKEND"](&previous, value)
+		_ = configFieldByKey["WAA_BACKEND"].set(&previous, value)
 	}
 	previousDefaults := defaultsFor(previous.WAABackend).envValues()
 	file := make(map[string]string)
-	for _, key := range configKeys {
+	for _, field := range configFields {
+		key := field.key
 		_, inFile := saved[key]
 		switch {
 		case slices.Contains(c.Environment, key):
@@ -684,12 +645,12 @@ func (c Config) Save(path string) error {
 	return writeEnv(path, file)
 }
 
-// writeEnv 按 configKeys 的顺序原子写入 values 中的键
+// writeEnv 按 configFields 的顺序原子写入 values 中的键
 func writeEnv(path string, values map[string]string) error {
 	var output strings.Builder
-	for _, key := range configKeys {
-		if value, ok := values[key]; ok {
-			output.WriteString(key)
+	for _, field := range configFields {
+		if value, ok := values[field.key]; ok {
+			output.WriteString(field.key)
 			output.WriteByte('=')
 			output.WriteString(formatEnvValue(value))
 			output.WriteByte('\n')
@@ -855,15 +816,20 @@ func ScopedAPIKeys(value string, apiKeys string) []string {
 	return slices.DeleteFunc(APIKeys(value), func(key string) bool { return !slices.Contains(keys, key) })
 }
 
-// AccountList 返回逗号分隔、去掉空白与重复的账户 ID
-func AccountList(value string) []string {
-	var ids []string
-	for id := range strings.SplitSeq(value, ",") {
-		if id = strings.TrimSpace(id); id != "" && !slices.Contains(ids, id) {
-			ids = append(ids, id)
+// commaUniqueList 返回逗号分隔、去掉空白与重复的各项
+func commaUniqueList(value string) []string {
+	var items []string
+	for item := range strings.SplitSeq(value, ",") {
+		if item = strings.TrimSpace(item); item != "" && !slices.Contains(items, item) {
+			items = append(items, item)
 		}
 	}
-	return ids
+	return items
+}
+
+// AccountList 返回逗号分隔、去掉空白与重复的账户 ID
+func AccountList(value string) []string {
+	return commaUniqueList(value)
 }
 
 // ParseModelMapping 解析逗号分隔的 别名:模型 ID，别名可含冒号，以最后一个冒号分隔
@@ -935,13 +901,7 @@ func validateUpstreamChannels(channels []string) error {
 
 // ProxyList 返回 PROXY 中以逗号分隔的代理 URL
 func ProxyList(value string) []string {
-	var proxies []string
-	for proxy := range strings.SplitSeq(value, ",") {
-		if proxy = strings.TrimSpace(proxy); proxy != "" && !slices.Contains(proxies, proxy) {
-			proxies = append(proxies, proxy)
-		}
-	}
-	return proxies
+	return commaUniqueList(value)
 }
 
 // ValidateProxy 校验账户或全局代理 URL
@@ -991,7 +951,7 @@ func readEnvFile(path string) (map[string]string, error) {
 			return nil, fmt.Errorf("%s:%d 缺少等号", path, lineNumber)
 		}
 		key = strings.TrimSpace(key)
-		if !slices.Contains(configKeys[:], key) {
+		if _, ok := configFieldByKey[key]; !ok {
 			continue
 		}
 		value, err := parseEnvValue(strings.TrimSpace(raw))

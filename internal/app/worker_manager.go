@@ -37,6 +37,8 @@ type accountWorkerManager struct {
 	lifecycle      context.Context
 	cancel         context.CancelFunc
 	closed         bool
+	// renewals 在后台续签循环退出后结束等待
+	renewals       sync.WaitGroup
 	signalMu       sync.Mutex
 	signal         chan struct{}
 	dispatch       *dispatchQueue
@@ -50,6 +52,8 @@ type accountWorkerManager struct {
 	pageHeaders map[string]http.Header
 	// warming 表示一轮预热已开始而还没有给出第一个结果
 	warming atomic.Bool
+	// startups 是在 Worker 页面就绪时提前交给请求的租约与该 Worker 的启动结果，键为 *aistudio.AccountLease，值为 *workerStartup，租约归还后移除
+	startups sync.Map
 }
 
 type accountWorker struct {
@@ -219,6 +223,7 @@ func newAccountWorkerManager(
 	}
 	go manager.forwardPoolChanges()
 	go manager.reapIdleWorkers()
+	manager.renewals.Go(func() { manager.renewBoundSessions(boundRenewInterval) })
 	return manager
 }
 
@@ -405,6 +410,59 @@ func (manager *accountWorkerManager) runtimeAvailable(accountIDs []string) ([]st
 
 // workerIdleTimeout 为超出热池目标的 Worker 空闲多久后关闭
 const workerIdleTimeout = 5 * time.Minute
+
+// boundRenewInterval 为后台检查常驻 Worker DBSC 绑定会话剩余有效期的间隔
+var boundRenewInterval = 30 * time.Second
+
+// renewBoundSessions 定期在常驻 Worker 的 DBSC 绑定 Cookie 到期前于后台刷新并推给页面
+func (manager *accountWorkerManager) renewBoundSessions(interval time.Duration) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	rejected := make(map[string]uint64)
+	for {
+		select {
+		case <-manager.lifecycle.Done():
+			return
+		case <-ticker.C:
+			manager.renewBoundOnce(rejected)
+		}
+	}
+}
+
+// renewBoundOnce 为常驻 Worker 中即将到期的 DBSC 会话执行一次后台刷新，会话被拒的 Worker 代际不再重复请求
+func (manager *accountWorkerManager) renewBoundOnce(rejected map[string]uint64) {
+	warm := manager.WarmAccountIDs()
+	if len(warm) == 0 || manager.refresher == nil {
+		clear(rejected)
+		return
+	}
+	for id := range rejected {
+		if !slices.Contains(warm, id) {
+			delete(rejected, id)
+		}
+	}
+	for _, accountID := range warm {
+		if manager.lifecycle.Err() != nil {
+			return
+		}
+		generation := manager.WorkerGeneration(accountID)
+		if rejectedGen, ok := rejected[accountID]; ok && rejectedGen == generation {
+			continue
+		}
+		err := manager.refresher.ensureBoundAccount(manager.lifecycle, accountID)
+		if err == nil {
+			delete(rejected, accountID)
+			continue
+		}
+		if manager.lifecycle.Err() != nil {
+			return
+		}
+		if errors.Is(err, camoufoxnative.ErrAuthenticationRequired) {
+			rejected[accountID] = generation
+		}
+		manager.requests.log(manager.accountLabel(accountID), "WARN", "后台刷新绑定会话失败", "error", err)
+	}
+}
 
 // reapIdleWorkers 定期关闭超出热池目标且空闲超时的 Worker
 func (manager *accountWorkerManager) reapIdleWorkers() {
@@ -1221,6 +1279,7 @@ func (manager *accountWorkerManager) startReservedWorker(
 	options.StartupProgress = func(stage camoufoxnative.StartupStage) {
 		logStep(workerStartupProgress(stage))
 	}
+	options.PageReady, _ = ctx.Value(workerPageReadyKey{}).(func())
 	if manager.refresher != nil {
 		options.RefreshCookies = func(refreshCtx context.Context) error {
 			return manager.refresher.ensureBoundAccount(refreshCtx, account.id)
@@ -1669,6 +1728,65 @@ type workerReloadKey struct{}
 // workerStartupRenewalKey 标记 Worker 启动中的认证续签，结果由启动日志报告
 type workerStartupRenewalKey struct{}
 
+// workerPageReadyKey 携带 Worker 启动的页面就绪回调，值为 func()，Worker 页面载入完成而 WAA 尚未就绪时调用，可重复调用
+type workerPageReadyKey struct{}
+
+// workerStartup 是一次 Worker 启动的结果：done 关闭后 err 为启动结果
+type workerStartup struct {
+	done chan struct{}
+	err  error
+}
+
+// finished 返回启动是否已经结束
+func (startup *workerStartup) finished() bool {
+	select {
+	case <-startup.done:
+		return true
+	default:
+		return false
+	}
+}
+
+// startWorker 运行 Worker 启动 run：early 为 false 时等到启动结束才返回；为 true 时 run 调用 ctx 中的页面就绪回调后即返回，此时租约已可上传附件，取 proof 要等 startup.done
+func startWorker(ctx context.Context, early bool, run func(context.Context) error) *workerStartup {
+	startup := &workerStartup{done: make(chan struct{})}
+	ready := make(chan struct{})
+	if early {
+		var once sync.Once
+		ctx = context.WithValue(ctx, workerPageReadyKey{}, func() { once.Do(func() { close(ready) }) })
+	}
+	go func() {
+		startup.err = run(ctx)
+		close(startup.done)
+	}()
+	select {
+	case <-ready:
+	case <-startup.done:
+	}
+	return startup
+}
+
+// holdStartup 记下提前交出的租约对应的 Worker 启动，awaitStartup 凭租约取用，租约归还后移除
+func (manager *accountWorkerManager) holdStartup(lease *aistudio.AccountLease, startup *workerStartup) {
+	manager.startups.Store(lease, startup)
+	lease.AfterRelease(func() { manager.startups.Delete(lease) })
+}
+
+// awaitStartup 等 lease 对应的 Worker 启动结束并返回启动结果，lease 不是提前交出的租约时立即返回
+func (manager *accountWorkerManager) awaitStartup(ctx context.Context, lease *aistudio.AccountLease) error {
+	held, ok := manager.startups.Load(lease)
+	if !ok {
+		return nil
+	}
+	startup := held.(*workerStartup)
+	select {
+	case <-startup.done:
+		return startup.err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 // startAuthenticatedWorker 在启动锁释放后恢复同一账户的认证
 func (manager *accountWorkerManager) startAuthenticatedWorker(ctx context.Context, accountID, model string) (*accountWorkerPreparer, error) {
 	lease, leased := aistudio.AccountLeaseFromContext(ctx)
@@ -1961,6 +2079,7 @@ func (manager *accountWorkerManager) Close() error {
 		accounts = append(accounts, account)
 	}
 	manager.mu.Unlock()
+	manager.renewals.Wait()
 	manager.waitPrewarm()
 	closeResults := make(chan error, len(accounts))
 	var closes sync.WaitGroup

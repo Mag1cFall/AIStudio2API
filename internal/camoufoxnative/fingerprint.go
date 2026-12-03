@@ -309,7 +309,8 @@ var windowsProfileJSON []byte
 
 // windowsProfileData 为解析后的 Windows 字体清单
 type windowsProfileData struct {
-	Fonts []string `json:"fonts"`
+	Fonts                []string `json:"fonts"`
+	LegacyLocalizedFonts []string `json:"legacy_localized_fonts"`
 }
 
 var windowsProfile = func() windowsProfileData {
@@ -449,14 +450,14 @@ func fontList(value any) []string {
 	return fonts
 }
 
-// windowsFonts 判断字体列表是否全部来自官方 Windows 字体清单或该语言的 Windows 补充字体
+// windowsFonts 判断字体列表是否全部来自官方 Windows 字体清单、该语言的 Windows 补充字体或旧版指纹中已保存的 Windows 本地化字体名
 func windowsFonts(value any, locale string) bool {
 	fonts := fontList(value)
 	if len(fonts) == 0 {
 		return false
 	}
 	for _, font := range fonts {
-		if !slices.Contains(windowsProfile.Fonts, font) && !slices.Contains(localeFonts(locale), font) {
+		if !slices.Contains(windowsProfile.Fonts, font) && !slices.Contains(localeFonts(locale), font) && !slices.Contains(windowsProfile.LegacyLocalizedFonts, font) {
 			return false
 		}
 	}
@@ -658,7 +659,7 @@ func clampWindowDimensions(config map[string]any) {
 	}
 }
 
-// clampWindowPosition 保证窗口除两侧边框外位于所报告的屏幕内
+// clampWindowPosition 保证窗口除两侧边框外位于 Windows 工作区内：水平在屏幕内，垂直底边不超过屏幕高减 windowsTaskbarMin 加边框
 func clampWindowPosition(config map[string]any) {
 	border := windowBorder(config)
 	for axis, key := range map[string]string{"Width": "window.screenX", "Height": "window.screenY"} {
@@ -668,6 +669,10 @@ func clampWindowPosition(config map[string]any) {
 		if !ok || screen == 0 || outer == 0 {
 			continue
 		}
-		config[key] = max(-border, min(position, screen-outer+border))
+		limit := screen - outer + border
+		if axis == "Height" {
+			limit -= windowsTaskbarMin
+		}
+		config[key] = max(-border, min(position, limit))
 	}
 }

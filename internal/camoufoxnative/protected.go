@@ -201,12 +201,22 @@ func (worker *Worker) sendProtected(ctx context.Context, client *bidiClient, con
 	if headers.Get("Priority") == "u=0" {
 		activate = "keydown"
 	}
+	if activate != "" {
+		// 挂捕获阶段键盘监听并派发 Pause 键须与页面键盘输入（如 Ctrl+V）串行，避免吞掉并发按键
+		if err := worker.lockInputWithin(ctx, 5*time.Second); err != nil {
+			client.closeChannel(requestID)
+			return nil, fmt.Errorf("浏览器发送受保护请求: %w", err)
+		}
+	}
 	startCtx, cancelStart := context.WithTimeout(ctx, 5*time.Second)
 	_, err = client.callFunction(startCtx, contextID, protectedSend, page, requestID, rawURL, string(encodedHeaders), string(body), activate, bidiChannelArgument(requestID))
 	if err == nil && activate != "" {
 		_, err = client.command(startCtx, "input.performActions", map[string]any{"context": contextID, "actions": protectedSendKey})
 	}
 	cancelStart()
+	if activate != "" {
+		worker.inputMu.Unlock()
+	}
 	if err != nil {
 		return nil, worker.abandonProtectedRequest(ctx, contextID, page, requestID, fmt.Errorf("浏览器发送受保护请求: %w", err))
 	}

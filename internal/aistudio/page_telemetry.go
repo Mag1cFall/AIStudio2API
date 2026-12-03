@@ -66,17 +66,23 @@ func (runtime *goWAARuntime) sendClearcut(shape clearcutShape, body []byte) {
 		runtime.elementsMu.Unlock()
 	}
 	class := requestClass{anonymous: shape == clearcutPlain}
-	go func() {
+	unloading := runtime.unloading.Load()
+	started := runtime.startTelemetrySend(unloading, func(ctx context.Context) {
 		if done != nil {
 			defer close(done)
 		}
 		if previous != nil {
-			<-previous
+			select {
+			case <-previous:
+			case <-ctx.Done():
+				return
+			}
 		}
-		ctx, cancel := context.WithTimeout(withRequestClass(context.Background(), class), time.Minute)
-		defer cancel()
-		runtime.drain(runtime.do(ctx, http.MethodPost, target, body, headers))
-	}()
+		runtime.drain(runtime.do(withRequestClass(ctx, class), http.MethodPost, target, body, headers))
+	})
+	if !started && done != nil {
+		close(done)
+	}
 }
 
 // clearcutClient 返回官网页面上报正文的客户端信息，label 为前端构建标签或客户端版本，kind 为日志客户端类别
@@ -159,9 +165,12 @@ func (report cspReport) body(script string) (string, []byte, error) {
 	return target, []byte(encoded), err
 }
 
-// sendScriptReport 像 Firefox 一样以不带凭据的匿名请求发出解释器脚本的 CSP 违规报告，报告的策略与地址已在页面载入时校验
+// sendScriptReport 像 Firefox 一样以不带凭据的匿名请求发出解释器脚本的 CSP 违规报告；策略缺失或校验失败时跳过不发送
 func (runtime *goWAARuntime) sendScriptReport(script string) {
-	target, body, _ := runtime.scriptReport.body(script)
+	target, body, err := runtime.scriptReport.body(script)
+	if err != nil || target == "" {
+		return
+	}
 	headers := http.Header{}
 	headers.Set("Accept", "*/*")
 	headers.Set("Content-Type", "application/csp-report")
@@ -170,11 +179,11 @@ func (runtime *goWAARuntime) sendScriptReport(script string) {
 	headers.Set("Sec-Fetch-Mode", "no-cors")
 	headers.Set("Sec-Fetch-Site", "same-origin")
 	headers.Set("Priority", "u=4")
-	go func() {
-		ctx, cancel := context.WithTimeout(withRequestClass(context.Background(), requestClass{anonymous: true}), time.Minute)
+	runtime.startBackground(nil, func(bg context.Context) {
+		ctx, cancel := context.WithTimeout(withRequestClass(bg, requestClass{anonymous: true}), time.Minute)
 		defer cancel()
 		runtime.drain(runtime.do(ctx, http.MethodPost, target, body, headers))
-	}()
+	})
 }
 
 // pageTelemetry 是官网页面 WIZ 数据中 clearcut 上报用到的值

@@ -25,6 +25,7 @@ const boundRefreshThreshold = 2 * time.Minute
 // authRuntimeRefresher 使用账户保存的 Chrome OAuth 材料原地续签
 type authRuntimeRefresher struct {
 	pool          *aistudio.AccountPool
+	store         *aistudio.AccountStore
 	refresh       chromeCookieRefreshFunc
 	importCurrent func(context.Context, aistudio.AuthSource, aistudio.ChromeOAuthMaterial, string) (aistudio.StorageState, error)
 	reset         func(string) error
@@ -166,9 +167,15 @@ func (transport *authRetryTransport) ReadDriveFile(ctx context.Context, accountI
 	transport.transport.(aistudio.DriveFileReader).ReadDriveFile(ctx, accountID, token, fileID)
 }
 
-// UploadAssistantFile 将写代码助手附件上传委托给同一认证传输
+// UploadAssistantFile 将写代码助手附件上传委托给同一认证传输，上传前刷新即将到期的 DBSC 会话，401 后续签同一账户并重放一次
 func (transport *authRetryTransport) UploadAssistantFile(ctx context.Context, accountID string, blob aistudio.Blob) (string, error) {
-	return transport.transport.(aistudio.AssistantUploader).UploadAssistantFile(ctx, accountID, blob)
+	var path string
+	_, err := transport.refresher.do(ctx, "Upload", func() (*aistudio.RPCResponse, error) {
+		var err error
+		path, err = transport.transport.(aistudio.AssistantUploader).UploadAssistantFile(ctx, accountID, blob)
+		return &aistudio.RPCResponse{StatusCode: http.StatusOK}, err
+	})
+	return path, err
 }
 
 // newAuthRuntimeRefresher 创建生产环境认证续签器
@@ -228,12 +235,7 @@ func (refresher *authRuntimeRefresher) markAuthenticationRequired(ctx context.Co
 		return cause
 	}
 	err := lease.ConfirmAuthenticationFailure(ctx, cause)
-	statuses := refresher.pool.Status()
-	accounts := make([]api.AdminAccount, 0, len(statuses))
-	for _, status := range statuses {
-		accounts = append(accounts, adminAccountDTO(status))
-	}
-	refresher.requests.publish(api.AdminEvent{Type: "accounts", Data: map[string]any{"accounts": accounts}})
+	refresher.requests.publishAccounts(refresher.pool, refresher.store)
 	return errors.Join(cause, err)
 }
 
@@ -500,19 +502,19 @@ func (refresher *authRuntimeRefresher) ensureBoundAccount(ctx context.Context, a
 	if refresher.pool == nil {
 		return nil
 	}
-	account, err := refresher.pool.Account(accountID)
+	proxy, err := refresher.pool.EffectiveProxy(accountID, refresher.currentGlobalProxy())
 	if err != nil {
 		return err
 	}
 	return refresher.ensureBoundWith(
 		ctx,
-		account.ID,
-		account.EffectiveProxy(refresher.currentGlobalProxy()),
+		accountID,
+		proxy,
 		func() (aistudio.StorageState, error) {
-			return refresher.pool.ReloadStorageState(account.ID)
+			return refresher.pool.ReloadStorageState(accountID)
 		},
 		func(headers []string, requestURL string, now time.Time) error {
-			return refresher.pool.MergeSetCookieHeaders(account.ID, headers, requestURL, now)
+			return refresher.pool.MergeSetCookieHeaders(accountID, headers, requestURL, now)
 		},
 	)
 }

@@ -160,6 +160,50 @@ var gapiRequestHeaderOrder = []string{
 	"te",
 }
 
+// uploadStartHeaderOrder 是 Firefox 158 发出官网 /_/upload 可续传上传 start 请求的请求头顺序
+var uploadStartHeaderOrder = []string{
+	"user-agent",
+	"accept",
+	"accept-language",
+	"accept-encoding",
+	"referer",
+	"x-goog-authuser",
+	"x-goog-hash",
+	"x-goog-upload-header-content-length",
+	"x-goog-upload-header-content-type",
+	"x-goog-upload-protocol",
+	"x-goog-upload-command",
+	"content-type",
+	"content-length",
+	"origin",
+	"cookie",
+	"sec-fetch-dest",
+	"sec-fetch-mode",
+	"sec-fetch-site",
+	"te",
+}
+
+// uploadFinalizeHeaderOrder 是 Firefox 158 发出官网 /_/upload 上传 finalize 请求的请求头顺序
+var uploadFinalizeHeaderOrder = []string{
+	"user-agent",
+	"accept",
+	"accept-language",
+	"accept-encoding",
+	"referer",
+	"x-goog-authuser",
+	"content-type",
+	"x-goog-hash",
+	"x-goog-upload-command",
+	"x-goog-upload-offset",
+	"content-length",
+	"origin",
+	"cookie",
+	"sec-fetch-dest",
+	"sec-fetch-mode",
+	"sec-fetch-site",
+	"te",
+}
+
 // noStoreFetchHeaderOrder 是 Firefox 158 发出页面脚本以 fetch 的 cache: "no-store" 发出的请求（带 Pragma 与 Cache-Control）的请求头顺序，没有正文的 POST 把 content-length 写在 te 之前
 var noStoreFetchHeaderOrder = []string{
 	"user-agent",
@@ -696,6 +740,10 @@ func (transport *browserRoundTripper) RoundTrip(request *stdhttp.Request) (*stdh
 	upstream.Host = request.Host
 	upstream.ContentLength = request.ContentLength
 	upstream.GetBody = request.GetBody
+	if request.Body == stdhttp.NoBody {
+		upstream.Body = fhttp.NoBody
+		upstream.GetBody = func() (io.ReadCloser, error) { return fhttp.NoBody, nil }
+	}
 	upstream.Header = make(fhttp.Header, len(request.Header)+2)
 	for name, values := range request.Header {
 		upstream.Header[name] = append([]string(nil), values...)
@@ -937,9 +985,15 @@ func requestHeaderOrder(host string) []string {
 	return order
 }
 
-// orderedHeaderNames 返回按 Firefox 顺序排列的全部请求头名，顺序表之外的头按字母序排在最后；跨源样式表引用的字体在 CORS 加上 origin 之后才写入 referer
+// orderedHeaderNames 返回按 Firefox 顺序排列的全部请求头名，顺序表之外的头按字母序排在最后；可续传上传的 start 与 finalize 请求各用一张顺序表，跨源样式表引用的字体在 CORS 加上 origin 之后才写入 referer
 func orderedHeaderNames(headers fhttp.Header, host string) []string {
 	order := requestHeaderOrder(host)
+	switch headers.Get("X-Goog-Upload-Command") {
+	case "start":
+		order = uploadStartHeaderOrder
+	case "upload, finalize":
+		order = uploadFinalizeHeaderOrder
+	}
 	if headers.Get("Pragma") != "" {
 		order = noStoreFetchHeaderOrder
 		if headers.Get("Content-Type") == "" {

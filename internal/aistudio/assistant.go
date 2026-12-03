@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -23,14 +24,25 @@ import (
 const (
 	// assistantModelSuffix 是 Build 写代码助手模型 ID 的后缀
 	assistantModelSuffix = "-build"
-	// assistantOfflineMethod 是提交写代码助手生成任务的受保护 RPC
+	// assistantStreamMethod 是 agency 协议提交并流式读取写代码助手任务的受保护 RPC（AppletGenerationService）
+	assistantStreamMethod = "StreamRunAgentTask"
+	// assistantCancelMethod 是 agency 协议取消写代码助手任务的 RPC（AppletGenerationService）
+	assistantCancelMethod = "CancelAgentTask"
+	// assistantOfflineMethod 是 legacy 协议提交写代码助手任务的受保护 RPC（MakerSuiteService）
 	assistantOfflineMethod = "CodeAssistantOffline"
-	// assistantStreamMethod 是读取写代码助手生成任务的流式 RPC
-	assistantStreamMethod = "StreamCodeAssistantOfflineGeneration"
+	// assistantLegacyStreamMethod 是 legacy 协议流式读取写代码助手任务的 RPC（MakerSuiteService）
+	assistantLegacyStreamMethod = "StreamCodeAssistantOfflineGeneration"
+	// assistantLegacyCancelMethod 是 legacy 协议取消写代码助手任务的 RPC（MakerSuiteService）
+	assistantLegacyCancelMethod = "CancelCodeAssistantOfflineGeneration"
+	// assistantProtocolAgency 与 assistantProtocolLegacy 是 Build 写代码助手实际采用的两套上游协议标识
+	assistantProtocolAgency = "agency"
+	assistantProtocolLegacy = "legacy"
 	// assistantUploadMethod 是写代码助手附件上传在错误中的名称
 	assistantUploadMethod = "Upload"
-	// assistantProofField 是 CodeAssistantOffline 的 WAA proof 字段
-	assistantProofField = 2
+	// assistantProofField 是 StreamRunAgentTask 的 WAA proof 字段（1-based field 4）
+	assistantProofField = 4
+	// assistantLegacyProofField 是 CodeAssistantOffline 的 WAA proof 字段（1-based field 2）
+	assistantLegacyProofField = 2
 	// assistantDefaultThinkingLevel 是 Build 对话默认的 high 思考强度
 	assistantDefaultThinkingLevel = 3
 	// assistantCleanupTimeout 是取消未完成任务与发送回复后伴随请求的期限
@@ -129,7 +141,7 @@ type AssistantUploader interface {
 
 // assistantModelEntry 由可在 Build 写代码助手中选用的目录模型派生 -build 条目
 func assistantModelEntry(base modelEntry) modelEntry {
-	model := cloneModels([]Model{base.model})[0]
+	model := cloneModel(base.model)
 	model.ID = base.model.ID + assistantModelSuffix
 	model.Name = base.model.Name + " (Build)"
 	model.Methods = nil
@@ -178,46 +190,137 @@ func assistantBaseModelID(modelID string) string {
 // assistantThinkingLevel 按请求的思考强度或预算选择 Build 对话的 thinking level，未指定时为 high
 func assistantThinkingLevel(config GenerationConfig, defaults GenerationDefaults) (int64, error) {
 	level := int64(assistantDefaultThinkingLevel)
-	switch normalizedReasoningEffort(config.ReasoningEffort) {
-	case "":
-		if config.ThinkingBudget != nil {
-			level = thinkingLevelForBudget(*config.ThinkingBudget)
-		}
-	case "minimal", "none":
-		level = 4
-	case "low":
-		level = 1
-	case "medium":
-		level = 2
-	case "high", "xhigh", "extra_high", "max":
-		level = 3
-	default:
-		return 0, fmt.Errorf("reasoning effort 必须是 none、minimal、low、medium、high、xhigh、extra_high 或 max")
+	if parsed, ok, err := parseReasoningEffortLevel(normalizedReasoningEffort(config.ReasoningEffort), 3); err != nil {
+		return 0, err
+	} else if ok {
+		level = parsed
+	} else if config.ThinkingBudget != nil {
+		level = thinkingLevelForBudget(*config.ThinkingBudget)
 	}
 	return closestSupportedThinkingLevel(level, defaults.ThinkingLevels), nil
 }
 
-// assistantTarget 是 CodeAssistantOffline 提交到的应用与 trajectory：trajectory 为空且 fresh 为假时是新应用的第一段对话，fresh 为真时在应用中开启新 trajectory，否则续接 trajectory
+// assistantTarget 是写代码助手提交到的应用、trajectory、游标与协议模式：
+// newApplet 为真时是新建应用的首轮对话（agency 使用 CreateApplet field 4，无游标）；
+// fresh 为真时在已有应用中开启新 trajectory（agency 生成新客户端 UUIDv4 写入 field 2 且无游标，legacy 置 field 22 为 true）；
+// 否则续接 trajectory（agency 携带 trajectory、cursor 与 interactionID，legacy 携带 trajectory）
 type assistantTarget struct {
-	applet     string
-	trajectory string
-	fresh      bool
+	applet        string
+	trajectory    string
+	cursor        int64
+	interactionID string
+	newApplet     bool
+	fresh         bool
+	agency        bool
 }
 
 // created 表示提交到新应用的第一段对话
 func (target assistantTarget) created() bool {
-	return target.trajectory == "" && !target.fresh
+	return target.newApplet
 }
 
-// EncodeAssistantRequest 编码写代码助手一轮的 CodeAssistantOffline 请求
-// field 2 由 WAA proof 写入，各字段依据见 docs/build.md 的“CodeAssistantOffline”一节
+// SetBuildChatProtocol 设置后续 -build 请求采用的协议策略（auto、agency 或 legacy）
+func (c *Client) SetBuildChatProtocol(mode string) {
+	if c == nil || c.assistants == nil {
+		return
+	}
+	c.assistants.setProtocol(mode)
+}
+
+// resolveAssistantProtocol 按 BUILD_CHAT_PROTOCOL 与账户页面启动数据中的标志 45831005 决定本轮是否采用 agency 协议：设置为 auto 时标志为 true 用 agency，false 或缺失用 legacy
+// 账户的协议或依据变化时写一条服务日志，auto 下标志缺失时为告警；auto 下页面启动数据读取失败且账户还没有读到过标志时返回该错误
+func (c *Client) resolveAssistantProtocol(ctx context.Context, accountID string) (bool, error) {
+	var agency bool
+	var basis string
+	switch c.assistants.getProtocol() {
+	case assistantProtocolAgency:
+		agency, basis = true, "setting=agency"
+	case assistantProtocolLegacy:
+		basis = "setting=legacy"
+	default:
+		var pageErr error
+		if c.pages != nil {
+			page, err := c.pages.PageCatalog(ctx, accountID, false)
+			if pageErr = err; err == nil {
+				c.assistants.setBuildAgencyFlag(accountID, page.BuildAgency)
+			}
+		}
+		switch flag := c.assistants.buildAgencyFlag(accountID); {
+		case flag == nil && pageErr != nil:
+			return false, pageErr
+		case flag == nil:
+			basis = "flag=missing"
+		case *flag:
+			agency, basis = true, "flag=true"
+		default:
+			basis = "flag=false"
+		}
+	}
+	proto := assistantProtocolLegacy
+	if agency {
+		proto = assistantProtocolAgency
+	}
+	if c.assistants.markProtocolLogged(accountID, proto+"|"+basis) {
+		if basis == "flag=missing" {
+			slog.Warn("页面启动数据缺少 Build 对话协议标志 45831005，当前按旧协议运行；若官网已全部改用新协议，可在设置中将 BUILD_CHAT_PROTOCOL 固定为 agency", "account", accountID, "protocol", proto, "basis", basis)
+		} else {
+			slog.Info("Build 写代码助手协议已选定", "account", accountID, "protocol", proto, "basis", basis)
+		}
+	}
+	return agency, nil
+}
+
+// EncodeAssistantRequest 编码写代码助手 agency 协议一轮的 StreamRunAgentTask 请求
+// field 4 由 WAA proof 写入；contents 为空且带 trajectory 时用于同一任务的断流重连
 func EncodeAssistantRequest(request GenerateRequest, defaults GenerationDefaults, target assistantTarget, requestID string) ([]byte, int, error) {
-	contents, err := encodeContents(request.Contents)
+	contents := []any{}
+	if len(request.Contents) > 0 {
+		var err error
+		contents, err = encodeContents(request.Contents)
+		if err != nil {
+			return nil, 0, err
+		}
+	} else if target.trajectory == "" || target.fresh {
+		return nil, 0, fmt.Errorf("StreamRunAgentTask contents 不能为空")
+	}
+	level, err := assistantThinkingLevel(request.Config, defaults)
 	if err != nil {
 		return nil, 0, err
 	}
-	if len(contents) == 0 {
-		return nil, 0, fmt.Errorf("CodeAssistantOffline contents 不能为空")
+	options := make([]any, 6)
+	if system := SystemText(request.System); system != "" {
+		options[2] = system
+	}
+	options[5] = int64(2)
+	hasResumePair := !target.fresh && target.cursor > 0 && target.interactionID != ""
+	size := 9
+	if hasResumePair {
+		size = 13
+	}
+	wire := make([]any, size)
+	wire[0] = target.applet
+	if target.trajectory != "" && (!target.newApplet || target.trajectory != target.applet) {
+		wire[1] = target.trajectory
+	}
+	wire[2] = contents
+	wire[4] = options
+	wire[5] = wireModelName(assistantBaseModelID(request.Model))
+	wire[6] = []any{int64(1), nil, nil, level}
+	if !target.fresh && target.cursor > 0 {
+		wire[7] = target.cursor
+	}
+	wire[8] = requestID
+	if hasResumePair {
+		wire[12] = []any{target.interactionID, target.cursor}
+	}
+	return marshalWAAArray(wire, assistantProofField)
+}
+
+// EncodeLegacyAssistantRequest 编码写代码助手 legacy 协议一轮的 CodeAssistantOffline 请求（29 元数组，field 2 为 WAA proof）
+func EncodeLegacyAssistantRequest(request GenerateRequest, defaults GenerationDefaults, target assistantTarget, requestID string) ([]byte, int, error) {
+	contents, err := encodeContents(request.Contents)
+	if err != nil {
+		return nil, 0, err
 	}
 	level, err := assistantThinkingLevel(request.Config, defaults)
 	if err != nil {
@@ -238,13 +341,49 @@ func EncodeAssistantRequest(request GenerateRequest, defaults GenerationDefaults
 	}
 	if target.fresh {
 		wire[22] = int64(1)
-	} else if target.trajectory != "" {
+	} else if !target.created() && target.trajectory != "" {
 		wire[20] = target.trajectory
 	}
 	wire[15] = int64(1)
 	wire[18] = []any{int64(1), nil, nil, level}
 	wire[28] = requestID
-	return marshalWAAArray(wire, assistantProofField)
+	return marshalWAAArray(wire, assistantLegacyProofField)
+}
+
+// assistantAgentBinding 返回官网 StreamRunAgentTask 的 WAA proof 绑定原文：
+// 将 contents 中各 Part（文本、内联 base64、Drive 文件 ID、上传附件为空串）以单个空格连接；
+// 非空时返回 "<appletId> <parts>"，为空时返回 "<appletId>"
+func assistantAgentBinding(applet string, contents []Content) string {
+	values := make([]string, 0)
+	for _, content := range contents {
+		for _, part := range content.Parts {
+			switch {
+			case part.Text != "":
+				values = append(values, part.Text)
+			case part.InlineData != nil:
+				values = append(values, base64.StdEncoding.EncodeToString(part.InlineData.Data))
+			case part.File != nil:
+				values = append(values, part.File.ID)
+			default:
+				values = append(values, "")
+			}
+		}
+	}
+	parts := strings.Join(values, " ")
+	if parts == "" {
+		return applet
+	}
+	return applet + " " + parts
+}
+
+// applyAssistantBenefitTier 为写代码助手的生成与取消请求写入账户权益请求头
+func (c *Client) applyAssistantBenefitTier(accountID string, header http.Header) {
+	c.tierMu.RLock()
+	tier := c.tiers[strings.TrimSpace(accountID)]
+	c.tierMu.RUnlock()
+	if value := tier.RequestHeaderValue(); value != "" {
+		header.Set("X-AIStudio-G1-Tier", value)
+	}
 }
 
 // assistantContext 返回请求的系统提示词与函数声明 JSON，tool choice 为 none 时没有函数声明
@@ -504,10 +643,12 @@ func assistantPromptText(contents []Content) string {
 }
 
 // prepareAssistantTurn 决定本轮提交到的 trajectory 并改写请求：对话续接得上账户应用中保存的 trajectory 时只提交续接位置之后的轮次，否则在应用中开启新 trajectory，账户没有应用或应用已被删除时照官网新建应用；附件与说明文件的上传和新建应用、开启新 trajectory 的请求同时进行
-func (c *Client) prepareAssistantTurn(ctx context.Context, lease *AccountLease, request GenerateRequest, links []turnLink, apiKey string) (assistantTurn, error) {
+func (c *Client) prepareAssistantTurn(ctx context.Context, lease *AccountLease, request GenerateRequest, links []turnLink, apiKey string, agency bool) (assistantTurn, error) {
 	applet := lease.assistantAppletID()
+	var opened assistantOpenedApplet
 	if applet != "" {
-		if _, err := c.openAssistantApplet(ctx, lease, applet, request.Model); errors.Is(err, errAssistantAppletGone) {
+		var err error
+		if opened, err = c.openAssistantApplet(ctx, lease, applet, request.Model, agency); errors.Is(err, errAssistantAppletGone) {
 			applet = ""
 		} else if err != nil {
 			return assistantTurn{}, err
@@ -517,6 +658,9 @@ func (c *Client) prepareAssistantTurn(ctx context.Context, lease *AccountLease, 
 	start := 0
 	if applet != "" {
 		trajectory, start = lease.findAssistantTrajectory(apiKey, links)
+	}
+	if trajectory != nil && !canContinueAssistantTrajectory(trajectory, opened, agency) {
+		trajectory, start = nil, 0
 	}
 	prepared, groups, context, err := planAssistantTurn(request, links, trajectory, start)
 	if err != nil {
@@ -529,14 +673,24 @@ func (c *Client) prepareAssistantTurn(ctx context.Context, lease *AccountLease, 
 	uploaded.Go(func() { prepared.Contents, uploadErr = c.uploadAssistantAttachments(ctx, request.AccountID, contents) })
 	switch {
 	case applet == "":
-		applet, err = c.createAssistantApplet(ctx, lease, request.Model, assistantPromptText(contents))
-		turn.target = assistantTarget{applet: applet}
+		var initialTrajectory string
+		applet, initialTrajectory, err = c.createAssistantApplet(ctx, lease, request.Model, assistantPromptText(contents))
+		turn.target = assistantTarget{applet: applet, trajectory: initialTrajectory, newApplet: true, agency: agency}
 	case trajectory != nil:
-		turn.target = assistantTarget{applet: applet, trajectory: trajectory.ID}
+		cursor, interactionID := trajectory.Cursor, trajectory.InteractionID
+		if cursor == 0 && opened.trajectory == trajectory.ID && opened.cursor > 0 {
+			cursor, interactionID = opened.cursor, opened.interactionID
+		}
+		turn.target = assistantTarget{applet: applet, trajectory: trajectory.ID, cursor: cursor, interactionID: interactionID, agency: agency}
 		turn.previous = trajectory.Tip
 	default:
 		c.startAssistantTrajectory(ctx, request.AccountID, applet)
-		turn.target = assistantTarget{applet: applet, fresh: true}
+		newTraj := ""
+		if agency {
+			// 已有应用中的新 trajectory 由客户端生成大写 UUIDv4 写入 field 2
+			newTraj = strings.ToUpper(uuid.NewString())
+		}
+		turn.target = assistantTarget{applet: applet, trajectory: newTraj, fresh: true, agency: agency}
 	}
 	uploaded.Wait()
 	if err = cmp.Or(err, uploadErr); err != nil {
@@ -546,19 +700,48 @@ func (c *Client) prepareAssistantTurn(ctx context.Context, lease *AccountLease, 
 	return turn, nil
 }
 
-// sendAssistant 在账户的 Build 应用中提交本轮并返回任务流
-// 回复完整结束时保存 trajectory 的续接位置，否则取消未完成的任务并放弃续接位置
-// 续接、重答与应用重建的规则见 docs/build.md 的“对话与应用”“RPC 顺序”与“写代码助手错误处理”各节
-func (c *Client) sendAssistant(ctx context.Context, request GenerateRequest, entry modelEntry) (*RPCResponse, func(io.Reader, func(Event) error) error, error) {
-	reason := ""
-	if request.Unary {
-		reason = "Build 写代码助手使用服务端流，收集完成后返回"
+// canContinueAssistantTrajectory 判断已保存的 trajectory 能否在当前协议下直接续接，不能时在同一应用内新开 trajectory 并转录历史
+// legacy 切到 agency 要求 trajectory 或 LoadHistory 已回填有效游标，agency 切到 legacy 不续接
+func canContinueAssistantTrajectory(trajectory *assistantTrajectory, opened assistantOpenedApplet, agency bool) bool {
+	if trajectory == nil {
+		return false
 	}
-	reportUpstreamMode(ctx, assistantOfflineMethod, "stream", 0, reason)
+	if agency {
+		if trajectory.Protocol == assistantProtocolAgency {
+			return true
+		}
+		return trajectory.Cursor > 0 || (opened.trajectory == trajectory.ID && opened.cursor > 0)
+	}
+	return trajectory.Protocol != assistantProtocolAgency
+}
+
+// assistantGeneration 是 legacy CodeAssistantOffline 返回的任务与所在 trajectory
+type assistantGeneration struct {
+	task       string
+	trajectory string
+}
+
+// sendAssistant 按账户选定的协议（agency 走 StreamRunAgentTask，legacy 走 CodeAssistantOffline）提交本轮并返回任务流
+// 回复完整结束时保存 trajectory 的续接位置与游标，否则取消未完成的任务并放弃续接位置，每轮结束异步发送 MakerSuiteService/Log
+func (c *Client) sendAssistant(ctx context.Context, request GenerateRequest, entry modelEntry) (*RPCResponse, func(io.Reader, func(Event) error) error, error) {
 	lease, ok := AccountLeaseFromContext(ctx)
 	if !ok {
 		return nil, nil, fmt.Errorf("Build 写代码助手请求缺少账户租约")
 	}
+	agency, err := c.resolveAssistantProtocol(ctx, request.AccountID)
+	if err != nil {
+		return nil, nil, err
+	}
+	rpcMethod := assistantOfflineMethod
+	if agency {
+		rpcMethod = assistantStreamMethod
+	}
+	reason := ""
+	if request.Unary {
+		reason = "Build 写代码助手使用服务端流，收集完成后返回"
+	}
+	reportUpstreamMode(ctx, rpcMethod, "stream", 0, reason)
+	c.assistants.yieldPostTurn(ctx, request.AccountID)
 	var functions []string
 	if request.Tools.ToolConfig.Mode != "none" {
 		for _, function := range request.Tools.Functions {
@@ -569,21 +752,25 @@ func (c *Client) sendAssistant(ctx context.Context, request GenerateRequest, ent
 	historyDigest := assistantHistoryDigest(request.Contents)
 	links := turnLinks(request.Contents)
 	request.Contents = assistantSearches.restore(apiKey, request.Contents)
-	cleanup := &assistantCleanup{client: c, ctx: context.WithoutCancel(ctx), lease: lease, release: lease.Retain()}
-	var streamBody []byte
+	cleanup := &assistantCleanup{client: c, ctx: context.WithoutCancel(ctx), lease: lease, agency: agency, startedAt: time.Now(), release: lease.Retain()}
 	var stream *RPCResponse
+	var legacyStreamBody []byte
 	for recreated := false; ; recreated = true {
-		turn, err := c.prepareAssistantTurn(ctx, lease, request, links, apiKey)
+		turn, err := c.prepareAssistantTurn(ctx, lease, request, links, apiKey, agency)
 		if err != nil {
 			cleanup.run()
 			return nil, nil, err
 		}
 		cleanup.turn = turn
-		var generation assistantGeneration
-		generation, streamBody, stream, err = c.openAssistantGeneration(ctx, turn.request, entry, turn.target)
-		cleanup.generation.Store(&generation)
+		runID := strings.ToUpper(uuid.NewString())
+		var legacyGen assistantGeneration
+		if agency {
+			stream, err = c.openAssistantAgencyGeneration(ctx, turn.request, entry, turn.target, runID)
+		} else {
+			legacyGen, legacyStreamBody, stream, err = c.openAssistantLegacyGeneration(ctx, turn.request, entry, turn.target, runID)
+		}
 		var failure *RPCError
-		if err != nil && !recreated && generation.task == "" && !turn.target.created() && errors.As(err, &failure) && failure.StatusCode == http.StatusNotFound {
+		if err != nil && !recreated && legacyGen.task == "" && !turn.target.created() && errors.As(err, &failure) && failure.StatusCode == http.StatusNotFound {
 			// 应用或 trajectory 已不存在：重新打开应用，应用已删除时新建，续接的 trajectory 不再续接
 			c.assistants.forget(request.AccountID)
 			if turn.previous == "" {
@@ -594,8 +781,16 @@ func (c *Client) sendAssistant(ctx context.Context, request GenerateRequest, ent
 			}
 		}
 		if err != nil {
+			if legacyGen.task != "" {
+				cleanup.beginLegacyRun(runID, legacyGen)
+			}
 			cleanup.run()
 			return nil, nil, err
+		}
+		if agency {
+			cleanup.beginRun(runID, turn.target)
+		} else {
+			cleanup.beginLegacyRun(runID, legacyGen)
 		}
 		break
 	}
@@ -613,20 +808,48 @@ func (c *Client) sendAssistant(ctx context.Context, request GenerateRequest, ent
 	}
 	stream.Body = &assistantStreamBody{ReadCloser: stream.Body, cleanup: cleanup}
 	return stream, func(source io.Reader, emit func(Event) error) error {
-		newDecoder := func(streamBody []byte) *AssistantStreamDecoder {
-			return &AssistantStreamDecoder{Functions: functions, Reopen: func() (io.ReadCloser, error) {
-				reopened, err := c.do(ctx, assistantStreamMethod, request.AccountID, request.ID, streamBody, true)
-				if err != nil {
-					return nil, err
+		newDecoder := func(baseReq GenerateRequest, streamBody []byte) *AssistantStreamDecoder {
+			if !agency {
+				return &AssistantStreamDecoder{
+					Legacy:    true,
+					Functions: functions,
+					Reopen: func() (io.ReadCloser, error) {
+						reopened, err := c.do(ctx, assistantLegacyStreamMethod, request.AccountID, request.ID, streamBody, true)
+						if err != nil {
+							return nil, err
+						}
+						return reopened.Body, nil
+					},
 				}
-				return reopened.Body, nil
-			}}
+			}
+			return &AssistantStreamDecoder{
+				Functions: functions,
+				OnMeta: func(trajectory string, cursor int64, interactionID string, cancelStep *int64) {
+					cleanup.updateMeta(trajectory, cursor, interactionID, cancelStep)
+				},
+				Reopen: func() (io.ReadCloser, error) {
+					runID, traj, cursor, interactionID := cleanup.snapshotResume()
+					if traj == "" {
+						return nil, fmt.Errorf("StreamRunAgentTask 重连缺少 trajectory ID")
+					}
+					reopenReq := baseReq
+					reopenReq.Contents = nil
+					reopened, err := c.openAssistantAgencyGeneration(ctx, reopenReq, entry, assistantTarget{
+						applet: turn.target.applet, trajectory: traj, cursor: cursor, interactionID: interactionID, agency: true,
+					}, runID)
+					if err != nil {
+						return nil, err
+					}
+					return reopened.Body, nil
+				},
+			}
 		}
 		var answer strings.Builder
 		var reply []Part
 		var usage *Usage
 		var finish *Event
 		record := func(event Event) error {
+			cleanup.markFirstEvent()
 			switch event.Kind {
 			case EventText:
 				answer.WriteString(event.Text)
@@ -646,7 +869,7 @@ func (c *Client) sendAssistant(ctx context.Context, request GenerateRequest, ent
 			}
 			return emit(event)
 		}
-		decoder := newDecoder(streamBody)
+		decoder := newDecoder(turn.request, legacyStreamBody)
 		err := DecodeAssistantStream(source, decoder, record)
 		// searches 是之前各任务完成的 search_web
 		var searches []string
@@ -668,26 +891,58 @@ func (c *Client) sendAssistant(ctx context.Context, request GenerateRequest, ent
 			searches = append(searches, decoder.searches...)
 			followUp := turn.request
 			followUp.Contents = []Content{{Role: RoleUser, Parts: []Part{{Text: prompt}}}}
-			current := cleanup.generation.Load()
-			next, nextBody, follow, openErr := c.openAssistantGeneration(ctx, followUp, entry, assistantTarget{applet: turn.target.applet, trajectory: current.trajectory})
-			cleanup.generation.Store(&next)
-			decoder = newDecoder(nextBody)
-			if err = openErr; err != nil {
-				break
+			_, traj, cursor, interactionID := cleanup.snapshotResume()
+			nextTarget := assistantTarget{applet: turn.target.applet, trajectory: traj, cursor: cursor, interactionID: interactionID, agency: agency}
+			nextRunID := strings.ToUpper(uuid.NewString())
+			var follow *RPCResponse
+			var nextStreamBody []byte
+			if agency {
+				var openErr error
+				follow, openErr = c.openAssistantAgencyGeneration(ctx, followUp, entry, nextTarget, nextRunID)
+				if err = openErr; err != nil {
+					break
+				}
+				cleanup.beginRun(nextRunID, nextTarget)
+			} else {
+				var nextGen assistantGeneration
+				var openErr error
+				nextGen, nextStreamBody, follow, openErr = c.openAssistantLegacyGeneration(ctx, followUp, entry, nextTarget, nextRunID)
+				if err = openErr; err != nil {
+					if nextGen.task != "" {
+						cleanup.beginLegacyRun(nextRunID, nextGen)
+					}
+					break
+				}
+				cleanup.beginLegacyRun(nextRunID, nextGen)
 			}
+			decoder = newDecoder(followUp, nextStreamBody)
 			err = errors.Join(DecodeAssistantStream(follow.Body, decoder, record), follow.Body.Close())
 		}
 		cleanup.completed.Store(decoder.failed || err == nil && decoder.finished && !decoder.stopped)
 		if err != nil {
+			cleanup.setError(err)
 			return err
 		}
 		assistantSearches.store(apiKey, historyDigest, answer.String(), append(searches, decoder.searches...))
 		if decoder.finished && !decoder.stopped && !decoder.malformed && !decoder.invalidTool {
-			cleanup.record.Store(&assistantTrajectory{
-				Tip: assistantTip(apiKey, turnLinkDigest(links[len(links)-1].digest, true, reply)), ID: cleanup.generation.Load().trajectory, HistoryGroups: turn.historyGroups, Context: turn.context,
-			})
+			_, traj, cursor, interactionID := cleanup.snapshotResume()
+			proto := assistantProtocolLegacy
+			if agency {
+				proto = assistantProtocolAgency
+			}
 			history := append(slices.Clone(request.Contents), Content{Role: RoleAssistant, Parts: []Part{{Text: answer.String()}}})
 			cleanup.history.Store(&history)
+			if traj != "" {
+				cleanup.record.Store(&assistantTrajectory{
+					Tip:           assistantTip(apiKey, turnLinkDigest(links[len(links)-1].digest, true, reply)),
+					ID:            traj,
+					Cursor:        cursor,
+					InteractionID: interactionID,
+					Protocol:      proto,
+					HistoryGroups: turn.historyGroups,
+					Context:       turn.context,
+				})
+			}
 		}
 		if !decoder.called && (decoder.malformed || decoder.invalidTool) {
 			if finish == nil {
@@ -702,21 +957,48 @@ func (c *Client) sendAssistant(ctx context.Context, request GenerateRequest, ent
 	}, nil
 }
 
-// assistantGeneration 是 CodeAssistantOffline 返回的任务与所在 trajectory
-type assistantGeneration struct {
-	task       string
-	trajectory string
+// openAssistantAgencyGeneration 经 AppletGenerationService/StreamRunAgentTask 以受保护流式 RPC 提交请求并返回任务流
+func (c *Client) openAssistantAgencyGeneration(ctx context.Context, request GenerateRequest, entry modelEntry, target assistantTarget, runID string) (*RPCResponse, error) {
+	body, proofAt, err := EncodeAssistantRequest(request, entry.defaults, target, runID)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalidArgument, err)
+	}
+	transport, ok := c.protected.(AppletProtectedTransport)
+	if !ok {
+		return nil, fmt.Errorf("AI Studio 受保护传输不支持 Build 写代码助手请求")
+	}
+	rpc := newRPCRequest(assistantStreamMethod, request.AccountID, request.ID, body, true)
+	rpc.URL = appletGenerationRPCBase + assistantStreamMethod
+	rpc.ProofAt = proofAt
+	c.applyAssistantBenefitTier(request.AccountID, rpc.Header)
+	page := ""
+	if len(request.Contents) > 0 {
+		page = contentsText(request.Contents[len(request.Contents)-1:])
+	}
+	response, err := transport.DoProtectedApplet(ctx, AppletProtectedRequest{
+		Model:      request.Model,
+		Binding:    assistantAgentBinding(target.applet, request.Contents),
+		ProofField: assistantProofField,
+		PagePrompt: page,
+	}, rpc)
+	if err == nil {
+		response, err = validateRPCResponse(assistantStreamMethod, response)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("发送 AI Studio %s: %w", assistantStreamMethod, err)
+	}
+	return response, nil
 }
 
-// openAssistantGeneration 把请求的对话轮提交到 target 并打开任务流，返回任务、任务流请求正文与任务流；任务流请求的第 4 项为应用 ID
-func (c *Client) openAssistantGeneration(ctx context.Context, request GenerateRequest, entry modelEntry, target assistantTarget) (assistantGeneration, []byte, *RPCResponse, error) {
-	body, proofAt, err := EncodeAssistantRequest(request, entry.defaults, target, strings.ToUpper(uuid.NewString()))
+// openAssistantLegacyGeneration 经 MakerSuiteService/CodeAssistantOffline 提交任务，再经 StreamCodeAssistantOfflineGeneration 打开任务流
+func (c *Client) openAssistantLegacyGeneration(ctx context.Context, request GenerateRequest, entry modelEntry, target assistantTarget, runID string) (assistantGeneration, []byte, *RPCResponse, error) {
+	body, proofAt, err := EncodeLegacyAssistantRequest(request, entry.defaults, target, runID)
 	if err != nil {
 		return assistantGeneration{}, nil, nil, fmt.Errorf("%w: %v", ErrInvalidArgument, err)
 	}
 	rpc := newRPCRequest(assistantOfflineMethod, request.AccountID, request.ID, body, false)
 	rpc.ProofAt = proofAt
-	c.applyBenefitTier(rpc.Method, request.AccountID, rpc.Header)
+	c.applyAssistantBenefitTier(request.AccountID, rpc.Header)
 	response, err := c.protected.DoProtected(ctx, request, rpc)
 	if err == nil {
 		response, err = validateRPCResponse(assistantOfflineMethod, response)
@@ -725,13 +1007,42 @@ func (c *Client) openAssistantGeneration(ctx context.Context, request GenerateRe
 		return assistantGeneration{}, nil, nil, fmt.Errorf("发送 AI Studio %s: %w", assistantOfflineMethod, err)
 	}
 	generation, err := decodeAssistantGeneration(response.Body)
-	response.Body.Close()
+	if closeErr := response.Body.Close(); err == nil && closeErr != nil {
+		err = closeErr
+	}
 	if err != nil {
 		return assistantGeneration{}, nil, nil, err
 	}
-	streamBody, _ := json.Marshal([]any{generation.task, nil, nil, target.applet})
-	stream, err := c.do(ctx, assistantStreamMethod, request.AccountID, request.ID, streamBody, true)
-	return generation, streamBody, stream, err
+	streamBody, err := json.Marshal([]any{generation.task, nil, nil, target.applet})
+	if err != nil {
+		return generation, nil, nil, err
+	}
+	stream, err := c.do(ctx, assistantLegacyStreamMethod, request.AccountID, request.ID, streamBody, true)
+	if err != nil {
+		return generation, nil, nil, err
+	}
+	return generation, streamBody, stream, nil
+}
+
+// decodeAssistantGeneration 读取 legacy CodeAssistantOffline 响应 [任务 ID, trajectory ID]
+func decodeAssistantGeneration(source io.Reader) (assistantGeneration, error) {
+	raw, err := io.ReadAll(source)
+	if err != nil {
+		return assistantGeneration{}, fmt.Errorf("读取 AI Studio %s: %w", assistantOfflineMethod, err)
+	}
+	values, err := rawArray(raw, "$", raw)
+	if err != nil {
+		return assistantGeneration{}, withMethod(err, assistantOfflineMethod)
+	}
+	task, err := rawString(rawAt(values, 0), "$[0]", raw)
+	if err != nil || task == "" {
+		return assistantGeneration{}, &ProtocolEvidenceError{Method: assistantOfflineMethod, Path: "$[0]", Detail: "缺少任务 ID", Raw: cloneRaw(raw)}
+	}
+	trajectory, err := rawString(rawAt(values, 1), "$[1]", raw)
+	if err != nil || trajectory == "" {
+		return assistantGeneration{}, &ProtocolEvidenceError{Method: assistantOfflineMethod, Path: "$[1]", Detail: "缺少 trajectory ID", Raw: cloneRaw(raw)}
+	}
+	return assistantGeneration{task: task, trajectory: trajectory}, nil
 }
 
 // assistantSearches 是本进程写代码助手回复的 search_web 结果
@@ -821,6 +1132,14 @@ func (history *assistantSearchHistory) restore(apiKey string, contents []Content
 	return restored
 }
 
+// assistantAttachmentExtensions 是写代码助手附件文件名按 MIME 取的扩展名，官网上传时保留文件的扩展名
+var assistantAttachmentExtensions = map[string]string{
+	"image/png": ".png", "image/jpeg": ".jpg", "image/webp": ".webp", "image/gif": ".gif", "image/heic": ".heic", "image/heif": ".heif",
+	"application/pdf": ".pdf", "application/json": ".json", "text/plain": ".txt", "text/markdown": ".md", "text/csv": ".csv", "text/html": ".html",
+	"audio/mpeg": ".mp3", "audio/wav": ".wav", "audio/ogg": ".ogg", "audio/flac": ".flac", "audio/aac": ".aac",
+	"video/mp4": ".mp4", "video/webm": ".webm", "video/quicktime": ".mov",
+}
+
 // uploadAssistantAttachments 把对话轮中的内联附件上传为写代码助手的附件引用
 func (c *Client) uploadAssistantAttachments(ctx context.Context, accountID string, contents []Content) ([]Content, error) {
 	rewritten := make([]Content, len(contents))
@@ -842,44 +1161,34 @@ func (c *Client) uploadAssistantAttachments(ctx context.Context, accountID strin
 				return nil, fmt.Errorf("上传写代码助手附件 %d: %w", count, err)
 			}
 			parts[partIndex].InlineData = nil
-			parts[partIndex].Upload = &UploadRef{MIME: blob.MIME, Path: path, Name: fmt.Sprintf("attachment-%d", count), Size: int64(len(blob.Data))}
+			parts[partIndex].Upload = &UploadRef{MIME: blob.MIME, Path: path, Name: fmt.Sprintf("attachment-%d%s", count, assistantAttachmentExtensions[blob.MIME]), Size: int64(len(blob.Data))}
 		}
 		rewritten[index] = Content{Role: content.Role, Parts: parts}
 	}
 	return rewritten, nil
 }
 
-// decodeAssistantGeneration 读取 CodeAssistantOffline 响应 [任务 ID, trajectory ID]
-func decodeAssistantGeneration(source io.Reader) (assistantGeneration, error) {
-	raw, err := io.ReadAll(source)
-	if err != nil {
-		return assistantGeneration{}, fmt.Errorf("读取 AI Studio %s: %w", assistantOfflineMethod, err)
-	}
-	values, err := rawArray(raw, "$", raw)
-	if err != nil {
-		return assistantGeneration{}, withMethod(err, assistantOfflineMethod)
-	}
-	task, err := rawString(rawAt(values, 0), "$[0]", raw)
-	if err != nil || task == "" {
-		return assistantGeneration{}, &ProtocolEvidenceError{Method: assistantOfflineMethod, Path: "$[0]", Detail: "缺少任务 ID", Raw: cloneRaw(raw)}
-	}
-	trajectory, err := rawString(rawAt(values, 1), "$[1]", raw)
-	if err != nil || trajectory == "" {
-		return assistantGeneration{}, &ProtocolEvidenceError{Method: assistantOfflineMethod, Path: "$[1]", Detail: "缺少 trajectory ID", Raw: cloneRaw(raw)}
-	}
-	return assistantGeneration{task: task, trajectory: trajectory}, nil
-}
-
-// assistantCleanup 在任务流关闭后按本轮是否完整结束保存或放弃 trajectory 的续接位置，取消未完成的任务或发送回复后的伴随请求，完成后归还请求开始时保留的账户租约
+// assistantCleanup 在任务流关闭后按本轮是否完整结束保存或放弃 trajectory 的续接位置，取消未完成的任务、发送每轮 MakerSuiteService/Log 与回复后的伴随请求，完成后归还请求开始时保留的账户租约
 type assistantCleanup struct {
 	client *Client
 	// ctx 是不随请求取消、带有账户租约的请求上下文
-	ctx   context.Context
-	lease *AccountLease
-	turn  assistantTurn
-	// generation 是 trajectory 中最近提交的任务
-	generation atomic.Pointer[assistantGeneration]
-	completed  atomic.Bool
+	ctx       context.Context
+	lease     *AccountLease
+	agency    bool
+	startedAt time.Time
+	turn      assistantTurn
+	// runMu 保护本轮任务的运行标识、legacy 任务 ID、trajectory、游标、取消步骤号与首字/错误记录
+	runMu         sync.Mutex
+	started       bool
+	runID         string
+	legacyTask    string
+	trajectory    string
+	cursor        int64
+	interactionID string
+	cancelStep    *int64
+	firstEvent    time.Duration
+	errMsg        string
+	completed     atomic.Bool
 	// record 是本轮回复完整结束后 trajectory 的续接位置
 	record atomic.Pointer[assistantTrajectory]
 	// history 是本轮回复完整结束后包含回复的对话
@@ -888,26 +1197,166 @@ type assistantCleanup struct {
 	once    sync.Once
 }
 
-// cancel 取消 trajectory 中最近提交的任务，正文为 [任务 ID, 应用 ID]；任务已在上游结束时上游返回 FAILED_PRECONDITION，同样视为已停止
+// beginRun 记录最新一次 agency StreamRunAgentTask 调用的标识与初始目标
+func (cleanup *assistantCleanup) beginRun(runID string, target assistantTarget) {
+	cleanup.runMu.Lock()
+	defer cleanup.runMu.Unlock()
+	cleanup.started = true
+	cleanup.runID = runID
+	cleanup.legacyTask = ""
+	if target.trajectory != "" {
+		cleanup.trajectory = target.trajectory
+	}
+	if !target.fresh && target.cursor > cleanup.cursor {
+		cleanup.cursor = target.cursor
+	}
+	if !target.fresh && target.interactionID != "" {
+		cleanup.interactionID = target.interactionID
+	}
+	cleanup.cancelStep = nil
+}
+
+// beginLegacyRun 记录最新一次 legacy CodeAssistantOffline 调用的标识、任务 ID 与 trajectory
+func (cleanup *assistantCleanup) beginLegacyRun(runID string, gen assistantGeneration) {
+	cleanup.runMu.Lock()
+	defer cleanup.runMu.Unlock()
+	cleanup.started = gen.task != ""
+	cleanup.runID = runID
+	cleanup.legacyTask = gen.task
+	if gen.trajectory != "" {
+		cleanup.trajectory = gen.trajectory
+	}
+	cleanup.cancelStep = nil
+}
+
+// markFirstEvent 记录本轮首个解码事件到达的耗时（仅记录第一次）
+func (cleanup *assistantCleanup) markFirstEvent() {
+	cleanup.runMu.Lock()
+	if cleanup.firstEvent == 0 {
+		cleanup.firstEvent = max(time.Since(cleanup.startedAt), time.Millisecond)
+	}
+	cleanup.runMu.Unlock()
+}
+
+// setError 记录本轮失败原因，供 MakerSuiteService/Log 闭环上报
+func (cleanup *assistantCleanup) setError(err error) {
+	if err == nil {
+		return
+	}
+	msg := err.Error()
+	var failure *RPCError
+	if errors.As(err, &failure) && failure.Message != "" {
+		msg = failure.Message
+	}
+	cleanup.runMu.Lock()
+	cleanup.errMsg = msg
+	cleanup.runMu.Unlock()
+}
+
+// updateMeta 在流解码收到 trajectory、游标、交互 ID 或取消步骤号时同步更新运行态
+func (cleanup *assistantCleanup) updateMeta(trajectory string, cursor int64, interactionID string, cancelStep *int64) {
+	cleanup.runMu.Lock()
+	defer cleanup.runMu.Unlock()
+	if trajectory != "" {
+		cleanup.trajectory = trajectory
+	}
+	if cursor > cleanup.cursor {
+		cleanup.cursor = cursor
+	}
+	if interactionID != "" {
+		cleanup.interactionID = interactionID
+	}
+	if cancelStep != nil {
+		step := *cancelStep
+		cleanup.cancelStep = &step
+	}
+}
+
+// snapshotResume 返回重连或续接所需的 runID、trajectory、游标与交互 ID
+func (cleanup *assistantCleanup) snapshotResume() (string, string, int64, string) {
+	cleanup.runMu.Lock()
+	defer cleanup.runMu.Unlock()
+	return cleanup.runID, cleanup.trajectory, cleanup.cursor, cleanup.interactionID
+}
+
+// assistantRunSnapshot 是一轮运行在某一时刻的状态
+type assistantRunSnapshot struct {
+	// started 表示任务已启动
+	started    bool
+	runID      string
+	legacyTask string
+	trajectory string
+	// cancelStep 是取消时回滚到的步骤号
+	cancelStep *int64
+	firstEvent time.Duration
+	errMsg     string
+}
+
+// snapshotCancel 返回取消与结束上报所需的运行状态
+func (cleanup *assistantCleanup) snapshotCancel() assistantRunSnapshot {
+	cleanup.runMu.Lock()
+	defer cleanup.runMu.Unlock()
+	var step *int64
+	if cleanup.cancelStep != nil {
+		value := *cleanup.cancelStep
+		step = &value
+	}
+	return assistantRunSnapshot{
+		started: cleanup.started, runID: cleanup.runID, legacyTask: cleanup.legacyTask, trajectory: cleanup.trajectory,
+		cancelStep: step, firstEvent: cleanup.firstEvent, errMsg: cleanup.errMsg,
+	}
+}
+
+// cancel 按协议取消正在运行的任务：agency 发 CancelAgentTask + ListAppletSecrets，legacy 发 CancelCodeAssistantOfflineGeneration；任务已结束或不存在视为已停止
 func (cleanup *assistantCleanup) cancel(ctx context.Context) error {
-	body, _ := json.Marshal([]any{cleanup.generation.Load().task, cleanup.turn.target.applet})
-	response, err := cleanup.client.do(ctx, "CancelCodeAssistantOfflineGeneration", cleanup.lease.Account().ID, "", body, false)
+	run := cleanup.snapshotCancel()
+	accountID := cleanup.lease.Account().ID
+	if !cleanup.agency {
+		if run.legacyTask == "" {
+			return nil
+		}
+		body, _ := json.Marshal([]any{run.legacyTask, cleanup.turn.target.applet})
+		response, err := cleanup.client.do(ctx, assistantLegacyCancelMethod, accountID, "", body, false)
+		if err == nil {
+			_, err = io.Copy(io.Discard, response.Body)
+			err = errors.Join(err, response.Body.Close())
+		}
+		if failure := (*RPCError)(nil); errors.As(err, &failure) && failure.Code == 9 {
+			return nil
+		}
+		return err
+	}
+	if run.trajectory == "" {
+		return nil
+	}
+	payload := []any{cleanup.turn.target.applet, run.trajectory}
+	if run.cancelStep != nil {
+		payload = append(payload, *run.cancelStep)
+	}
+	body, _ := json.Marshal(payload)
+	rpc := newRPCRequest(assistantCancelMethod, accountID, "", body, false)
+	rpc.URL = appletGenerationRPCBase + assistantCancelMethod
+	rpc.Header.Set("Priority", "u=0")
+	cleanup.client.applyAssistantBenefitTier(accountID, rpc.Header)
+	response, err := cleanup.client.send(ctx, rpc)
 	if err == nil {
 		_, err = io.Copy(io.Discard, response.Body)
 		err = errors.Join(err, response.Body.Close())
 	}
-	if failure := (*RPCError)(nil); errors.As(err, &failure) && failure.Code == 9 {
+	cleanup.client.listAssistantSecrets(ctx, accountID, cleanup.turn.target.applet)
+	if failure := (*RPCError)(nil); errors.As(err, &failure) && (failure.Code == 9 || failure.Code == 5) {
 		return nil
 	}
 	return err
 }
 
-// run 执行一次清理：保存或放弃续接位置，未完成的任务与回复后的伴随请求在后台以独立期限发送，之后归还租约；只剩伴随请求时账户立即可接其他 -build 请求
+// run 执行一次清理：保存或放弃续接位置，未完成的任务取消、每轮结束的 MakerSuiteService/Log 与回复后的伴随请求都在后台以独立期限发送，之后归还租约；只剩伴随请求时账户立即可接其他 -build 请求
 func (cleanup *assistantCleanup) run() {
 	cleanup.once.Do(func() {
 		accountID := cleanup.lease.Account().ID
-		generation := cleanup.generation.Load()
-		started := generation != nil && generation.task != ""
+		run := cleanup.snapshotCancel()
+		started, runID, firstEvent, errMsg := run.started, run.runID, run.firstEvent, run.errMsg
+		total := time.Since(cleanup.startedAt)
 		record := cleanup.record.Load()
 		var err error
 		switch {
@@ -919,25 +1368,50 @@ func (cleanup *assistantCleanup) run() {
 		if err != nil {
 			slog.Warn("保存 Build 写代码助手续接位置失败", "account", accountID, "error", err)
 		}
-		cancel := started && !cleanup.completed.Load()
-		if record == nil && !cancel {
+		hasCancelTarget := run.trajectory != ""
+		if !cleanup.agency {
+			hasCancelTarget = run.legacyTask != ""
+		}
+		cancel := started && hasCancelTarget && !cleanup.completed.Load()
+		shouldLog := runID != "" && cleanup.turn.target.applet != ""
+		if record == nil && !cancel && !shouldLog {
 			cleanup.finish()
 			return
 		}
+		ctx, stop := context.WithTimeout(cleanup.ctx, assistantCleanupTimeout)
+		var prevPost, thisPost *assistantPostTurn
 		if !cancel {
+			prevPost, thisPost = cleanup.client.assistants.startPostTurn(accountID, stop)
 			cleanup.lease.finishAssistantGeneration()
 		}
 		go func() {
 			defer cleanup.finish()
-			ctx, stop := context.WithTimeout(cleanup.ctx, assistantCleanupTimeout)
 			defer stop()
+			if thisPost != nil {
+				defer cleanup.client.assistants.finishPostTurn(accountID, thisPost)
+				if prevPost != nil {
+					<-prevPost.done
+				}
+			}
 			if !cancel {
 				defer afterServiceStop(ctx, stop)()
-				cleanup.client.afterAssistantTurn(ctx, accountID, cleanup.turn.request.Model, cleanup.turn.target, *cleanup.history.Load())
+				if shouldLog {
+					cleanup.client.logAssistantTurn(ctx, accountID, cleanup.turn.target, runID, cleanup.turn.request.Contents, firstEvent, total, errMsg)
+				}
+				if record != nil {
+					cleanup.client.afterAssistantTurn(ctx, accountID, cleanup.turn.request.Model, cleanup.turn.target, *cleanup.history.Load())
+				}
 				return
 			}
 			if err := cleanup.cancel(ctx); err != nil {
-				slog.Warn("Build 写代码助手取消任务失败", "account", accountID, "method", "CancelCodeAssistantOfflineGeneration", "applet", cleanup.turn.target.applet, "error", err)
+				method := assistantCancelMethod
+				if !cleanup.agency {
+					method = assistantLegacyCancelMethod
+				}
+				slog.Warn("Build 写代码助手取消任务失败", "account", accountID, "method", method, "applet", cleanup.turn.target.applet, "error", err)
+			}
+			if shouldLog {
+				cleanup.client.logAssistantTurn(ctx, accountID, cleanup.turn.target, runID, cleanup.turn.request.Contents, firstEvent, total, "")
 			}
 		}()
 	})

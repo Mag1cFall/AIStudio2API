@@ -131,7 +131,7 @@ func (s *server) streamBackground(w http.ResponseWriter, r *http.Request, reques
 		inProgress := responseShell(id, created, "in_progress", request)
 		s.storeResponse(id, request, prepared, generationResult{}, inProgress)
 		_ = writer.emit("response.in_progress", map[string]any{"response": inProgress})
-		err = s.streamOutput(ctx, writer, prepared, events, compaction, reported)
+		err = s.streamOutput(ctx, writer, prepared, eventStream{ch: events}, compaction, reported)
 	} else if reported(err) {
 		_ = writer.failed(err)
 	}

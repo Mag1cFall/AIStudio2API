@@ -86,11 +86,15 @@ const summary = computed(() => {
 
 // copy 复制文本并短暂显示已复制
 async function copy(kind: string, text: string): Promise<void> {
-  await navigator.clipboard.writeText(text)
-  copied.value = kind
-  window.setTimeout(() => {
-    if (copied.value === kind) copied.value = ''
-  }, 1200)
+  try {
+    await navigator.clipboard.writeText(text)
+    copied.value = kind
+    window.setTimeout(() => {
+      if (copied.value === kind) copied.value = ''
+    }, 1200)
+  } catch {
+    // 剪贴板权限被拒或上下文受限时静默降级
+  }
 }
 </script>
 
@@ -141,7 +145,9 @@ async function copy(kind: string, text: string): Promise<void> {
                     ? 'bg-red-500/15 text-red-300'
                     : record.state === 'cancelled'
                       ? 'bg-gray-500/15 text-gray-300'
-                      : 'bg-green-500/15 text-green-300'
+                      : record.state === 'completed' || record.state === 'tool_calls'
+                        ? 'bg-green-500/15 text-green-300'
+                        : 'bg-yellow-500/15 text-yellow-300'
                 "
                 >{{ dimensionLabel('state', record.state) }}</span
               >

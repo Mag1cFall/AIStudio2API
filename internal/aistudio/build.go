@@ -1108,7 +1108,7 @@ func (l *AccountLease) buildModel(modelID string) (Model, bool) {
 	defer l.pool.mu.Unlock()
 	for _, model := range l.account.buildModels {
 		if model.ID == modelID {
-			return cloneModels([]Model{model})[0], true
+			return cloneModel(model), true
 		}
 	}
 	return Model{}, false

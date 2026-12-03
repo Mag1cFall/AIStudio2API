@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"encoding/json/jsontext"
 	"errors"
 	"fmt"
 	"io"
@@ -609,6 +610,10 @@ func rawArray(raw json.RawMessage, path string, evidence json.RawMessage) ([]jso
 }
 
 func rawString(raw json.RawMessage, path string, evidence json.RawMessage) (string, error) {
+	var buffer [256]byte
+	if unquoted, err := jsontext.AppendUnquote(buffer[:0], bytes.Trim(raw, " \t\r\n")); err == nil {
+		return string(unquoted), nil
+	}
 	var value string
 	if err := json.Unmarshal(raw, &value); err != nil {
 		return "", &ProtocolEvidenceError{Path: path, Detail: "期望字符串", Raw: cloneEvidence(raw, evidence)}

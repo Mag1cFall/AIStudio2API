@@ -19,9 +19,17 @@ const (
 	pageApplication = "alkali-makersuite"
 	// pageRoute 是官网新对话页的路由
 	pageRoute = "prompts/new_chat"
-	// pageLCPSelector 是官网新对话页最大内容绘制元素的选择器
+	// pageLCPSelector 是官网新对话页显示 Cookie 提示条时最大内容绘制元素的选择器
 	pageLCPSelector = "#glue-cookie-notification-bar-1>p.glue-cookie-notification-bar__text"
+	// pageMessageLCPSelector 是官网新对话页没有 Cookie 提示条时最大内容绘制元素的选择器
+	pageMessageLCPSelector = "div.main-content-container>div.incognito-container.ng-star-inserted>p.message"
 )
+
+// pageVitalsState 描述本次页面载入的可见状态与资源缓存命中情况
+type pageVitalsState struct {
+	cookieBar bool
+	warmCache bool
+}
 
 // pageRouteTimes 是官网会话现场中点 New chat 后路由切换的耗时（毫秒）
 var pageRouteTimes = []int{10, 19, 36, 210}
@@ -58,23 +66,32 @@ func navigationInt(navigation map[string]any, name string) int {
 	return value
 }
 
-// newPageVitals 按 BotGuard 读取的同一份导航计时建立页面载入的 web vitals 上报并安排发送；首次内容绘制取 DOMContentLoaded 到 load 之间官网现场所在的区段，最大内容绘制为同时出现的 Cookie 提示文字，资源统计按官网现场的类别与耗时范围抽样
-func newPageVitals(send func(clearcutShape, []byte), telemetry pageTelemetry, locale string, zone *time.Location, origin time.Time, navigation map[string]any, path string) *pageVitals {
+// newPageVitalsState 按 BotGuard 读取的同一份导航计时建立页面载入的 web vitals 上报并安排发送：state.cookieBar 为假时最大内容绘制元素是主体消息文字，state.warmCache 为真时资源耗时取缓存命中的范围；首次内容绘制取 DOMContentLoaded 到 load 之间官网现场所在的区段，资源统计按官网现场的类别与耗时范围抽样
+func newPageVitalsState(send func(clearcutShape, []byte), telemetry pageTelemetry, locale string, zone *time.Location, origin time.Time, navigation map[string]any, path string, state pageVitalsState) *pageVitals {
 	nav := func(name string) int { return navigationInt(navigation, name) }
 	interactive, complete := nav("domInteractive"), nav("domComplete")
 	paint := interactive + int(float64(complete-interactive)*(0.15+0.35*rand.Float64()))
 	firstByte := nav("responseStart")
 	lookup, connect, connected := nav("domainLookupStart"), nav("connectStart"), nav("connectEnd")
+	selector := pageMessageLCPSelector
+	if state.cookieBar {
+		selector = pageLCPSelector
+	}
+	scripts := 20 + rand.IntN(6)
+	resources := []any{1, 200 + rand.IntN(100), nil, nil, 9 + rand.IntN(2), 800 + rand.IntN(150), 6, 1300 + rand.IntN(1600), scripts, 1400 + rand.IntN(250)}
+	if state.warmCache {
+		resources = []any{1, 20 + rand.IntN(60), nil, nil, 10 + rand.IntN(2), 20 + rand.IntN(120), 6, 30 + rand.IntN(180), scripts, 60 + rand.IntN(320)}
+	}
 	payload := make([]any, 18)
 	payload[4] = []any{nil, nil, "aistudio.google.com", pageApplication + "-" + pageRoute, pageApplication, path, nil, 3, pageVitalsID(time.Now()), telemetry.bundle, 1}
 	payload[7] = []any{1, nav("startTime"), nav("fetchStart"), lookup, nav("domainLookupEnd"), connect, connected, nav("requestStart"), firstByte, nav("responseEnd"), interactive, complete, nav("loadEventStart"), nav("loadEventEnd")}
 	payload[8] = []any{nil, paint, nil, paint, firstByte}
-	payload[9] = []any{1, 200 + rand.IntN(100), nil, nil, 9 + rand.IntN(2), 800 + rand.IntN(150), 6, 1300 + rand.IntN(1600), 8 + rand.IntN(2), 1400 + rand.IntN(250)}
+	payload[9] = resources
 	payload[10] = []any{nil, paint}
 	payload[12] = []any{[]any{[]any{"", pageRoute, 1100 + rand.IntN(500)}}}
 	payload[13] = []any{
 		nil, []any{paint, firstByte, paint - firstByte}, nil,
-		[]any{paint, pageLCPSelector, nil, firstByte, 0, 0, paint - firstByte},
+		[]any{paint, selector, nil, firstByte, 0, 0, paint - firstByte},
 		[]any{firstByte, lookup, connect - lookup, connected - connect, firstByte - connected},
 	}
 	payload[17] = telemetry.sampling
@@ -96,6 +113,23 @@ func pageVitalsID(now time.Time) string {
 		fraction[index] = digits[rand.IntN(36)]
 	}
 	return string(prefix) + string(fraction)
+}
+
+// setCookieBar 在载入记录发出前按 Cookie 提示条是否显示更新它的最大内容绘制选择器；vitals 为 nil 时不做任何事
+func (vitals *pageVitals) setCookieBar(visible bool) {
+	if vitals == nil {
+		return
+	}
+	vitals.mu.Lock()
+	defer vitals.mu.Unlock()
+	if vitals.closed || !vitals.loaded {
+		return
+	}
+	selector := pageMessageLCPSelector
+	if visible {
+		selector = pageLCPSelector
+	}
+	vitals.payload[13].([]any)[3].([]any)[1] = selector
 }
 
 // tick 发出积攒的记录并安排下一次，周期由上一次发出后起算

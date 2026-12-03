@@ -35,32 +35,20 @@ onMounted(async () => {
   if (inline?.mimeType === 'application/pdf') {
     thumbnail.value = await pdfThumbnail(attachmentURL(props.part), 346).catch(() => '')
   } else if (inline?.mimeType.startsWith('text/')) {
+    let bytes: Uint8Array | undefined
     if (inline.mediaId) {
       const response = await fetch(attachmentURL(props.part), {
         headers: { Range: 'bytes=0-5999' },
       }).catch(() => undefined)
-      if (response?.ok) {
-        textPage.value = truncateCodePoints(
-          decodeUTF8Prefix(new Uint8Array(await response.arrayBuffer())).replace(/\s+/g, ' '),
-          5000,
-        )
-      }
+      if (response?.ok) bytes = new Uint8Array(await response.arrayBuffer())
     } else if (inline.data === '') {
       const blob = await loadAttachmentBlob(props.part).catch(() => undefined)
-      if (blob) {
-        textPage.value = truncateCodePoints(
-          decodeUTF8Prefix(new Uint8Array(await blob.slice(0, 6000).arrayBuffer())).replace(
-            /\s+/g,
-            ' ',
-          ),
-          5000,
-        )
-      }
+      if (blob) bytes = new Uint8Array(await blob.slice(0, 6000).arrayBuffer())
     } else {
-      textPage.value = truncateCodePoints(
-        decodeUTF8Prefix(base64Bytes(inline.data.slice(0, 8000))).replace(/\s+/g, ' '),
-        5000,
-      )
+      bytes = base64Bytes(inline.data.slice(0, 8000))
+    }
+    if (bytes) {
+      textPage.value = truncateCodePoints(decodeUTF8Prefix(bytes).replace(/\s+/g, ' '), 5000)
     }
   }
 })

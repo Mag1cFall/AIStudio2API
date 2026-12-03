@@ -423,7 +423,7 @@ onBeforeUnmount(() => {
   <Teleport to="body">
     <div
       v-show="visible"
-      class="fixed inset-0 z-[80] flex flex-col bg-canvas"
+      class="fixed inset-x-0 top-[var(--desktop-titlebar,0px)] bottom-0 z-[80] flex flex-col bg-canvas"
       role="dialog"
       aria-modal="true"
       :aria-label="dialogTitle"

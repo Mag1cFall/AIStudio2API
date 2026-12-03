@@ -289,7 +289,7 @@ function save(): void {
   outline: none;
   background: none;
   color: var(--color-v3-text);
-  font-family: var(--font-family-code);
+  font-family: var(--font-mono);
   font-size: 13px;
   line-height: 20px;
   resize: none;

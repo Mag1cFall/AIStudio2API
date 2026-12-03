@@ -109,7 +109,7 @@ const primed = ref(false)
       <SelectContent
         position="popper"
         :side-offset="4"
-        class="ui-select-content z-[70] max-h-[min(280px,var(--reka-select-content-available-height))] max-w-[var(--reka-select-content-available-width)] min-w-[var(--reka-select-trigger-width)] overflow-hidden rounded-md border border-line bg-panel text-xs shadow-xl shadow-black/40"
+        class="ui-select-content z-[80] max-h-[min(280px,var(--reka-select-content-available-height))] max-w-[var(--reka-select-content-available-width)] min-w-[var(--reka-select-trigger-width)] overflow-hidden rounded-md border border-line bg-panel text-xs shadow-xl shadow-black/40"
       >
         <SelectViewport class="py-1" @pointerup.capture="keepPrimarySelect">
           <SelectItem

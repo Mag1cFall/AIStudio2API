@@ -192,26 +192,14 @@ func resolveGenerationSettings(config GenerationConfig, defaults GenerationDefau
 	effort := normalizedReasoningEffort(config.ReasoningEffort)
 	hasReasoningEffort := effort != ""
 	thinkingBudget := config.ThinkingBudget
-	switch effort {
-	case "":
-	case "low":
-		thinkingLevel = 1
-	case "medium":
-		thinkingLevel = 2
-	case "high":
-		thinkingLevel = 3
-	case "xhigh", "extra_high", "max":
-		thinkingLevel = 5
-	case "minimal":
-		thinkingLevel = 4
-	case "none":
-		thinkingLevel = 4
-		if !defaults.ThinkingLevel && defaults.ThinkingBudget && thinkingBudget == nil {
+	if parsed, ok, err := parseReasoningEffortLevel(effort, 5); err != nil {
+		return settings, err
+	} else if ok {
+		thinkingLevel = parsed
+		if effort == "none" && !defaults.ThinkingLevel && defaults.ThinkingBudget && thinkingBudget == nil {
 			zero := int64(0)
 			thinkingBudget = &zero
 		}
-	default:
-		return settings, fmt.Errorf("reasoning effort 必须是 none、minimal、low、medium、high、xhigh、extra_high 或 max")
 	}
 	if hasReasoningEffort && defaults.ThinkingLevel {
 		thinkingLevel = closestSupportedThinkingLevel(thinkingLevel, defaults.ThinkingLevels)
@@ -329,7 +317,7 @@ func encodeGenerationConfig(config GenerationConfig, defaults GenerationDefaults
 	if settings.responseSchema != nil {
 		wire[8] = playgroundSchema(settings.responseSchema, true, true)
 	}
-	if !defaults.ImageRoute {
+	if defaults.EnhancedCivicAnswers && !slices.Contains(settings.modalities, int64(3)) {
 		wire[13] = int64(1)
 	}
 	if settings.modalities != nil {
@@ -744,8 +732,15 @@ func speakerSegments(part Part, pattern *regexp.Regexp) []Part {
 
 // validateGenerateRequest 用各账户已载入的模型条目校验请求，任一条目接受即通过，目录未载入时交给生成路径
 func (c *Client) validateGenerateRequest(request GenerateRequest) error {
+	normalized := strings.TrimPrefix(strings.TrimSpace(request.Model), "models/")
+	c.catalogMu.RLock()
+	defer c.catalogMu.RUnlock()
 	var first error
-	for _, entry := range c.cachedModelEntries(request.Model) {
+	for _, catalog := range c.catalogs {
+		entry, exists := catalog.lookup(normalized)
+		if !exists {
+			continue
+		}
 		err := validateGenerateEntry(request, entry)
 		if err == nil {
 			return nil

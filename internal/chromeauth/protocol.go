@@ -435,11 +435,7 @@ func appendVarintField(output []byte, number int, value uint64) []byte {
 }
 
 func appendVarint(output []byte, value uint64) []byte {
-	for value >= 0x80 {
-		output = append(output, byte(value)|0x80)
-		value >>= 7
-	}
-	return append(output, byte(value))
+	return binary.AppendUvarint(output, value)
 }
 
 func parsePublicKeyBlob(blob []byte) ([]byte, error) {

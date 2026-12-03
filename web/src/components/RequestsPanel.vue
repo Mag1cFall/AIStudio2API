@@ -353,7 +353,10 @@ async function confirmBulkClear(): Promise<void> {
             v-if="categories.length > 1 || visibleCooldowns.length > 0"
             class="ml-auto flex flex-wrap items-center gap-1"
           >
-            <template v-if="categories.length > 1">
+            <div
+              v-if="categories.length > 1"
+              class="flex max-h-16 flex-wrap items-center gap-1 overflow-y-auto [scrollbar-width:thin]"
+            >
               <button
                 v-for="[category, count] in [['', modelCooldowns.length] as const, ...categories]"
                 :key="category || 'all'"
@@ -369,7 +372,7 @@ async function confirmBulkClear(): Promise<void> {
               >
                 {{ category === '' ? t('cooldowns.all') : categoryLabel(category) }} {{ count }}
               </button>
-            </template>
+            </div>
             <button
               v-if="visibleCooldowns.length > 0"
               type="button"

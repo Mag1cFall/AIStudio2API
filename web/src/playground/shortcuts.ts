@@ -20,7 +20,7 @@ export function useRunSettingsPanel(
 
   // onKeydown 处理运行设置面板与主输入框的快捷键，对话框打开时不处理
   function onKeydown(event: KeyboardEvent): void {
-    if (event.defaultPrevented || document.querySelector('[role="dialog"]')) return
+    if (event.defaultPrevented || event.repeat || document.querySelector('[role="dialog"]')) return
     if ((event.ctrlKey || event.metaKey) && event.shiftKey && event.key.toLowerCase() === 's') {
       event.preventDefault()
       settingsOpen.value = !settingsOpen.value

@@ -16,7 +16,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-	"unicode/utf8"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/camoufoxnative"
 	"github.com/Mag1cFall/AIStudio2API/internal/waa/mozjs"
@@ -58,6 +57,10 @@ const (
 	veLevel = 334163
 	// veInsert 是输入框旁插入图片、视频、音频与文件的按钮
 	veInsert = 225926
+	// veImageBlock、veImageOverlay、veImageAction 是对话中渲染图片附件块时曝光的一组 VE（253131 与 253133 跟踪可见性，253132 不跟踪）
+	veImageBlock   = 253131
+	veImageAction  = 253132
+	veImageOverlay = 253133
 )
 
 // systemDetail 是系统指令卡片在对话页的元素参数
@@ -111,114 +114,20 @@ type veData struct {
 
 // MarshalJSON 按官网页面的键序编码附加数据
 func (data veData) MarshalJSON() ([]byte, error) {
-	return data.appendJSON(nil), nil
-}
-
-// appendJSON 把按官网页面键序编码的附加数据追加到 dst
-func (data veData) appendJSON(dst []byte) []byte {
-	start := len(dst)
-	dst = append(dst, '{')
-	key := func(name string) {
-		if len(dst) > start+1 {
-			dst = append(dst, ',')
-		}
-		dst = append(dst, `"`+name+`":`...)
-	}
+	wire := struct {
+		At     [][1]int64 `json:"126,omitempty"`
+		Page   any        `json:"340,omitempty"`
+		Shown  [][1]int64 `json:"618,omitempty"`
+		Detail any        `json:"1174,omitempty"`
+	}{Page: data.page, Detail: data.detail}
 	if data.at != 0 {
-		key("126")
-		dst = append(strconv.AppendInt(append(dst, "[["...), data.at, 10), "]]"...)
-	}
-	if data.page != nil {
-		key("340")
-		dst = appendScriptJSON(dst, data.page)
+		wire.At = [][1]int64{{data.at}}
 	}
 	if data.shown != 0 {
-		key("618")
-		dst = append(strconv.AppendInt(append(dst, "[["...), data.shown, 10), "]]"...)
+		wire.Shown = [][1]int64{{data.shown}}
 	}
-	if data.detail != nil {
-		key("1174")
-		dst = appendScriptJSON(dst, data.detail)
-	}
-	return append(dst, '}')
-}
-
-// appendScriptJSON 把 value 按 scriptJSON 的编码追加到 dst：界面元素事件中的 nil、整数、字符串、数组与附加数据直接追加，其余类型经 scriptJSON 编码
-func appendScriptJSON(dst []byte, value any) []byte {
-	switch value := value.(type) {
-	case nil:
-		return append(dst, "null"...)
-	case int:
-		return strconv.AppendInt(dst, int64(value), 10)
-	case int64:
-		return strconv.AppendInt(dst, value, 10)
-	case string:
-		return appendScriptString(dst, value)
-	case []any:
-		dst = append(dst, '[')
-		for index, item := range value {
-			if index > 0 {
-				dst = append(dst, ',')
-			}
-			dst = appendScriptJSON(dst, item)
-		}
-		return append(dst, ']')
-	case veData:
-		return value.appendJSON(dst)
-	default:
-		encoded, _ := scriptJSON(value)
-		return append(dst, encoded...)
-	}
-}
-
-// appendScriptString 把 text 按 encoding/json 不转义 HTML 字符时的规则编码为 JSON 字符串追加到 dst
-func appendScriptString(dst []byte, text string) []byte {
-	const hex = "0123456789abcdef"
-	dst = append(dst, '"')
-	start := 0
-	for index := 0; index < len(text); {
-		if b := text[index]; b < utf8.RuneSelf {
-			if b >= 0x20 && b != '"' && b != '\\' {
-				index++
-				continue
-			}
-			dst = append(dst, text[start:index]...)
-			switch b {
-			case '"', '\\':
-				dst = append(dst, '\\', b)
-			case '\b':
-				dst = append(dst, '\\', 'b')
-			case '\f':
-				dst = append(dst, '\\', 'f')
-			case '\n':
-				dst = append(dst, '\\', 'n')
-			case '\r':
-				dst = append(dst, '\\', 'r')
-			case '\t':
-				dst = append(dst, '\\', 't')
-			default:
-				dst = append(dst, '\\', 'u', '0', '0', hex[b>>4], hex[b&0xf])
-			}
-			index++
-			start = index
-			continue
-		}
-		r, size := utf8.DecodeRuneInString(text[index:])
-		if r == utf8.RuneError && size == 1 {
-			dst = append(append(dst, text[start:index]...), "\ufffd"...)
-			index += size
-			start = index
-			continue
-		}
-		if r == '\u2028' || r == '\u2029' {
-			dst = append(append(dst, text[start:index]...), '\\', 'u', '2', '0', '2', hex[r&0xf])
-			index += size
-			start = index
-			continue
-		}
-		index += size
-	}
-	return append(append(dst, text[start:]...), '"')
+	encoded, err := scriptJSON(wire)
+	return []byte(encoded), err
 }
 
 // starterSeries 是 starterModule 中一个模型系列的入门卡片，models 为官网判断页面模型属于该系列的名单
@@ -442,13 +351,13 @@ type pageElements struct {
 	listScroll float64
 	// viewport 与 width 是页面视口的高度与宽度
 	viewport, width float64
-	// thoughtsRendered 表示本页已渲染过思考面板
-	thoughtsRendered bool
 	// answers 是本页已完成的回答数
 	answers int
 	// chips 是上次点击 Run 之后输入框中附件的 CountTokens，还没有时为 nil
 	chips   *pageChips
 	pending *pageTurn
+	// imageFiles 是本页经 Drive 上传的图片附件文件 ID 集合，供渲染回答占位时区分图片与非图片附件
+	imageFiles map[string]bool
 	// scanned 是 VE 记录器上一次扫描曝光元素的时刻，scanQueued 表示节流窗口结束时还有一次扫描
 	scanned    time.Time
 	scanQueued bool
@@ -466,8 +375,6 @@ const (
 	pageRenderMain
 	// pageRenderCards 是入门卡片
 	pageRenderCards
-	// pageRenderThoughts 是回答中的思考面板
-	pageRenderThoughts
 )
 
 // rendered 在页面某部分渲染时请求其中的资源；调用方持有 mu
@@ -480,7 +387,7 @@ func (log *pageElements) rendered(part pageRenderPart, images []string) {
 // newPageElements 建立页面载入的界面元素日志：window 为浏览器窗口 ID，experiments 为页面 WIZ 数据的实验 ID
 func newPageElements(send func(clearcutShape, []byte), locale string, zone *time.Location, experiments []int64, window string, language string, model string) *pageElements {
 	return &pageElements{
-		send: send, locale: locale, zone: zone, model: model, exposed: map[int]int{}, rows: map[string]int{},
+		send: send, locale: locale, zone: zone, model: model, exposed: map[int]int{}, rows: map[string]int{}, width: chatColumn + chatSides,
 		context: []any{nil, nil, nil, nil, experiments, pageElementsPath, window, nil, language, nil, pageElementsHost, uuid.NewString()},
 	}
 }
@@ -523,7 +430,9 @@ func (log *pageElements) record(at time.Time, body func(seq int) []any) int {
 	head := append(strconv.AppendInt([]byte{'['}, now.UnixMilli(), 10), ",null,null,null,null,null,null,"...)
 	tail := strconv.AppendInt([]byte(",null,null,null,null,null,null,"), int64(-offset), 10)
 	tail = strconv.AppendInt(append(tail, ",null,null,null,null,null,"...), int64(log.seq), 10)
-	tail = append(appendScriptString(append(tail, ",null,null,"...), string(appendScriptJSON(nil, body(log.seq)))), ']')
+	encodedBody, _ := scriptJSON(body(log.seq))
+	encodedLiteral, _ := scriptJSON(encodedBody)
+	tail = append(append(append(tail, ",null,null,"...), encodedLiteral...), ']')
 	log.batch = append(log.batch, encodedEvent{head: head, context: log.contextJSON, tail: tail})
 	if log.timer == nil {
 		log.due = now.Add(pageElementsDelay)
@@ -941,8 +850,11 @@ type pageTurn struct {
 	// chips 是这一轮输入框中附件的 CountTokens，没有附件时为 nil
 	chips  *pageChips
 	closed time.Time
-	// attachments 是最后一个 user 轮次的附件数，每个附件在对话中是单独一段
-	attachments int
+	// answeredScheduled 表示本轮已安排记录回答结束，避免并发重复记录
+	answeredScheduled bool
+	// attachments 是最后一个 user 轮次的附件数，每个附件在对话中是单独一段；imageAttachments 是其中的图片附件数
+	attachments      int
+	imageAttachments int
 	// thoughts 表示回答中出现了思考 Part
 	thoughts bool
 	// stopped 表示 Rerun 换成 Stop 的按钮已安排曝光，回答结束时 Run 按钮随之重新曝光
@@ -995,7 +907,71 @@ func (log *pageElements) turn(body []byte, counting bool) *pageTurn {
 	}
 	turn.counting = counting
 	turn.attachments = camoufoxnative.GenerateAttachments(body)
+	turn.imageAttachments = log.countLastUserImageAttachments(contents)
 	return turn
+}
+
+// recordImageFile 记录经 Drive 上传的图片附件文件 ID，供随后这一轮对话渲染图片附件块 VE
+func (log *pageElements) recordImageFile(id string) {
+	log.mu.Lock()
+	if log.imageFiles == nil {
+		log.imageFiles = map[string]bool{}
+	}
+	log.imageFiles[id] = true
+	log.mu.Unlock()
+}
+
+// countLastUserImageAttachments 统计最后一个 user 轮次中图片附件数（内联 image/* 或已登记的 Drive 图片文件）；调用方持有 mu
+func (log *pageElements) countLastUserImageAttachments(contents []json.RawMessage) int {
+	if len(contents) == 0 {
+		return 0
+	}
+	last, ok := wireArray(contents[len(contents)-1])
+	if !ok || len(last) == 0 {
+		return 0
+	}
+	var role string
+	if len(last) > 1 && json.Unmarshal(last[1], &role) == nil && role != "" && role != "user" {
+		return 0
+	}
+	parts, ok := wireArray(last[0])
+	if !ok {
+		return 0
+	}
+	count := 0
+	for _, rawPart := range parts {
+		part, ok := wireArray(rawPart)
+		if !ok {
+			continue
+		}
+		if len(part) > 2 {
+			if inline, ok := wireArray(part[2]); ok && len(inline) > 0 {
+				var mime string
+				if json.Unmarshal(inline[0], &mime) == nil && strings.HasPrefix(strings.ToLower(mime), "image/") {
+					count++
+					continue
+				}
+			}
+		}
+		if len(part) > 5 && len(log.imageFiles) > 0 {
+			if ref, ok := wireArray(part[5]); ok && len(ref) > 0 {
+				var fileID string
+				if json.Unmarshal(ref[0], &fileID) == nil && log.imageFiles[fileID] {
+					count++
+				}
+			}
+		}
+	}
+	return count
+}
+
+// showImageAttachments 按官网对话轮含图片附件时的顺序曝光每个图片附件块（253131 tracked、253133 tracked、253132 untracked）；调用方持有 mu
+func (turn *pageTurn) showImageAttachments(shown time.Time) {
+	for range turn.imageAttachments {
+		turn.log.shown(veImageBlock, shown, nil, true)
+		turn.log.shown(veImageOverlay, shown, nil, true)
+		turn.log.shown(veImageAction, shown, nil, false)
+	}
 }
 
 // changed 安排页面内容在 at 时刻变化（对话区重新布局并滚动）：VE 记录器按节流扫描，show 在这次扫描完成的时刻曝光新渲染的元素，show 为 nil 时只推进节流；调用方持有 mu
@@ -1034,6 +1010,7 @@ func (turn *pageTurn) started() {
 			log.shown(veChunkOptions, shown, nil, false)
 		}
 		if together {
+			turn.showImageAttachments(shown)
 			log.shown(243616, shown, nil, true)
 		}
 		if turn.scrolled {
@@ -1050,6 +1027,7 @@ func (turn *pageTurn) started() {
 		placeholder = scanFrame(log.scan(tracked))
 		log.later(placeholder, func() {
 			if !together {
+				turn.showImageAttachments(placeholder)
 				log.shown(243616, placeholder, nil, true)
 			}
 		})
@@ -1063,11 +1041,7 @@ func (turn *pageTurn) thought(at time.Time) {
 	defer log.mu.Unlock()
 	turn.thoughts = true
 	turn.change(at, func(shown time.Time) {
-		log.shown(veThoughts, shown, append(make([]any, 18), []any{1, 2}), false)
-		if !log.thoughtsRendered {
-			log.thoughtsRendered = true
-			log.rendered(pageRenderThoughts, nil)
-		}
+		log.shown(veThoughts, shown, append(make([]any, 20), []any{2, nil, 0, 0}), false)
 	})
 	if turn.attachments > 0 && !turn.rerun && !turn.scrolled {
 		turn.scrolled = true
@@ -1146,17 +1120,18 @@ func (turn *pageTurn) grew(at time.Time, text string) {
 
 // 官网对话区的排版，单位为 CSS 像素
 // chatLine 是正文行高，chatTurn 是一轮正文之外的高度，chatThoughts 是模型轮次收起的思考面板
-// chatChrome 是视口中顶栏与输入框占去的高度，chatColumn 是对话列的最大宽度
+// chatChrome 是视口中顶栏与输入框占去的高度，chatColumn 与 chatMinColumn 是对话列的最大与最小宽度
 // chatSides 是视口宽度中导航栏与运行设置面板，chatPadding 是一轮正文两侧的内边距，chatFont 是正文字号
 const (
-	chatLine     = 20
-	chatTurn     = 30
-	chatThoughts = 40
-	chatChrome   = 182
-	chatColumn   = 1000
-	chatSides    = 600
-	chatPadding  = 48
-	chatFont     = 14
+	chatLine      = 20
+	chatTurn      = 30
+	chatThoughts  = 40
+	chatChrome    = 182
+	chatColumn    = 1000
+	chatMinColumn = 220
+	chatSides     = 600
+	chatPadding   = 48
+	chatFont      = 14
 )
 
 // chatLines 返回 text 在对话区按正文字号与行宽折行的行数，每个换行另起一行；CJK 字符按全角宽度计
@@ -1164,7 +1139,7 @@ func (log *pageElements) chatLines(text string) int {
 	if text == "" {
 		return 0
 	}
-	column := min(chatColumn, log.width-chatSides) - chatPadding
+	column := max(chatMinColumn, min(chatColumn, log.width-chatSides)-chatPadding)
 	lines := 0
 	for line := range strings.SplitSeq(text, "\n") {
 		width := 0.0
@@ -1282,11 +1257,8 @@ func (turn *pageTurn) done(at time.Time) {
 		return
 	}
 	turn.closed = at
-	ready := turn.ready()
+	turn.scheduleAnswered()
 	log.mu.Unlock()
-	if ready {
-		turn.answered()
-	}
 }
 
 // count 记录伴随的 CountTokens 在 at 时刻完成、统计出 tokens 个 token，正文已关闭且附件的 CountTokens 都已返回时随即安排回答结束
@@ -1295,11 +1267,8 @@ func (turn *pageTurn) count(at time.Time, tokens int) {
 	log.mu.Lock()
 	turn.counted = at
 	turn.prompted = tokens
-	ready := turn.ready()
+	turn.scheduleAnswered()
 	log.mu.Unlock()
-	if ready {
-		turn.answered()
-	}
 }
 
 // ready 判断回答结束所需的统计都已到齐：正文已关闭，伴随的 CountTokens 与输入框中附件的 CountTokens 都已返回；调用方持有 mu
@@ -1337,16 +1306,19 @@ func (log *pageElements) chipCounting() func(tokens int) {
 		chips.tokens += tokens
 		chips.counted = time.Now()
 		turn := chips.turn
-		ready := turn != nil && turn.ready()
-		log.mu.Unlock()
-		if ready {
-			turn.answered()
+		if turn != nil {
+			turn.scheduleAnswered()
 		}
+		log.mu.Unlock()
 	}
 }
 
-// answered 在正文关闭后 44–49 ms、伴随的 CountTokens 与附件的 CountTokens 完成后 4 ms 中最晚的时刻记录回答结束，参数为页面 token 统计在这一轮增加的输入与输出 token 数：输入为伴随 CountTokens 统计的输入框与各附件的 token 数之和，输出为可见输出，显示了思考面板时再加思考
-func (turn *pageTurn) answered() {
+// scheduleAnswered 在正文关闭后 44–49 ms、伴随的 CountTokens 与附件的 CountTokens 完成后 4 ms 中最晚的时刻记录回答结束，参数为页面 token 统计在这一轮增加的输入与输出 token 数：输入为伴随 CountTokens 统计的输入框与各附件的 token 数之和，输出为可见输出，显示了思考面板时再加思考；调用方持有 log.mu
+func (turn *pageTurn) scheduleAnswered() {
+	if turn.answeredScheduled || !turn.ready() {
+		return
+	}
+	turn.answeredScheduled = true
 	at := turn.closed.Add(time.Duration(44+rand.IntN(6)) * time.Millisecond)
 	if counted := turn.counted.Add(4 * time.Millisecond); counted.After(at) {
 		at = counted
@@ -1358,13 +1330,14 @@ func (turn *pageTurn) answered() {
 			at = counted
 		}
 	}
+	model := turn.model
 	log := turn.log
 	log.after(at, func() {
 		output := turn.output
 		if turn.thoughts {
 			output = turn.total - turn.input
 		}
-		log.pageEvent(veAnswered, at, []any{nil, nil, nil, nil, nil, nil, nil, nil, []any{input, output, nil, turn.model}})
+		log.pageEvent(veAnswered, at, []any{nil, nil, nil, nil, nil, nil, nil, nil, []any{input, output, nil, model}})
 	})
 }
 
@@ -1398,7 +1371,7 @@ func (log *pageElements) close() {
 // 官网对话区中界面元素的 VE 编号
 const (
 	// veThoughts 是回答中的思考面板
-	veThoughts = 334158
+	veThoughts = 339191
 	// veScrollbar 是对话区的滚动条
 	veScrollbar = 273488
 	// veChunkOptions 是对话中每段内容的更多选项按钮

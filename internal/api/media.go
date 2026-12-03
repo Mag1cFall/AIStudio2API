@@ -233,8 +233,8 @@ func (s *server) generateImages(ctx context.Context, request aistudio.GenerateRe
 		images.settle(ctx)
 		return nil, err
 	}
-	results, err := images.run(func(_ int, events <-chan aistudio.Event) (generationResult, error) {
-		return consumeEvents(images.ctx, events)
+	results, err := images.run(func(_ int, stream eventStream) (generationResult, error) {
+		return collectStreamEvents(images.ctx, stream, nil, false)
 	})
 	images.settle(ctx)
 	images.record(ctx, results)

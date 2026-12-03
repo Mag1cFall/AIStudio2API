@@ -1,13 +1,9 @@
-<script setup lang="ts">
-withDefaults(defineProps<{ size?: number }>(), { size: 15 })
-</script>
-
 <!-- StagedRefreshIcon 是刷新全部进行中的分段刷新图形：停顿、两段箭弧收短并旋转半圈、箭弧伸回、箭头弹出，循环播放 -->
 <template>
   <svg
     class="staged-refresh shrink-0"
-    :width="size"
-    :height="size"
+    width="15"
+    height="15"
     viewBox="0 0 24 24"
     fill="none"
     stroke="currentColor"

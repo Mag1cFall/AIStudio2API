@@ -30,9 +30,11 @@ const cooldowns = ref<Cooldown[]>([])
 // requests 是页面打开以来的请求，最近开始的在前，每次变化替换整个数组
 const requests = shallowRef<RequestSummary[]>([])
 const config = ref<ServiceConfig | null>(null)
+// callableCatalog 是管理目录中本服务调用得了的模型，选模型的页面只列出它们
+const callableCatalog = computed(() => catalogModels.value.filter((model) => !model.unavailable))
 // models 是公开 API 中提供的模型，API 试用页与接入页只列出它们
 const models = computed(() =>
-  catalogModels.value.filter((model) => apiVisible(model, config.value)),
+  callableCatalog.value.filter((model) => apiVisible(model, config.value)),
 )
 const update = ref<UpdateStatus | null>(null)
 const startPending = ref(false)
@@ -84,6 +86,9 @@ let eventConnection: EventSource | undefined
 let noticeTimer: number | undefined
 let pendingLogs: AdminLog[] = []
 let logFlushTimer: number | undefined
+let logFlushFrame = 0
+let pendingRequests: RequestSummary[] = []
+let requestFlushTimer: number | undefined
 
 // showNotice 显示一次操作结果，成功提示 3.2 秒后关闭，错误提示保留到手动关闭或下一条提示
 function showNotice(message: string, tone: 'success' | 'error'): void {
@@ -283,15 +288,36 @@ async function stopService(): Promise<void> {
 
 function flushLogs(): void {
   logFlushTimer = undefined
-  logs.value = logs.value.concat(pendingLogs).slice(-2000)
+  logFlushFrame = 0
+  if (pendingLogs.length === 0) return
+  logs.value = logs.value.concat(pendingLogs).slice(-10000)
   pendingLogs = []
 }
 
 function resetLogs(): void {
   pendingLogs = []
   window.clearTimeout(logFlushTimer)
+  cancelAnimationFrame(logFlushFrame)
   logFlushTimer = undefined
+  logFlushFrame = 0
   logs.value = []
+}
+
+// flushRequests 把连续到达的请求事件合批写入，一批只更新一次请求列表
+function flushRequests(): void {
+  requestFlushTimer = undefined
+  if (pendingRequests.length === 0) return
+  let next = requests.value
+  for (const incoming of pendingRequests) next = upsertRequest(next, incoming)
+  pendingRequests = []
+  requests.value = next
+}
+
+function resetRequests(): void {
+  pendingRequests = []
+  window.clearTimeout(requestFlushTimer)
+  requestFlushTimer = undefined
+  requests.value = []
 }
 
 async function clearLogs(): Promise<void> {
@@ -359,7 +385,13 @@ function handleAdminEvent(event: AdminEvent): void {
   }
   if (event.type === 'log') {
     pendingLogs.push(event.data)
-    if (logFlushTimer === undefined) logFlushTimer = window.setTimeout(flushLogs, 250)
+    if (logs.value.length === 0 && document.visibilityState === 'visible') {
+      // 首屏尚无日志且页面可见时在下一帧立即刷出，避免白等 250ms 批处理窗口
+      if (logFlushFrame === 0 && logFlushTimer === undefined)
+        logFlushFrame = requestAnimationFrame(flushLogs)
+    } else if (logFlushTimer === undefined && logFlushFrame === 0) {
+      logFlushTimer = window.setTimeout(flushLogs, 250)
+    }
     return
   }
   if (event.type === 'accounts') {
@@ -381,7 +413,8 @@ function handleAdminEvent(event: AdminEvent): void {
     accountTasks.value = event.data.tasks
     return
   }
-  requests.value = upsertRequest(requests.value, event.data)
+  pendingRequests.push(event.data)
+  if (requestFlushTimer === undefined) requestFlushTimer = window.setTimeout(flushRequests, 32)
 }
 
 // startConsole 订阅管理事件并读取设置，状态、账户、模型、冷却、日志与请求取自事件流的初始快照
@@ -389,7 +422,7 @@ function startConsole(): void {
   window.addEventListener('pagehide', flushDelete)
   eventConnection = openAdminEvents(handleAdminEvent, () => {
     resetLogs()
-    requests.value = []
+    resetRequests()
     loading.requests = false
   })
   void loadConfig()
@@ -407,6 +440,11 @@ function stopConsole(): void {
   loading.status = true
   accountTasks.value = []
   window.clearTimeout(logFlushTimer)
+  cancelAnimationFrame(logFlushFrame)
+  logFlushTimer = undefined
+  logFlushFrame = 0
+  window.clearTimeout(requestFlushTimer)
+  requestFlushTimer = undefined
   window.clearTimeout(noticeTimer)
   notice.message = ''
   window.removeEventListener('pagehide', flushDelete)
@@ -422,6 +460,7 @@ export function useConsole() {
     accountTasks,
     visibleAccounts,
     catalogModels,
+    callableCatalog,
     models,
     cooldowns,
     requests,

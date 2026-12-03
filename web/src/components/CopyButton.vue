@@ -12,10 +12,14 @@ let timer = 0
 
 // copy 复制文字并在 1.2 秒内显示已复制
 async function copy(): Promise<void> {
-  await navigator.clipboard.writeText(props.text)
-  copied.value = true
-  window.clearTimeout(timer)
-  timer = window.setTimeout(() => (copied.value = false), 1200)
+  try {
+    await navigator.clipboard.writeText(props.text)
+    copied.value = true
+    window.clearTimeout(timer)
+    timer = window.setTimeout(() => (copied.value = false), 1200)
+  } catch {
+    // 剪贴板权限被拒或上下文受限时静默降级
+  }
 }
 </script>
 

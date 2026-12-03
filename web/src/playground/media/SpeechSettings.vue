@@ -145,7 +145,9 @@ function saveAlias(index: number, event: Event): void {
               :value="speech.speakerName(index)"
               :aria-label="t('pg.speakerName')"
               @blur="saveAlias(index, $event)"
-              @keydown.enter.prevent="($event.target as HTMLInputElement).blur()"
+              @keydown.enter.prevent="
+                !$event.isComposing && ($event.target as HTMLInputElement).blur()
+              "
               @keydown.escape.prevent="editing = -1"
             />
             <button

@@ -140,7 +140,6 @@ const played = ref(new Set<number>())
 }
 
 .empty-state {
-  --count: 3;
   --empty-duration: 10s;
   --fill: var(--color-v3-hover);
   --halo: light-dark(0.9, 1);

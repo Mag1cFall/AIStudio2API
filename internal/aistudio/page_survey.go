@@ -115,10 +115,14 @@ func (runtime *goWAARuntime) surveyEnded(completed bool) {
 		}
 		if !survey.model {
 			surveys.trigger(survey.id)
-			go runtime.requestSurvey(survey.id)
+			id := survey.id
+			runtime.startBackground(nil, func(bg context.Context) {
+				runtime.requestSurvey(bg, id)
+			})
 			return
 		}
 		var timer *time.Timer
+		id := survey.id
 		timer = time.AfterFunc(surveyModelDelay, func() {
 			surveys.mu.Lock()
 			defer surveys.mu.Unlock()
@@ -126,8 +130,10 @@ func (runtime *goWAARuntime) surveyEnded(completed bool) {
 				return
 			}
 			surveys.timer = nil
-			surveys.trigger(survey.id)
-			go runtime.requestSurvey(survey.id)
+			surveys.trigger(id)
+			runtime.startBackground(nil, func(bg context.Context) {
+				runtime.requestSurvey(bg, id)
+			})
 		})
 		surveys.timer = timer
 		return
@@ -142,11 +148,14 @@ func (surveys *pageSurveys) trigger(id string) {
 	surveys.triggered[id] = true
 }
 
-// requestSurvey 像页面的反馈服务一样请求问卷 id：约 25 ms 后开始，本页第一次请求时先载入问卷代理 iframe；读取问卷启动配置，配置开启问卷时请求问卷；失败不影响页面
-func (runtime *goWAARuntime) requestSurvey(id string) {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+// requestSurvey 像页面的反馈服务一样请求问卷 id：约 25 ms 后开始，本页第一次请求时先载入问卷代理 iframe；读取问卷启动配置，配置开启问卷时请求问卷；失败或页面关闭时中止，不影响页面
+func (runtime *goWAARuntime) requestSurvey(parent context.Context, id string) {
+	ctx, cancel := context.WithTimeout(parent, 30*time.Second)
 	defer cancel()
-	time.Sleep(time.Duration(20+rand.IntN(15)) * time.Millisecond)
+	pauseContext(ctx, time.Duration(20+rand.IntN(15))*time.Millisecond)
+	if ctx.Err() != nil {
+		return
+	}
 	surveys := &runtime.surveys
 	surveys.frame.Do(func() {
 		frame, err := runtime.loadSurveyFrame(ctx)
@@ -162,7 +171,7 @@ func (runtime *goWAARuntime) requestSurvey(id string) {
 	if err != nil || !surveyEnabled(config) {
 		return
 	}
-	_, _ = runtime.surveyRPC(ctx, surveys.framed, "trigger", runtime.headers.Get("x-goog-api-key"), surveyTriggerBody(id, time.Now().In(runtime.location())))
+	_, _ = runtime.surveyRPC(ctx, surveys.framed, "trigger", runtime.headers.Get("x-goog-api-key"), surveyTriggerBodyForLang(id, runtime.pageLang, time.Now().In(runtime.location())))
 }
 
 // loadSurveyFrame 以 iframe 导航载入 feedback-pa 的 gapi 代理页，再按代理页的顺序载入 googleapis.proxy.js 与其中的代理模块，返回代理页地址
@@ -242,14 +251,18 @@ func surveyEnabled(config []byte) bool {
 	return value == "1" || value == "true"
 }
 
-// surveyTriggerBody 返回请求问卷 id 的 JSPB 正文：触发上下文为问卷 ID 与语言，客户端上下文为 at 所在时区相对 UTC 的秒数（为 0 时不写）与问卷库的平台、支持的问卷形式和版本
-func surveyTriggerBody(id string, at time.Time) string {
+// surveyTriggerBodyForLang 返回请求问卷 id 的 JSPB 正文：触发上下文为问卷 ID 与页面文档语言（为空时回退 surveyLanguage），客户端上下文为 at 所在时区相对 UTC 的秒数（为 0 时不写）与问卷库的平台、支持的问卷形式和版本
+func surveyTriggerBodyForLang(id string, lang string, at time.Time) string {
+	if lang == "" {
+		lang = surveyLanguage
+	}
 	_, offset := at.Zone()
 	timezone := "[]"
 	if offset != 0 {
 		timezone = "[" + strconv.Itoa(offset) + "]"
 	}
-	return `[["` + id + `",["` + surveyLanguage + `"]],[[null,null,` + timezone + `],[1,null,[1,2],` + strconv.Itoa(surveyLibraryVersion) + `]]]`
+	encodedLang, _ := json.Marshal(lang)
+	return `[["` + id + `",[` + string(encodedLang) + `]],[[null,null,` + timezone + `],[1,null,[1,2],` + strconv.Itoa(surveyLibraryVersion) + `]]]`
 }
 
 // gapiProxyExtensions 返回 googleapis.proxy.js 配置中声明的 le 列表，以逗号相连；代理页按地址中的 jsh 载入代理模块时不带脚本末尾追加的扩展

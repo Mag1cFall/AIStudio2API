@@ -291,18 +291,10 @@ func (manager *runtimeManager) startService(ctx context.Context) (api.AdminStatu
 	}
 	manager.overrides.Apply(&saved)
 	next.admin.ApplyAccountSelection(saved)
-	next.service.SetAPIKeyAccounts(apiKeyAccounts(saved.ProxyAPIKey, saved.APIKeyAccounts))
-	next.service.ApplyCapacity(saved.WarmWorkerLimit, saved.MaxActiveWorkers, saved.WarmStartupConcurrency, saved.PerAccountConcurrency)
-	mapping, _ := config.ParseModelMapping(saved.ModelMapping)
-	next.service.SetRequestPolicy(mapping, saved.MaxAccountSwitches)
-	next.service.ApplyHotConfig(saved)
-	next.service.ApplyChannelsAndHidden(saved)
+	manager.applyGenerationHotConfig(next, saved)
 	if saved.Proxy != next.config.Proxy {
 		_ = next.admin.ApplyProxy(saved.Proxy)
 	}
-	manager.setAPIKey(saved.ProxyAPIKey)
-	manager.setEgressProxy(saved.Proxy)
-	manager.settings.Store(requestSettingsOf(saved))
 	manager.mu.Lock()
 	current = manager.current
 	manager.current = next
@@ -840,26 +832,29 @@ func (manager *runtimeManager) UpdateRuntimeConfig(ctx context.Context, value ap
 		return updated, err
 	}
 	manager.overrides.Apply(&saved)
-	manager.setAPIKey(saved.ProxyAPIKey)
-	manager.setEgressProxy(saved.Proxy)
 	manager.activeManagement.ProxyAPIKey = saved.ProxyAPIKey
 	manager.activeManagement.AdminAuthEnabled = saved.AdminAuthEnabled
 	manager.activeManagement.AdminUsername = saved.AdminUsername
 	manager.activeManagement.AdminPassword = saved.AdminPassword
-	current.service.SetAPIKeyAccounts(apiKeyAccounts(saved.ProxyAPIKey, saved.APIKeyAccounts))
-	current.service.ApplyCapacity(
-		saved.WarmWorkerLimit, saved.MaxActiveWorkers, saved.WarmStartupConcurrency, saved.PerAccountConcurrency,
-	)
-	mapping, _ := config.ParseModelMapping(saved.ModelMapping)
-	current.service.SetRequestPolicy(mapping, saved.MaxAccountSwitches)
-	current.service.ApplyHotConfig(saved)
-	current.service.ApplyChannelsAndHidden(saved)
+	manager.applyGenerationHotConfig(current, saved)
 	proxyErr := current.admin.ApplyProxy(saved.Proxy)
 	updated.ActiveProxy, updated.ProxyPool = current.admin.ProxyState()
-	manager.settings.Store(requestSettingsOf(saved))
 	updated = manager.decorateRuntimeConfig(updated, current.config)
 	manager.ledger.SetBodyCapture(saved.RequestBodyLog)
 	return updated, errors.Join(proxyErr, manager.logs.set(saved.LogFile, saved.LogMaxTotalMB))
+}
+
+// applyGenerationHotConfig 把保存后立即生效的配置应用到生成服务与管理器
+func (manager *runtimeManager) applyGenerationHotConfig(gen *runtimeGeneration, saved config.Config) {
+	gen.service.SetAPIKeyAccounts(apiKeyAccounts(saved.ProxyAPIKey, saved.APIKeyAccounts))
+	gen.service.ApplyCapacity(saved.WarmWorkerLimit, saved.MaxActiveWorkers, saved.WarmStartupConcurrency, saved.PerAccountConcurrency)
+	mapping, _ := config.ParseModelMapping(saved.ModelMapping)
+	gen.service.SetRequestPolicy(mapping, saved.MaxAccountSwitches)
+	gen.service.ApplyHotConfig(saved)
+	gen.service.ApplyChannelsAndHidden(saved)
+	manager.setAPIKey(saved.ProxyAPIKey)
+	manager.setEgressProxy(saved.Proxy)
+	manager.settings.Store(requestSettingsOf(saved))
 }
 
 // Cooldowns 返回当前生成服务冷却状态

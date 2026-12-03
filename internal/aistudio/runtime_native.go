@@ -211,11 +211,16 @@ func (worker *NativeWorker) Prepare(ctx context.Context, request ProtectedReques
 		}
 		_, rerun := ctx.Value(pageRerunKey{}).(int)
 		generate := strings.HasSuffix(request.URL, "/GenerateContent")
+		assistantGen := strings.HasSuffix(request.URL, "/StreamRunAgentTask") || strings.HasSuffix(request.URL, "/CodeAssistantOffline")
 		result, submit := "", false
 		if generate && request.PagePrompt == "" && !rerun {
 			result, submit = wireFunctionResult(request.Body)
 		}
-		proof, page, headers, err = worker.proofAndHeaders(gesture, proofDigest(request), request.PagePrompt, request.Body, generate && (request.PagePrompt != "" || rerun), result, submit)
+		runBody := request.Body
+		if assistantGen {
+			runBody = nil
+		}
+		proof, page, headers, err = worker.proofAndHeaders(gesture, proofDigest(request), request.PagePrompt, runBody, (generate && (request.PagePrompt != "" || rerun)) || (assistantGen && request.PagePrompt != ""), result, submit)
 	} else {
 		headers, err = worker.current().ProtocolHeaders(ctx)
 	}
@@ -348,8 +353,16 @@ func stringEnd(body []byte, from int) (int, bool) {
 	return 0, false
 }
 
-// pageCountTokensDelay 是官网页面在 GenerateContent 发出后统计用户轮次 token 的时延
-const pageCountTokensDelay = 2200 * time.Millisecond
+// pageCountTokensDelayMin 是官网页面在 GenerateContent 发出后统计用户轮次 token 的最短时延，实际按官网实测在 [1970, 2150] ms 内抽样
+const (
+	pageCountTokensDelayMin  = 1970 * time.Millisecond
+	pageCountTokensDelaySpan = 180 * time.Millisecond
+)
+
+// pageCountTokensDelay 返回官网页面伴随 CountTokens 的发出时延
+func pageCountTokensDelay() time.Duration {
+	return pageCountTokensDelayMin + rand.N(pageCountTokensDelaySpan)
+}
 
 // pageSubmitCountDelay 是官网页面提交函数结果、发出 GenerateContent 后统计函数调用与函数结果两轮 token 的最短时延，实际另加不超过 150 ms 的随机值
 const pageSubmitCountDelay = 250 * time.Millisecond
@@ -368,7 +381,7 @@ func (worker *NativeWorker) SendProtected(ctx context.Context, request Protected
 		ctx = withFollowUp(ctx, followUp{URL: makerSuiteRPCURL + "CountTokens", Body: body, Delay: delay})
 	}
 	headers := request.Headers
-	if strings.HasSuffix(request.URL, "/GenerateContent") {
+	if strings.HasSuffix(request.URL, "/GenerateContent") || strings.HasSuffix(request.URL, "/StreamRunAgentTask") || strings.HasSuffix(request.URL, "/CodeAssistantOffline") {
 		headers = headers.Clone()
 		headers.Set("Priority", "u=0")
 	}
@@ -434,7 +447,7 @@ func countTokensBody(generate ProtectedRequest) ([]byte, time.Duration, bool) {
 	}
 	if generate.PagePrompt != "" {
 		body, err := json.Marshal([]any{model, []any{[]any{[]any{[]any{nil, generate.PagePrompt}}, "user"}}})
-		return body, pageCountTokensDelay, err == nil
+		return body, pageCountTokensDelay(), err == nil
 	}
 	if _, result := wireFunctionResult(generate.Body); !result {
 		return nil, 0, false

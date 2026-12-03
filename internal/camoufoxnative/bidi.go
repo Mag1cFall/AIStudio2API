@@ -63,6 +63,10 @@ type pageLoad struct {
 	image bool
 	// bundle 是页面载入的官网前端主程序（boq-makersuite 的 m=_b 模块）地址
 	bundle string
+	// accessTokenRequest、accessTokenStatus 与 accessTokenAt 是冷启动期间 GenerateAccessToken 的请求 ID、状态码与完成时刻
+	accessTokenRequest string
+	accessTokenStatus  int
+	accessTokenAt      time.Time
 }
 
 // bidiPending 是等待响应的一条命令
@@ -301,7 +305,17 @@ func (client *bidiClient) observe(message map[string]any) {
 	if parsed.Path == accessTokenPath {
 		response, _ := params["response"].(map[string]any)
 		if status, ok := number(response["status"]); ok && method == "network.responseCompleted" {
-			client.accessTokenStatus.Store(int64(status))
+			code := int(status)
+			client.accessTokenStatus.Store(int64(code))
+			if load != nil {
+				load.accessTokenStatus = code
+				load.accessTokenAt = time.Now()
+				if code == http.StatusOK {
+					load.accessTokenRequest, _ = request["request"].(string)
+				} else {
+					load.accessTokenRequest = ""
+				}
+			}
 		}
 	}
 	if load == nil {
@@ -712,6 +726,51 @@ func (client *bidiClient) pageCatalog(ctx context.Context, contextID, collector 
 		}
 	}
 	return PageCatalog{Logging: bodies["GetLoggingContext"], Tier: bodies["GetAiStudioBenefitTier"], Models: bodies["ListModels"], Bundle: bundle}, nil
+}
+
+// parseAccessToken 解析 GenerateAccessToken 响应数组首槽中的 OAuth access token，非字符串数组时返回空串
+func parseAccessToken(body []byte) string {
+	var fields []json.RawMessage
+	if json.Unmarshal(body, &fields) != nil || len(fields) == 0 {
+		return ""
+	}
+	var token string
+	if json.Unmarshal(fields[0], &token) != nil {
+		return ""
+	}
+	return strings.TrimSpace(token)
+}
+
+// pageAccessToken 在页面载入结束前经 collector 读取冷启动期间已完成的 GenerateAccessToken 响应，不额外等待；未授权(401)时返回 denied=true，读取失败不阻断启动
+func (client *bidiClient) pageAccessToken(ctx context.Context, contextID, collector string) (string, time.Time, bool) {
+	client.mu.Lock()
+	load := client.loads[contextID]
+	var status int
+	var requestID string
+	var at time.Time
+	if load != nil {
+		status, requestID, at = load.accessTokenStatus, load.accessTokenRequest, load.accessTokenAt
+	}
+	client.mu.Unlock()
+	if status == http.StatusUnauthorized {
+		return "", at, true
+	}
+	if status != http.StatusOK || requestID == "" {
+		return "", time.Time{}, false
+	}
+	data, err := client.command(ctx, "network.getData", map[string]any{"request": requestID, "dataType": "response", "collector": collector})
+	if err != nil {
+		return "", time.Time{}, false
+	}
+	raw, err := remoteBytes(data["bytes"])
+	if err != nil {
+		return "", time.Time{}, false
+	}
+	token := parseAccessToken(raw)
+	if token == "" {
+		return "", time.Time{}, false
+	}
+	return token, at, false
 }
 
 // remoteBytes 按 Firefox network.getData 的编码还原响应正文：正文先按 UTF-8 解码为文本，base64 值是文本逐字符取 Latin-1 字节的编码，文本含 U+00FF 以上字符时值为文本本身

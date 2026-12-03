@@ -531,6 +531,8 @@ type Model struct {
 	CapabilityOptions map[string][]string `json:"capability_options,omitempty"`
 	// VoiceDetails 是 TTS 与 Live 模型的音色介绍，顺序与官网音色列表一致
 	VoiceDetails []VoiceDetail `json:"voice_details,omitempty"`
+	// DefaultVoice 是 Live 模型官网默认选中的音色，目录没有给出时对话模型为 Live 音色列表第一个，翻译模型为空
+	DefaultVoice string `json:"default_voice,omitempty"`
 	// Languages 是实时翻译与转录模型可选的语言，顺序与官网语言列表一致
 	Languages   []Language `json:"languages,omitempty"`
 	AccessModes []int64    `json:"access_modes,omitempty"`
@@ -540,6 +542,8 @@ type Model struct {
 	AgentModel string `json:"agent_model,omitempty"`
 	// Hidden 表示官网前端已配置、ListModels 尚未列出、经 CountTokens 确认可用的模型
 	Hidden bool `json:"hidden,omitempty"`
+	// Unavailable 是本服务调用不了模型的原因，取值为 "paid_api_key" 或 "no_methods"，由 CatalogModels 填写
+	Unavailable string `json:"unavailable,omitempty"`
 }
 
 // ThinkingBudget 是 ListModels field 72 的思考预算配置

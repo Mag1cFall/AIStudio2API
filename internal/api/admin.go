@@ -237,6 +237,8 @@ type AdminAccount struct {
 	DeviceBoundSession bool `json:"device_bound_session,omitempty"`
 	// MigratedModels 是账户目录中被 Google 迁移到任务接口的模型 ID，没有时省略
 	MigratedModels []string `json:"migrated_models,omitempty"`
+	// CallableModels 是账户按选号的同一判定可以调用的模型 ID，不看账户的启用、状态与冷却
+	CallableModels []string `json:"callable_models"`
 }
 
 // AccountExit 表示一个账户出口代理的公网 IP 与按 IP 定位的国家、时区和语言，Proxy 为空时是直连，查询失败时 Error 为原因
@@ -407,6 +409,7 @@ type RuntimeConfig struct {
 	MediaOutput               string               `json:"media_output"`
 	MediaBaseURL              string               `json:"media_base_url"`
 	BuildChatModels           bool                 `json:"build_chat_models"`
+	BuildChatProtocol         string               `json:"build_chat_protocol"`
 	HideModels                string               `json:"hide_models"`
 	GenerateContentAccounts   string               `json:"generate_content_accounts"`
 	SillyTavernAPIKeys        string               `json:"sillytavern_api_keys"`

@@ -266,12 +266,20 @@ function groupStage(rows: LogRow[], stages: Map<string, StageRow>, entry: AdminL
   return true
 }
 
+// cachedSources 缓存每条 LogRow 已计算过的账户来源列表，同一行对象直接复用
+const cachedSources = new WeakMap<LogRow, string[]>()
+
 // requestSources 返回请求依次用到的账户，还没有账户事件时返回请求自身的来源
 export function requestSources(row: LogRow): string[] {
-  const sources = new Set(
-    row.events.filter((event) => event.source !== 'request').map((event) => event.source),
-  )
-  return sources.size > 0 ? [...sources] : [row.entry.source]
+  const hit = cachedSources.get(row)
+  if (hit !== undefined) return hit
+  const sources = new Set<string>()
+  for (const event of row.events) {
+    if (event.source !== 'request') sources.add(event.source)
+  }
+  const result = sources.size > 0 ? [...sources] : [row.entry.source]
+  cachedSources.set(row, result)
+  return result
 }
 
 // groupLogs 按请求标识合并生命周期、按来源与阶段名合并分阶段运行日志，并保持服务事件的原始顺序；previous 中事件相同的行沿用原对象

@@ -442,7 +442,10 @@ const statusOptions = computed(() =>
         {{ t('usage.filtersClear') }}
       </button>
     </div>
-    <div v-if="activeChips.length > 0" class="page-x flex flex-wrap gap-1.5 pt-3">
+    <div
+      v-if="activeChips.length > 0"
+      class="page-x flex max-h-24 shrink-0 flex-wrap gap-1.5 overflow-y-auto pt-3 [scrollbar-width:thin]"
+    >
       <span
         v-for="chip in activeChips"
         :key="`${chip.dimension}:${chip.value}`"

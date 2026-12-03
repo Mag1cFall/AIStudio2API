@@ -133,7 +133,9 @@ func (s *server) handleInteraction(w http.ResponseWriter, r *http.Request) {
 	r = r.WithContext(ctx)
 	events, err := s.generate(ctx, generate)
 	if err == nil && request.Stream {
-		events, _, err = awaitStreamStart(ctx, events)
+		var stream eventStream
+		stream, _, err = awaitStreamStart(ctx, events)
+		events = stream.channel(ctx)
 	}
 	if err != nil {
 		if shouldWriteRequestError(r, err) {

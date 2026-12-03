@@ -4,25 +4,18 @@ import DisclosureChevron from '@/components/DisclosureChevron.vue'
 import UiCollapse from '@/components/UiCollapse.vue'
 import { useConsole } from '@/console'
 import { useI18n } from '@/i18n'
-import type { IconName } from '@/playground/ui/icons'
 import UiIcon from '@/playground/ui/UiIcon.vue'
 import { previewOrigin } from '@/playground/preview'
 import { copyToClipboard } from './clipboard'
-import { highlightCode } from './highlight'
+import { highlightCode, splitHighlighted } from './highlight'
 
 const props = withDefaults(
   defineProps<{
     code: string
     language?: string
-    headerText?: string
-    icon?: IconName
-    showDivider?: boolean
   }>(),
   {
     language: '',
-    headerText: '',
-    icon: 'code',
-    showDivider: false,
   },
 )
 const { t } = useI18n()
@@ -79,21 +72,21 @@ const shim = computed(
   () => `${preview.value}/shim.html?origin=${encodeURIComponent(location.origin)}`,
 )
 const trimmed = computed(() => props.code.trim())
-// title 是标题栏文字：指定标题优先，其次为语言显示名，都为空时为 Code
+// title 是标题栏文字：语言显示名，为空时为 Code
 const title = computed(() => {
   const language = props.language
   const name =
     language in languageNames
       ? languageNames[language]
       : language.charAt(0).toUpperCase() + language.slice(1)
-  return props.headerText || name || t('pg.code')
+  return name || t('pg.code')
 })
 
 // largeCodeThreshold 是跳过展开收起过渡的字符阈值
 const largeCodeThreshold = 4_096
 
 const isLargeCode = computed(() => props.code.length >= largeCodeThreshold)
-const highlighted = shallowRef({ code: '', language: '', html: '' })
+const highlighted = shallowRef({ code: '', language: '', blocks: [''] })
 let highlighting = false
 let disposed = false
 
@@ -103,8 +96,8 @@ async function renderHighlight(): Promise<void> {
   const code = trimmed.value
   const language = props.language
   highlighting = true
-  const html = await highlightCode(code, language)
-  highlighted.value = { code, language, html }
+  const blocks = splitHighlighted(await highlightCode(code, language))
+  highlighted.value = { code, language, blocks }
   highlighting = false
   if (code !== trimmed.value || language !== props.language) void renderHighlight()
 }
@@ -112,11 +105,11 @@ watch([trimmed, () => props.language, expanded], () => void renderHighlight(), {
   immediate: true,
 })
 
-// highlightedPrefix 是仍匹配当前代码的已高亮部分，后续文字即时显示
+// highlightedPrefix 是仍匹配当前代码的已高亮部分，后续文字即时显示在最后一块之后
 const highlightedPrefix = computed(() =>
   highlighted.value.language === props.language && trimmed.value.startsWith(highlighted.value.code)
     ? highlighted.value
-    : { code: '', html: '' },
+    : { code: '', blocks: [''] },
 )
 // previewable 与官网一致：15 行以上的 HTML 或以 <svg 开头的代码可以预览
 const previewable = computed(
@@ -169,7 +162,7 @@ function download(): void {
           @keydown.space.self.prevent="toggle"
         >
           <div class="header-content">
-            <UiIcon :name="icon" :size="20" class="title-icon" />
+            <UiIcon name="code" :size="20" class="title-icon" />
             <span v-tooltip="title" class="title-text">{{ title }}</span>
           </div>
           <div class="actions-container">
@@ -236,11 +229,9 @@ function download(): void {
                 :src="shim"
               ></iframe>
             </div>
-            <template v-else>
-              <pre><code class="hljs"><span v-html="highlightedPrefix.html"></span><span>{{ trimmed.slice(highlightedPrefix.code.length) }}</span></code></pre>
-              <div v-if="showDivider" class="code-content-divider"></div>
-              <slot></slot>
-            </template>
+            <pre
+              v-else
+            ><code class="hljs"><div v-for="(block, index) in highlightedPrefix.blocks.slice(0, -1)" :key="index" v-memo="[block]" v-html="block"></div><div><span v-html="highlightedPrefix.blocks.at(-1)"></span><span>{{ trimmed.slice(highlightedPrefix.code.length) }}</span></div></code></pre>
           </div>
         </UiCollapse>
       </div>
@@ -342,11 +333,6 @@ code {
   font-family: var(--font-mono);
   font-size: 13px;
   text-wrap: wrap;
-}
-
-.code-content-divider {
-  margin: 0 6px;
-  border-top: 1px solid var(--color-v3-outline-var);
 }
 
 .preview {

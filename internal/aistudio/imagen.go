@@ -82,7 +82,7 @@ func (t *WorkerProtectedTransport) DoProtectedImage(ctx context.Context, request
 
 // EncodeGenerateImageRequest 编码官网 GenerateImage 数组协议：模型、提示词、proof 位与图片数、反向提示词、宽高比、输出分辨率配置，返回正文与 proof 位在正文中的起始字节
 func EncodeGenerateImageRequest(request ImageRequest) ([]byte, int) {
-	config := []any{nullableInt(request.SampleCount), nullableString(request.NegativePrompt), nullableString(request.AspectRatio), nullableString(request.ImageSize)}
+	config := []any{nullableInt(request.SampleCount), emptyNil(request.NegativePrompt), emptyNil(request.AspectRatio), emptyNil(request.ImageSize)}
 	for len(config) > 0 && config[len(config)-1] == nil {
 		config = config[:len(config)-1]
 	}
@@ -122,13 +122,6 @@ func ParseGenerateImageResponse(body io.Reader) ([]GeneratedImage, error) {
 
 func nullableInt(value int) any {
 	if value == 0 {
-		return nil
-	}
-	return value
-}
-
-func nullableString(value string) any {
-	if value == "" {
 		return nil
 	}
 	return value

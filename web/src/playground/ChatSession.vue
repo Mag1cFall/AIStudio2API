@@ -27,8 +27,9 @@ const scrollbar = ref<InstanceType<typeof ItemsScrollbar>>()
 
 // streamingIndex 是正在生成的模型轮次下标
 const streamingIndex = computed(() => (session.running ? session.turns.length - 1 : -1))
-// renderBatch 是打开对话后每帧渲染的轮次数，长对话从末尾一批开始逐帧向前补齐
-const renderBatch = 1
+// renderBatch 是打开对话后每帧渲染的轮次数，长对话从末尾一批开始逐帧向前补齐，每帧翻倍到 maxRenderBatch
+let renderBatch = 1
+const maxRenderBatch = 12
 // firstShown 是已渲染的第一个轮次下标
 const firstShown = ref(0)
 let filling = 0
@@ -47,6 +48,7 @@ async function fill(first: boolean): Promise<void> {
   const prevHeight = scroller.value?.scrollHeight ?? 0
   const prevTop = scroller.value?.scrollTop ?? 0
   firstShown.value = Math.max(0, firstShown.value - renderBatch)
+  if (!first) renderBatch = Math.min(maxRenderBatch, renderBatch * 2)
   await nextTick()
   // 等待字体与更新期间切换对话时组件已卸载，补齐随之结束
   if (!scroller.value) return
@@ -73,6 +75,7 @@ watch(
     cancelAnimationFrame(fillFrame)
     window.clearTimeout(filling)
     detached = false
+    renderBatch = 1
     // 长对话的末尾一批也在下一帧之后渲染，不与打开对话时的页面更新挤在同一个任务里
     firstShown.value = turns.length > renderBatch ? turns.length : 0
     if (firstShown.value > 0) scheduleFill(true)

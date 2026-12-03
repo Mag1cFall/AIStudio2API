@@ -10,7 +10,6 @@ import (
 )
 
 const (
-	userMessageRewriteOff         = "off"
 	userMessageRewriteTraditional = "traditional"
 	userMessageRewriteMartian     = "martian"
 )

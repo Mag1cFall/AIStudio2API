@@ -18,6 +18,7 @@ import type { ServiceTransition, TabID } from '@/types'
 import CamoufoxBanner from '@/components/CamoufoxBanner.vue'
 import UiDisclosure from '@/components/UiDisclosure.vue'
 import LogsPanel from '@/components/LogsPanel.vue'
+import PageBoundary from '@/components/PageBoundary.vue'
 import ThemeToggle from '@/components/ThemeToggle.vue'
 import UiIcon from '@/components/UiIcon.vue'
 import { useClampToggle } from '@/clamp'
@@ -73,6 +74,19 @@ watch(
     }
   },
 )
+
+// panelNames 是各页面组件的名称，KeepAlive 按名称缓存页面，页面出错时按名称移出缓存
+const panelNames: Record<string, string> = {
+  logs: 'LogsPanel',
+  accounts: 'AccountsPanel',
+  access: 'AccessPanel',
+  models: 'ModelsTable',
+  requests: 'RequestsPanel',
+  usage: 'UsagePanel',
+  settings: 'SettingsPanel',
+  version: 'VersionPanel',
+}
+const cachedPanels = Object.values(panelNames).join(',')
 
 // openTab 切换页面，API 试用进入独立的试用页
 function openTab(tab: TabID): void {
@@ -145,6 +159,7 @@ const {
   visibleAccounts,
   models,
   catalogModels,
+  callableCatalog,
   cooldowns,
   requests,
   config,
@@ -496,77 +511,88 @@ onMounted(revealCurrentTab)
           {{ item.value ? `${item.key}=${item.value}` : item.key }} · {{ logText(item.reason) }}
         </p>
       </div>
-      <KeepAlive
-        include="LogsPanel,AccountsPanel,AccessPanel,ModelsTable,RequestsPanel,SettingsPanel,VersionPanel,UsagePanel"
-      >
-        <LogsPanel v-if="currentTab === 'logs'" :logs="logs" @clear="clearLogs" />
-        <AccountsPanel
-          v-else-if="currentTab === 'accounts'"
-          :accounts="visibleAccounts"
-          :tasks="accountTasks"
-          :loading="loading.accounts"
-          :error="errors.accounts"
-          :chrome-import="status?.chrome_import ?? false"
-          :camoufox="status?.camoufox"
-          :models="catalogModels"
-          :cooldowns="cooldowns"
-          @refresh="loadAccountData"
-          @updated="updateAccount"
-          @notice="showNotice"
-          @delete="deleteAccounts"
-        />
-        <AccessPanel
-          v-else-if="currentTab === 'access'"
-          :config="config"
-          :models="models"
-          @settings="openTab('settings')"
-        />
-        <ModelsTable
-          v-else-if="currentTab === 'models'"
-          :models="catalogModels"
-          :loading="loading.models"
-          :error="errors.models"
-          :config="config"
-          :accounts="accounts"
-          @saved="config = $event"
-          @notice="showNotice"
-        />
-        <RequestsPanel
-          v-else-if="currentTab === 'requests'"
-          :accounts="accounts"
-          :cooldowns="cooldowns"
-          :requests="requests"
-          :loading="loading.requests || loading.cooldowns"
-          :cooldown-error="errors.cooldowns"
-          :request-error="errors.requests"
-          @refresh="loadRequestData"
-          @notice="showNotice"
-        />
-        <UsagePanel
-          v-else-if="currentTab === 'usage'"
-          :models="catalogModels"
-          :accounts="accounts"
-          :cooldowns="cooldowns"
-        />
-        <SettingsPanel
-          v-else-if="currentTab === 'settings'"
-          :config="config"
-          :accounts="accounts"
-          :models="catalogModels"
-          :loading="loading.config || loading.accounts"
-          :error="errors.config"
-          @saved="config = $event"
-          @notice="showNotice"
-        />
-        <VersionPanel
-          v-else-if="currentTab === 'version'"
-          :status="update"
-          :active-requests="status?.active_requests ?? 0"
-          :restart-stalled="restartStalled"
-          @status="update = $event"
-          @restarting="waitForRestart"
-        />
-      </KeepAlive>
+      <PageBoundary v-slot="{ error: pageError }" :page="currentTab">
+        <KeepAlive :include="cachedPanels" :exclude="pageError ? panelNames[currentTab]! : ''">
+          <div v-if="pageError" role="alert" class="page-x py-8">
+            <div class="rounded border border-red-500/40 bg-red-500/10 p-4 text-red-300">
+              <p>{{ t('app.panelCrashed') }}</p>
+              <p
+                v-tooltip.overflow="pageError.message"
+                class="mt-2 truncate font-mono text-xs text-red-300/80"
+              >
+                {{ pageError.message }}
+              </p>
+            </div>
+          </div>
+          <LogsPanel v-else-if="currentTab === 'logs'" :logs="logs" @clear="clearLogs" />
+          <AccountsPanel
+            v-else-if="currentTab === 'accounts'"
+            :accounts="visibleAccounts"
+            :tasks="accountTasks"
+            :loading="loading.accounts"
+            :error="errors.accounts"
+            :chrome-import="status?.chrome_import ?? false"
+            :camoufox="status?.camoufox"
+            :models="catalogModels"
+            :cooldowns="cooldowns"
+            @refresh="loadAccountData"
+            @updated="updateAccount"
+            @notice="showNotice"
+            @delete="deleteAccounts"
+          />
+          <AccessPanel
+            v-else-if="currentTab === 'access'"
+            :config="config"
+            :models="models"
+            @settings="openTab('settings')"
+          />
+          <ModelsTable
+            v-else-if="currentTab === 'models'"
+            :models="catalogModels"
+            :loading="loading.models"
+            :error="errors.models"
+            :config="config"
+            :accounts="accounts"
+            @saved="config = $event"
+            @notice="showNotice"
+          />
+          <RequestsPanel
+            v-else-if="currentTab === 'requests'"
+            :accounts="accounts"
+            :cooldowns="cooldowns"
+            :requests="requests"
+            :loading="loading.requests || loading.cooldowns"
+            :cooldown-error="errors.cooldowns"
+            :request-error="errors.requests"
+            @refresh="loadRequestData"
+            @notice="showNotice"
+          />
+          <UsagePanel
+            v-else-if="currentTab === 'usage'"
+            :models="catalogModels"
+            :accounts="accounts"
+            :cooldowns="cooldowns"
+          />
+          <SettingsPanel
+            v-else-if="currentTab === 'settings'"
+            :config="config"
+            :accounts="accounts"
+            :models="callableCatalog"
+            :loading="loading.config || loading.accounts"
+            :error="errors.config"
+            @saved="config = $event"
+            @notice="showNotice"
+          />
+          <VersionPanel
+            v-else-if="currentTab === 'version'"
+            :status="update"
+            :active-requests="status?.active_requests ?? 0"
+            :restart-stalled="restartStalled"
+            @status="update = $event"
+            @restarting="waitForRestart"
+          />
+        </KeepAlive>
+      </PageBoundary>
     </main>
 
     <div

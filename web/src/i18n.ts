@@ -39,6 +39,8 @@ const catalogs: Partial<Record<Locale, Messages>> = {}
 const serverTables: Partial<Record<Locale, Record<string, string>>> = {}
 // serverCatalogs 是首次翻译服务文案时由翻译表建立的翻译器
 const serverCatalogs: Partial<Record<Locale, Catalog>> = {}
+// numberFormats 是首次显示 token 数时建立的各语言数字格式
+const numberFormats: Partial<Record<Locale, Intl.NumberFormat>> = {}
 
 // loadMessages 加载一种语言的界面文案与服务文案翻译表，已加载时直接返回
 async function loadMessages(code: Locale): Promise<void> {
@@ -119,8 +121,11 @@ export function useI18n() {
   }
 
   // tokenLabel 返回按当前语言分组的 token 数文案
-  const tokenLabel = (count: number): string =>
-    t('pg.tokens').replace('{count}', new Intl.NumberFormat(locale.value).format(count))
+  const tokenLabel = (count: number): string => {
+    const code = locale.value
+    numberFormats[code] ??= new Intl.NumberFormat(code)
+    return t('pg.tokens').replace('{count}', numberFormats[code].format(count))
+  }
 
   return {
     availableLocales,

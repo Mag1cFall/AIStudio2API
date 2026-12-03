@@ -86,21 +86,36 @@ type cachedGapiFingerprint struct {
 
 type accountLeaseContextKey struct{}
 type flightAccountContextKey struct{}
+type flightPageContextKey struct{}
 type accountSelectionObserverContextKey struct{}
 
-// contextWithFlightAccount 剥离单个请求的账户租约并注入共享内部调用使用的只读账户指针，避免取消方扣住并发槽位
+// contextWithFlightAccount 剥离单个请求的账户租约并注入共享内部调用使用的只读账户指针，避免取消方扣住并发槽位；该租约此刻已持有页面时同时注入这个页面，共享调用由发起请求的页面发出
 func contextWithFlightAccount(ctx context.Context, account *Account) context.Context {
 	stripped := contextWithoutAccountLease{Context: ctx}
 	if account == nil {
 		return stripped
 	}
-	return context.WithValue(stripped, flightAccountContextKey{}, account)
+	flight := context.WithValue(stripped, flightAccountContextKey{}, account)
+	if lease, ok := AccountLeaseFromContext(ctx); ok {
+		if worker := pageWorker(account.ID); worker != nil {
+			if page := worker.heldPage(lease); page != nil {
+				flight = context.WithValue(flight, flightPageContextKey{}, page)
+			}
+		}
+	}
+	return flight
 }
 
 // flightAccountFromContext 返回共享内部调用上下文中绑定的只读账户指针
 func flightAccountFromContext(ctx context.Context) (*Account, bool) {
 	account, ok := ctx.Value(flightAccountContextKey{}).(*Account)
 	return account, ok
+}
+
+// flightPageFromContext 返回共享内部调用上下文中绑定的发起请求所在的页面
+func flightPageFromContext(ctx context.Context) (workerRuntime, bool) {
+	page, ok := ctx.Value(flightPageContextKey{}).(workerRuntime)
+	return page, ok
 }
 
 // residentCatalogContextKey 是 context 中要求账户目录读取在常驻 Worker 的页面上进行的键
@@ -317,6 +332,7 @@ func (t *MakerSuiteHTTPTransport) UploadAssistantFile(ctx context.Context, accou
 		return response.Header, raw, nil
 	}
 	header, _, err := send(aiStudioOrigin+"/_/upload", http.Header{
+		"Content-Type":                        {"application/x-www-form-urlencoded;charset=utf-8"},
 		"X-Goog-Upload-Header-Content-Length": {strconv.Itoa(len(blob.Data))},
 		"X-Goog-Upload-Header-Content-Type":   {blob.MIME},
 		"X-Goog-Hash":                         {hash},

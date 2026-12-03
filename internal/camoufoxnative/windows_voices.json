@@ -725,5 +725,67 @@
    "Microsoft Hanhan Desktop - Chinese (Taiwan):zh-TW:local",
    "Microsoft Zira Desktop - English (United States):en-US:local"
   ]
+ },
+ {
+  "weight": 1,
+  "voices": [
+   "Microsoft Ayumi - Japanese (Japan):ja-JP:local",
+   "Microsoft Haruka - Japanese (Japan):ja-JP:local",
+   "Microsoft Ichiro - Japanese (Japan):ja-JP:local",
+   "Microsoft Sayaka - Japanese (Japan):ja-JP:local",
+   "Microsoft Haruka Desktop - Japanese:ja-JP:local",
+   "Microsoft Zira Desktop - English (United States):en-US:local"
+  ]
+ },
+ {
+  "weight": 1,
+  "voices": [
+   "Microsoft Danny - Chinese (Hong Kong SAR):zh-HK:local",
+   "Microsoft Tracy - Chinese (Hong Kong SAR):zh-HK:local",
+   "Microsoft Tracy Desktop - Chinese(Traditional, HongKong SAR):zh-HK:local",
+   "Microsoft Zira Desktop - English (United States):en-US:local"
+  ]
+ },
+ {
+  "weight": 1,
+  "voices": [
+   "Microsoft Frank - Dutch (Netherlands):nl-NL:local",
+   "Microsoft Zira Desktop - English (United States):en-US:local"
+  ]
+ },
+ {
+  "weight": 1,
+  "voices": [
+   "Microsoft Bengt - Swedish (Sweden):sv-SE:local",
+   "Microsoft Zira Desktop - English (United States):en-US:local"
+  ]
+ },
+ {
+  "weight": 1,
+  "voices": [
+   "Microsoft Pattara - Thai (Thailand):th-TH:local",
+   "Microsoft Zira Desktop - English (United States):en-US:local"
+  ]
+ },
+ {
+  "weight": 1,
+  "voices": [
+   "Microsoft An - Vietnamese (Vietnam):vi-VN:local",
+   "Microsoft Zira Desktop - English (United States):en-US:local"
+  ]
+ },
+ {
+  "weight": 1,
+  "voices": [
+   "Microsoft Ostap - Ukrainian (Ukraine):uk-UA:local",
+   "Microsoft Zira Desktop - English (United States):en-US:local"
+  ]
+ },
+ {
+  "weight": 1,
+  "voices": [
+   "Microsoft Asaf - Hebrew (Israel):he-IL:local",
+   "Microsoft Zira Desktop - English (United States):en-US:local"
+  ]
  }
 ]

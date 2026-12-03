@@ -243,7 +243,9 @@ function latencyWidth(milliseconds: number): number {
         @update:model-value="emit('update:status', String($event))"
       >
         <option value="">{{ t('usage.recordsAllStatus') }}</option>
-        <option v-for="code in statusOptions" :key="code" :value="code">{{ code }}</option>
+        <option v-for="code in statusOptions" :key="code" :value="code">
+          {{ code }}
+        </option>
       </UiSelect>
       <PopoverRoot>
         <PopoverTrigger

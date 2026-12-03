@@ -91,6 +91,7 @@ func modelGenerationDefaults(model Model) GenerationDefaults {
 		DefaultThinkingLevel: 2,
 		ImageRoute:           model.Capabilities["image_route"],
 		OutputResolution:     model.Capabilities["output_resolution"],
+		EnhancedCivicAnswers: model.Capabilities["capability_code_18"],
 		InteractionStream:    model.Capabilities["interaction_stream"],
 		InteractionTask:      model.Capabilities["interaction_task"],
 		InteractionAgent:     model.Capabilities["interaction_agent"],
@@ -766,26 +767,35 @@ func encodeInteractionServerToolResponse(step *ServerToolStep) []any {
 	return []any{nil, nil, nil, nil, []any{step.ID, nil, nil, nil, nil, []any{entries}}}
 }
 
+// parseReasoningEffortLevel 把规范化后的 reasoning effort 映射到内部档位编码，空值返回 ok=false
+func parseReasoningEffortLevel(effort string, xhighLevel int64) (int64, bool, error) {
+	switch effort {
+	case "":
+		return 0, false, nil
+	case "minimal", "none":
+		return 4, true, nil
+	case "low":
+		return 1, true, nil
+	case "medium":
+		return 2, true, nil
+	case "high":
+		return 3, true, nil
+	case "xhigh", "extra_high", "max":
+		return xhighLevel, true, nil
+	default:
+		return 0, false, fmt.Errorf("reasoning effort 必须是 none、minimal、low、medium、high、xhigh、extra_high 或 max")
+	}
+}
+
 // interactionThinkingLevel 按请求的思考强度或预算选择模型支持的 Interaction thinking level，模型没有思考档位能力时与官网一样不发送并返回 0
 func interactionThinkingLevel(config GenerationConfig, defaults GenerationDefaults) (int64, error) {
 	level := defaults.DefaultThinkingLevel
-	switch normalizedReasoningEffort(config.ReasoningEffort) {
-	case "":
-		if config.ThinkingBudget != nil {
-			level = thinkingLevelForBudget(*config.ThinkingBudget)
-		}
-	case "minimal", "none":
-		level = 4
-	case "low":
-		level = 1
-	case "medium":
-		level = 2
-	case "high":
-		level = 3
-	case "xhigh", "extra_high", "max":
-		level = 5
-	default:
-		return 0, fmt.Errorf("reasoning effort 必须是 none、minimal、low、medium、high、xhigh、extra_high 或 max")
+	if parsed, ok, err := parseReasoningEffortLevel(normalizedReasoningEffort(config.ReasoningEffort), 5); err != nil {
+		return 0, err
+	} else if ok {
+		level = parsed
+	} else if config.ThinkingBudget != nil {
+		level = thinkingLevelForBudget(*config.ThinkingBudget)
 	}
 	if !defaults.ThinkingLevel {
 		return 0, nil
@@ -1072,21 +1082,8 @@ func DecodeInteractionStream(method string, source io.Reader, emit func(Event) e
 		trailing = append(trailing, raw)
 	}
 	if len(trailing) > 0 {
-		// 流尾 field 2 为 google.rpc.Status：[code, message, details]
-		status, err := rawArray(trailing[0], "$[1]", trailing[0])
-		if err != nil || len(status) == 0 {
-			return &ProtocolEvidenceError{Method: method, Path: "$[1]", Detail: "流尾状态无效", Raw: cloneRaw(trailing[0])}
-		}
-		code, err := rawInt64(status[0], "$[1][0]", trailing[0])
-		if err != nil {
-			return withMethod(err, method)
-		}
-		if code != 0 {
-			statusCode := http.StatusBadGateway
-			if status, ok := interactionStatusHTTP[code]; ok {
-				statusCode = status
-			}
-			return DecodeRPCError(method, statusCode, trailing[0])
+		if err := trailerError(method, trailing[0]); err != nil {
+			return err
 		}
 	}
 	if !finished {
@@ -1660,7 +1657,7 @@ func (d *interactionStreamDecoder) emitURLContextResult(callID string, itemsRaw 
 		return nil
 	}
 	var urls []URLMetadata
-	var metadata []map[string]any
+	metadata := make([]map[string]any, 0, len(items))
 	for _, item := range items {
 		fields, err := rawArray(item, "$url_results[]", evidence)
 		if err != nil {

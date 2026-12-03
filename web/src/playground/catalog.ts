@@ -37,7 +37,10 @@ export const Capability = {
   LiveMicrophone: 66,
   LiveCamera: 67,
   LiveScreen: 68,
+  ProactiveVideo: 72,
   InterimTranscription: 78,
+  UpdateInstructions: 100,
+  UpdateTools: 101,
 } as const
 
 // hasCode 返回模型是否带某个主能力码

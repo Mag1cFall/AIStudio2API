@@ -25,7 +25,7 @@ MakerSuite 请求使用以下公共头：
 | `x-goog-api-key` | AI Studio 首页或当前官网请求动态值 |
 | `x-goog-authuser` | 当前账户官网请求 |
 | `x-aistudio-visit-id` | 首页初始化或当前官网请求 |
-| `x-aistudio-g1-tier` | `GetAiStudioBenefitTier` 返回值映射为 `TIER0`、`TIER1` 或 `TIER2` |
+| `x-aistudio-g1-tier` | Pro 与 Ultra 账户由 `GetAiStudioBenefitTier` 返回值映射为 `TIER1` 或 `TIER2`，Free 与 Plus 账户不带 |
 | `x-goog-ext-519733851-bin` | 当前官网请求动态值；SpiderMonkey WAA 后端由 `GetLoggingContext` 编码 |
 | `authorization` | 三段 SAPISID 签名 |
 | `cookie` | 当前账户对目标 RPC 可见的 Cookie |
@@ -135,7 +135,7 @@ Google 对部分账户强制设备绑定会话。OAuthMultilogin 响应的 `devi
 | `refresh_url` | `/RotateBoundCookies` |
 | 绑定的 Cookie | `__Secure-1PSIDTS`、`__Secure-3PSIDTS`、`__Secure-1PSIDRTS`、`__Secure-3PSIDRTS` |
 
-会话以同一把设备绑定密钥刷新，不刷新时签发约 2 小时后失效。服务在 Worker 启动、普通 RPC、受保护 RPC 与 Live 建连之前检查绑定 Cookie，最早到期的一项剩余不足 2 分钟时按 Chromium `RegistrationFetcher` 刷新：
+会话以同一把设备绑定密钥刷新：每次签发的 `__Secure-1PSIDRTS` 与 `__Secure-3PSIDRTS` 有效期为 600 秒（10 分钟），不刷新时会话在约 2 小时后失效。服务在 Worker 启动、普通 RPC、受保护 RPC、Live 建连与页面重新载入之前，以及常驻 Worker 运行期间每 30 秒在后台检查绑定 Cookie，最早到期的一项剩余不足 2 分钟时按 Chromium `RegistrationFetcher` 刷新：
 
 1. `POST` 刷新地址并带 `Sec-Secure-Session-Id`，服务端返回 `403` 与 `Secure-Session-Challenge`
 2. 以设备密钥签发 header 为 `{"alg":"ES256","typ":"dbsc+jwt"}`、payload 为 `{"jti":"<challenge>"}` 的 JWT，放入 `Secure-Session-Response` 重发
@@ -317,7 +317,7 @@ resource value 为 `{kind?,name?,mime?,size?,purpose?,created_at,video?:{model,s
 | 0 | Free | 无 |
 | 1 | Pro | `X-AIStudio-G1-Tier: TIER1` |
 | 2 | Ultra | `X-AIStudio-G1-Tier: TIER2` |
-| 3 | Plus | `X-AIStudio-G1-Tier: TIER0` |
+| 3 | Plus | 无 |
 
 官网为 `GenerateContent`、`CountTokens`、Interaction、Code Assistant 与 `StreamExtractVideoFrames` 注入该 header。模型 field 83 描述访问方式：`1` 为付费 API key，`3` 为 Pro/Ultra 订阅，`4` 为 Ultra 订阅。公开模型目录合并全部账户的实时 `ListModels` 记录；账户调度使用 AccessModes、BenefitTier 与成功调用历史选择具体账户。
 
@@ -388,7 +388,7 @@ snapshot 的底层输入是四槽数组，首槽承载 binding：
 [{content: sha256(bindingPrompt)}, undefined, undefined, undefined]
 ```
 
-返回值是 `!` 开头的 proof。`GenerateContent`、`CreateInteractionStream`、`CreateInteraction` 与 `GetInteractionStream` 写入 field 5，Build 代理写入 field 3，Build 写代码助手 `CodeAssistantOffline` 写入 field 2，Bidi 的每个客户端 wire 写入 field 6；原请求的其他槽位保持不变。GenerateContent 按 contents 和 parts 原顺序以单个空格连接。
+返回值是 `!` 开头的 proof。`GenerateContent`、`CreateInteractionStream`、`CreateInteraction` 与 `GetInteractionStream` 写入 field 5，Build 代理写入 field 3，Build 写代码助手 `StreamRunAgentTask` 写入 field 4（binding 为 `<appletId> <文本或附件连接>`）、`CodeAssistantOffline` 写入 field 2，Bidi 的每个客户端 wire 写入 field 6；原请求的其他槽位保持不变。GenerateContent 按 contents 和 parts 原顺序以单个空格连接。
 
 `Waa/Ping` 请求和成功响应：
 
@@ -428,7 +428,9 @@ field 1 是 `request_key`，field 2 是 `botguard_response`。正确 proof、损
 | 22 | 23 | 模型阶段码：`1` UNSTABLE_EXPERIMENTAL、`2` EXPERIMENTAL、`3` PREVIEW、`4` STABLE、`5` LEGACY、`6` DEPRECATED、`7` RETIRED |
 | 56 | 57 | 模型别名 |
 | 64 | 65 | 主能力码 |
+| 65 | 66 | Live voice 列表 |
 | 66 | 67 | TTS voice 列表 |
+| 67 | 68 | 实时翻译与转录的语言列表，每行 `[语言代码, 显示名]` |
 | 70 | 71 | 视频配置 |
 | 71 | 72 | thinking 默认配置 |
 | 74 | 75 | 次能力码 |
@@ -438,6 +440,7 @@ field 1 是 `request_key`，field 2 是 `botguard_response`。正确 proof、损
 | 78 | 79 | Interaction 配置：索引 2 为后台任务，索引 3 类型 `1` 为 agent、`2` 为模型 |
 | 81 | 82 | 官网新建对话时默认开启的设置与工具的能力码 |
 | 82 | 83 | 模型访问方式 |
+| 88 | 89 | Live 默认设置 `[默认 voice, null, null, 用途列表]` |
 
 能力码映射：
 
@@ -479,6 +482,20 @@ field 1 是 `request_key`，field 2 是 `botguard_response`。正确 proof、损
 | 46 | `speech_translation` | 48 | `code_assistant` |
 
 每个主能力码都保留为 `capability_code_<N>`，同时为上表中的已知码增加语义键；次能力码保留为 `secondary_capability_code_<N>`；field 82 中默认开启的码保留为 `default_capability_code_<N>`；field 79 的 kind 为 `1`（agent）或 `2`（模型）时带 `interactions_api`，按官网 `_.Ol`、`_.Pl`、`Rl`、`_.Sl` 换算为 `interaction_agent` / `interaction_model` 与 `interaction_stream`（非后台） / `interaction_task`（后台），其余未知 kind 走 `GenerateContent`。
+
+Live 模型的设置由主能力码决定：
+
+| 主能力码 | 设置 |
+| ---: | --- |
+| 39 | `enable_affective_dialog` |
+| 40 | `proactive_audio` |
+| 72 | `proactive_video` |
+| 100 | 会话中更新系统指令 |
+| 101 | 会话中更新工具 |
+| 46 与 56 都没有 | `turn_coverage` |
+
+- 模型没有对应能力码时，带上该设置或发送对应的会话中更新返回参数错误
+- 默认 voice 取 field 89 的第一项，没有时对话模型取 Live voice 列表的第一个，实时翻译模型不选 voice
 
 图片与视频选项使用枚举码：
 
@@ -1537,10 +1554,12 @@ Live 纯文本与实时音乐使用模型 scope，Live 音频/图像和 Robotics
 | 1 | 2 | generation configuration |
 | 2 | 3 | 系统指令 `[[[null,"<TEXT>"]]]`，setup 带 `system_instruction` 时写入 |
 | 3 | 4 | tools；函数声明为一个 Tool，`google_search` 为 Tool `[null,null,null,[]]` |
+| 5 | 6 | RealtimeInputConfig `[null,null,null,turnCoverage]`，turn coverage：`1` 只含活动、`2` 含全部输入、`3` 含音频活动与全部视频；未设置时省略 |
 | 6 | 7 | `[sessionToken]`；无 token 时 Live 对话与 Robotics 为 `[]`，实时翻译与转录省略 |
 | 7 | 8 | 上下文窗口压缩 `[trigger_tokens,[target_tokens]]`，默认 `[104857,[52428]]`；实时翻译与转录省略 |
 | 9 | 10 | 输入音频转录参数；空数组，实时转录的语言写在子索引 `7` |
 | 10 | 11 | 固定空数组 |
+| 11 | 12 | ProactivityConfig `[proactiveAudio, proactiveVideo]`，开启的项为 `1`，只开 video 时为 `[null,1]`；都没有开启时省略 |
 | 15 | 16 | timezone `[null,null,null,null,[zone]]` |
 
 Live 对话与 Robotics 的 configuration 使用 18 槽数组：
@@ -1548,11 +1567,12 @@ Live 对话与 Robotics 的 configuration 使用 18 槽数组：
 | JSON 索引 | 内容 |
 | ---: | --- |
 | 14 | 输出 modalities；TEXT=`[1]`、AUDIO=`[3]` |
-| 15 | Live voice `[[["<VOICE>"]]]`，默认 `Zephyr` |
+| 15 | Live voice `[[["<VOICE>"]]]`，默认取目录 field 89；`voice_` 或 `voicekey_` 开头的自定义声音为 `[[null,null,null,null,"<VOICE>"]]` |
 | 16 | thinking `[1,null,null,level]`；Live 取 setup `thinking_level`，省略时取模型目录的默认档位；Robotics 固定 High=`3` |
 | 17 | MediaResolution：low=`1`、medium=`2`（默认）、high=`3` |
+| 19 | enable_affective_dialog，开启时为 `1`，数组延长到 20 槽；未开启时省略 |
 
-实时翻译模型不接受 MediaResolution，configuration 使用 31 槽：索引 13 为 `0`、14 为 `[3]`、30 为 TranslationConfig `[echoTargetLanguage 0/1, targetLanguageCode]`。实时转录模型只接受 TEXT 输出，configuration 为 `[null×14,[1]]`。两者均不带 voice 与 thinking。
+实时翻译模型不接受 MediaResolution，configuration 使用 31 槽：索引 13 为 `0`、14 为 `[3]`、30 为 TranslationConfig `[echoTargetLanguage 0/1, targetLanguageCode]`；选了 voice 时索引 15 为 `[[["<VOICE>"]],"<targetLanguageCode>"]`，默认不选。实时转录模型只接受 TEXT 输出，configuration 为 `[null×14,[1]]`，不带 voice。两者均不带 thinking。
 
 上游在 serverContent 索引 5、6 返回输入与翻译文本，实时转录在索引 10 返回当前累计的临时输入转写，映射为 `interim_input_transcription`，音频结束后在索引 5 返回最终输入转写。
 
@@ -1586,6 +1606,8 @@ Live 对话与 Robotics 的 configuration 使用 18 槽数组：
 | `image` | index 2 / field 3 | realtime input index 3 保存 `[mime,base64]` |
 | `media_end` | index 2 / field 3 | realtime input index 2 为 `1` |
 | `tool_response` | index 3 / field 4 | 子消息 index 1 保存 repeated `[name,Struct,id,willContinue?]`，`will_continue` 为真时 index 3 为 `1` |
+| `client_content` | index 1 / field 2 | 子消息 index 0 保存 repeated turn `[parts,role?]`，part 为 `[null,text]`；index 1 为 `1` 表示 turn complete |
+| `context_update` | index 8 / field 9 | 子消息 index 0 为工具更新（`[tools]`，空数组 `[]` 清空工具，缺省表示不更新），index 2 为系统指令 `[[[null,text]]]` |
 
 setup 与每个后续客户端 wire 都在发送前把 fresh WAA proof 写入外层 index `5` / field `6`。snapshot binding 输入：
 
@@ -1594,6 +1616,8 @@ setup 与每个后续客户端 wire 都在发送前把 fresh WAA proof 写入外
 | setup | `models/<MODEL_ID>`，随后依次追加系统指令与按声明顺序的每个 `name + " " + description`，各段以单个空格连接 |
 | text、audio、image、media end | 空字符串 |
 | tool response | 第一条 function response 的 call ID |
+| client content | 各 turn 的文本以单个空格连接 |
+| context update | 系统指令与按声明顺序的每个 `name + " " + description`，各段以单个空格连接 |
 
 服务端业务 message 索引：
 
@@ -1618,8 +1642,26 @@ setup 与每个后续客户端 wire 都在发送前把 fresh WAA proof 写入外
 | message index `4` 的子索引 `0` | tool cancellation，值为 repeated call ID |
 | session resumption 子索引 `0/1` | token 与 resumable |
 
-- 对象状态错误形状为 `{"__sm__":{"status":[[[code,message]]]}}`
+- 对象状态错误形状为 `{"__sm__":{"status":[[[code,message]]]}}`，code 为 google.rpc.Code，不在下表中的 code 按协议证据错误结束
 - 字符串 payload `"noop"`、`"close"`、`"stop"` 分别表示空操作、正常关闭与错误停止
+
+状态 code 换算的 HTTP 状态：
+
+| code | HTTP 状态 |
+| --- | ---: |
+| 3、9、11 | 400 |
+| 16 | 401 |
+| 7 | 403 |
+| 5 | 404 |
+| 6、10 | 409 |
+| 8 | 429 |
+| 2、13、15 | 500 |
+| 12 | 501 |
+| 14 | 503 |
+| 4 | 504 |
+
+- 没有输入约 2 分钟后上游以 code 10 与 `Session closed due to client inactivity.` 结束会话
+- 实时翻译会话持续约 10 分钟时上游以 code 14 与 `The service is currently unavailable.` 结束会话
 
 ## 7. 公开端点、状态映射与实现
 
@@ -1645,9 +1687,10 @@ setup 与每个后续客户端 wire 都在发送前把 fresh WAA proof 写入外
 | OpenAI 与 Anthropic 文件 | `POST /v1/files`、`GET /v1/files`、`GET /v1/files/{id}`、`GET /v1/files/{id}/content`、`DELETE /v1/files/{id}` |
 | OpenAI 转录与翻译 | `POST /v1/audio/transcriptions`、`POST /v1/audio/translations` |
 | 实时 WebSocket | `GET /v1/live`、`GET /v1/robotics/stream` |
+| Gemini Live | `GET /ws/google.ai.generativelanguage.<版本>.GenerativeService.BidiGenerateContent`，版本为 `v1beta`、`v1alpha` 或 `v1` |
 | Gemini Interactions | `POST /v1beta/interactions`、`GET /v1beta/interactions/{id}`、`DELETE /v1beta/interactions/{id}`、`POST /v1beta/interactions/{id}/cancel`，`/v1` 前缀相同 |
 | Gemini 文件 | `POST /upload/v1beta/files`、`GET /v1beta/files`、`GET /v1beta/files/{id}`、`DELETE /v1beta/files/{id}` |
-| Gemini 声音 | `GET /v1beta/voices`、`POST /v1beta/voices`、`GET /v1beta/voices/{id}`、`DELETE /v1beta/voices/{id}` |
+| Gemini 声音 | `GET /v1beta/voices`、`POST /v1beta/voices`、`POST /v1beta/voices:improvePrompt`、`GET /v1beta/voices/{id}`、`DELETE /v1beta/voices/{id}` |
 
 动态路由的注册形状如下，端点表中的 `{id}` 表示对应资源标识：
 
@@ -1819,7 +1862,7 @@ GET/DELETE /v1beta/files/{file}
 | `AdminStatus` | `state`、`running`、`ready`、`version`、`active_requests`、`accounts`、`camoufox`、`chrome_import`、可选 `transition`、可选 `transition_since`、`time` |
 | `AdminAccountCounts` | `total`、`ready`、`busy`、`cooldown`、`auth_required` |
 | `AdminCamoufox` | `ready`、`preparing`、可选 `download`（`received`、`total`）、可选 `error` |
-| `AdminAccount` | `id`、`label`、`enabled`、`state`、`proxy`、`egress`、`locale`、`timezone`、`models`、`benefit_tier`、`message`、`active_requests`、可选 `pairing_renewed_at`、可选 `transition`、可选 `transition_step`、可选 `transition_index`、可选 `transition_total`、可选 `transition_since`、可选 `catalog_error` |
+| `AdminAccount` | `id`、`label`、`enabled`、`state`、`proxy`、`egress`、`locale`、`timezone`、`models`、`callable_models`、`benefit_tier`、`message`、`active_requests`、可选 `pairing_renewed_at`、可选 `transition`、可选 `transition_step`、可选 `transition_index`、可选 `transition_total`、可选 `transition_since`、可选 `catalog_error` |
 | `PromptSummary` | `id`、`title`、`model`、`description`、`created_at`、`updated_at`、可选 `turns`、`tokens` |
 | `Prompt` | `PromptSummary` 的字段与 `data` |
 | `SystemInstructionPreset` | `id`、`title`、`text` |
@@ -1855,7 +1898,7 @@ GET/DELETE /v1beta/files/{file}
 - `AdminStatus.transition` 是生成服务进行中的启动或停止步骤：启动为 `probe_proxies`（检测代理池）、`wait_camoufox`（等待 Camoufox 下载）、`wait_catalog`（等待首个账户读取模型目录）、`start_prewarm`（开始预热 Worker），停止为 `cancel_requests`（停止在途请求）、`wait_catalog_stop`（等待模型目录同步停止）、`close_workers`（关闭 Worker）；`transition_since` 是进入该步骤的时刻，步骤变化时推送 `status` 事件；`transition` 为停止步骤时清理还在进行，与 `state` 无关；`time` 是生成这份状态的服务端时刻，管理页以它与本机时钟的差换算各阶段的已用时间
 - `AdminStatus.state` 为 `STOPPED`、`LAUNCHING` 或 `RUNNING`；`running` 只在 `RUNNING` 为 true；`ready` 要求 `RUNNING` 且至少一个账户处于 ready 或 busy；`version` 来自构建信息；`active_requests` 是当前进程请求注册表数量；`camoufox.ready` 表示本机已有所需版本的 Camoufox，下载进行时 `camoufox.download` 给出已收与总字节，续传时已收字节包含已下载部分，总字节未知时为 0
 - `chrome_import` 表示当前构建能否从本机 Chrome 导入账户（Windows amd64 为 true），管理页据此显示 Chrome 导入
-- `AdminAccount.message` 保存当前状态原因，`models` 是该账户实时目录 ID，`egress` 是账户实际使用的出口代理（账户固定代理或代理池绑定的代理，都没有时为空），管理页按它分组显示账户出口
+- `AdminAccount.message` 保存当前状态原因，`models` 是该账户实时目录 ID，`callable_models` 是该账户按选号的同一判定可以调用的模型 ID（按账户权益与方法、`MODEL_ACCOUNTS` 绑定的账户、`MODEL_CHANNELS` 限定的通道与已启用的通道判断，不看账户的启用、状态与冷却，没有目录时为空数组），管理页的号池额度按它计数，`egress` 是账户实际使用的出口代理（账户固定代理或代理池绑定的代理，都没有时为空），管理页按它分组显示账户出口
 - `until` 与 `started_at` 使用 RFC 3339 JSON time
 
 `GET /api/usage` 的参数：
@@ -2229,18 +2272,18 @@ Gemini `GET /v1beta/models` 返回 `{"models":[...]}`，单模型路由直接返
 字段为 `name`、`baseModelId`、`displayName`、`description`、`supportedGenerationMethods`、`inputTokenLimit`、`outputTokenLimit`、可选 `temperature`、`maxTemperature`、`topP`、`topK`、`modelStage`、`thinking`、`thinkingLevels`、`defaultThinkingLevel`、`capabilities`、`capabilityOptions`、`accessModes`、`paid`、`channels`：
 
 - `baseModelId` 为模型 ID
-- `supportedGenerationMethods` 为上游目录中该模型的方法里本服务提供的 `generateContent`、`countTokens`、`createCachedContent`、`embedContent`、`batchEmbedContents`、`predict`、`predictLongRunning`，按上游顺序
+- `supportedGenerationMethods` 为上游目录中该模型的方法里本服务提供的 `generateContent`、`countTokens`、`createCachedContent`、`embedContent`、`batchEmbedContents`、`predict`、`predictLongRunning`、`createDecision`、`bidiGenerateContent`，按上游顺序；只有 `bidiGenerateContent` 的 Live 模型列出它，调用入口是标准 Live 端点
 - `modelStage` 为 ListModels field 23 或 Build 目录给出的模型阶段
 
 生成服务未进入 `RUNNING` 且还没有任何账户目录时，模型列表与单模型查询返回 503，与生成请求相同。
 
 `GET /v1/models/{model}` 与 `GET /v1beta/models/{model}` 接受 `models/` 前缀；这两个模型查询入口以及生成、计数、视频、转录与 Bidi 同时接受 canonical ID 和 `capability_options.aliases` 中的 alias；alias 在调度和发送上游前换成对应的 canonical ID。
 
-管理模型中的 `description`、token limits、capabilities、capability options、access modes 与 false `paid` 使用 `omitempty`；OpenAI 和 Gemini 响应始终包含身份、methods 与 token limits，并在 map/slice 非空或 `paid=true` 时增加对应扩展字段。
+管理模型中的 `description`、token limits、capabilities、capability options、access modes、false `paid` 与空的 `unavailable` 使用 `omitempty`；OpenAI 和 Gemini 响应始终包含身份、methods 与 token limits，并在 map/slice 非空或 `paid=true` 时增加对应扩展字段。
 
 管理目录合并全部账户的上游实时模型集合，顺序沿用各账户 `ListModels` 的上游顺序：只出现在后一个账户目录中的模型排在它在该目录中的前一个模型之后，没有前一个已知模型时排在该目录首个已知模型之前，该目录没有已知模型时排在末尾；在此顺序上依次排列有可用通道的普通模型、agent（`interaction_agent`，如 Antigravity 与 Deep Research，不论有无可用通道）与没有可用通道的普通模型。
 
-公开目录保留当前公开协议承载其调用方法、且已启用通道可以提供的模型；启用 Build 通道时同时包含 Build 独有的可生成模型，`channels` 列出可调用该模型的通道，见 [Build 通道](build.md)。启用账户的权益都不满足 AccessModes 的模型同样列出，不含 `channels`。短期冷却和忙碌状态由请求调度处理。
+公开目录保留当前公开协议承载其调用方法、且已启用通道可以提供的模型；启用 Build 通道时同时包含 Build 独有的可生成模型，`channels` 列出可调用该模型的通道，见 [Build 通道](build.md)。启用账户的订阅权益都不满足 AccessModes 的模型同样列出，不含 `channels`。本服务调用不了的模型不列入公开目录：`access_modes` 非空且取值都是 1（只对付费 API key 开放）的模型，与没有任何方法的模型；管理目录照常列出它们，`unavailable` 为 `paid_api_key` 或 `no_methods`，不含 `channels`，排在最后。短期冷却和忙碌状态由请求调度处理。
 
 主要请求格式：
 
@@ -2937,20 +2980,21 @@ delta 联合类型为 `text_delta{text}`、`citations_delta{citation}`、`thinki
 
 ### Gemini 声音
 
-`/v1beta/voices` 与 Gemini API VoicesService 同形，字段为 snake_case。官网语音页的 MakerSuite `CreateVoice`、`ListVoices`、`GetVoice` 与 `DeleteVoice` 需要 Gemini API 付费层级的 API key，Google AI 方案账户不带 API key 调用时返回 400 `INVALID_ARGUMENT`；服务自己保存 prompted 声音，在预置音色上以风格提示生成语音：
+`/v1beta/voices` 与 Gemini API VoicesService 同形，字段为 snake_case。官网语音页的 MakerSuite `CreateVoice`、`ListVoices`、`GetVoice` 与 `DeleteVoice` 需要 Gemini API 付费层级的 API key，Google AI 方案账户不带 API key 调用时返回 400 `INVALID_ARGUMENT`；服务自己保存 prompted 与 replicated 声音，在预置音色上以风格提示生成语音：
 
 | 操作 | 行为 |
 | --- | --- |
-| 创建 | `voice.type` 为 `prompted`，`prompted.input` 必填，`store` 省略或为 `true` |
+| 创建 | `voice.type` 为 `prompted` 或 `replicated`；prompted 的 `prompted.input` 必填，`store` 省略或为 `true`，`voice.base_voice`（服务扩展字段）指定 Remix 的基础预置音色名或已保存的自定义声音 ID，省略时按描述挑选音色 |
 | 挑选音色 | `gemini-flash-lite-latest` 从 Voice Design 模型的目录音色中排出最贴近描述的 3 个互不相同的音色，同一模型与描述的创建依次取下一个，排名保留到服务重启 |
 | 试听 | 以描述为 SpeechMetadata style，在该音色上朗读文本模型按人设写的一句台词，`sample_audio` 为 24 kHz WAV |
 | 保存 | `runtime/voices/<id>.json` 与 `<id>.wav`，ID 为 `voice_` 加 16 位十六进制 |
 | 列出 | 自定义声音（最新的在前）后接 Voice Design 模型的目录音色（生成服务未启动时只有自定义声音），按 `language_code`、`region_code`、`accent`、`gender`、`pitch`、`persona`、`context`、`type` 与 `search` 筛选，`page_size` 默认 50、最多 1000 |
 | 读取与删除 | `GET` 返回带 `sample_audio` 的声音，声音不存在时返回 404 `NOT_FOUND` |
-| 复刻 | `type` 为 `replicated` 时返回 400 `FAILED_PRECONDITION` |
+| 复刻 | `replicated.source_audio` 与 `replicated.consent_audio` 必填（`data` 为 Base64，`mime_type` 如 `audio/wav`）；`gemini-flash-lite-latest` 听取样本录音，选出最接近的预置音色并写出英文描述，之后与 prompted 声音相同，试听台词为 `Hi there! I am your newly replicated voice ready for text-to-speech.`，`type` 为 `replicated`；确认录音只检查存在 |
+| 改写描述 | `POST /v1beta/voices:improvePrompt`，请求 `{"input":"<描述>"}`，响应 `{"input":"<改写后的描述>"}`，文本模型没有返回正文时原样返回描述 |
 
 - Voice Design 模型为请求的 `voice.model`，省略时为目录中第一个带 `speech_metadata` 与 `speech_route` 能力的模型
-- 自定义声音的 `base_voice` 是生成时使用的预置音色
+- 自定义声音的 `base_voice` 是生成时使用的预置音色；Remix 指定的基础是自定义声音时，沿用它的预置音色，新描述写在它的风格之后
 - Gemini `voiceConfig.voice` 或 `prebuiltVoiceConfig.voiceName`、OpenAI Speech `voice` 与 Interactions `speech_config` 的 `voice` 引用自定义声音（可带 `voices/` 前缀）时，请求改写为它的预置音色，描述写在对应台词的 style 之前；多说话人请求只改写 speaker 与该说话人相同的台词；未保存的 `voice_...` 与 `voicekey_...` 写入 VoiceConfig field 5 发给上游
 
 ### Gemini Interactions
@@ -3768,6 +3812,50 @@ duration、aspect ratio 与 resolution 的取值：
 - 生成失败时 Gemini operation 为 `done` 并带 `error:{code,message,status}`，OpenAI 对象 status 为 `failed` 并带 `error:{"code":"video_generation_failed","message"}`
 - 服务重启时尚未完成的任务为已结束且没有结果，说明为 `服务重启前任务没有生成完成`
 
+### 标准 Live 端点
+
+`GET /ws/google.ai.generativelanguage.<版本>.GenerativeService.BidiGenerateContent` 是 Gemini API 的 Live WebSocket，官方 SDK 把基础地址换成本服务即可连接；路径以 `//ws/` 开头时（JS SDK 以带尾斜杠的基础地址拼出）先去掉多出的斜杠。API key 的来源同 `/v1beta`。会话、账户选择与换号同 `/v1/live`，Live 模型由目录的 `bidiGenerateContent` 方法选账户。
+
+客户端帧按 proto3 JSON 解码，字段名接受驼峰与下划线两种写法，每帧只有一个消息字段，首帧为 `setup`。服务端消息以 WebSocket 二进制帧发送。客户端消息：
+
+| 消息 | 内容 |
+| --- | --- |
+| `setup` | 换成 `/v1/live` 的 setup，字段对应见下表 |
+| `clientContent` | `turns` 的文本 part 与 `turnComplete` |
+| `realtimeInput` | `text`；`audio`、`video` 与 `mediaChunks` 中的 `audio/pcm`（单声道，采样率取 `rate` 参数，省略为 16 kHz，其他采样率重采样到 16 kHz）与图片（`image/jpeg` 原样发送，`image/png`、`image/webp` 转成 JPEG）；`audioStreamEnd` |
+| `toolResponse` | `functionResponses` 的 `id`、`name`、`response`、`willContinue` |
+| `contextUpdate` | `systemInstruction` 与 `tools` |
+
+| setup 字段 | `/v1/live` setup |
+| --- | --- |
+| `model` | `model`，去掉 `models/` 前缀 |
+| `generationConfig.responseModalities` | `output_modalities` |
+| `generationConfig.speechConfig.voiceConfig` | `voice`，取 `prebuiltVoiceConfig.voiceName` 或 `voice` |
+| `generationConfig.speechConfig.languageCode` | 与 `translationConfig` 同时出现时随目标语言发送 |
+| `generationConfig.mediaResolution`、`thinkingConfig.thinkingLevel` | `media_resolution`、`thinking_level` |
+| `generationConfig.enableAffectiveDialog` | `enable_affective_dialog` |
+| `generationConfig.translationConfig` | `translation` |
+| `systemInstruction` | `system_instruction`，文本 part 以换行连接 |
+| `tools` | `tools` 与 `google_search`，只含 `functionDeclarations` 与 `googleSearch` |
+| `realtimeInputConfig.turnCoverage` | `turn_coverage` |
+| `proactivity` | `proactive_audio`、`proactive_video` |
+| `sessionResumption.handle` | `session_token` |
+| `contextWindowCompression` | `context_window_compression`，`slidingWindow.targetTokens` 为 `target_tokens` |
+| `inputAudioTranscription` | 输入转写；`languageCodes`、`customVocabulary` 与 `mode: SMART` 对应 `transcription` |
+| `outputAudioTranscription` | 请求输出转写事件 |
+
+- AI Studio 的 Live 不提供的 `speechConfig.voiceConfig.replicatedVoiceConfig`、不带 `translationConfig` 的 `speechConfig.languageCode`、`realtimeInputConfig.automaticActivityDetection`、`activityHandling` 与 `realtimeInput.activityStart`、`activityEnd`，以参数错误结束连接，原因为 `AI Studio Live does not provide <字段>`
+- `systemInstruction` 与 `clientContent.turns` 只取文本 part，含其他 part 时以参数错误结束连接；`tools` 中 `functionDeclarations` 与 `googleSearch` 之外的工具同样以参数错误结束连接
+- 服务端消息为 `setupComplete`、`serverContent`（`modelTurn` 的文本与 `inlineData` part、`inputTranscription`、`outputTranscription`、`interimInputTranscription`、`generationComplete`、`turnComplete`、`interrupted`）、`toolCall`（`functionCalls` 的 `id`、`name`、`args`）、`toolCallCancellation`（`ids`）与请求了 `sessionResumption` 时的 `sessionResumptionUpdate`（`newHandle`、`resumable`）；`inputTranscription` 与 `outputTranscription` 只在 setup 请求了对应转写时发送
+- 会话结束与出错都以 WebSocket 关闭帧表示，关闭码与官方 Live API 一致，原因为英文错误文本，超过 123 字节时保留放得下的完整句子：
+
+| 结束原因 | 关闭码 |
+| --- | ---: |
+| 正常结束 | 1000 |
+| 请求无效，含模型不支持的设置（HTTP 400 类） | 1007 |
+| 认证、权限，模型不存在或没有 `bidiGenerateContent` 方法（HTTP 401、403、404 类） | 1008 |
+| 其他错误 | 1011 |
+
 ### Live 与 Robotics 公开帧
 
 连接升级后 10 秒内发送 setup：
@@ -3785,7 +3873,11 @@ duration、aspect ratio 与 resolution 的取值：
   "media_resolution": "medium",
   "thinking_level": "minimal",
   "context_window_compression": {"trigger_tokens": 104857, "target_tokens": 52428},
-  "google_search": false
+  "google_search": false,
+  "proactive_audio": false,
+  "proactive_video": false,
+  "enable_affective_dialog": false,
+  "turn_coverage": "only_activity"
 }
 ```
 
@@ -3808,19 +3900,24 @@ setup 的生成设置：
 | 字段 | 取值 | 上游位置 |
 | --- | --- | --- |
 | `system_instruction` | 文本 | setup field 3 |
-| `voice` | 声音名，默认 `Zephyr` | configuration 索引 15 |
+| `voice` | 声音名，默认取模型目录的默认 voice，实时翻译模型默认不选 | configuration 索引 15 |
 | `media_resolution` | `low`、`medium`、`high`，默认 `medium` | configuration 索引 17 |
 | `thinking_level` | `minimal`、`low`、`medium`、`high` | configuration 索引 16 |
-| `context_window_compression` | `{trigger_tokens,target_tokens}` | setup field 8 |
+| `context_window_compression` | `{trigger_tokens,target_tokens}`，缺省的一项取默认值 | setup field 8 |
 | `google_search` | boolean | setup field 4 的 Google Search Tool |
+| `proactive_audio` | boolean | setup field 12 的 `proactiveAudio` |
+| `proactive_video` | boolean | setup field 12 的 `proactiveVideo` |
+| `enable_affective_dialog` | boolean | configuration 索引 19 |
+| `turn_coverage` | `only_activity`、`all_input`、`audio_activity_and_all_video` | setup field 6 |
 
-- 普通 Live 对话模型接受全部六项
-- 实时翻译模型只接受其中的 `system_instruction`，实时转录模型六项都不接受；带上不接受的项时返回 `invalid_request`
-- Robotics 与实时音乐模型不接受这六项，带上时返回 `invalid_request`
+- 普通 Live 对话模型接受全部十项
+- 实时翻译模型只接受其中的 `system_instruction` 与 `voice`，实时转录模型十项都不接受；带上不接受的项时返回 `invalid_request`
+- Robotics 与实时音乐模型不接受这十项，带上时返回 `invalid_request`
+- `proactive_audio`、`proactive_video`、`enable_affective_dialog` 与 `turn_coverage` 还要求模型目录带有对应的能力码，见 [ListModels](#listmodels)
 - 系统指令按生成请求的系统提示规则改写后发送，并参与 setup 的 binding
 - 上下文达到 `trigger_tokens` 时，上游把上下文缩减到 `target_tokens`
 
-setup 之后的客户端对象统一字段为 `type`、可选 `text`、`mime_type`、Base64 `data`、`tool_responses`、`weighted_prompts`、`music_config`、`playback_control`。各帧字段：
+setup 之后的客户端对象统一字段为 `type`、可选 `text`、`mime_type`、Base64 `data`、`tool_responses`、`system_instruction`、`tools`、`google_search`、`weighted_prompts`、`music_config`、`playback_control`。各帧字段：
 
 | type | 字段 |
 | --- | --- |
@@ -3829,6 +3926,7 @@ setup 之后的客户端对象统一字段为 `type`、可选 `text`、`mime_typ
 | `image` | `mime_type:"image/jpeg"`、`data` |
 | `media_end` | 无附加字段 |
 | `tool_response` | `tool_responses:[{id,name,content,will_continue?}]` |
+| `context_update` | 可选 `system_instruction`、`tools`、`google_search` |
 | `music_prompts` | `weighted_prompts:[{text,weight}]` |
 | `music_config` | `music_config` 对象，字段同 Gemini API `LiveMusicGenerationConfig` |
 | `playback` | `playback_control:"play"\|"pause"\|"stop"\|"reset_context"` |
@@ -3838,6 +3936,7 @@ setup 之后的客户端对象统一字段为 `type`、可选 `text`、`mime_typ
 - `audio` 与 `image` 省略 `mime_type` 时分别使用 `audio/pcm` 与 `image/jpeg`
 - `music_config` 的键可用 snake_case 或 camelCase
 - 实时音乐会话只接受 `music_prompts`、`music_config`、`playback` 与 `close`，Live 与 Robotics 会话不接受这三种帧
+- `context_update` 在会话进行中更新系统指令与工具：缺省的字段不更新，`tools` 与 `google_search` 整体替换工具，`tools` 为空数组且 `google_search` 为假时清空工具；系统指令与工具的更新分别要求模型目录带有能力码 100 与 101
 - `tool_response` 批量发送函数结果，保留调用的 `id` 与 `name`
 - setup 的函数声明可带 `behavior`：`NON_BLOCKING` 的函数在模型继续对话时异步执行；对它的调用回复 `will_continue: true` 的中间结果后，同一调用还能继续回复，最后一次回复省略 `will_continue`
 

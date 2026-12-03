@@ -18,6 +18,8 @@
   const brands = host.brands;
   const realmName = host.realm;
   const topRealm = host.topRealm || null;
+  // framePhase 是本页面 60 Hz 帧时钟的随机初始相位，取值 [0, 16.67) ms，同一页面各帧共用
+  const framePhase = topRealm && topRealm.framePhase !== undefined ? topRealm.framePhase : Math.floor(Math.random() * (1000 / 60) * 100) / 100;
   // userActivation 记录顶层页面最近一次用户点击或按键的 Unix 毫秒时刻，各 Realm 共用
   const userActivation = topRealm ? topRealm.userActivation : { at: null };
   // transientActivationMs 是 Firefox dom.user_activation.transient.timeout 的瞬时激活时长
@@ -450,6 +452,7 @@
     proto: name => protos[name],
     pageOrigin: () => pageOrigin(),
     userActivation,
+    framePhase,
     // activate 记录一次用户点击或按键
     activate: () => { userActivation.at = host.timeOrigin + host.performanceNow(); },
     // mouseInput 按 Firefox 可信鼠标输入依次派发 types 中的事件：nodes 的布局矩形取 rects，指针与鼠标事件派发到指针下的 target，out 事件派发到指针离开的 left，坐标为 point，pointermove 与 mousemove 的移动量为 movement，焦点从 blurred 移到 focused，pointerdown 记录一次用户点击，同一次原生输入派生的各事件共用这次输入发生时的时间戳
@@ -1183,7 +1186,7 @@
   const refreshTime = () => {
     const frame = 1000 / 60;
     const now = host.performanceNow();
-    return Math.round((Math.floor((now - 0.66) / frame) * frame + 0.66) * 100) / 100;
+    return Math.max(0, Math.round((Math.floor((now - framePhase) / frame) * frame + framePhase) * 100) / 100);
   };
   const intersectionEntries = targets => targets.map(target => {
     const bounds = layoutRect(target);
@@ -1599,7 +1602,6 @@
     'IntersectionObserver.unobserve': (brand, [target]) => { brand.targets = brand.targets.filter(item => item !== target); },
     'IntersectionObserver.disconnect': brand => { brand.targets = []; },
     'IntersectionObserver.takeRecords': () => [],
-    'GPU.requestAdapter': () => Promise.resolve(null),
     'Element.getClientRects': () => collection('DOMRectList', []),
     'Document.createElement': function (brand, [name]) { return elementFor(this, name); },
     'Document.createElementNS': function (brand, [, name]) { return elementFor(this, name); },
@@ -1687,7 +1689,7 @@
     'Performance.getEntriesByType': (brand, [type]) => String(type) === 'navigation' ? navigationEntries() : [],
     'Performance.getEntriesByName': (brand, [name]) => navigationEntries().filter(entry => readValue(entry, brandFor(entry), 'name') === String(name)),
     'HTMLCanvasElement.getContext': function (brand, [type]) { if (String(type) !== '2d') return null; if (!brand.context2d) { brand.context2d = create('CanvasRenderingContext2D'); brandFor(brand.context2d).over.canvas = this; } return brand.context2d; },
-    'Window.getComputedStyle': () => create('CSSStyleProperties', (shape.singletonsComputed || {}).values || shape.defaults.CSSStyleProperties),
+    'Window.getComputedStyle': () => create('CSSStyleProperties', shape.defaults.CSSStyleProperties),
     'Window.matchMedia': (brand, [query]) => {
       const list = create('MediaQueryList');
       const text = String(query);
@@ -1699,7 +1701,7 @@
     'Window.requestAnimationFrame': (brand, [callback]) => {
       const frame = 1000 / 60;
       const now = host.performanceNow();
-      const next = Math.max(Math.floor((now - 0.66) / frame) * frame + 0.66 + frame, animationFrameTime + frame);
+      const next = Math.max(Math.floor((now - framePhase) / frame) * frame + framePhase + frame, animationFrameTime + frame);
       const handle = ++animationHandle;
       animationCallbacks.add(handle);
       host.queueTask(Math.max(0, Math.ceil(next - now)), () => { if (animationCallbacks.delete(handle)) { animationFrameTime = next; callback(Math.round(next * 100) / 100); } });
@@ -2003,7 +2005,18 @@
     DOMException: ([message, name]) => {
       const error = create('DOMException');
       const kind = name === undefined ? 'Error' : String(name);
-      Object.assign(brandFor(error).over, { message: message === undefined ? '' : String(message), name: kind, code: domExceptionCodes[kind] || 0 });
+      const lines = (new Error().stack || '').split('\n').filter(line => line && !line.includes('dom.js') && !line.includes('host.js'));
+      const stack = lines.length ? lines.join('\n') + '\n' : '';
+      const loc = (lines[0] || '').match(/@(.*):(\d+):(\d+)$/);
+      Object.assign(brandFor(error).over, {
+        message: message === undefined ? '' : String(message),
+        name: kind,
+        code: domExceptionCodes[kind] || 0,
+        stack,
+        filename: loc ? loc[1] : '',
+        lineNumber: loc ? Number(loc[2]) : 0,
+        columnNumber: loc ? Number(loc[3]) : 0,
+      });
       return error;
     },
     Blob: ([parts, options]) => blobFromParts('Blob', blobParts('Blob', parts), options && options.type),

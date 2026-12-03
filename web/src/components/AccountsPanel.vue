@@ -1,5 +1,14 @@
 <script setup lang="ts">
-import { computed, onUnmounted, reactive, ref, useTemplateRef, watch } from 'vue'
+import {
+  computed,
+  onActivated,
+  onDeactivated,
+  onUnmounted,
+  reactive,
+  ref,
+  useTemplateRef,
+  watch,
+} from 'vue'
 import {
   DropdownMenuContent,
   DropdownMenuItem,
@@ -296,6 +305,7 @@ function setChromeFilter(next: ImportFilterKind): void {
 }
 
 onUnmounted(() => {
+  window.removeEventListener('keydown', closeDialogOnEscape)
   chromeTierController?.abort()
 })
 // accountEnvironment 是添加账户时的代理、语言与时区，语言与时区留空时按出口位置填写
@@ -608,6 +618,18 @@ function actionError(error: unknown): void {
   emit('notice', errorText(error), 'error')
 }
 
+// runAction 以 key 占用 pendingAction 执行账户操作，出错时发送通知，结束时释放 pendingAction
+async function runAction(key: string, action: () => Promise<void>): Promise<void> {
+  pendingAction.value = key
+  try {
+    await action()
+  } catch (error) {
+    actionError(error)
+  } finally {
+    pendingAction.value = ''
+  }
+}
+
 function beginEdit(account: Account): void {
   editingAccountID.value = account.id
   draft.label = account.label
@@ -632,6 +654,19 @@ function dismissOverlay(event: MouseEvent, close: () => void): void {
   if (overlayPressed === event.currentTarget && event.target === event.currentTarget) close()
   overlayPressed = null
 }
+
+// closeDialogOnEscape 在按下 Esc 且事件未被页内控件处理时关闭打开的弹窗，进行中的操作由各关闭函数拦下
+function closeDialogOnEscape(event: KeyboardEvent): void {
+  if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing) return
+  if (showEditor.value) closeEditor()
+  else if (showBrowserLogin.value) closeBrowserLogin()
+  else if (showChromeImport.value) closeChromeImport()
+  else if (showCookieImport.value) closeCookieImport()
+  else if (showBrowserImport.value) closeBrowserImport()
+  else if (pairing.value) closePairing()
+}
+onActivated(() => window.addEventListener('keydown', closeDialogOnEscape))
+onDeactivated(() => window.removeEventListener('keydown', closeDialogOnEscape))
 
 function closeEditor(): void {
   saveController?.abort()
@@ -811,16 +846,11 @@ function viewerUnavailable(): void {
 }
 
 // beginBrowserLogin 在账户任务中启动浏览器登录并关闭登录设置
-async function beginBrowserLogin(): Promise<void> {
-  pendingAction.value = 'browser-login'
-  try {
+function beginBrowserLogin(): Promise<void> {
+  return runAction('browser-login', async () => {
     openViewer(await api.createAccount({ ...accountEnvironment }, newViewID()))
     showBrowserLogin.value = false
-  } catch (error) {
-    actionError(error)
-  } finally {
-    pendingAction.value = ''
-  }
+  })
 }
 
 // showPairing 显示配对令牌，并在它到期时换新
@@ -829,14 +859,13 @@ function showPairing(token: PairingToken): void {
   window.clearTimeout(pairingTimer)
   pairingTimer = window.setTimeout(
     () => void renewPairing(),
-    new Date(token.expires_at).getTime() - Date.now(),
+    serverTime(token.expires_at) - Date.now(),
   )
 }
 
 // openPairing 打开远程添加，沿用仍在有效期内的配对令牌，没有时生成新令牌
-async function openPairing(): Promise<void> {
-  pendingAction.value = 'pairing'
-  try {
+function openPairing(): Promise<void> {
+  return runAction('pairing', async () => {
     await commitDelete()
     showPairing(
       await api.activePairing().catch((error: unknown) => {
@@ -844,23 +873,14 @@ async function openPairing(): Promise<void> {
         throw error
       }),
     )
-  } catch (error) {
-    actionError(error)
-  } finally {
-    pendingAction.value = ''
-  }
+  })
 }
 
 // renewPairing 生成新的配对令牌，旧令牌随之失效
-async function renewPairing(): Promise<void> {
-  pendingAction.value = 'pairing-renew'
-  try {
+function renewPairing(): Promise<void> {
+  return runAction('pairing-renew', async () => {
     showPairing(await api.createPairing())
-  } catch (error) {
-    actionError(error)
-  } finally {
-    pendingAction.value = ''
-  }
+  })
 }
 
 // closePairing 关闭远程添加并停止令牌换新
@@ -881,18 +901,13 @@ async function copyPairing(): Promise<void> {
 }
 
 // openChromeImport 读取本机可导入的 Chrome 账户（纯本地秒开，不联网检测权益）
-async function openChromeImport(): Promise<void> {
-  pendingAction.value = 'chrome-discover'
-  try {
+function openChromeImport(): Promise<void> {
+  return runAction('chrome-discover', async () => {
     await commitDelete()
     chromeProfiles.value = await api.chromeImportProfiles()
     selectedChromeProfiles.value = []
     showChromeImport.value = true
-  } catch (error) {
-    actionError(error)
-  } finally {
-    pendingAction.value = ''
-  }
+  })
 }
 
 function closeChromeImport(): void {
@@ -909,9 +924,8 @@ function closeChromeImport(): void {
 }
 
 // importChromeAccounts 在账户任务中导入选中的 Chrome 账户并关闭对话框
-async function importChromeAccounts(): Promise<void> {
-  pendingAction.value = 'chrome-import'
-  try {
+function importChromeAccounts(): Promise<void> {
+  return runAction('chrome-import', async () => {
     const chosen = new Set(selectedChromeProfiles.value)
     await api.importChromeAccounts({
       accounts: chromeProfiles.value
@@ -921,11 +935,7 @@ async function importChromeAccounts(): Promise<void> {
     })
     pendingAction.value = ''
     closeChromeImport()
-  } catch (error) {
-    actionError(error)
-  } finally {
-    pendingAction.value = ''
-  }
+  })
 }
 
 // openCookieImport 提交等待中的删除后打开粘贴 Cookie 对话框
@@ -1135,9 +1145,8 @@ function switchToCookiePaste(): void {
 }
 
 // importBrowserAccounts 在账户任务中导入勾选的调试浏览器账户并关闭对话框，语言与时区按出口位置填写
-async function importBrowserAccounts(): Promise<void> {
-  pendingAction.value = 'browser-import'
-  try {
+function importBrowserAccounts(): Promise<void> {
+  return runAction('browser-import', async () => {
     const chosen = new Set(selectedBrowsers.value)
     await api.importCookieAccounts({
       items: cookieBrowsers.value
@@ -1154,11 +1163,7 @@ async function importBrowserAccounts(): Promise<void> {
     })
     pendingAction.value = ''
     closeBrowserImport()
-  } catch (error) {
-    actionError(error)
-  } finally {
-    pendingAction.value = ''
-  }
+  })
 }
 
 // addMethods 是“添加账户”菜单中的导入方式，顺序按常用程度；服务所在平台不能从 Chrome 导入时该项不可选并说明原因
@@ -1210,8 +1215,7 @@ async function importCookieAccounts(): Promise<void> {
     await discoverCookieAccounts()
     return
   }
-  pendingAction.value = 'cookie-import'
-  try {
+  await runAction('cookie-import', async () => {
     const sources = cookieSources()
     const chosen = new Set(selectedCookieUsers.value)
     await api.importCookieAccounts({
@@ -1227,11 +1231,7 @@ async function importCookieAccounts(): Promise<void> {
     })
     pendingAction.value = ''
     closeCookieImport()
-  } catch (error) {
-    actionError(error)
-  } finally {
-    pendingAction.value = ''
-  }
+  })
 }
 
 // reasonCopy 是原因对话框复制的文字：状态原因与目录同步失败的原因
@@ -1300,27 +1300,17 @@ async function changeState(account: Account, state: 'ready' | 'disabled'): Promi
 }
 
 // loginAccount 在账户任务中打开浏览器重新登录账户
-async function loginAccount(account: Account): Promise<void> {
-  pendingAction.value = `login:${account.id}`
-  try {
+function loginAccount(account: Account): Promise<void> {
+  return runAction(`login:${account.id}`, async () => {
     openViewer(await api.loginAccount(account.id, newViewID()))
-  } catch (error) {
-    actionError(error)
-  } finally {
-    pendingAction.value = ''
-  }
+  })
 }
 
 // verifyAccount 在账户任务中打开浏览器停在验证页完成账户验证
-async function verifyAccount(account: Account): Promise<void> {
-  pendingAction.value = `verify:${account.id}`
-  try {
+function verifyAccount(account: Account): Promise<void> {
+  return runAction(`verify:${account.id}`, async () => {
     openViewer(await api.verifyAccount(account.id, newViewID()))
-  } catch (error) {
-    actionError(error)
-  } finally {
-    pendingAction.value = ''
-  }
+  })
 }
 
 // refreshNotice 返回刷新结果提示：账户仍为服务受限时只写这一点，由服务受限变为就绪时写明已解除，其余写出权益与模型数的变化，previous 为刷新前的状态
@@ -2176,10 +2166,15 @@ watch(
         >
           <form
             class="mx-4 w-full max-w-md rounded-lg border border-line bg-panel p-6 shadow-xl"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="account-editor-title"
             @submit.prevent="saveAccount"
           >
             <div class="mb-4 flex items-center justify-between">
-              <h3 class="text-lg font-bold text-white">{{ t('accounts.editTitle') }}</h3>
+              <h3 id="account-editor-title" class="text-lg font-bold text-white">
+                {{ t('accounts.editTitle') }}
+              </h3>
               <button
                 v-tooltip="t('common.close')"
                 class="rounded p-1 text-gray-500 hover:bg-line hover:text-white"
@@ -2249,10 +2244,15 @@ watch(
         >
           <form
             class="mx-4 w-full max-w-md rounded-lg border border-line bg-panel p-6 shadow-xl"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="browser-login-title"
             @submit.prevent="beginBrowserLogin"
           >
             <div class="mb-4 flex items-center justify-between">
-              <h3 class="text-lg font-bold text-white">{{ t('accounts.browserLogin') }}</h3>
+              <h3 id="browser-login-title" class="text-lg font-bold text-white">
+                {{ t('accounts.browserLogin') }}
+              </h3>
               <button
                 v-tooltip="t('common.close')"
                 class="rounded p-1 text-gray-500 hover:bg-line hover:text-white disabled:opacity-50"
@@ -2296,10 +2296,15 @@ watch(
         >
           <form
             class="mx-4 flex max-h-[calc(100dvh-2rem)] w-full max-w-lg flex-col rounded-lg border border-line bg-panel p-6 shadow-xl"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="chrome-import-title"
             @submit.prevent="importChromeAccounts"
           >
             <div class="mb-4 flex items-center justify-between">
-              <h3 class="text-lg font-bold text-white">{{ t('accounts.chromeTitle') }}</h3>
+              <h3 id="chrome-import-title" class="text-lg font-bold text-white">
+                {{ t('accounts.chromeTitle') }}
+              </h3>
               <button
                 v-tooltip="t('common.close')"
                 class="rounded p-1 text-gray-500 hover:bg-line hover:text-white disabled:opacity-50"
@@ -2467,10 +2472,15 @@ watch(
         >
           <form
             class="mx-4 max-h-[calc(100dvh-2rem)] w-full max-w-lg overflow-y-auto rounded-lg border border-line bg-panel p-6 shadow-xl"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="cookie-import-title"
             @submit.prevent="importCookieAccounts"
           >
             <div class="mb-4 flex items-center justify-between">
-              <h3 class="text-lg font-bold text-white">{{ t('accounts.pasteCookie') }}</h3>
+              <h3 id="cookie-import-title" class="text-lg font-bold text-white">
+                {{ t('accounts.pasteCookie') }}
+              </h3>
               <button
                 v-tooltip="t('common.close')"
                 class="rounded p-1 text-gray-500 hover:bg-line hover:text-white disabled:opacity-50"
@@ -2710,10 +2720,15 @@ watch(
         >
           <form
             class="mx-4 max-h-[calc(100dvh-2rem)] w-full max-w-lg overflow-y-auto rounded-lg border border-line bg-panel p-6 shadow-xl"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="browser-import-title"
             @submit.prevent="importBrowserAccounts"
           >
             <div class="mb-2 flex items-center justify-between">
-              <h3 class="text-lg font-bold text-white">{{ t('accounts.readBrowser') }}</h3>
+              <h3 id="browser-import-title" class="text-lg font-bold text-white">
+                {{ t('accounts.readBrowser') }}
+              </h3>
               <button
                 v-tooltip="t('common.close')"
                 class="rounded p-1 text-gray-500 hover:bg-line hover:text-white disabled:opacity-50"

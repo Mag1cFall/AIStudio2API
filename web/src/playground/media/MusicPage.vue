@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onUnmounted, ref, watch } from 'vue'
+import { computed, onDeactivated, onUnmounted, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { useConsole } from '@/console'
 import { useI18n, type TranslationKey } from '@/i18n'
@@ -188,7 +188,12 @@ function appendText(text: string): void {
 
 // onKeydown 处理 Ctrl+Enter 生成
 function onKeydown(event: KeyboardEvent): void {
-  if (event.key === 'Enter' && (event.ctrlKey || event.metaKey) && !event.isComposing) {
+  if (
+    event.key === 'Enter' &&
+    (event.ctrlKey || event.metaKey) &&
+    !event.isComposing &&
+    !event.repeat
+  ) {
     event.preventDefault()
     void music.run()
   }
@@ -217,6 +222,10 @@ watch(
   { immediate: true },
 )
 watch(() => state.view, placeIndicator, { flush: 'post' })
+onDeactivated(() => {
+  music.stop()
+  realtimeMusic.stop()
+})
 onUnmounted(() => {
   music.stop()
   toggleResize.disconnect()

@@ -25,6 +25,8 @@ type requestRegistry struct {
 	consoleDone   chan struct{}
 	// firstEvents 是各模型与通道近期原请求的首事件等待，生成服务重启后保留
 	firstEvents *firstEventStats
+	// accountsPublishMu 串行化管理端账户快照的读取与发布
+	accountsPublishMu sync.Mutex
 }
 
 type eventSubscriber struct {
@@ -33,6 +35,10 @@ type eventSubscriber struct {
 	events          chan api.AdminEvent
 	wake            chan struct{}
 	pending         []api.AdminEvent
+	head            int
+	baseSeq         int
+	singletonSeq    map[string]int
+	requestSeq      map[string]int
 	pendingLogs     int
 	pendingRequests int
 }
@@ -282,8 +288,12 @@ func (registry *requestRegistry) clearLogs() {
 // newEventSubscriber 创建管理页有界事件队列
 func newEventSubscriber(ctx context.Context) *eventSubscriber {
 	return &eventSubscriber{
-		ctx: ctx, events: make(chan api.AdminEvent, 16), wake: make(chan struct{}, 1),
-		pending: make([]api.AdminEvent, 0, 256),
+		ctx:          ctx,
+		events:       make(chan api.AdminEvent, 16),
+		wake:         make(chan struct{}, 1),
+		pending:      make([]api.AdminEvent, 0, 256),
+		singletonSeq: make(map[string]int, 4),
+		requestSeq:   make(map[string]int, 64),
 	}
 }
 
@@ -297,32 +307,43 @@ func (subscriber *eventSubscriber) enqueue(event api.AdminEvent) {
 func (subscriber *eventSubscriber) enqueueLocked(event api.AdminEvent) {
 	switch event.Type {
 	case "status", "models", "accounts", "cooldowns":
-		for index := len(subscriber.pending) - 1; index >= 0; index-- {
-			if subscriber.pending[index].Type == event.Type {
+		if seq, ok := subscriber.singletonSeq[event.Type]; ok {
+			index := subscriber.head + (seq - subscriber.baseSeq)
+			if index >= subscriber.head && index < len(subscriber.pending) {
 				subscriber.pending[index] = event
 				return
 			}
 		}
+		seq := subscriber.baseSeq + (len(subscriber.pending) - subscriber.head)
+		subscriber.pending = append(subscriber.pending, event)
+		subscriber.singletonSeq[event.Type] = seq
+		return
 	case "request":
 		request := event.Data.(api.AdminRequest)
-		for index := len(subscriber.pending) - 1; index >= 0; index-- {
-			pending := subscriber.pending[index]
-			if pending.Type == "request" && pending.Data.(api.AdminRequest).ID == request.ID {
+		if seq, ok := subscriber.requestSeq[request.ID]; ok {
+			index := subscriber.head + (seq - subscriber.baseSeq)
+			if index >= subscriber.head && index < len(subscriber.pending) {
 				subscriber.pending[index] = event
 				return
 			}
 		}
+		seq := subscriber.baseSeq + (len(subscriber.pending) - subscriber.head)
+		subscriber.pending = append(subscriber.pending, event)
+		subscriber.requestSeq[request.ID] = seq
 		subscriber.pendingRequests++
+		if subscriber.pendingRequests >= adminRequestCompactAt {
+			subscriber.trimPendingLocked("request", adminRequestRetain)
+		}
+		return
 	case "log":
+		subscriber.pending = append(subscriber.pending, event)
 		subscriber.pendingLogs++
+		if subscriber.pendingLogs >= adminLogCompactAt {
+			subscriber.trimPendingLocked("log", adminLogRetain)
+		}
+		return
 	}
 	subscriber.pending = append(subscriber.pending, event)
-	if subscriber.pendingLogs >= adminLogCompactAt {
-		subscriber.trimPendingLocked("log", adminLogRetain)
-	}
-	if subscriber.pendingRequests >= adminRequestCompactAt {
-		subscriber.trimPendingLocked("request", adminRequestRetain)
-	}
 }
 
 func (subscriber *eventSubscriber) trimPendingLocked(eventType string, retain int) {
@@ -331,15 +352,28 @@ func (subscriber *eventSubscriber) trimPendingLocked(eventType string, retain in
 		count = subscriber.pendingRequests
 	}
 	drop := count - retain
-	compacted := subscriber.pending[:0]
-	for _, event := range subscriber.pending {
+	active := subscriber.pending[subscriber.head:]
+	write := 0
+	clear(subscriber.singletonSeq)
+	clear(subscriber.requestSeq)
+	for _, event := range active {
 		if event.Type == eventType && drop > 0 {
 			drop--
 			continue
 		}
-		compacted = append(compacted, event)
+		subscriber.pending[write] = event
+		switch event.Type {
+		case "status", "models", "accounts", "cooldowns":
+			subscriber.singletonSeq[event.Type] = write
+		case "request":
+			subscriber.requestSeq[event.Data.(api.AdminRequest).ID] = write
+		}
+		write++
 	}
-	subscriber.pending = compacted
+	clear(subscriber.pending[write:])
+	subscriber.pending = subscriber.pending[:write]
+	subscriber.head = 0
+	subscriber.baseSeq = 0
 	if eventType == "request" {
 		subscriber.pendingRequests = retain
 	} else {
@@ -349,8 +383,13 @@ func (subscriber *eventSubscriber) trimPendingLocked(eventType string, retain in
 
 func (subscriber *eventSubscriber) activate(initial []api.AdminEvent) {
 	subscriber.mu.Lock()
-	buffered := append([]api.AdminEvent(nil), subscriber.pending...)
+	buffered := append([]api.AdminEvent(nil), subscriber.pending[subscriber.head:]...)
+	clear(subscriber.pending)
 	subscriber.pending = subscriber.pending[:0]
+	subscriber.head = 0
+	subscriber.baseSeq = 0
+	clear(subscriber.singletonSeq)
+	clear(subscriber.requestSeq)
 	subscriber.pendingLogs = 0
 	subscriber.pendingRequests = 0
 	for _, event := range initial {
@@ -375,20 +414,37 @@ func (subscriber *eventSubscriber) notify() {
 func (subscriber *eventSubscriber) next() (api.AdminEvent, bool) {
 	subscriber.mu.Lock()
 	defer subscriber.mu.Unlock()
-	if len(subscriber.pending) == 0 {
+	if subscriber.head >= len(subscriber.pending) {
 		return api.AdminEvent{}, false
 	}
-	event := subscriber.pending[0]
-	subscriber.pending[0] = api.AdminEvent{}
-	subscriber.pending = subscriber.pending[1:]
-	if event.Type == "log" {
+	seq := subscriber.baseSeq
+	event := subscriber.pending[subscriber.head]
+	subscriber.pending[subscriber.head] = api.AdminEvent{}
+	subscriber.head++
+	subscriber.baseSeq++
+	switch event.Type {
+	case "status", "models", "accounts", "cooldowns":
+		if subscriber.singletonSeq[event.Type] == seq {
+			delete(subscriber.singletonSeq, event.Type)
+		}
+	case "request":
+		id := event.Data.(api.AdminRequest).ID
+		if subscriber.requestSeq[id] == seq {
+			delete(subscriber.requestSeq, id)
+		}
+		subscriber.pendingRequests--
+	case "log":
 		subscriber.pendingLogs--
 	}
-	if event.Type == "request" {
-		subscriber.pendingRequests--
-	}
-	if len(subscriber.pending) == 0 {
-		subscriber.pending = nil
+	if subscriber.head >= len(subscriber.pending) {
+		subscriber.pending = subscriber.pending[:0]
+		subscriber.head = 0
+		subscriber.baseSeq = 0
+	} else if subscriber.head >= 256 && subscriber.head*2 >= len(subscriber.pending) {
+		remaining := copy(subscriber.pending, subscriber.pending[subscriber.head:])
+		clear(subscriber.pending[remaining:])
+		subscriber.pending = subscriber.pending[:remaining]
+		subscriber.head = 0
 	}
 	return event, true
 }
@@ -470,4 +526,11 @@ func (registry *requestRegistry) publish(event api.AdminEvent) {
 	registry.mu.Lock()
 	registry.publishLocked(event)
 	registry.mu.Unlock()
+}
+
+// publishAccounts 串行读取当前账户快照并推送给管理页订阅者，避免旧快照晚于新快照到达
+func (registry *requestRegistry) publishAccounts(pool *aistudio.AccountPool, store *aistudio.AccountStore) {
+	registry.accountsPublishMu.Lock()
+	defer registry.accountsPublishMu.Unlock()
+	registry.publish(api.AdminEvent{Type: "accounts", Data: map[string]any{"accounts": adminAccountsSnapshot(pool, store)}})
 }

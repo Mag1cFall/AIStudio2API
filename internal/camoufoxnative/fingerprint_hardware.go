@@ -134,12 +134,12 @@ func windowsMediaDevices() map[string]any {
 	return map[string]any{"mediaDevices:enabled": true, "mediaDevices:micros": counts[0], "mediaDevices:webcams": counts[1], "mediaDevices:speakers": counts[2]}
 }
 
-// windowsLocaleFonts 是 Windows 以该语言为显示语言时自动安装的补充字体，英文名与本地化名都列出
+// windowsLocaleFonts 是 Windows 以该语言为显示语言时自动安装的补充字体与预装东亚字体的本地化族名，英文名与本地化名都列出
 var windowsLocaleFonts = map[string][]string{
-	"zh-TW": {"DFKai-SB", "標楷體", "MingLiU", "細明體", "PMingLiU", "新細明體", "MingLiU_HKSCS", "細明體_HKSCS"},
-	"zh-CN": {"DengXian", "等线", "DengXian Light", "等线 Light", "FangSong", "仿宋", "KaiTi", "楷体", "SimHei", "黑体"},
-	"ja":    {"Meiryo", "メイリオ", "Meiryo UI", "MS Mincho", "ＭＳ 明朝", "MS PMincho", "ＭＳ Ｐ明朝", "Yu Mincho", "游明朝"},
-	"ko":    {"Batang", "바탕", "BatangChe", "바탕체", "Dotum", "돋움", "DotumChe", "돋움체", "Gulim", "굴림", "GulimChe", "굴림체", "Gungsuh", "궁서", "GungsuhChe", "궁서체"},
+	"zh-TW": {"DFKai-SB", "標楷體", "MingLiU", "細明體", "PMingLiU", "新細明體", "MingLiU_HKSCS", "細明體_HKSCS", "微軟正黑體", "微軟正黑體 Light", "細明體-ExtB", "新細明體-ExtB", "細明體_HKSCS-ExtB"},
+	"zh-CN": {"DengXian", "等线", "DengXian Light", "等线 Light", "FangSong", "仿宋", "KaiTi", "楷体", "SimHei", "黑体", "宋体", "新宋体", "微软雅黑", "微软雅黑 Light"},
+	"ja":    {"Meiryo", "メイリオ", "Meiryo UI", "MS Mincho", "ＭＳ 明朝", "MS PMincho", "ＭＳ Ｐ明朝", "Yu Mincho", "游明朝", "游ゴシック", "游ゴシック Light", "游ゴシック Medium", "ＭＳ ゴシック", "ＭＳ Ｐゴシック"},
+	"ko":    {"Batang", "바탕", "BatangChe", "바탕체", "Dotum", "돋움", "DotumChe", "돋움체", "Gulim", "굴림", "GulimChe", "굴림체", "Gungsuh", "궁서", "GungsuhChe", "궁서체", "맑은 고딕", "맑은 고딕 Semilight"},
 }
 
 // localeFonts 返回语言对应的 Windows 补充字体，繁体中文地区共用 zh-TW
