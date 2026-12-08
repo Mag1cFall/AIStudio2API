@@ -10,7 +10,7 @@ import (
 
 func TestAuthMiddlewarePriorityAndMatching(t *testing.T) {
 	requiredKey := "secret-123"
-	handler := authMiddleware(func() string { return requiredKey }, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	handler := authMiddleware(func() (string, map[string][]string) { return requiredKey, nil }, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	}))
 
@@ -67,17 +67,23 @@ func TestAuthMiddlewarePriorityAndMatching(t *testing.T) {
 	}
 }
 
-// TestDynamicAPIKeyHotReload 验证 PROXY_API_KEY 热替换后对下一次请求立即生效，并同步切换无密钥时的跨源拦截与上下文密钥绑定
+// TestDynamicAPIKeyHotReload 验证 PROXY_API_KEY 与 API_KEY_ACCOUNTS 热替换后对下一次请求立即生效，切换无密钥跨源拦截，且在途请求沿用准入时的账户范围快照
 func TestDynamicAPIKeyHotReload(t *testing.T) {
 	currentKey := ""
 	keySource := func() string { return currentKey }
+	currentAccounts := map[string][]string{"key-b": {"acct-b"}, "key-c": {"acct-c"}}
+	keyState := func() (string, map[string][]string) { return currentKey, currentAccounts }
 	pool := aistudio.NewAccountPool([]*aistudio.Account{
 		{ID: "acct-b", State: aistudio.AccountReady, Config: aistudio.AccountConfig{Enabled: true}},
 		{ID: "acct-c", State: aistudio.AccountReady, Config: aistudio.AccountConfig{Enabled: true}},
 	}, 1)
-	pool.SetAPIKeyAccounts(map[string][]string{"key-b": {"acct-b"}, "key-c": {"acct-c"}})
+	pool.SetAPIKeyAccounts(currentAccounts)
 	var allowed []string
-	handler := browserOriginMiddleware(keySource, authMiddleware(keySource, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	var onAdmitted func()
+	handler := browserOriginMiddleware(keySource, authMiddleware(keyState, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if onAdmitted != nil {
+			onAdmitted()
+		}
 		allowed = pool.ScopedSelection(r.Context(), aistudio.AccountSelection{}).AllowedAccountIDs
 		w.WriteHeader(http.StatusOK)
 	})))
@@ -110,8 +116,18 @@ func TestDynamicAPIKeyHotReload(t *testing.T) {
 		t.Fatalf("configured key-b: code=%d allowed=%v", code, allowed)
 	}
 
-	// 3. 热切为新密钥：旧 key-b 立即失效 401，新 key-c 立即放行并绑定 acct-c
-	currentKey = "key-c"
+	// 3. 在途请求期间轮换掉 key-b 及其账户绑定：已准入请求仍沿用 acct-b 快照，不放宽到全号池
+	onAdmitted = func() {
+		currentKey = "key-c"
+		currentAccounts = map[string][]string{"key-c": {"acct-c"}}
+		pool.SetAPIKeyAccounts(currentAccounts)
+	}
+	if code := send(map[string]string{"Authorization": "Bearer key-b"}); code != http.StatusOK || len(allowed) != 1 || allowed[0] != "acct-b" {
+		t.Fatalf("in-flight key-b after rotation: code=%d allowed=%v want [acct-b]", code, allowed)
+	}
+	onAdmitted = nil
+
+	// 4. 轮换后新请求：旧 key-b 立即失效 401，新 key-c 立即放行并绑定 acct-c
 	if code := send(map[string]string{"Authorization": "Bearer key-b"}); code != http.StatusUnauthorized {
 		t.Fatalf("rotated old key-b: code=%d want 401", code)
 	}
@@ -119,8 +135,10 @@ func TestDynamicAPIKeyHotReload(t *testing.T) {
 		t.Fatalf("rotated new key-c: code=%d allowed=%v", code, allowed)
 	}
 
-	// 4. 热切回空密钥：免密恢复，跨源保护恢复
+	// 5. 热切回空密钥：免密恢复，跨源保护恢复
 	currentKey = ""
+	currentAccounts = nil
+	pool.SetAPIKeyAccounts(nil)
 	if code := send(nil); code != http.StatusOK || len(allowed) != 0 {
 		t.Fatalf("cleared key: code=%d allowed=%v", code, allowed)
 	}

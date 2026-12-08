@@ -13,6 +13,7 @@ import { api } from '@/api'
 import { serverTime, useSecondClock } from '@/elapsed'
 import { useI18n } from '@/i18n'
 import type { UpdateProgress, UpdateStatus } from '@/types'
+import CopyButton from '@/components/CopyButton.vue'
 import UiIcon from '@/components/UiIcon.vue'
 
 const props = defineProps<{
@@ -93,22 +94,27 @@ const sizeText = computed(() => {
   const done = format.format(value.downloaded / 1e6)
   return value.total > 0 ? `${done} / ${format.format(value.total / 1e6)}` : done
 })
+const containerCommand = 'docker compose pull && docker compose up -d'
 const confirmText = computed(() =>
-  t('version.confirmText')
-    .replace('{version}', latest.value)
-    .replace('{count}', String(props.activeRequests)),
+  props.activeRequests > 0
+    ? t('version.confirmText')
+        .replace('{version}', latest.value)
+        .replace('{count}', String(props.activeRequests))
+    : t('version.confirmTextIdle').replace('{version}', latest.value),
 )
 
-// check 读取 GitHub 最新发行版本，refresh 为 true 时跳过服务端缓存
-async function check(refresh: boolean): Promise<void> {
-  checking.value = true
-  error.value = ''
+// check 读取 GitHub 最新发行版本，refresh 为 true 时跳过服务端缓存，silent 为 true 时在后台静默刷新不改变按钮状态
+async function check(refresh: boolean, silent = false): Promise<void> {
+  if (!silent) {
+    checking.value = true
+    error.value = ''
+  }
   try {
     emit('status', await api.updateStatus(refresh))
   } catch (reason) {
-    error.value = errorText(reason)
+    if (!silent) error.value = errorText(reason)
   } finally {
-    checking.value = false
+    if (!silent) checking.value = false
   }
 }
 
@@ -119,9 +125,12 @@ async function install(): Promise<void> {
   progress.value = null
   error.value = ''
   const timer = setInterval(() => {
-    api.updateStatus().then((status) => {
-      if (phase.value === 'installing' && status.progress) progress.value = status.progress
-    })
+    api
+      .updateStatus()
+      .then((status) => {
+        if (phase.value === 'installing' && status.progress) progress.value = status.progress
+      })
+      .catch(() => undefined)
   }, 250)
   try {
     emit('status', await api.applyUpdate())
@@ -170,7 +179,7 @@ function scheduleRetry(): void {
   window.clearTimeout(retryTimer)
   if (!active || retryAt.value === 0) return
   retryTimer = window.setTimeout(
-    () => phase.value === 'idle' && void check(false),
+    () => phase.value === 'idle' && void check(false, props.status !== null),
     Math.max(retryAt.value - Date.now(), 0) + 1000,
   )
 }
@@ -178,7 +187,7 @@ watch(retryAt, scheduleRetry)
 
 onActivated(() => {
   active = true
-  void check(false)
+  void check(false, props.status !== null)
   scheduleRetry()
 })
 onDeactivated(() => {
@@ -213,13 +222,15 @@ onDeactivated(() => {
           <div v-if="status?.mode !== 'managed'">
             <dt class="text-xs text-gray-500">{{ t('version.latest') }}</dt>
             <dd class="mt-1 font-mono text-lg text-white">{{ latest || '—' }}</dd>
-            <dd v-if="publishedAt" class="mt-0.5 text-xs text-gray-500">{{ publishedAt }}</dd>
+            <dd class="mt-0.5 min-h-[1.125rem] text-xs text-gray-500">
+              {{ publishedAt }}
+            </dd>
           </div>
         </dl>
 
         <p
-          v-if="summary"
-          class="mt-4 text-sm"
+          v-if="status?.mode !== 'managed' || summary"
+          class="mt-4 min-h-[1.375rem] text-sm"
           :class="status?.available || phase !== 'idle' ? 'text-blue-300' : 'text-gray-400'"
           role="status"
         >
@@ -248,7 +259,10 @@ onDeactivated(() => {
           </p>
         </div>
 
-        <div class="mt-4 flex flex-wrap items-center gap-2">
+        <div
+          v-if="status?.mode !== 'managed' || installable || status?.url"
+          class="mt-4 flex min-h-10 flex-wrap items-center gap-2"
+        >
           <button
             v-if="status?.mode !== 'managed'"
             type="button"
@@ -306,10 +320,15 @@ onDeactivated(() => {
 
         <div v-if="status?.mode === 'container'" class="mt-4 text-sm text-gray-400">
           <p>{{ t('version.container') }}</p>
-          <code
-            class="mt-2 block overflow-x-auto rounded border border-line bg-canvas px-3 py-2 font-mono text-xs text-gray-200"
-            >docker compose pull &amp;&amp; docker compose up -d</code
+          <div
+            class="mt-2 flex items-center gap-2 rounded border border-line bg-canvas py-1.5 pr-1.5 pl-3"
           >
+            <code
+              class="min-w-0 flex-1 overflow-x-auto font-mono text-xs text-gray-200 select-all"
+              >{{ containerCommand }}</code
+            >
+            <CopyButton :text="containerCommand" :label="t('common.copy')" />
+          </div>
         </div>
         <p v-else-if="status?.mode === 'development'" class="mt-4 text-sm text-gray-400">
           {{ t('version.development') }}
@@ -367,11 +386,6 @@ onDeactivated(() => {
   }
   to {
     transform: translateX(300%);
-  }
-}
-@media (prefers-reduced-motion: reduce) {
-  .update-indeterminate {
-    animation: none;
   }
 }
 </style>

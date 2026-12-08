@@ -1,18 +1,18 @@
 import type { TranslationKey } from './zh-CN'
 
-// serverMessages 是服务日志、错误与状态说明的翻译表，与界面文案打包在同一个文件中
-export { default as serverMessages } from '../../../internal/i18n/messages/de.json'
-
 // messages 是界面文案与管理接口错误码文案
 export const messages: Record<TranslationKey, string> = {
   'auth.username': 'Benutzername',
   'auth.password': 'Passwort',
+  'auth.showPassword': 'Anzeigen',
+  'auth.hidePassword': 'Verbergen',
   'auth.login': 'Anmelden',
   'auth.remember': '30 Tage angemeldet bleiben',
   'auth.logout': 'Abmelden',
   'settings.adminAuth': 'Anmeldung für die Konsole verlangen',
   'settings.adminPassword': 'Konsolenpasswort',
   'settings.keepPassword': 'Leer lassen, um es zu behalten',
+  'settings.adminPasswordRequired': 'Zum Aktivieren ein Passwort festlegen',
   'settings.buildNative': 'Build für Anfragen ohne Streaming bevorzugen',
   'settings.nonstreamKeepalive': 'Anfragen ohne Streaming offen halten',
   'settings.fakeStream': 'Simuliertes Streaming',
@@ -36,6 +36,7 @@ export const messages: Record<TranslationKey, string> = {
   'settings.stripThoughtSignaturesHelp':
     'Entfernt Denksignaturen aus dem Gesprächsverlauf, bevor die Anfrage upstream gesendet wird, und sendet Funktionsaufrufe mit skip_thought_signature_validator. Die Denkinhalte früherer Runden werden nicht mit den Signaturen an das Modell übergeben, lange Gespräche benötigen dadurch weniger Eingabe-Tokens',
   'app.offline': 'Dienst offline',
+  'app.reconnecting': 'Verbindung getrennt, verbinde neu',
   'app.refresh': 'Daten aktualisieren',
   'app.status': 'Dienststatus',
   'app.start': 'Dienst starten',
@@ -77,6 +78,7 @@ export const messages: Record<TranslationKey, string> = {
   'version.confirm': 'Update bestätigen',
   'version.confirmText':
     'Lädt {version} herunter und startet den Dienst neu. {count} laufende Anfragen werden unterbrochen.',
+  'version.confirmTextIdle': 'Lädt {version} herunter und startet den Dienst neu.',
   'version.downloading': 'Neue Version wird heruntergeladen',
   'version.installing': 'Neue Version wird installiert',
   'version.restarting': 'Dienst wird neu gestartet. Die Seite lädt danach automatisch neu.',
@@ -144,6 +146,8 @@ export const messages: Record<TranslationKey, string> = {
   'accounts.exits': 'Ausgangs-IPs',
   'accounts.exitsTotal': '{count} insgesamt',
   'accounts.exitsShared': '{count} gemeinsam genutzt',
+  'accounts.exitsSharedHelp':
+    'Mehrere Konten nutzen dieselbe Ausgangs-IP. Um sie zu trennen, richten Sie beim Bearbeiten des Kontos einen eigenen Proxy ein.',
   'accounts.exitsFailed': '{count} fehlgeschlagen',
   'accounts.exitsSingle': 'je 1 Konto',
   'accounts.exitsExpand': 'Alle {count} anzeigen',
@@ -876,6 +880,7 @@ export const messages: Record<TranslationKey, string> = {
   'pg.openPrompt': '{title} öffnen',
   'pg.historyNoMatch': 'Keine Prompts entsprechen Ihrer Suche',
   'pg.historyEmpty': 'Sie haben noch keine Prompts.',
+  'pg.historyLoadFailed': 'Prompts konnten nicht geladen werden',
   'pg.historyLoading': 'Ihre Unterhaltungen werden geladen.',
   'pg.historyLoadingMore': 'Weitere werden geladen …',
   'pg.historyPreviousPage': 'Vorherige Seite',
@@ -2211,6 +2216,7 @@ export const messages: Record<TranslationKey, string> = {
   'settings.unsavedCountOne': '{count} nicht gespeicherte Änderung',
   'settings.leaveUnsaved':
     'Es gibt nicht gespeicherte Einstellungen. Seite verlassen und Änderungen verwerfen?',
+  'settings.leaveConfirm': 'Verwerfen und verlassen',
   'settings.discard': 'Verwerfen',
   'settings.autoStart': 'Generierungsdienst automatisch starten',
   'settings.autoStartHelp': 'Startet den Generierungsdienst, sobald das Verwaltungsprogramm läuft.',
@@ -2236,7 +2242,7 @@ export const messages: Record<TranslationKey, string> = {
   'settings.selectionClear': 'Auswahl aufheben',
   'settings.buildChatModels': 'Build-Chatmodelle',
   'settings.buildChatModelsHelp':
-    'Stellt in der API für jedes im Build-Chatbereich wählbare Modell eine -build-Variante bereit. Der Build-Programmierassistent antwortet mit seinem eigenen System-Prompt, die Nutzung zählt zum Build-Chat-Kontingent. Konten, die -build-Modelle genutzt haben, wurden von Google bereits gesammelt für AI Studio gesperrt',
+    'Stellt in der API für jedes im Build-Chatbereich wählbare Modell eine -build-Variante bereit. Der Build-Programmierassistent antwortet mit seinem eigenen System-Prompt, die Nutzung zählt zum Build-Chat-Kontingent',
   'settings.buildChatProtocol': 'Build-Chatprotokoll',
   'settings.buildChatProtocolHelp':
     'Automatisch folgt dem Vorgehen der offiziellen Website für das Konto. Hat die offizielle Website vollständig auf das neue Protokoll umgestellt, der Dienst fragt aber noch mit dem alten an, wählen Sie das neue Protokoll',
@@ -2309,7 +2315,7 @@ export const messages: Record<TranslationKey, string> = {
     'Zum Vergleich: p95 des ersten Tokens von {model} in den letzten 24 h: {seconds} s',
   'settings.firstEventHedgeModels': 'Modelle mit Ersatzanfrage',
   'settings.firstEventHedgeModelsHelp':
-    'Eine Ersatzanfrage zählt auch bei Abbruch als eine Anfrage. Nur gemini-4-argon auf Ultra-Konten hat ein Token-Kontingent; andere Modelle haben Anfragekontingente und werden nicht empfohlen',
+    'Eine Ersatzanfrage zählt auch bei Abbruch als eine Anfrage, dadurch ist das Kontingent schneller aufgebraucht',
   'settings.environmentLocked': 'Durch die Umgebungsvariable {key} festgelegt; hier nicht änderbar',
   'settings.proxyHelp':
     'HTTP-, HTTPS- oder SOCKS5-Proxy. Mehrere durch Kommas getrennt bilden einen Pool; leer nutzt den Systemproxy',
@@ -2590,6 +2596,7 @@ export const messages: Record<TranslationKey, string> = {
     'Ruft mit dem aktuellen Schlüssel die Modellliste ab und sendet dann die kürzeste Chat-Anfrage an das gewählte Modell',
   'access.testModel': 'Testmodell',
   'access.testRun': 'Testanfrage senden',
+  'access.testNeedService': 'Starten Sie zuerst den Dienst',
   'access.testModels': '{count} Modelle zurückgegeben',
   'access.testReply': 'Antwort des Modells: {text}',
   'access.testEmptyReply': 'Anfrage erfolgreich; das Modell hat keinen Text zurückgegeben',
@@ -2609,6 +2616,8 @@ export const messages: Record<TranslationKey, string> = {
   'access.importMagpie': 'In Magpie importieren',
   'access.importHelp':
     'Die App muss auf diesem Computer installiert sein; den Import in der App bestätigen',
+  'access.or': 'oder',
+  'access.orManual': 'Oder manuell einrichten',
   'access.dockerNote':
     '{name} in Docker erreicht die Loopback-Adresse dieses Computers nicht: Den Host in der URL durch host.docker.internal ersetzen und in den Einstellungen den Host der Listen-Adresse auf 0.0.0.0 ändern',
   'access.client.claude':
@@ -2638,34 +2647,53 @@ export const messages: Record<TranslationKey, string> = {
     'API-Gateway und Verteilsystem, mit einem Kanal für das gewählte Protokoll',
   'access.step.envRun': 'Umgebungsvariablen im Terminal setzen und {name} starten',
   'access.step.settingsFile':
-    'Oder Folgendes in die Einstellungsdatei aufnehmen und {name} danach direkt starten',
+    'Folgendes in die Einstellungsdatei aufnehmen und {name} danach direkt starten',
   'access.step.configFile': 'Folgendes in die Konfigurationsdatei von {name} aufnehmen',
   'access.step.keyRun': 'Schlüsselvariable im Terminal setzen und {name} starten',
   'access.step.ompSearch': 'In config.yml die Rolle Websuche dem Gemini-Anbieter zuweisen',
-  'access.step.patchFile': 'Folgenden Inhalt als Patch-Datei speichern',
-  'access.step.magpieImport': 'Oder im Terminal importieren',
+  'access.step.patchFile': 'Folgenden Inhalt als globale Patch-Datei speichern',
+  'access.step.magpieImport': 'Folgenden Befehl im Terminal zum Importieren ausführen',
   'access.step.magpieManual':
-    'Zum manuellen Hinzufügen in {name} unter Providers „Add provider“ und dann „Custom provider“ wählen und diese Felder ausfüllen',
+    'In {name} unter „Providers → Add provider → Custom provider“ die Felder unten ausfüllen (die letzten drei Protokolle stehen unter „More endpoints“)',
   'access.step.cherry':
-    'Unter „Einstellungen → Modelldienst“ einen Anbieter mit den Feldern unten hinzufügen und dann die gewünschten Modelle aus seiner Modellliste hinzufügen',
+    'Unter „Einstellungen → Modelldienst“ auf „Benutzerdefinierten Anbieter hinzufügen“ klicken, unter „Endpunkteinstellungen“ (OpenAI-Antworten und Google Gemini unter „Weitere Optionen“) die Felder unten ausfüllen, speichern und dann die gewünschten Modelle hinzufügen',
   'access.step.sillytavern':
     'Im Bereich „API-Verbindungen“ die Felder unten auswählen oder ausfüllen und dann auf „Verbinden“ klicken',
+  'access.step.sillytavernGemini':
+    'Im Bereich „API-Verbindungen“ die Optionen unten wählen, „Reverse-Proxy“ aufklappen, URL und Passwort eintragen, dann auf „Verbinden“ klicken und den Dialog bestätigen',
+  'access.step.sillytavernModel': 'Nach dem Verbinden das Modell unten auswählen',
   'access.step.openWebui':
-    'Unter „Admin-Bereich → Einstellungen → Verbindungen“ bei OpenAI API eine Verbindung mit den Feldern unten hinzufügen',
+    'Unter „Admin-Bereich → Einstellungen → Verbindungen“ auf „+“ klicken, den passenden „OpenAI-kompatibel“-Verbindungstyp wählen und die Felder unten ausfüllen',
   'access.step.dockerEnv': 'Bei einer Docker-Bereitstellung geht es auch über Umgebungsvariablen',
   'access.step.lobechat':
     'Unter „Einstellungen → KI-Dienstanbieter“ den unten genannten Anbieter öffnen, die Felder ausfüllen und ihn aktivieren',
   'access.step.newApi':
-    'Unter „Channels“ auf „Create Channel“ klicken, den Anbieter wählen und die Felder unten ausfüllen',
-  'access.field.cherryType': 'Anbietertyp',
+    'Unter „Channels“ auf „Create Channel“ klicken, den Anbieter wählen und die Felder unten ausfüllen (Modelle lassen sich über „Fetch from Upstream“ abrufen; auf einer neuen Instanz schlagen Modelle ohne Preis fehl, bis „Self-Use Mode“ aktiviert oder ein Preis konfiguriert ist)',
+  'access.field.magpieName': 'Name',
+  'access.field.magpieOpenAI': 'Base URL (OpenAI compatible)',
+  'access.field.magpieAnthropic': 'Anthropic compatible',
+  'access.field.magpieGemini': 'Gemini compatible',
+  'access.field.magpieKey': 'API key',
+  'access.field.cherryName': 'Anbietername',
+  'access.field.cherryEndpoint': 'Endpunkteinstellungen',
+  'access.field.cherryEndpointChat': 'OpenAI',
+  'access.field.cherryEndpointResponses': 'OpenAI-Antworten',
+  'access.field.cherryEndpointAnthropic': 'Anthropic Nachrichten',
+  'access.field.cherryEndpointGemini': 'Google Gemini',
   'access.field.cherryKey': 'API-Schlüssel',
   'access.field.cherryHost': 'API-Adresse',
+  'access.field.cherryAnthropicHost': 'Anthropic API-Adresse',
   'access.field.stChat': 'Chat-Abschluss',
   'access.field.stSource': 'Quelle für Chat-Vervollständigung',
+  'access.field.stCustom': 'Custom (OpenAI-compatible)',
+  'access.field.stCustomUrl': 'Benutzerdefinierter Endpunkt (Basis-URL)',
+  'access.field.stCustomKey': 'Benutzerdefinierter API-Schlüssel',
+  'access.field.stCustomModel': 'Enter a Model ID',
   'access.field.stUrl': 'Proxy-Server-URL',
   'access.field.stPassword': 'Proxy-Passwort',
   'access.field.stModel': 'Modell',
-  'access.field.webuiKey': 'Schlüssel',
+  'access.field.webuiKey': 'API-Schlüssel',
+  'access.field.lobeProvider': 'KI-Dienstanbieter',
   'access.field.lobeKey': 'API-Schlüssel',
   'access.field.lobeUrl': 'API-Proxy-URL',
   'access.field.lobeResponses': 'Responses API-Spezifikation verwenden',
@@ -2683,6 +2711,9 @@ export const messages: Record<TranslationKey, string> = {
   'access.cap.imageHelp': 'Mit einem Bildmodell Bilder aus Text erzeugen oder Bilder bearbeiten',
   'access.cap.speech': 'Sprachausgabe',
   'access.cap.speechHelp': 'Text mit einer gewählten Stimme in Sprache umwandeln',
+  'access.cap.voice': 'Eigene Stimmen',
+  'access.cap.voiceHelp':
+    'Eine Stimme aus einer Beschreibung oder einer kurzen Aufnahme erstellen und ihre Stimmen-ID für die Sprachausgabe verwenden',
   'access.cap.transcription': 'Transkription',
   'access.cap.transcriptionHelp': 'Audio in Text umwandeln oder ins Englische übersetzen',
   'access.cap.music': 'Musik',
@@ -2705,6 +2736,7 @@ export const messages: Record<TranslationKey, string> = {
   'access.protocol': 'Protokoll',
   'access.language': 'Sprache',
   'access.noModels': 'Kein Modell im Live-Modellkatalog unterstützt diese Funktion',
+  'access.startForModels': 'Dienst starten, um die Modellliste zu laden',
   'access.copyValue': '{name} kopieren',
   'access.endpoint.health': 'Zustandsprüfung, die {"status":"ok"} zurückgibt; kein Schlüssel nötig',
   'access.endpoint.models': 'Modellliste und einzelne Modelldetails im OpenAI- und Gemini-Format',
@@ -2714,7 +2746,7 @@ export const messages: Record<TranslationKey, string> = {
     'OpenAI Responses, dazu Tokenzählung, Komprimierung sowie Abrufen, Löschen und Abbrechen gespeicherter Antworten',
   'access.endpoint.anthropic': 'Anthropic Messages und Tokenzählung',
   'access.endpoint.gemini':
-    'Gemini-Generierung, Streaming-Generierung, Tokenzählung und Kontext-Caching; Pfade im Gemini-Format außer Decisions funktionieren auch unter /v1',
+    'Gemini-Generierung, Streaming-Generierung, Tokenzählung und Kontext-Caching; Pfade im Gemini-Format außer Decisions und Voices funktionieren auch unter /v1',
   'access.endpoint.interactions':
     'Gemini Interactions: erstellen, abrufen, löschen und abbrechen; dieselben Pfade funktionieren auch unter /v1',
   'access.endpoint.decisions':
@@ -2722,6 +2754,8 @@ export const messages: Record<TranslationKey, string> = {
   'access.endpoint.embeddings': 'Text-Embeddings im OpenAI- und Gemini-Format',
   'access.endpoint.images': 'OpenAI-Bildgenerierung und -bearbeitung sowie Gemini-Imagen-predict',
   'access.endpoint.audio': 'Sprachausgabe, Transkription und Übersetzung',
+  'access.endpoint.voices':
+    'Gemini Voices: eigene Stimmen erstellen, auflisten, abrufen und löschen sowie Stimmbeschreibungen verbessern',
   'access.endpoint.videos': 'Videoaufträge, Status und Downloads im OpenAI- und Gemini-Format',
   'access.endpoint.files':
     'Hochladen, Auflisten, Abrufen und Löschen von Dateien im OpenAI- und Gemini-Format',
@@ -2776,6 +2810,11 @@ export const messages: Record<TranslationKey, string> = {
   'access.ep.speech': 'Text in Sprache umwandeln',
   'access.ep.transcription': 'Audio in Text transkribieren',
   'access.ep.translation': 'Audio in englischen Text übersetzen',
+  'access.ep.voiceCreate': 'Stimme aus einer Beschreibung oder Aufnahme erstellen',
+  'access.ep.voiceList': 'Eigene und vordefinierte Stimmen auflisten',
+  'access.ep.voiceGet': 'Stimme mit Hörprobe abrufen',
+  'access.ep.voiceDelete': 'Eigene Stimme löschen',
+  'access.ep.voiceImprove': 'Stimmbeschreibung ausführlicher umformulieren',
   'access.ep.videoCreate': 'Videoerzeugung starten',
   'access.ep.videoList': 'Videoaufträge auflisten',
   'access.ep.videoGet': 'Status eines Videoauftrags abrufen',
@@ -2790,5 +2829,7 @@ export const messages: Record<TranslationKey, string> = {
   'access.ep.fileDelete': 'Datei löschen',
   'access.ep.media': 'In einer Antwort erzeugtes Bild oder Audio abrufen',
   'access.ep.live': 'Live-WebSocket-Sitzung öffnen',
+  'access.ep.liveStandard':
+    'Standard-Live-WebSocket der Gemini API für die offiziellen SDKs öffnen',
   'access.ep.robotics': 'Gemini-Robotics-WebSocket-Stream öffnen',
 }

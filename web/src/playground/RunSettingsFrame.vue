@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, nextTick, onActivated, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useConsole } from '@/console'
 import { useI18n } from '@/i18n'
 import UiIcon from '@/playground/ui/UiIcon.vue'
@@ -19,19 +19,31 @@ const emit = defineEmits<{ close: []; code: []; reset: [] }>()
 const { t, locale } = useI18n()
 // loading 是管理端各项数据的首次载入状态，模型目录到达前面板不显示设置
 const loading = useConsole().loading
+const header = ref<HTMLElement | null>(null)
 const heading = ref<HTMLElement | null>(null)
+// headingText 是运行设置标题栏显示的标题
+const headingText = computed(() => props.title || t('pg.runSettings'))
 // compact 表示标题放不下时获取代码按钮只显示图标
 const compact = ref(false)
+let fitSeq = 0
+let lastHeaderWidth = 0
+let resizeObserver: ResizeObserver | undefined
 
 // fit 先显示获取代码按钮的文字，下一帧标题因此被截断时改为只显示图标
 async function fit(): Promise<void> {
+  const seq = ++fitSeq
+  const current = heading.value
+  if (current === null || current.clientWidth === 0) return
   compact.value = false
+  await nextTick()
   await new Promise((resolve) => requestAnimationFrame(resolve))
+  if (seq !== fitSeq) return
   const element = heading.value
-  compact.value = element !== null && element.scrollWidth > element.clientWidth
+  if (element === null || element.clientWidth === 0) return
+  compact.value = element.scrollWidth > element.clientWidth
 }
 
-// refit 在挂载、网页字体载入完成与语言或标题变化后重新测量标题
+// refit 在挂载、页面重新激活、宽度变化、网页字体载入完成与语言或标题变化后重新测量标题
 function refit(): void {
   void fit()
 }
@@ -39,15 +51,33 @@ function refit(): void {
 onMounted(() => {
   refit()
   document.fonts.addEventListener('loadingdone', refit)
+  if (header.value) {
+    resizeObserver = new ResizeObserver((entries) => {
+      const width = Math.round(entries[0]?.contentRect.width ?? 0)
+      if (width === lastHeaderWidth) return
+      lastHeaderWidth = width
+      if (width > 0) refit()
+    })
+    resizeObserver.observe(header.value)
+  }
 })
-onUnmounted(() => document.fonts.removeEventListener('loadingdone', refit))
-watch([locale, () => props.title], refit)
+onActivated(refit)
+onUnmounted(() => {
+  document.fonts.removeEventListener('loadingdone', refit)
+  resizeObserver?.disconnect()
+})
+watch(
+  [locale, () => props.title, () => props.open, () => props.codeButton, () => props.resettable],
+  refit,
+)
 </script>
 
 <template>
   <aside class="ms-run-settings" :class="{ expanded: open, narrow }" :inert="!open">
-    <div class="overlay-header">
-      <h2 ref="heading" class="header-label">{{ title || t('pg.runSettings') }}</h2>
+    <div ref="header" class="overlay-header">
+      <h2 ref="heading" v-tooltip.overflow="headingText" class="header-label">
+        {{ headingText }}
+      </h2>
       <div class="right">
         <button
           v-if="codeButton"
@@ -74,6 +104,7 @@ watch([locale, () => props.title], refit)
           <UiIcon name="resetSettings" :size="18" />
         </button>
         <button
+          v-tooltip.below="t('pg.closeSettings')"
           type="button"
           ms-button
           class="ms-button-borderless ms-button-icon ms-button-small"

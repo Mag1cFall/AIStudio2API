@@ -195,8 +195,13 @@ func (s *PooledService) transcribeWithLease(
 	defer func() {
 		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(attemptCtx), driveCleanupTimeout)
 		cleanupErr := s.client.deleteDriveFile(cleanupCtx, accountID, token, file.ID)
+		if driveFileNotFound(cleanupErr, "DriveDelete") {
+			cleanupErr = nil
+		}
 		if cleanupErr == nil && bound {
-			cleanupErr = s.pool.unbindResourceContext(cleanupCtx, file.ID)
+			if unbindErr := s.pool.unbindResourceContext(cleanupCtx, file.ID); !errors.Is(unbindErr, ErrResourceNotFound) {
+				cleanupErr = unbindErr
+			}
 		}
 		cancel()
 		if cleanupErr == nil {

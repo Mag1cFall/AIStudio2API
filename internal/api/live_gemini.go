@@ -86,7 +86,8 @@ type geminiLiveSetup struct {
 			LanguageCode string `json:"languageCode"`
 		} `json:"speechConfig"`
 		ThinkingConfig *struct {
-			ThinkingLevel string `json:"thinkingLevel"`
+			IncludeThoughts bool   `json:"includeThoughts"`
+			ThinkingLevel   string `json:"thinkingLevel"`
 		} `json:"thinkingConfig"`
 		EnableAffectiveDialog bool `json:"enableAffectiveDialog"`
 		TranslationConfig     *struct {
@@ -139,6 +140,7 @@ type geminiLiveOutput struct {
 	inputTranscription  bool
 	outputTranscription bool
 	sessionResumption   bool
+	includeThoughts     bool
 }
 
 // geminiLiveMediaResolutions 与 geminiLiveTurnCoverages 把标准枚举名换成 /v1/live setup 的取值
@@ -229,6 +231,7 @@ func geminiLiveRequest(frame []byte) (aistudio.BidiRequest, geminiLiveOutput, er
 	output := geminiLiveOutput{
 		inputTranscription: message.Setup.InputAudioTranscription != nil, outputTranscription: message.Setup.OutputAudioTranscription != nil,
 		sessionResumption: message.Setup.SessionResumption != nil,
+		includeThoughts:   message.Setup.GenerationConfig.ThinkingConfig != nil && message.Setup.GenerationConfig.ThinkingConfig.IncludeThoughts,
 	}
 	return request, output, err
 }
@@ -266,8 +269,8 @@ func geminiLiveBidiSetup(setup geminiLiveSetup) (bidiClientSetup, error) {
 		converted.Translation = &aistudio.BidiTranslationConfig{TargetLanguageCode: translation.TargetLanguageCode, EchoTargetLanguage: translation.EchoTargetLanguage}
 	}
 	if speech := config.SpeechConfig; speech != nil {
-		if speech.LanguageCode != "" && config.TranslationConfig == nil {
-			return bidiClientSetup{}, geminiLiveUnsupported("speechConfig.languageCode")
+		if config.TranslationConfig == nil {
+			converted.LanguageCode = speech.LanguageCode
 		}
 		if voice := speech.VoiceConfig; voice != nil {
 			if rawJSONConfigured(voice.ReplicatedVoiceConfig) {
@@ -332,28 +335,46 @@ func geminiLiveUnsupported(name string) error {
 	return fmt.Errorf("%w: AI Studio 的 Live 不提供 %s", aistudio.ErrInvalidArgument, name)
 }
 
-// geminiLiveTexts 取出 Content 中的全部文本 part，遇到非文本 part 返回参数错误
-func geminiLiveTexts(content *geminiContent) ([]string, error) {
+// geminiLiveText 把指令 Content 中的文本 part 以换行连接，遇到非文本 part 返回参数错误
+func geminiLiveText(content *geminiContent) (string, error) {
 	if content == nil {
-		return nil, nil
+		return "", nil
 	}
 	texts := make([]string, 0, len(content.Parts))
 	for _, part := range content.Parts {
-		if part.Text == nil {
-			return nil, fmt.Errorf("%w: Live 的指令与对话轮只支持文本 part", aistudio.ErrInvalidArgument)
+		if part.Text == nil || geminiLiveHasOtherPart(part) || part.InlineData != nil {
+			return "", fmt.Errorf("%w: Live 的指令只支持文本 part", aistudio.ErrInvalidArgument)
 		}
 		texts = append(texts, *part.Text)
 	}
-	return texts, nil
+	return strings.Join(texts, "\n"), nil
 }
 
-// geminiLiveText 把 Content 中的文本 part 以换行连接，没有 Content 时为空
-func geminiLiveText(content *geminiContent) (string, error) {
-	texts, err := geminiLiveTexts(content)
-	if err != nil {
-		return "", err
+// geminiLiveTurnParts 取出 clientContent 对话轮中的文本与 inlineData part，其余 part 返回参数错误
+func geminiLiveTurnParts(content geminiContent) ([]aistudio.Part, error) {
+	parts := make([]aistudio.Part, 0, len(content.Parts))
+	for _, part := range content.Parts {
+		if geminiLiveHasOtherPart(part) || (part.Text == nil) == (part.InlineData == nil) {
+			return nil, fmt.Errorf("%w: Live 的对话轮只支持文本与 inlineData part", aistudio.ErrInvalidArgument)
+		}
+		if part.Text != nil {
+			parts = append(parts, aistudio.Part{Text: *part.Text})
+			continue
+		}
+		mimeType := strings.TrimSpace(part.InlineData.MIMEType)
+		_, _, mimeErr := mime.ParseMediaType(mimeType)
+		data, decodeErr := decodeBase64Flexible(part.InlineData.Data)
+		if mimeErr != nil || decodeErr != nil || len(data) == 0 {
+			return nil, fmt.Errorf("%w: inline data 缺少 MIME 或数据", aistudio.ErrInvalidArgument)
+		}
+		parts = append(parts, aistudio.Part{InlineData: &aistudio.Blob{MIME: mimeType, Data: data}})
 	}
-	return strings.Join(texts, "\n"), nil
+	return parts, nil
+}
+
+func geminiLiveHasOtherPart(part geminiPart) bool {
+	return part.FileData != nil || part.FunctionCall != nil || part.FunctionResponse != nil ||
+		part.ExecutableCode != nil || part.CodeExecutionResult != nil || part.ToolCall != nil || part.ToolResponse != nil
 }
 
 // geminiLiveTools 取出标准 tools 中的函数声明与 googleSearch，其余工具返回参数错误，函数声明为空时返回空切片
@@ -446,11 +467,11 @@ func geminiLiveMessages(frame []byte) ([]bidiClientMessage, error) {
 	case message.ClientContent != nil:
 		turns := make([]aistudio.BidiTurn, 0, len(message.ClientContent.Turns))
 		for _, turn := range message.ClientContent.Turns {
-			texts, err := geminiLiveTexts(&turn)
+			parts, err := geminiLiveTurnParts(turn)
 			if err != nil {
 				return nil, err
 			}
-			turns = append(turns, aistudio.BidiTurn{Role: turn.Role, Texts: texts})
+			turns = append(turns, aistudio.BidiTurn{Role: turn.Role, Parts: parts})
 		}
 		return []bidiClientMessage{{Type: "client_content", Turns: turns, TurnComplete: message.ClientContent.TurnComplete}}, nil
 	case message.RealtimeInput != nil:
@@ -526,12 +547,13 @@ func geminiLiveMedia(blob geminiBlobPart) (bidiClientMessage, error) {
 		if value := parameters["rate"]; value != "" {
 			rate, err = strconv.Atoi(value)
 		}
-		if err == nil && rate > 0 {
-			if rate != geminiLiveAudioRate {
-				data = resample.PCM(data, 1, rate, geminiLiveAudioRate)
-			}
-			return bidiClientMessage{Type: "audio", MIMEType: mediaType, Data: data}, nil
+		if err != nil || rate < minAudioSampleRate || rate > maxAudioSampleRate {
+			return bidiClientMessage{}, fmt.Errorf("%w: audio/pcm sample rate must be between %d and %d", aistudio.ErrInvalidArgument, minAudioSampleRate, maxAudioSampleRate)
 		}
+		if rate != geminiLiveAudioRate {
+			data = resample.PCM(data, 1, rate, geminiLiveAudioRate)
+		}
+		return bidiClientMessage{Type: "audio", MIMEType: mediaType, Data: data}, nil
 	case "image/jpeg":
 		return bidiClientMessage{Type: "image", MIMEType: mediaType, Data: data}, nil
 	case "image/png", "image/webp":
@@ -592,7 +614,7 @@ func (s *server) writeGeminiLiveEvents(
 			if !ok {
 				continue
 			}
-			payload, err := json.Marshal(message)
+			payload, err := json.Marshal(officialOrder("gemini", message))
 			if err == nil {
 				err = connection.SetWriteDeadline(time.Now().Add(bidiWriteTimeout))
 			}
@@ -636,8 +658,18 @@ func geminiLiveEventMessage(event aistudio.BidiEvent, output geminiLiveOutput) (
 		return map[string]any{"setupComplete": map[string]any{}}, true
 	case aistudio.BidiEventText:
 		return modelTurn(map[string]any{"text": event.Text})
+	case aistudio.BidiEventThought:
+		if output.includeThoughts {
+			return modelTurn(map[string]any{"text": event.Text, "thought": true})
+		}
 	case aistudio.BidiEventMedia:
 		return modelTurn(map[string]any{"inlineData": map[string]any{"mimeType": event.Media.MIME, "data": event.Media.Data}})
+	case aistudio.BidiEventGrounding:
+		if event.Grounding != nil {
+			if grounding := geminiGroundingMetadata(*event.Grounding); len(grounding) > 0 {
+				return content(map[string]any{"groundingMetadata": grounding})
+			}
+		}
 	case aistudio.BidiEventInputTranscription:
 		if output.inputTranscription {
 			return content(map[string]any{"inputTranscription": transcript()})
@@ -661,6 +693,12 @@ func geminiLiveEventMessage(event aistudio.BidiEvent, output geminiLiveOutput) (
 		return map[string]any{"toolCall": map[string]any{"functionCalls": []any{map[string]any{"id": call.ID, "name": call.Name, "args": call.Arguments}}}}, true
 	case aistudio.BidiEventToolCallCancellation:
 		return map[string]any{"toolCallCancellation": map[string]any{"ids": event.ToolCallIDs}}, true
+	case aistudio.BidiEventGoAway:
+		fields := map[string]any{}
+		if event.TimeLeft != "" {
+			fields["timeLeft"] = event.TimeLeft
+		}
+		return map[string]any{"goAway": fields}, true
 	case aistudio.BidiEventSessionResumption:
 		if output.sessionResumption {
 			return map[string]any{"sessionResumptionUpdate": map[string]any{"newHandle": event.SessionToken, "resumable": event.Resumable}}, true

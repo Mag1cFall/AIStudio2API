@@ -1,10 +1,19 @@
+<script lang="ts">
+// ChatSession 与 ComparePane 是独立分块中的对话区与对比窗格，分块载入前为空，各页面实例共用
+const ChatSession = shallowRef<(typeof import('./ChatSession.vue'))['default']>()
+const ComparePane = shallowRef<(typeof import('./ComparePane.vue'))['default']>()
+// loadPanes 载入对话区与对比窗格的分块
+function loadPanes(): void {
+  void import('./ChatSession.vue').then((module) => (ChatSession.value = module.default))
+  void import('./ComparePane.vue').then((module) => (ComparePane.value = module.default))
+}
+</script>
+
 <script setup lang="ts">
-import { onActivated, onBeforeUnmount, onDeactivated, ref, watch } from 'vue'
+import { onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, shallowRef, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useConsole } from '@/console'
 import { useI18n } from '@/i18n'
-import ChatSession from './ChatSession.vue'
-import ComparePane from './ComparePane.vue'
 import PlaygroundToolbar from './PlaygroundToolbar.vue'
 import PromptBox from './PromptBox.vue'
 import RunSettings from './RunSettings.vue'
@@ -30,6 +39,19 @@ const store = useConsole()
 const playground = usePlayground()
 const { session } = playground
 const { panes, comparing, toggleRaw, flush } = useCompare()
+
+// 有对话或对比要显示时立即载入分块，否则在页面挂载后的空闲时间预先载入
+watch(
+  () => comparing.value || session.turns.length > 0,
+  (needed) => {
+    if (needed) loadPanes()
+  },
+  { immediate: true },
+)
+onMounted(() => {
+  if ('requestIdleCallback' in window) requestIdleCallback(loadPanes)
+  else setTimeout(loadPanes)
+})
 
 const promptBox = ref<InstanceType<typeof PromptBox>>()
 // narrow 与 settingsOpen 是运行设置面板的状态，/ 聚焦输入框，Shift+R 切换原始模式
@@ -136,7 +158,15 @@ function newChat(): void {
         @toggle-settings="settingsOpen = !settingsOpen"
       />
       <div v-if="comparing" class="chat-container">
-        <ComparePane v-for="(pane, index) in panes" :key="index" :pane="pane" :index="index" />
+        <template v-if="ComparePane">
+          <component
+            :is="ComparePane"
+            v-for="(pane, index) in panes"
+            :key="index"
+            :pane="pane"
+            :index="index"
+          />
+        </template>
       </div>
       <div v-else class="chat-area">
         <div
@@ -174,7 +204,7 @@ function newChat(): void {
           </div>
         </div>
         <ZeroState v-else-if="session.turns.length === 0" @starter="useStarter" />
-        <ChatSession v-else />
+        <component :is="ChatSession" v-else-if="ChatSession" />
       </div>
       <PromptBox ref="promptBox" />
     </div>

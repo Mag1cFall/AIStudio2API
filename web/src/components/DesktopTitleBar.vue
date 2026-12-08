@@ -8,7 +8,7 @@ const { t } = useI18n()
 const mac = desktopPlatform === 'darwin'
 const maximised = ref(false)
 // --desktop-titlebar 是标题栏高度，贴顶的浮层从它的下沿开始
-document.documentElement.style.setProperty('--desktop-titlebar', '2.25rem')
+document.documentElement.style.setProperty('--desktop-titlebar', '36px')
 
 // updateMaximised 按窗口是否占满可用屏幕区域切换最大化与还原按钮
 function updateMaximised(): void {
@@ -26,7 +26,7 @@ onUnmounted(() => window.removeEventListener('resize', updateMaximised))
 <template>
   <header
     data-wails-region="caption"
-    class="desktop-drag flex h-9 shrink-0 items-center border-b border-line bg-panel select-none"
+    class="desktop-drag flex h-[36px] shrink-0 items-center border-b border-line bg-panel select-none"
     @dblclick="mac || sendDesktop('toggle-maximise')"
   >
     <div v-if="!mac" class="desktop-no-drag ml-auto flex h-full">
@@ -34,7 +34,7 @@ onUnmounted(() => window.removeEventListener('resize', updateMaximised))
         type="button"
         data-wails-region="minimize"
         :aria-label="t('window.minimise')"
-        class="flex h-full w-11 items-center justify-center text-gray-400 transition hover:bg-raised hover:text-white"
+        class="flex h-full w-[44px] items-center justify-center text-gray-400 transition hover:bg-raised hover:text-white"
         @click="sendDesktop('minimise')"
       >
         <UiIcon name="windowMinimise" :size="14" />
@@ -43,7 +43,7 @@ onUnmounted(() => window.removeEventListener('resize', updateMaximised))
         type="button"
         data-wails-region="maximize"
         :aria-label="maximised ? t('window.restore') : t('window.maximise')"
-        class="flex h-full w-11 items-center justify-center text-gray-400 transition hover:bg-raised hover:text-white"
+        class="flex h-full w-[44px] items-center justify-center text-gray-400 transition hover:bg-raised hover:text-white"
         @click="sendDesktop('toggle-maximise')"
       >
         <UiIcon :name="maximised ? 'windowRestore' : 'windowMaximise'" :size="12" />
@@ -52,7 +52,7 @@ onUnmounted(() => window.removeEventListener('resize', updateMaximised))
         type="button"
         data-wails-region="close"
         :aria-label="t('window.close')"
-        class="flex h-full w-11 items-center justify-center text-gray-400 transition hover:bg-[#c42b1c] hover:text-[#fff] active:bg-[#c42b1c]/90"
+        class="flex h-full w-[44px] items-center justify-center text-gray-400 transition hover:bg-[#c42b1c] hover:text-[#fff] active:bg-[#c42b1c]/90"
         @click="sendDesktop('close')"
       >
         <UiIcon name="close" :size="15" />

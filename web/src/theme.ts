@@ -53,7 +53,7 @@ function switchTheme(next: Theme, origin?: { x: number; y: number }): void {
     window.matchMedia('(prefers-reduced-motion: reduce)').matches
   ) {
     applyTheme(next)
-    void getComputedStyle(root).color
+    getComputedStyle(root).getPropertyValue('color')
     finish()
     return
   }

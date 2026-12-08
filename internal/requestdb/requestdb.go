@@ -62,7 +62,7 @@ CREATE TABLE IF NOT EXISTS requests (
  cached_tokens INTEGER NOT NULL DEFAULT 0, proof_ms INTEGER NOT NULL DEFAULT 0, proof_lock_ms INTEGER NOT NULL DEFAULT 0,
  proof_interaction_ms INTEGER NOT NULL DEFAULT 0, proof_refresh_ms INTEGER NOT NULL DEFAULT 0, proof_compute_ms INTEGER NOT NULL DEFAULT 0,
  reply_tool INTEGER NOT NULL DEFAULT 0, reply_tool_calls INTEGER NOT NULL DEFAULT 0, reply_tool_continuations INTEGER NOT NULL DEFAULT 0,
- api_key TEXT NOT NULL DEFAULT '');
+ api_key TEXT NOT NULL DEFAULT '', upstream_calls TEXT NOT NULL DEFAULT '');
 CREATE INDEX IF NOT EXISTS requests_time ON requests(time);
 CREATE INDEX IF NOT EXISTS requests_model_time ON requests(model, time);
 CREATE INDEX IF NOT EXISTS requests_account_time ON requests(account, time);
@@ -100,6 +100,7 @@ type Row struct {
 	ReplyToolContinuations int
 	Error                  string
 	Attempts               []api.RequestAttempt
+	UpstreamCalls          []api.UpstreamCall
 }
 
 // write 是写入协程处理的一条用量或正文
@@ -311,16 +312,24 @@ func (store *Store) write(batch []write) (err error) {
 			if err != nil {
 				return err
 			}
+			upstreamCalls := ""
+			if row.UpstreamCalls != nil {
+				encodedCalls, err := json.Marshal(row.UpstreamCalls)
+				if err != nil {
+					return err
+				}
+				upstreamCalls = string(encodedCalls)
+			}
 			replyTool := 0
 			if row.ReplyTool {
 				replyTool = 1
 			}
-			result, err := tx.Exec(`INSERT OR IGNORE INTO requests VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			result, err := tx.Exec(`INSERT OR IGNORE INTO requests VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 				row.ID, row.Time.UnixMilli(), row.Protocol, row.Path, row.Model, row.Account, row.Channel, row.Status, row.State,
 				row.Duration.Milliseconds(), row.FirstEvent.Milliseconds(), row.Queue.Milliseconds(),
 				row.InputTokens, row.ReasoningTokens, row.ReplyTokens, row.TotalTokens, row.ToolCalls, row.Error, string(encoded),
 				row.CachedTokens, row.Proof.Total.Milliseconds(), row.Proof.Lock.Milliseconds(), row.Proof.Interaction.Milliseconds(),
-				row.Proof.Refresh.Milliseconds(), row.Proof.Compute.Milliseconds(), replyTool, row.ReplyToolCalls, row.ReplyToolContinuations, row.APIKey)
+				row.Proof.Refresh.Milliseconds(), row.Proof.Compute.Milliseconds(), replyTool, row.ReplyToolCalls, row.ReplyToolContinuations, row.APIKey, upstreamCalls)
 			if err != nil {
 				return err
 			}
@@ -525,8 +534,11 @@ func (store *Store) RequestBody(ctx context.Context, id string) (api.RequestBody
 	return body, nil
 }
 
-// gzipWriters 复用正文的 gzip 压缩器
-var gzipWriters = sync.Pool{New: func() any { return gzip.NewWriter(nil) }}
+// gzipWriters 复用正文的无状态 gzip 压缩器，避免每个池化写入器常驻 740 KiB 滑动窗口
+var gzipWriters = sync.Pool{New: func() any {
+	writer, _ := gzip.NewWriterLevel(nil, gzip.StatelessCompression)
+	return writer
+}}
 
 // compress 以 gzip 压缩一段正文
 func compress(text string) ([]byte, error) {

@@ -16,33 +16,37 @@ const label = computed(() =>
 </script>
 
 <template>
-  <div
-    v-if="camoufox.preparing"
-    role="status"
-    class="page-x border-b border-blue-500/30 bg-blue-500/10 py-2.5 text-sm text-blue-200 [scrollbar-gutter:stable]"
-  >
-    <div class="flex flex-wrap items-center justify-between gap-x-4 gap-y-1">
-      <span>{{ label }}</span>
-      <span v-if="sizeText" class="font-mono text-xs text-blue-300 tabular-nums">
-        {{ sizeText }}<template v-if="percent !== null"> · {{ percent }}%</template>
-      </span>
-    </div>
-    <CamoufoxProgressBar class="mt-2" :label="label" :percent="percent" :size-text="sizeText" />
-  </div>
-  <div
-    v-else-if="camoufox.error"
-    role="alert"
-    class="page-x flex flex-wrap items-center gap-x-4 gap-y-2 border-b border-red-500/30 bg-red-500/10 py-2.5 text-sm text-red-300 [scrollbar-gutter:stable]"
-  >
-    <p class="min-w-0 flex-1 break-words">
-      {{ t('camoufox.failed').replace('{reason}', logText(camoufox.error)) }}
-    </p>
-    <button
-      type="button"
-      class="shrink-0 rounded border border-red-500/40 px-3 py-1 text-xs font-medium text-red-200 transition hover:bg-red-500/20"
-      @click="emit('retry')"
+  <Transition name="notice" mode="out-in">
+    <div
+      v-if="camoufox.preparing"
+      key="preparing"
+      role="status"
+      class="pointer-events-auto w-full rounded border border-blue-500/50 bg-panel px-4 py-3 text-sm text-blue-200 shadow-xl sm:w-96"
     >
-      {{ t('camoufox.retry') }}
-    </button>
-  </div>
+      <div class="flex flex-wrap items-center justify-between gap-x-4 gap-y-1">
+        <span>{{ label }}</span>
+        <span v-if="sizeText" class="font-mono text-xs text-blue-300 tabular-nums">
+          {{ sizeText }}<template v-if="percent !== null"> · {{ percent }}%</template>
+        </span>
+      </div>
+      <CamoufoxProgressBar class="mt-2" :label="label" :percent="percent" :size-text="sizeText" />
+    </div>
+    <div
+      v-else-if="camoufox.error"
+      key="error"
+      role="alert"
+      class="pointer-events-auto flex w-full max-w-full items-start gap-3 rounded border border-red-500/50 bg-panel px-4 py-3 text-sm text-red-300 shadow-xl sm:w-96"
+    >
+      <p class="min-w-0 flex-1 break-words">
+        {{ t('camoufox.failed').replace('{reason}', logText(camoufox.error)) }}
+      </p>
+      <button
+        type="button"
+        class="shrink-0 rounded border border-red-500/40 px-3 py-1 text-xs font-medium text-red-200 transition hover:bg-red-500/20"
+        @click="emit('retry')"
+      >
+        {{ t('camoufox.retry') }}
+      </button>
+    </div>
+  </Transition>
 </template>

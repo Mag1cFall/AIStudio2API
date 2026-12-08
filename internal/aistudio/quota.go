@@ -13,6 +13,9 @@ import (
 
 const quotaResetTimezone = "America/Los_Angeles"
 
+// ShortLimitKind 是短期限额冷却的类型名，也是其冷却原因的前缀
+const ShortLimitKind = "短期限额"
+
 // PlanLimitKind 是套餐限额冷却的类型名，也是其冷却原因的前缀
 const PlanLimitKind = "套餐限额"
 
@@ -25,7 +28,7 @@ func RequestQuotaCooldown(reason string) bool {
 }
 
 // quotaCooldownKinds 是上游以 429 限制额度时冷却的类型名
-var quotaCooldownKinds = []string{"短期限额", "分钟限额", DailyLimitKind, PlanLimitKind, "无配额"}
+var quotaCooldownKinds = []string{ShortLimitKind, "分钟限额", DailyLimitKind, PlanLimitKind, "无配额"}
 
 // quotaCooldownReason 判断冷却原因是否来自上游 429 额度限制
 func quotaCooldownReason(reason string) bool {
@@ -80,6 +83,11 @@ type QuotaCooldown struct {
 	RequestSize int64
 }
 
+// ShouldRefreshBenefitTier 判断该冷却来自不带周期、重试时间与限额详情的 429，应触发该账户订阅状态刷新
+func (c QuotaCooldown) ShouldRefreshBenefitTier() bool {
+	return c.Kind == ShortLimitKind && c.Escalate
+}
+
 // QuotaCooldownForError 解析上游分钟或每日额度限制
 func QuotaCooldownForError(err error, now time.Time) (QuotaCooldown, bool) {
 	var rpcError *RPCError
@@ -94,7 +102,7 @@ func QuotaCooldownForError(err error, now time.Time) (QuotaCooldown, bool) {
 	message := strings.ToLower(rpcError.Message)
 	global := (strings.Contains(metadata, "_global") || strings.Contains(metadata, "perprojectperuser")) &&
 		!strings.Contains(metadata, "per_model") && !strings.Contains(metadata, "permodel") && !strings.Contains(metadata, "{model}")
-	until, kind := now.Add(time.Minute), "短期限额"
+	until, kind := now.Add(time.Minute), ShortLimitKind
 	for _, evidence := range []string{rpcError.Metadata["quota_unit"], rpcError.Metadata["quota_limit"], rpcError.Metadata["quota_metric"], message} {
 		evidence = strings.ToLower(evidence)
 		if dailyQuotaEvidence(evidence) {
@@ -114,7 +122,7 @@ func QuotaCooldownForError(err error, now time.Time) (QuotaCooldown, bool) {
 		until = now.Add(rpcError.RetryDelay)
 	} else if reset, ok := usageLimitReset(message); ok {
 		until, kind = now.Add(reset), PlanLimitKind
-	} else if kind == "短期限额" {
+	} else if kind == ShortLimitKind {
 		escalate = true
 		if rpcError.PerUserQuota || strings.Contains(message, "reached your usage limit") {
 			kind = PlanLimitKind

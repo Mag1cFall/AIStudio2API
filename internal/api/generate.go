@@ -273,17 +273,23 @@ func addSystemReminderParts(contents []aistudio.Content, pending []aistudio.Part
 	return append(pending, parts...)
 }
 
-// appendWithReminders 追加一条消息，待并入的 reminder 排在下一个 user 消息的函数结果之后
+// appendWithReminders 追加一条消息，待并入的 reminder 排在下一个 user 消息的函数结果之后；遇到 assistant 消息时先作为独立 user 轮落位，避免越过后续轮次向后漂移
 func appendWithReminders(contents []aistudio.Content, content aistudio.Content, reminders []aistudio.Part) ([]aistudio.Content, []aistudio.Part) {
-	if content.Role == aistudio.RoleUser && len(reminders) > 0 {
-		results := 0
-		for index, part := range content.Parts {
-			if part.FunctionResult != nil {
-				results = index + 1
+	if len(reminders) > 0 {
+		switch content.Role {
+		case aistudio.RoleUser:
+			results := 0
+			for index, part := range content.Parts {
+				if part.FunctionResult != nil {
+					results = index + 1
+				}
 			}
+			content.Parts = slices.Concat(content.Parts[:results], reminders, content.Parts[results:])
+			reminders = nil
+		case aistudio.RoleAssistant:
+			contents = append(contents, aistudio.Content{Role: aistudio.RoleUser, Parts: reminders})
+			reminders = nil
 		}
-		content.Parts = slices.Concat(content.Parts[:results], reminders, content.Parts[results:])
-		reminders = nil
 	}
 	return append(contents, content), reminders
 }

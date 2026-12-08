@@ -445,6 +445,7 @@ type AccountSelection struct {
 	AccountID         string
 	ResourceID        string
 	AllowedAccountIDs []string
+	keyAllowed        []string
 	// PreferredAccountID 是可用时先于其他账户选择的账户
 	PreferredAccountID string
 	// PreferredAccountIDs 是按优先级排序的偏好账户列表，非空时优先于 PreferredAccountID
@@ -633,6 +634,17 @@ type AccountPool struct {
 	sessions singleflight.Group
 	// fileBindMu 串行化文件绑定，使公开文件名的重名检查与绑定成为一步
 	fileBindMu sync.Mutex
+	// shortQuotaObserver 在账户收到不带详情的 429 时被调用，由运行时在后台刷新该账户的订阅状态
+	shortQuotaObserver atomic.Pointer[func(string)]
+}
+
+// SetShortQuotaObserver 设置账户收到不带详情的 429 时的回调，fn 为空时清除
+func (p *AccountPool) SetShortQuotaObserver(fn func(string)) {
+	if fn == nil {
+		p.shortQuotaObserver.Store(nil)
+		return
+	}
+	p.shortQuotaObserver.Store(&fn)
 }
 
 // AccountLease 表示一个账户请求槽位
@@ -1421,7 +1433,7 @@ func (p *AccountPool) AcquireAccount(ctx context.Context, accountID string) (*Ac
 func (p *AccountPool) AcquireFor(ctx context.Context, selection AccountSelection) (*AccountLease, error) {
 	selection = p.ScopedSelection(ctx, selection)
 	if selection.ResourceID != "" {
-		if err := p.refreshResource(ctx, selection.ResourceID); err != nil {
+		if err := p.refreshSelectionResource(ctx, selection); err != nil {
 			return nil, err
 		}
 	}
@@ -1518,7 +1530,7 @@ func (p *AccountPool) resourceOwners() []string {
 func (p *AccountPool) TryAcquireFor(ctx context.Context, selection AccountSelection) (*AccountLease, bool, error) {
 	selection = p.ScopedSelection(ctx, selection)
 	if selection.ResourceID != "" {
-		if err := p.refreshResource(ctx, selection.ResourceID); err != nil {
+		if err := p.refreshSelectionResource(ctx, selection); err != nil {
 			return nil, false, err
 		}
 	}
@@ -2402,6 +2414,19 @@ func (p *AccountPool) SetCatalog(accountID string, tier BenefitTier, models []Mo
 				}
 			}
 		}
+		if tierChanged {
+			for scope, state := range runtimeState.Cooldowns {
+				switch {
+				case strings.HasPrefix(state.Reason, ShortLimitKind+": "):
+					delete(runtimeState.Cooldowns, scope)
+					runtimeChanged = true
+				case state.Fallback != nil && strings.HasPrefix(state.Fallback.Reason, ShortLimitKind+": "):
+					state.Fallback = nil
+					runtimeState.Cooldowns[scope] = state
+					runtimeChanged = true
+				}
+			}
+		}
 		runtimeState.BenefitTier = tier
 		runtimeState.CatalogFingerprint = fingerprint
 		if runtimeState.Restricted != "" && !verificationRestriction(runtimeState.Restricted) {
@@ -2872,6 +2897,7 @@ func (p *AccountPool) MarkQuotaCooldownIfGeneration(
 	}
 	var until time.Time
 	changed := false
+	applied := false
 	_, err := p.updateRuntime(accountID, func(account *Account, runtimeState *accountRuntimeState) (bool, func(*Account), error) {
 		if generation != account.modelAccessGeneration {
 			return false, nil, nil
@@ -2920,8 +2946,14 @@ func (p *AccountPool) MarkQuotaCooldownIfGeneration(
 		currentAccess.CheckedAt = checkedAt
 		runtimeState.ModelAccess[modelAccessScope] = currentAccess
 		runtimeState.Cooldowns[modelAccessScope] = next
+		applied = true
 		return true, nil, nil
 	})
+	if err == nil && applied && cooldown.ShouldRefreshBenefitTier() {
+		if observer := p.shortQuotaObserver.Load(); observer != nil && *observer != nil {
+			(*observer)(accountID)
+		}
+	}
 	return until, changed, err
 }
 
@@ -3377,7 +3409,7 @@ func (p *AccountPool) ClassifyCandidates(
 	selection = p.ScopedSelection(ctx, selection)
 	selection.ModelID = strings.TrimPrefix(strings.TrimSpace(selection.ModelID), "models/")
 	if selection.ResourceID != "" {
-		if err := p.refreshResource(ctx, selection.ResourceID); err != nil {
+		if err := p.refreshSelectionResource(ctx, selection); err != nil {
 			return AccountCandidateGroups{}, err
 		}
 	}
@@ -3710,7 +3742,7 @@ func (p *AccountPool) selectionIndicesLocked(selection AccountSelection) ([]int,
 	accountID := strings.TrimSpace(selection.AccountID)
 	if selection.ResourceID != "" {
 		owner, exists := p.resources[selection.ResourceID]
-		if !exists {
+		if !exists || selection.keyAllowed != nil && !slices.Contains(selection.keyAllowed, owner) {
 			return nil, ErrResourceNotFound
 		}
 		if accountID != "" && accountID != owner {
@@ -4527,26 +4559,42 @@ func (p *AccountPool) refreshAccountRuntimes(ctx context.Context, accounts []*Ac
 }
 
 func (p *AccountPool) refreshResource(ctx context.Context, resourceID string) error {
+	return p.refreshScopedResource(ctx, resourceID, false, nil)
+}
+
+func (p *AccountPool) refreshSelectionResource(ctx context.Context, selection AccountSelection) error {
+	if selection.keyAllowed == nil {
+		return p.refreshResource(ctx, selection.ResourceID)
+	}
+	return p.refreshScopedResource(ctx, selection.ResourceID, true, accountSet(selection.keyAllowed))
+}
+
+func (p *AccountPool) refreshScopedResource(ctx context.Context, resourceID string, bound bool, allowed map[string]struct{}) error {
 	resourceID = strings.TrimSpace(resourceID)
 	p.mu.Lock()
 	ownerID, exists := p.resources[resourceID]
 	owner := p.byID[ownerID]
 	p.mu.Unlock()
-	if exists && owner != nil {
-		if err := p.refreshAccountRuntime(ctx, owner); err != nil {
-			if errors.Is(err, ErrAccountNotFound) {
-				p.markStaleAccountUnavailable(owner)
-				return fmt.Errorf("%w: %s", ErrResourceNotFound, resourceID)
-			}
-			return err
+	if exists {
+		if bound && !accountAllowed(allowed, ownerID) {
+			return fmt.Errorf("%w: %s", ErrResourceNotFound, resourceID)
 		}
-		return nil
+		if owner != nil {
+			if err := p.refreshAccountRuntime(ctx, owner); err != nil {
+				if errors.Is(err, ErrAccountNotFound) {
+					p.markStaleAccountUnavailable(owner)
+					return fmt.Errorf("%w: %s", ErrResourceNotFound, resourceID)
+				}
+				return err
+			}
+			return nil
+		}
 	}
-	refreshErr := p.refreshAllRuntimes(ctx)
+	refreshErr := p.refreshRuntimes(ctx, bound, allowed)
 	p.mu.Lock()
-	_, found := p.resources[resourceID]
+	ownerID, found := p.resources[resourceID]
 	p.mu.Unlock()
-	if found {
+	if found && (!bound || accountAllowed(allowed, ownerID)) {
 		return nil
 	}
 	return refreshErr

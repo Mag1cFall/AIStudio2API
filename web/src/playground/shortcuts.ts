@@ -1,11 +1,8 @@
 import { onActivated, onDeactivated, onMounted, onUnmounted, ref, watch, type Ref } from 'vue'
+import { editable } from '@/keyboard'
 import { useMediaQuery } from './media-query'
 
-// editable 判断键盘事件目标是否为可输入元素
-export function editable(target: EventTarget | null): boolean {
-  const element = target as HTMLElement
-  return element.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(element.tagName)
-}
+export { editable }
 
 // useRunSettingsPanel 与官网一致：960 px 以下运行设置为右侧滑出面板，Ctrl+Shift+S 切换面板，/ 由 focusInput 聚焦页面主输入框并返回是否已聚焦，其余按键交给 onKey；页面显示期间监听按键
 export function useRunSettingsPanel(

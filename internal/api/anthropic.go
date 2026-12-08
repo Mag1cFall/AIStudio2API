@@ -374,7 +374,14 @@ func (request anthropicRequest) toGenerateRequest(id string) (aistudio.GenerateR
 				return aistudio.GenerateRequest{}, fmt.Errorf("system message: %w", err)
 			}
 			if strings.TrimSpace(text) != "" {
-				reminders = addSystemReminder(contents, reminders, text)
+				if len(contents) == 0 {
+					if system != "" {
+						system += "\n"
+					}
+					system += text
+				} else {
+					reminders = addSystemReminder(contents, reminders, text)
+				}
 			}
 			continue
 		}

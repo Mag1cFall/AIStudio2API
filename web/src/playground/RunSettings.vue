@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useI18n, type TranslationKey } from '@/i18n'
 import DisclosureChevron from '@/components/DisclosureChevron.vue'
@@ -10,12 +10,13 @@ import UiSlider from '@/playground/ui/UiSlider.vue'
 import UiSwitch from '@/playground/ui/UiSwitch.vue'
 import EnvironmentSettings from './EnvironmentSettings.vue'
 import GetCodeDialog from './GetCodeDialog.vue'
-import JsonEditorDialog from './JsonEditorDialog.vue'
 import ModelCard from './ModelCard.vue'
 import RunSettingsFrame from './RunSettingsFrame.vue'
 import SafetyDialog from './SafetyDialog.vue'
 import SystemInstructions from './SystemInstructions.vue'
 import ThinkingBudgetSetting from './ThinkingBudgetSetting.vue'
+
+const JsonEditorDialog = defineAsyncComponent(() => import('./JsonEditorDialog.vue'))
 import {
   Capability,
   hasCode,
@@ -230,11 +231,13 @@ const imageQualities: { value: ImageQuality; label: string }[] = [
   { value: 'high', label: 'pg.high' },
 ]
 
-// systemSubtitle 是系统指令卡片的副标题，模型不支持系统指令时与官网一样写明不支持
+// systemSubtitle 是系统指令卡片的副标题，未选中模型时不显示，模型不支持系统指令时与官网一样写明不支持
 const systemSubtitle = computed(() =>
-  can(Capability.SystemInstruction)
-    ? settings.value.systemInstruction.trim().split('\n')[0] || t('pg.systemHint')
-    : t('pg.systemNotSupported'),
+  !model.value
+    ? ''
+    : can(Capability.SystemInstruction)
+      ? settings.value.systemInstruction.trim().split('\n')[0] || t('pg.systemHint')
+      : t('pg.systemNotSupported'),
 )
 // temperatureTooltip 是温度滑块的说明
 const temperatureTooltip = computed(() => {
@@ -346,7 +349,9 @@ watch(schemaOpen, (open) => {
       />
       <div class="system-instructions-panel">
         <button
-          v-tooltip.left="can(Capability.SystemInstruction) ? '' : t('pg.systemUnsupported')"
+          v-tooltip.left="
+            model && !can(Capability.SystemInstruction) ? t('pg.systemUnsupported') : ''
+          "
           type="button"
           class="settings-card system-instructions-card"
           :class="{ 'disabled-interactive': !can(Capability.SystemInstruction) }"
@@ -354,7 +359,7 @@ watch(schemaOpen, (open) => {
           @click="can(Capability.SystemInstruction) && (systemOpen = true)"
         >
           <span class="title">{{ t('pg.systemInstructions') }}</span>
-          <span class="subtitle">{{ systemSubtitle }}</span>
+          <span v-if="systemSubtitle" class="subtitle">{{ systemSubtitle }}</span>
         </button>
         <label
           v-if="comparing"
@@ -954,11 +959,13 @@ watch(schemaOpen, (open) => {
   <SystemInstructions v-model:open="systemOpen" />
   <SafetyDialog v-model:open="safetyOpen" />
   <JsonEditorDialog
+    v-if="schemaOpen"
     v-model:open="schemaOpen"
     v-model:text="settings.responseSchema"
     kind="schema"
   />
   <JsonEditorDialog
+    v-if="functionsOpen"
     v-model:open="functionsOpen"
     v-model:text="settings.functionDeclarations"
     kind="functions"

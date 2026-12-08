@@ -115,7 +115,7 @@ const agentName = computed(() => {
   color: var(--color-v3-text);
   cursor: pointer;
   text-align: start;
-  transition: all 0.2s ease;
+  transition: box-shadow 0.2s ease;
 }
 
 .model-selector-card.side-by-side:hover {

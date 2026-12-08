@@ -57,6 +57,8 @@ type pageDocument struct {
 	icons     []pageIcon
 	// lang 是 html 元素的 lang 属性
 	lang string
+	// baseURI 是文档首个带 href 属性的 base 元素解析后的地址，没有时为空
+	baseURI string
 	// symbolsFont 是文档内联样式中 Google Symbols 字体的地址
 	symbolsFont string
 }
@@ -108,9 +110,12 @@ func parsePageDocument(body []byte, pageURL string) pageDocument {
 				}
 			}
 		case atom.Base:
-			if href, ok := attributes["href"]; ok {
-				if parsed, err := base.Parse(href); err == nil {
-					base = parsed
+			if document.baseURI == "" {
+				if href, ok := attributes["href"]; ok {
+					if parsed, err := base.Parse(strings.TrimSpace(href)); err == nil {
+						base = parsed
+						document.baseURI = parsed.String()
+					}
 				}
 			}
 		case atom.Link:

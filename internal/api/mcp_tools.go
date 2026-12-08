@@ -1,124 +1,288 @@
 package api
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"slices"
 	"strings"
-	"sync"
-
-	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"sync/atomic"
+	"time"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
 )
 
-// mcpHeaderTransport 为发往 MCP 服务器主机的请求加上请求给出的头，schemas 不为 nil 时从响应中记下 tools/list 结果里各工具原样的 inputSchema
-type mcpHeaderTransport struct {
-	base    http.RoundTripper
-	host    string
-	headers map[string]string
-	schemas *mcpToolSchemas
+const mcpProtocolVersion = "2025-06-18"
+
+// mcpToolAnnotations 是 MCP 工具声明中的行为提示
+type mcpToolAnnotations struct {
+	ReadOnlyHint bool `json:"readOnlyHint"`
 }
 
-func (t mcpHeaderTransport) RoundTrip(request *http.Request) (*http.Response, error) {
-	if request.URL.Host != t.host {
-		return t.base.RoundTrip(request)
-	}
-	request = request.Clone(request.Context())
-	for name, value := range t.headers {
-		request.Header.Set(name, value)
-	}
-	response, err := t.base.RoundTrip(request)
-	if err == nil && t.schemas != nil {
-		response.Body = &mcpRecordedBody{ReadCloser: response.Body, schemas: t.schemas, stream: strings.HasPrefix(response.Header.Get("Content-Type"), "text/event-stream")}
-	}
-	return response, err
+// mcpTool 是 MCP 服务器 tools/list 返回的工具定义，InputSchema 保留原始 JSON 属性顺序
+type mcpTool struct {
+	Name        string              `json:"name"`
+	Description string              `json:"description,omitempty"`
+	InputSchema json.RawMessage     `json:"inputSchema"`
+	Annotations *mcpToolAnnotations `json:"annotations,omitempty"`
 }
 
-// mcpToolSchemas 是 MCP 服务器 tools/list 结果中各工具原样的 inputSchema，键为工具名；SDK 把 inputSchema 解码为 map、属性按字母重排，属性顺序取这里的原文
-type mcpToolSchemas struct {
-	mu      sync.Mutex
-	schemas map[string]json.RawMessage
+// mcpClient 是基于标准库 HTTP/SSE 的 MCP Streamable HTTP 会话客户端
+type mcpClient struct {
+	endpoint  string
+	host      string
+	headers   map[string]string
+	transport *http.Transport
+	http      *http.Client
+	sessionID string
+	protocol  string
+	nextID    atomic.Int64
 }
 
-// record 从一条 JSON-RPC 消息中记下 tools/list 结果里各工具的 inputSchema
-func (schemas *mcpToolSchemas) record(message []byte) {
-	var response struct {
-		Result struct {
-			Tools []struct {
-				Name        string          `json:"name"`
-				InputSchema json.RawMessage `json:"inputSchema"`
-			} `json:"tools"`
-		} `json:"result"`
-	}
-	if json.Unmarshal(message, &response) != nil {
-		return
-	}
-	schemas.mu.Lock()
-	defer schemas.mu.Unlock()
-	for _, tool := range response.Result.Tools {
-		if schemas.schemas == nil {
-			schemas.schemas = map[string]json.RawMessage{}
-		}
-		schemas.schemas[tool.Name] = tool.InputSchema
-	}
+type mcpRPCError struct {
+	Code    int    `json:"code"`
+	Message string `json:"message"`
 }
 
-// schema 返回工具 name 原样的 inputSchema
-func (schemas *mcpToolSchemas) schema(name string) json.RawMessage {
-	schemas.mu.Lock()
-	defer schemas.mu.Unlock()
-	return schemas.schemas[name]
+func (e *mcpRPCError) Error() string {
+	return fmt.Sprintf("jsonrpc error %d: %s", e.Code, e.Message)
 }
 
-// mcpRecordedBody 是 MCP 服务器的响应正文，SDK 读到完整的 JSON 正文或事件流中的一个完整事件时记下其中的 tools/list 结果
-type mcpRecordedBody struct {
-	io.ReadCloser
-	schemas *mcpToolSchemas
-	stream  bool
-	pending []byte
+type mcpRPCResponse struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id"`
+	Result  json.RawMessage `json:"result"`
+	Error   *mcpRPCError    `json:"error"`
 }
 
-func (body *mcpRecordedBody) Read(buffer []byte) (int, error) {
-	read, err := body.ReadCloser.Read(buffer)
-	body.pending = append(body.pending, buffer[:read]...)
-	if body.stream {
-		body.pending = bytes.ReplaceAll(body.pending, []byte("\r\n"), []byte("\n"))
-		for {
-			end := bytes.Index(body.pending, []byte("\n\n"))
-			if end < 0 {
-				break
+// connectMCP 经出口代理以服务器的 URL 与头连接 MCP 服务器并完成初始化握手，连接错误以随后调用的方法名说明
+func (s *server) connectMCP(ctx context.Context, server aistudio.MCPServer, method string) (*mcpClient, error) {
+	base := http.DefaultTransport.(*http.Transport).Clone()
+	base.Proxy = nil
+	if s.config.EgressProxy != nil {
+		if proxy := s.config.EgressProxy(); proxy != "" {
+			proxyURL, err := url.Parse(proxy)
+			if err != nil {
+				return nil, fmt.Errorf("mcp server %q egress proxy: %w", server.Name, err)
 			}
-			body.event(body.pending[:end])
-			body.pending = body.pending[end+2:]
+			base.Proxy = http.ProxyURL(proxyURL)
 		}
 	}
-	if err == io.EOF {
-		if body.stream {
-			body.event(body.pending)
-		} else {
-			body.schemas.record(body.pending)
-		}
-		body.pending = nil
+	endpoint, err := url.Parse(server.URL)
+	if err != nil {
+		base.CloseIdleConnections()
+		return nil, fmt.Errorf("mcp server %q url: %w", server.Name, err)
 	}
-	return read, err
+	client := &mcpClient{
+		endpoint:  server.URL,
+		host:      endpoint.Host,
+		headers:   server.Headers,
+		transport: base,
+		protocol:  mcpProtocolVersion,
+	}
+	client.http = &http.Client{
+		Transport: base,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return errors.New("stopped after 10 redirects")
+			}
+			if req.URL.Host != client.host {
+				for name := range client.headers {
+					req.Header.Del(name)
+				}
+				req.Header.Del("Mcp-Session-Id")
+			}
+			return nil
+		},
+	}
+	if err := client.initialize(ctx); err != nil {
+		client.close()
+		return nil, fmt.Errorf("mcp server %q %s: %w", server.Name, method, err)
+	}
+	return client, nil
 }
 
-// event 记下事件流中一个事件的 data 行连成的消息
-func (body *mcpRecordedBody) event(event []byte) {
-	var data [][]byte
-	for line := range bytes.SplitSeq(event, []byte("\n")) {
-		if value, ok := bytes.CutPrefix(line, []byte("data:")); ok {
-			data = append(data, bytes.TrimPrefix(value, []byte(" ")))
+func (c *mcpClient) setHeaders(req *http.Request) {
+	if req.URL.Host == c.host {
+		for name, value := range c.headers {
+			req.Header.Set(name, value)
 		}
 	}
-	if len(data) > 0 {
-		body.schemas.record(bytes.Join(data, []byte("\n")))
+	if c.sessionID != "" {
+		req.Header.Set("Mcp-Session-Id", c.sessionID)
+	}
+	if c.protocol != "" {
+		req.Header.Set("MCP-Protocol-Version", c.protocol)
+	}
+}
+
+func (c *mcpClient) initialize(ctx context.Context) error {
+	params := map[string]any{
+		"protocolVersion": mcpProtocolVersion,
+		"capabilities":    map[string]any{},
+		"clientInfo":      map[string]any{"name": "aistudio2api", "version": ""},
+	}
+	raw, sessionID, err := c.call(ctx, "initialize", params)
+	if err != nil {
+		return err
+	}
+	if sessionID != "" {
+		c.sessionID = sessionID
+	}
+	var initResult struct {
+		ProtocolVersion string `json:"protocolVersion"`
+	}
+	if json.Unmarshal(raw, &initResult) == nil && initResult.ProtocolVersion != "" {
+		c.protocol = initResult.ProtocolVersion
+	}
+	return c.notify(ctx, "notifications/initialized", nil)
+}
+
+func (c *mcpClient) notify(ctx context.Context, method string, params any) error {
+	payload := map[string]any{"jsonrpc": "2.0", "method": method}
+	if params != nil {
+		payload["params"] = params
+	}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint, bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	c.setHeaders(req)
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	return nil
+}
+
+func (c *mcpClient) call(ctx context.Context, method string, params any) (json.RawMessage, string, error) {
+	id := c.nextID.Add(1)
+	payload := map[string]any{"jsonrpc": "2.0", "id": id, "method": method}
+	if params != nil {
+		payload["params"] = params
+	}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return nil, "", err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint, bytes.NewReader(body))
+	if err != nil {
+		return nil, "", err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	c.setHeaders(req)
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return nil, "", err
+	}
+	defer resp.Body.Close()
+	sessionID := resp.Header.Get("Mcp-Session-Id")
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		if msg := strings.TrimSpace(string(snippet)); msg != "" {
+			return nil, sessionID, fmt.Errorf("HTTP %d: %s", resp.StatusCode, msg)
+		}
+		return nil, sessionID, fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	wantID := fmt.Sprintf("%d", id)
+	ct := strings.ToLower(resp.Header.Get("Content-Type"))
+	if strings.HasPrefix(ct, "text/event-stream") {
+		msg, err := readMCPSSE(resp.Body, wantID)
+		if err != nil {
+			return nil, sessionID, err
+		}
+		if msg.Error != nil {
+			return nil, sessionID, msg.Error
+		}
+		return msg.Result, sessionID, nil
+	}
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, sessionID, err
+	}
+	var msg mcpRPCResponse
+	if err := json.Unmarshal(raw, &msg); err != nil {
+		return nil, sessionID, err
+	}
+	if msg.Error != nil {
+		return nil, sessionID, msg.Error
+	}
+	return msg.Result, sessionID, nil
+}
+
+// readMCPSSE 从 MCP Streamable HTTP 的 SSE 流中读取与 wantID 对应的 JSON-RPC 响应
+func readMCPSSE(r io.Reader, wantID string) (mcpRPCResponse, error) {
+	scanner := bufio.NewScanner(r)
+	scanner.Buffer(make([]byte, 0, 64<<10), 16<<20)
+	var dataLines [][]byte
+	flush := func() (mcpRPCResponse, bool, error) {
+		if len(dataLines) == 0 {
+			return mcpRPCResponse{}, false, nil
+		}
+		payload := bytes.Join(dataLines, []byte("\n"))
+		dataLines = dataLines[:0]
+		var msg mcpRPCResponse
+		if err := json.Unmarshal(payload, &msg); err != nil {
+			return mcpRPCResponse{}, false, nil
+		}
+		if len(msg.ID) > 0 && strings.TrimSpace(string(msg.ID)) == wantID {
+			return msg, true, nil
+		}
+		return mcpRPCResponse{}, false, nil
+	}
+	for scanner.Scan() {
+		line := bytes.TrimSuffix(scanner.Bytes(), []byte("\r"))
+		if len(line) == 0 {
+			if msg, ok, err := flush(); ok || err != nil {
+				return msg, err
+			}
+			continue
+		}
+		if value, ok := bytes.CutPrefix(line, []byte("data:")); ok {
+			dataLines = append(dataLines, bytes.Clone(bytes.TrimPrefix(value, []byte(" "))))
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return mcpRPCResponse{}, err
+	}
+	if msg, ok, err := flush(); ok || err != nil {
+		return msg, err
+	}
+	return mcpRPCResponse{}, errors.New("mcp stream closed without response")
+}
+
+func (c *mcpClient) close() {
+	if c.sessionID != "" {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		if req, err := http.NewRequestWithContext(ctx, http.MethodDelete, c.endpoint, nil); err == nil {
+			c.setHeaders(req)
+			if resp, err := c.http.Do(req); err == nil {
+				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+				_ = resp.Body.Close()
+			}
+		}
+	}
+	if c.transport != nil {
+		c.transport.CloseIdleConnections()
 	}
 }
 
@@ -159,51 +323,36 @@ func (s *server) resolveMCPTools(ctx context.Context, request aistudio.GenerateR
 	return request, nil
 }
 
-// connectMCP 经出口代理以服务器的 URL 与头连接 MCP 服务器，连接错误以随后调用的方法名说明；schemas 不为 nil 时记下 tools/list 结果中原样的 inputSchema
-func (s *server) connectMCP(ctx context.Context, server aistudio.MCPServer, method string, schemas *mcpToolSchemas) (*mcp.ClientSession, error) {
-	base := http.DefaultTransport.(*http.Transport).Clone()
-	base.Proxy = nil
-	if s.config.EgressProxy != nil {
-		if proxy := s.config.EgressProxy(); proxy != "" {
-			proxyURL, err := url.Parse(proxy)
-			if err != nil {
-				return nil, fmt.Errorf("mcp server %q egress proxy: %w", server.Name, err)
-			}
-			base.Proxy = http.ProxyURL(proxyURL)
-		}
-	}
-	endpoint, err := url.Parse(server.URL)
-	if err != nil {
-		return nil, fmt.Errorf("mcp server %q url: %w", server.Name, err)
-	}
-	client := mcp.NewClient(&mcp.Implementation{Name: "aistudio2api"}, nil)
-	transport := &mcp.StreamableClientTransport{
-		Endpoint:             server.URL,
-		HTTPClient:           &http.Client{Transport: mcpHeaderTransport{base: base, host: endpoint.Host, headers: server.Headers, schemas: schemas}},
-		DisableStandaloneSSE: true,
-	}
-	session, err := client.Connect(ctx, transport, nil)
-	if err != nil {
-		return nil, fmt.Errorf("mcp server %q %s: %w", server.Name, method, err)
-	}
-	return session, nil
-}
-
 // listMCPTools 读取 MCP 服务器 tools/list 返回的全部工具，各工具的 InputSchema 为响应中原样的 JSON
-func (s *server) listMCPTools(ctx context.Context, server aistudio.MCPServer) ([]*mcp.Tool, error) {
-	schemas := &mcpToolSchemas{}
-	session, err := s.connectMCP(ctx, server, "tools/list", schemas)
+func (s *server) listMCPTools(ctx context.Context, server aistudio.MCPServer) ([]*mcpTool, error) {
+	session, err := s.connectMCP(ctx, server, "tools/list")
 	if err != nil {
 		return nil, err
 	}
-	defer session.Close()
-	var tools []*mcp.Tool
-	for tool, err := range session.Tools(ctx, nil) {
+	defer session.close()
+	var tools []*mcpTool
+	cursor := ""
+	for {
+		var params any
+		if cursor != "" {
+			params = map[string]any{"cursor": cursor}
+		}
+		raw, _, err := session.call(ctx, "tools/list", params)
 		if err != nil {
 			return nil, fmt.Errorf("mcp server %q tools/list: %w", server.Name, err)
 		}
-		tool.InputSchema = schemas.schema(tool.Name)
-		tools = append(tools, tool)
+		var page struct {
+			Tools      []*mcpTool `json:"tools"`
+			NextCursor string     `json:"nextCursor"`
+		}
+		if err := json.Unmarshal(raw, &page); err != nil {
+			return nil, fmt.Errorf("mcp server %q tools/list: %w", server.Name, err)
+		}
+		tools = append(tools, page.Tools...)
+		if page.NextCursor == "" {
+			break
+		}
+		cursor = page.NextCursor
 	}
 	return tools, nil
 }
@@ -214,19 +363,30 @@ func (s *server) callMCPTool(ctx context.Context, server aistudio.MCPServer, nam
 	if err := json.Unmarshal([]byte(arguments), &values); err != nil {
 		return "", false, fmt.Errorf("mcp tool %q arguments: %w", name, err)
 	}
-	session, err := s.connectMCP(ctx, server, "tools/call "+name, nil)
+	session, err := s.connectMCP(ctx, server, "tools/call "+name)
 	if err != nil {
 		return "", false, err
 	}
-	defer session.Close()
-	result, err := session.CallTool(ctx, &mcp.CallToolParams{Name: name, Arguments: values})
+	defer session.close()
+	raw, _, err := session.call(ctx, "tools/call", map[string]any{"name": name, "arguments": values})
 	if err != nil {
+		return "", false, fmt.Errorf("mcp server %q tools/call %s: %w", server.Name, name, err)
+	}
+	var result struct {
+		Content []struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		} `json:"content"`
+		StructuredContent any  `json:"structuredContent"`
+		IsError           bool `json:"isError"`
+	}
+	if err := json.Unmarshal(raw, &result); err != nil {
 		return "", false, fmt.Errorf("mcp server %q tools/call %s: %w", server.Name, name, err)
 	}
 	var output strings.Builder
 	for _, content := range result.Content {
-		if text, ok := content.(*mcp.TextContent); ok {
-			output.WriteString(text.Text)
+		if content.Type == "text" {
+			output.WriteString(content.Text)
 		}
 	}
 	if output.Len() == 0 && result.StructuredContent != nil {
@@ -243,7 +403,7 @@ type mcpApprovalFilter struct {
 }
 
 // matches 返回过滤给出条件且工具满足全部条件
-func (filter *mcpApprovalFilter) matches(tool *mcp.Tool) bool {
+func (filter *mcpApprovalFilter) matches(tool *mcpTool) bool {
 	if filter == nil || len(filter.ToolNames) == 0 && filter.ReadOnly == nil {
 		return false
 	}
@@ -284,7 +444,7 @@ func parseMCPApproval(raw json.RawMessage) (mcpApproval, error) {
 }
 
 // required 返回调用该工具前是否需要批准
-func (approval mcpApproval) required(tool *mcp.Tool) bool {
+func (approval mcpApproval) required(tool *mcpTool) bool {
 	return !approval.never && (approval.always.matches(tool) || !approval.skip.matches(tool))
 }
 

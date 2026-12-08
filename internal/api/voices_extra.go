@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"slices"
 	"strings"
-	"time"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
 )
@@ -73,12 +72,12 @@ func (s *server) remixBase(model aistudio.Model, base, input string) (string, st
 	if storedVoiceID(base) {
 		stored, err := s.voices.get(base)
 		if err != nil {
-			return "", "", fmt.Errorf("voice.base_voice %q was not found", base)
+			return "", "", fmt.Errorf("voice.prompted.base_voice %q was not found", base)
 		}
 		return stored.BaseVoice, stored.Input + "\n" + input, nil
 	}
 	if !slices.ContainsFunc(model.VoiceDetails, func(voice aistudio.VoiceDetail) bool { return voice.Name == base }) {
-		return "", "", fmt.Errorf("voice.base_voice %q is not a prebuilt voice of model %s", base, model.ID)
+		return "", "", fmt.Errorf("voice.prompted.base_voice %q is not a prebuilt voice of model %s", base, model.ID)
 	}
 	return base, input, nil
 }
@@ -91,7 +90,7 @@ type replicatedAudio struct {
 
 // createReplicatedVoice 按 Gemini API CreateVoice 的 replicated 声音创建声音：文本模型听取样本录音，写出描述并选出最接近的预置音色，之后与 prompted 声音相同
 // 约束：确认录音只检查存在
-func (s *server) createReplicatedVoice(w http.ResponseWriter, r *http.Request, displayName, requestedModel, language string, raw json.RawMessage) {
+func (s *server) createReplicatedVoice(w http.ResponseWriter, r *http.Request, meta voiceMetadata, raw json.RawMessage) {
 	var replicated struct {
 		SourceAudio  *replicatedAudio `json:"source_audio"`
 		ConsentAudio *replicatedAudio `json:"consent_audio"`
@@ -117,7 +116,7 @@ func (s *server) createReplicatedVoice(w http.ResponseWriter, r *http.Request, d
 		}
 		return
 	}
-	model, err := voiceDesignModel(models, requestedModel)
+	model, err := voiceDesignModel(models, meta.Model)
 	if err != nil {
 		writeGeminiError(w, http.StatusBadRequest, "INVALID_ARGUMENT", err.Error())
 		return
@@ -129,17 +128,14 @@ func (s *server) createReplicatedVoice(w http.ResponseWriter, r *http.Request, d
 		}
 		return
 	}
-	sample, err := s.voiceSample(r.Context(), model.ID, base, description, voiceReplicaLine, language)
+	sample, err := s.voiceSample(r.Context(), model.ID, base, description, voiceReplicaLine, meta.LanguageCode)
 	if err != nil {
 		if shouldWriteRequestError(r, err) {
 			writeGeminiRequestError(w, err)
 		}
 		return
 	}
-	voice := storedVoice{
-		ID: newCustomVoiceID(), Type: "replicated", DisplayName: cmp.Or(strings.TrimSpace(displayName), "Custom Voice"),
-		Input: description, BaseVoice: base, Model: model.ID, LanguageCode: strings.TrimSpace(language), CreateTime: time.Now(),
-	}
+	voice := newStoredVoice("replicated", description, base, "", model.ID, meta)
 	if err := s.voices.save(voice, sample); err != nil {
 		writeGeminiError(w, http.StatusInternalServerError, "INTERNAL", err.Error())
 		return

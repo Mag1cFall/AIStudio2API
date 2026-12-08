@@ -2,6 +2,7 @@
 import { computed, onUnmounted, ref, watch } from 'vue'
 import { api } from '@/api'
 import { channelLabelKey, useI18n, type TranslationKey } from '@/i18n'
+import { clearSearchOnEscape } from '@/keyboard'
 import { splitReason } from '@/cooldowns'
 import { formatLogNumber } from '@/logs'
 import { usePaged } from '@/paging'
@@ -16,6 +17,7 @@ const props = defineProps<{
   cooldowns: Cooldown[]
   requests: RequestSummary[]
   loading: boolean
+  refreshing: boolean
   cooldownError: string
   requestError: string
 }>()
@@ -27,7 +29,13 @@ const emit = defineEmits<{
 
 const { locale, t, errorText, logText } = useI18n()
 const cancelling = ref('')
-const refreshing = ref(false)
+let refreshLocked = false
+watch(
+  () => props.refreshing,
+  (busy) => {
+    if (!busy) refreshLocked = false
+  },
+)
 const search = ref('')
 const selectedCategory = ref('')
 const cooldownModel = ref('')
@@ -207,11 +215,11 @@ function formatTime(value: string): string {
   return timeFormat.value.format(new Date(value))
 }
 
-// refresh 请求刷新数据，图标短暂旋转确认点击
+// refresh 请求刷新数据，请求期间锁定防连点，转圈跟随真实请求完成态
 function refresh(): void {
-  refreshing.value = true
+  if (props.refreshing || refreshLocked) return
+  refreshLocked = true
   emit('refresh')
-  window.setTimeout(() => (refreshing.value = false), 600)
 }
 
 // cancelRequest 停止活动请求并刷新摘要
@@ -319,14 +327,20 @@ async function confirmBulkClear(): Promise<void> {
         :aria-label="t('accounts.search')"
         :placeholder="t('accounts.search')"
         class="min-w-0 flex-[1_1_12rem] rounded-md border border-line bg-canvas px-3 py-1.5 text-sm text-white focus:border-blue-500 focus:outline-none sm:w-56 sm:flex-none"
+        @keydown.esc="
+          clearSearchOnEscape($event, () => {
+            search = ''
+          })
+        "
       />
       <button
         class="flex items-center gap-2 rounded border border-line bg-raised px-4 py-2 text-sm font-medium text-gray-200 transition hover:bg-line disabled:opacity-50"
         type="button"
-        :aria-busy="refreshing"
+        :disabled="props.refreshing"
+        :aria-busy="props.refreshing"
         @click="refresh"
       >
-        <UiIcon name="refresh" :size="15" :class="{ 'animate-spin': refreshing }" />
+        <UiIcon name="refresh" :size="15" :class="{ 'animate-spin': props.refreshing }" />
         {{ t('app.refresh') }}
       </button>
     </header>
@@ -336,23 +350,22 @@ async function confirmBulkClear(): Promise<void> {
       <article
         class="flex min-h-0 flex-col overflow-hidden rounded-lg border border-line bg-panel max-md:max-h-[70vh]"
       >
-        <div class="flex flex-wrap items-center gap-2 border-b border-line px-4 py-3">
-          <h3 class="text-sm font-semibold text-gray-200">{{ t('cooldowns.title') }}</h3>
-          <span class="min-w-[2ch] font-mono text-xs text-gray-500">{{
-            visibleCooldowns.length
-          }}</span>
-          <UiSelect
-            v-model="cooldownModel"
-            :aria-label="t('requests.filterModel')"
-            class="min-w-0 max-w-64 rounded-md border border-line bg-canvas px-2 py-1 text-xs text-gray-200"
-          >
-            <option value="">{{ t('requests.allModels') }}</option>
-            <option v-for="model in cooldownModels" :key="model" :value="model">{{ model }}</option>
-          </UiSelect>
-          <div
-            v-if="categories.length > 1 || visibleCooldowns.length > 0"
-            class="ml-auto flex flex-wrap items-center gap-1"
-          >
+        <div class="flex items-start gap-2 border-b border-line px-4 py-3">
+          <div class="flex min-w-0 flex-1 flex-wrap items-center gap-2">
+            <h3 class="text-sm font-semibold text-gray-200">{{ t('cooldowns.title') }}</h3>
+            <span class="min-w-[2ch] font-mono text-xs text-gray-500">{{
+              visibleCooldowns.length
+            }}</span>
+            <UiSelect
+              v-model="cooldownModel"
+              :aria-label="t('requests.filterModel')"
+              class="min-w-0 max-w-64 rounded-md border border-line bg-canvas px-2 py-1 text-xs text-gray-200"
+            >
+              <option value="">{{ t('requests.allModels') }}</option>
+              <option v-for="model in cooldownModels" :key="model" :value="model">
+                {{ model }}
+              </option>
+            </UiSelect>
             <div
               v-if="categories.length > 1"
               class="flex max-h-16 flex-wrap items-center gap-1 overflow-y-auto [scrollbar-width:thin]"
@@ -373,17 +386,17 @@ async function confirmBulkClear(): Promise<void> {
                 {{ category === '' ? t('cooldowns.all') : categoryLabel(category) }} {{ count }}
               </button>
             </div>
-            <button
-              v-if="visibleCooldowns.length > 0"
-              type="button"
-              class="rounded border border-line bg-raised px-2 py-0.5 text-xs text-gray-200 transition hover:bg-line disabled:opacity-50"
-              :disabled="bulkClearing"
-              :aria-busy="bulkClearing"
-              @click="openBulkClear"
-            >
-              {{ t('cooldowns.clearFiltered').replace('{count}', String(visibleCooldowns.length)) }}
-            </button>
           </div>
+          <button
+            v-if="visibleCooldowns.length > 0"
+            type="button"
+            class="shrink-0 rounded border border-red-900/50 bg-red-900/30 px-2.5 py-1 text-xs whitespace-nowrap text-red-400 tabular-nums transition hover:bg-red-900/50 disabled:opacity-50 in-data-[theme=light]:border-red-500/40 in-data-[theme=light]:bg-red-500/10 in-data-[theme=light]:text-red-200 in-data-[theme=light]:hover:bg-red-500/20"
+            :disabled="bulkClearing"
+            :aria-busy="bulkClearing"
+            @click="openBulkClear"
+          >
+            {{ t('cooldowns.clearFiltered').replace('{count}', String(visibleCooldowns.length)) }}
+          </button>
         </div>
         <div
           v-if="cooldownError"
@@ -513,7 +526,7 @@ async function confirmBulkClear(): Promise<void> {
             }}</time>
             <button
               v-if="active(request)"
-              class="shrink-0 rounded border border-red-900/50 bg-red-900/30 px-3 py-1 text-xs text-red-400 transition hover:bg-red-900/50 disabled:opacity-50"
+              class="shrink-0 rounded border border-red-900/50 bg-red-900/30 px-3 py-1 text-xs text-red-400 transition hover:bg-red-900/50 disabled:opacity-50 in-data-[theme=light]:border-red-500/40 in-data-[theme=light]:bg-red-500/10 in-data-[theme=light]:text-red-200 in-data-[theme=light]:hover:bg-red-500/20"
               type="button"
               :disabled="cancelling !== ''"
               :aria-busy="cancelling === request.id"

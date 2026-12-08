@@ -230,7 +230,18 @@ type trackedService struct {
 	// timeout 是上游连续没有数据时结束请求的时长，保存设置后立即替换
 	// 单位：纳秒
 	timeout atomic.Int64
+	// shortQuotaRefreshMu 保护 shortQuotaRefreshAt
+	shortQuotaRefreshMu sync.Mutex
+	// shortQuotaRefreshAt 记录各账户最近一次因不带详情 429 触发订阅状态刷新的时刻
+	shortQuotaRefreshAt map[string]time.Time
+	// shortQuotaRefreshInterval 是同一账户因不带详情 429 触发订阅状态刷新的最短间隔
+	shortQuotaRefreshInterval time.Duration
+	// shortQuotaRefreshes 跟踪由不带详情 429 触发的在途后台订阅状态刷新，停机时随 dataContext 取消并等待退出
+	shortQuotaRefreshes sync.WaitGroup
 }
+
+// defaultShortQuotaRefreshInterval 是同一账户因不带详情 429 触发订阅状态刷新的最短间隔
+const defaultShortQuotaRefreshInterval = time.Minute
 
 // serviceStep 是生成服务的一个启动或停止步骤与进入该步骤的时刻
 type serviceStep struct {
@@ -258,10 +269,14 @@ func newTrackedService(
 	tracked := &trackedService{
 		lifecycle: lifecycle, service: service, catalog: catalog, pool: pool, requests: requests, workers: workers,
 		modelRetries: make(map[string]struct{}), catalogRoundWake: make(chan struct{}, 1),
-		publishStatus: func() {},
+		publishStatus: func() {}, shortQuotaRefreshAt: make(map[string]time.Time),
+		shortQuotaRefreshInterval: defaultShortQuotaRefreshInterval,
 	}
 	tracked.timeout.Store(int64(timeout))
 	tracked.SetRequestPolicy(nil, config.DefaultMaxAccountSwitches)
+	if pool != nil {
+		pool.SetShortQuotaObserver(tracked.refreshAccountStateAfterShortQuota)
+	}
 	return tracked
 }
 
@@ -857,6 +872,7 @@ func (service *trackedService) cleanup(transitionDone chan struct{}, modelRefres
 		service.enterStopStep(stopping, "wait_catalog_stop", "等待模型目录同步停止")
 	}
 	refreshErr := waitServiceTransition(modelRefreshDone, modelCatalogShutdownTimeout, "模型目录刷新停止")
+	service.shortQuotaRefreshes.Wait()
 	service.lifecycleMu.Lock()
 	if service.transitionDone == transitionDone {
 		service.transitionErr = refreshErr
@@ -1512,6 +1528,49 @@ func (service *trackedService) refreshAccountState(ctx context.Context, accountI
 	}
 	service.requests.log(accountID, "INFO", "账户状态已更新", changes...)
 	return refresh, nil
+}
+
+// refreshContext 返回后台状态刷新使用的上下文：服务运行中优先使用 dataContext，未启动时回退 lifecycle
+func (service *trackedService) refreshContext() context.Context {
+	service.lifecycleMu.Lock()
+	ctx := service.dataContext
+	service.lifecycleMu.Unlock()
+	if ctx != nil {
+		return ctx
+	}
+	return service.lifecycle
+}
+
+// refreshAccountStateAfterShortQuota 在账户收到不带详情的 429 后于后台刷新一次权益与目录，同一账户在节流间隔内只触发一次
+func (service *trackedService) refreshAccountStateAfterShortQuota(accountID string) {
+	accountID = strings.TrimSpace(accountID)
+	if accountID == "" || service.catalog == nil {
+		return
+	}
+	ctx := service.refreshContext()
+	if ctx == nil || ctx.Err() != nil {
+		return
+	}
+	interval := service.shortQuotaRefreshInterval
+	if interval <= 0 {
+		interval = defaultShortQuotaRefreshInterval
+	}
+	now := time.Now()
+	service.shortQuotaRefreshMu.Lock()
+	if service.shortQuotaRefreshAt == nil {
+		service.shortQuotaRefreshAt = make(map[string]time.Time)
+	}
+	if last, ok := service.shortQuotaRefreshAt[accountID]; ok && now.Sub(last) < interval {
+		service.shortQuotaRefreshMu.Unlock()
+		return
+	}
+	service.shortQuotaRefreshAt[accountID] = now
+	service.shortQuotaRefreshMu.Unlock()
+	service.shortQuotaRefreshes.Add(1)
+	go func() {
+		defer service.shortQuotaRefreshes.Done()
+		_, _ = service.refreshAccountState(ctx, accountID, true)
+	}()
 }
 
 func (service *trackedService) retryAccountModelCatalogs(ctx context.Context) bool {

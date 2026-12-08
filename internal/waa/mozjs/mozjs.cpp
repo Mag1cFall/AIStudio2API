@@ -4,12 +4,15 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -19,6 +22,7 @@
 #include "js/Array.h"
 #include "js/ArrayBuffer.h"
 #include "js/BuildId.h"
+#include "js/HelperThreadAPI.h"
 #include "js/Transcoding.h"
 #include "js/experimental/JSStencil.h"
 #include "js/CallAndConstruct.h"
@@ -106,16 +110,77 @@ struct mz_call {
 
 static bool WindowResolve(JSContext* cx, JS::HandleObject object, JS::HandleId id, bool* resolved);
 static bool WindowEnumerate(JSContext* cx, JS::HandleObject object, JS::MutableHandleIdVector properties, bool enumerableOnly);
+static void WindowFinalize(JS::GCContext* gcx, JSObject* object);
+
+// LazyKeyFilter 保存 Window 惰性全局名称的 64 位哈希集合，在 C++ 侧快速排除未登记的属性名，避免每次全局未命中都进入 JS 回调
+struct LazyKeyFilter {
+  uint64_t bits[64] = {};
+
+  static uint64_t hashChars(const unsigned char* data, size_t len) {
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t index = 0; index < len; index++) {
+      h = (h ^ data[index]) * 1099511628211ULL;
+    }
+    return h;
+  }
+
+  static uint64_t hashChars16(const char16_t* data, size_t len) {
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t index = 0; index < len; index++) {
+      h = (h ^ static_cast<uint64_t>(data[index])) * 1099511628211ULL;
+    }
+    return h;
+  }
+
+  void add(uint64_t h) {
+    uint32_t b1 = static_cast<uint32_t>(h) & 4095U;
+    uint32_t b2 = static_cast<uint32_t>(h >> 12) & 4095U;
+    uint32_t b3 = static_cast<uint32_t>(h >> 24) & 4095U;
+    bits[b1 >> 6] |= (1ULL << (b1 & 63U));
+    bits[b2 >> 6] |= (1ULL << (b2 & 63U));
+    bits[b3 >> 6] |= (1ULL << (b3 & 63U));
+  }
+
+  bool mightContain(uint64_t h) const {
+    uint32_t b1 = static_cast<uint32_t>(h) & 4095U;
+    uint32_t b2 = static_cast<uint32_t>(h >> 12) & 4095U;
+    uint32_t b3 = static_cast<uint32_t>(h >> 24) & 4095U;
+    return (bits[b1 >> 6] & (1ULL << (b1 & 63U))) &&
+           (bits[b2 >> 6] & (1ULL << (b2 & 63U))) &&
+           (bits[b3 >> 6] & (1ULL << (b3 & 63U)));
+  }
+};
+
+// HashLinearString 计算线性 JSString 的 FNV-1a 哈希，不分配内存
+static uint64_t HashLinearString(JSLinearString* linear) {
+  JS::AutoCheckCannotGC nogc;
+  size_t len = JS::GetLinearStringLength(linear);
+  if (JS::LinearStringHasLatin1Chars(linear)) {
+    const JS::Latin1Char* chars = JS::GetLatin1LinearStringChars(nogc, linear);
+    return LazyKeyFilter::hashChars(chars, len);
+  }
+  const char16_t* chars = JS::GetTwoByteLinearStringChars(nogc, linear);
+  return LazyKeyFilter::hashChars16(chars, len);
+}
 
 // WindowClassOps 按形状表惰性解析与枚举全局名称
 static const JSClassOps WindowClassOps = {
     .newEnumerate = WindowEnumerate,
     .resolve = WindowResolve,
+    .finalize = WindowFinalize,
     .trace = JS_GlobalObjectTraceHook,
 };
 
-// WindowClass 的两个宿主槽保存惰性解析与枚举回调
-static const JSClass WindowClass = {"Window", JSCLASS_GLOBAL_FLAGS_WITH_SLOTS(2), &WindowClassOps};
+// WindowClass 的三个宿主槽分别保存惰性解析回调、枚举回调与 C++ 名称过滤器指针
+static const JSClass WindowClass = {"Window", JSCLASS_GLOBAL_FLAGS_WITH_SLOTS(3) | JSCLASS_FOREGROUND_FINALIZE, &WindowClassOps};
+
+static void WindowFinalize(JS::GCContext* gcx, JSObject* object) {
+  JS::Value slot = JS::GetReservedSlot(object, JSCLASS_GLOBAL_SLOT_COUNT + 2);
+  if (!slot.isUndefined()) {
+    delete static_cast<LazyKeyFilter*>(slot.toPrivate());
+    JS::SetReservedSlot(object, JSCLASS_GLOBAL_SLOT_COUNT + 2, JS::UndefinedValue());
+  }
+}
 
 static bool TemplateResolve(JSContext* cx, JS::HandleObject object, JS::HandleId id, bool* resolved);
 static bool TemplateEnumerate(JSContext* cx, JS::HandleObject object);
@@ -255,6 +320,16 @@ static bool WindowResolve(JSContext* cx, JS::HandleObject object, JS::HandleId i
     mz->resolving = false;
     return ok;
   }
+  if (!id.isString()) {
+    return true;
+  }
+  JS::Value filterSlot = JS::GetReservedSlot(object, JSCLASS_GLOBAL_SLOT_COUNT + 2);
+  if (!filterSlot.isUndefined()) {
+    auto* filter = static_cast<LazyKeyFilter*>(filterSlot.toPrivate());
+    if (filter && !filter->mightContain(HashLinearString(id.toLinearString()))) {
+      return true;
+    }
+  }
   JS::RootedValue argument(cx);
   if (!JS_IdToValue(cx, id, &argument)) {
     return false;
@@ -359,6 +434,35 @@ static bool HostLazyGlobals(JSContext* cx, unsigned argc, JS::Value* vp) {
   }
   JS::SetReservedSlot(global, JSCLASS_GLOBAL_SLOT_COUNT, args[0]);
   JS::SetReservedSlot(global, JSCLASS_GLOBAL_SLOT_COUNT + 1, args[1]);
+  JS::Value oldFilter = JS::GetReservedSlot(global, JSCLASS_GLOBAL_SLOT_COUNT + 2);
+  if (!oldFilter.isUndefined()) {
+    delete static_cast<LazyKeyFilter*>(oldFilter.toPrivate());
+    JS::SetReservedSlot(global, JSCLASS_GLOBAL_SLOT_COUNT + 2, JS::UndefinedValue());
+  }
+  if (args.length() >= 4 && args[3].isObject()) {
+    JS::RootedObject lazyNames(cx, &args[3].toObject());
+    uint32_t lazyCount = 0;
+    if (!JS::GetArrayLength(cx, lazyNames, &lazyCount)) {
+      return false;
+    }
+    auto* filter = new LazyKeyFilter();
+    JS::RootedValue item(cx);
+    for (uint32_t index = 0; index < lazyCount; index++) {
+      if (!JS_GetElement(cx, lazyNames, index, &item)) {
+        delete filter;
+        return false;
+      }
+      if (item.isString()) {
+        JSLinearString* linear = JS_EnsureLinearString(cx, item.toString());
+        if (!linear) {
+          delete filter;
+          return false;
+        }
+        filter->add(HashLinearString(linear));
+      }
+    }
+    JS::SetReservedSlot(global, JSCLASS_GLOBAL_SLOT_COUNT + 2, JS::PrivateValue(filter));
+  }
   args.rval().setUndefined();
   return true;
 }
@@ -494,8 +598,7 @@ static void RunMicrotasks(mz_context* mz) {
     return;
   }
   mz->draining = true;
-  JS::Rooted<JS::GenericMicroTask> task(cx);
-  JS::Rooted<JS::JSMicroTask*> job(cx);
+  JS::Rooted<mozilla::Maybe<JS::MicroTask>> task(cx);
   JS::RootedObject global(cx);
   while (JS::HasAnyMicroTasks(cx)) {
     if (mz->interrupt.load()) {
@@ -505,21 +608,23 @@ static void RunMicrotasks(mz_context* mz) {
     if (!JS::HasAnyMicroTasks(cx)) {
       JS::JobQueueIsEmpty(cx);
     }
-    if (JS::IsJSMicroTask(task)) {
-      job = JS::ToMaybeWrappedJSMicroTask(task);
-      global = JS::GetExecutionGlobalFromJSMicroTask(job);
+    if (task.get().isNothing()) {
+      continue;
+    }
+    if (task.get()->isJS()) {
+      global = task.get()->asJS().executionGlobal();
       if (!global) {
         continue;
       }
       JSAutoRealm ar(cx, global);
-      if (!JS::RunJSMicroTask(cx, job)) {
+      if (!JS::RunJSMicroTask(cx, task)) {
         ReportMicrotask(mz, global);
       }
-    } else if (task.isObject()) {
-      JS::RootedObject callback(cx, &task.toObject());
+    } else if (task.get()->embedderValue().isObject()) {
+      JS::RootedValue fn(cx, task.get()->embedderValue());
+      JS::RootedObject callback(cx, &fn.toObject());
       global = JS::GetNonCCWObjectGlobal(callback);
       JSAutoRealm ar(cx, callback);
-      JS::RootedValue fn(cx, task);
       JS::RootedValue rval(cx);
       if (!JS::Call(cx, JS::UndefinedHandleValue, fn, JS::HandleValueArray::empty(), &rval)) {
         ReportMicrotask(mz, global);
@@ -650,14 +755,89 @@ static const JSSecurityCallbacks SecurityCallbacks = {ContentSecurityPolicyAllow
 // StencilBuildId 是进程内 XDR 编码使用的构建标识
 static bool StencilBuildId(JS::BuildIdCharVector* buildId) { return buildId->append("aistudio2api", 12); }
 
-// stencilMutex 保护 stencilCache
+// kStencilCacheLimit 是进程内 XDR 编译缓存的条目上限，覆盖宿主脚本与最近版本解释器
+static constexpr size_t kStencilCacheLimit = 32;
+// kHelperThreadCount 是 SpiderMonkey 后台编译与 GC 辅助线程池的上限
+static constexpr size_t kHelperThreadCount = 4;
+
+// StencilCacheEntry 是按最近使用顺序排列的 XDR 缓存条目
+struct StencilCacheEntry {
+  std::string key;
+  std::shared_ptr<JS::TranscodeBuffer> buffer;
+};
+
+// stencilMutex 保护 stencilOrder 与 stencilIndex
 static std::mutex stencilMutex;
-// stencilCache 保存进程内各脚本的 XDR 编码编译结果，键为文件名、行号与源码
-static std::unordered_map<std::string, std::shared_ptr<JS::TranscodeBuffer>> stencilCache;
+static std::list<StencilCacheEntry> stencilOrder;
+static std::unordered_map<std::string, std::list<StencilCacheEntry>::iterator> stencilIndex;
+
+// StencilKey 返回脚本来源名、起始行号、字节长度与双 64 位摘要拼成的短键，不保存完整源码副本
+static std::string StencilKey(const char* filename, uint32_t line, const char* source, size_t len) {
+  uint64_t h1 = 14695981039346656037ULL;
+  uint64_t h2 = 0x9e3779b97f4a7c15ULL;
+  for (size_t index = 0; index < len; index++) {
+    uint64_t byte = static_cast<unsigned char>(source[index]);
+    h1 = (h1 ^ byte) * 1099511628211ULL;
+    h2 = (h2 ^ (byte + 0x9e3779b97f4a7c15ULL + (h2 << 6) + (h2 >> 2))) * 0xbf58476d1ce4e5b9ULL;
+  }
+  return std::string(filename ? filename : "") + "|" + std::to_string(line) + "|" + std::to_string(len) + "|" +
+         std::to_string(h1) + "|" + std::to_string(h2);
+}
+
+// HelperPool 为 SpiderMonkey 提供固定数量的后台任务线程，避免按宿主机逻辑核心数创建过多线程
+struct HelperPool {
+  std::mutex mu;
+  std::condition_variable cv;
+  std::deque<JS::HelperThreadTask*> queue;
+
+  void start(size_t count) {
+    for (size_t index = 0; index < count; index++) {
+      std::thread([this] {
+        for (;;) {
+          JS::HelperThreadTask* task = nullptr;
+          {
+            std::unique_lock<std::mutex> lock(mu);
+            cv.wait(lock, [this] { return !queue.empty(); });
+            task = queue.front();
+            queue.pop_front();
+          }
+          JS::RunHelperThreadTask(task);
+        }
+      }).detach();
+    }
+  }
+
+  void push(JS::HelperThreadTask* task) {
+    {
+      std::lock_guard<std::mutex> lock(mu);
+      queue.push_back(task);
+    }
+    cv.notify_one();
+  }
+};
+
+static HelperPool* helperPool = nullptr;
+
+static void DispatchHelperTask(JS::HelperThreadTask* task) { helperPool->push(task); }
 
 extern "C" const char* mz_init(void) {
   JS::SetProcessBuildIdOp(StencilBuildId);
-  return JS_InitWithFailureDiagnostic();
+  const char* err = JS_InitWithFailureDiagnostic();
+  if (!err) {
+    helperPool = new HelperPool();
+    helperPool->start(kHelperThreadCount);
+    JS::SetHelperThreadTaskCallback(DispatchHelperTask, kHelperThreadCount, 512 * 1024);
+  }
+  return err;
+}
+
+// selfHostedMutex 保护进程内复用的自托管脚本编码缓存，生命周期持续至进程退出
+static std::mutex selfHostedMutex;
+static std::vector<uint8_t> selfHostedCache;
+
+static bool WriteSelfHostedCache(JSContext*, JS::SelfHostedCache cache) {
+  selfHostedCache.assign(cache.begin(), cache.end());
+  return true;
 }
 
 extern "C" mz_context* mz_context_new(uintptr_t id, uint32_t heap_bytes, size_t stack_quota, const char* locale) {
@@ -672,7 +852,17 @@ extern "C" mz_context* mz_context_new(uintptr_t id, uint32_t heap_bytes, size_t 
   if (stack_quota) {
     JS_SetNativeStackQuota(cx, JS::NativeStackSize(stack_quota));
   }
-  if (!JS::InitSelfHostedCode(cx)) {
+  bool selfHostedOK = false;
+  {
+    std::lock_guard<std::mutex> lock(selfHostedMutex);
+    if (selfHostedCache.empty()) {
+      selfHostedOK = JS::InitSelfHostedCode(cx, nullptr, WriteSelfHostedCache);
+    } else {
+      selfHostedOK =
+          JS::InitSelfHostedCode(cx, JS::SelfHostedCache(selfHostedCache.data(), selfHostedCache.size()), nullptr);
+    }
+  }
+  if (!selfHostedOK) {
     JS_DestroyContext(cx);
     delete mz;
     return nullptr;
@@ -758,13 +948,14 @@ extern "C" bool mz_evaluate(mz_context* mz, uint32_t global, const char* source,
   options.setFileAndLine(filename, line).setIsRunOnce(true);
   JS::SourceText<mozilla::Utf8Unit> text;
   JS::RootedValue rval(cx);
-  std::string key = std::string(filename) + "|" + std::to_string(line) + "|" + std::string(source, len);
+  std::string key = StencilKey(filename, line, source, len);
   std::shared_ptr<JS::TranscodeBuffer> cached;
   {
     std::lock_guard<std::mutex> lock(stencilMutex);
-    auto found = stencilCache.find(key);
-    if (found != stencilCache.end()) {
-      cached = found->second;
+    auto found = stencilIndex.find(key);
+    if (found != stencilIndex.end()) {
+      stencilOrder.splice(stencilOrder.begin(), stencilOrder, found->second);
+      cached = found->second->buffer;
     }
   }
   RefPtr<JS::Stencil> stencil;
@@ -790,7 +981,18 @@ extern "C" bool mz_evaluate(mz_context* mz, uint32_t global, const char* source,
     auto buffer = std::make_shared<JS::TranscodeBuffer>();
     if (JS::EncodeStencil(cx, stencil, *buffer) == JS::TranscodeResult::Ok) {
       std::lock_guard<std::mutex> lock(stencilMutex);
-      stencilCache.emplace(key, buffer);
+      auto found = stencilIndex.find(key);
+      if (found != stencilIndex.end()) {
+        found->second->buffer = buffer;
+        stencilOrder.splice(stencilOrder.begin(), stencilOrder, found->second);
+      } else {
+        stencilOrder.push_front(StencilCacheEntry{key, buffer});
+        stencilIndex[key] = stencilOrder.begin();
+        while (stencilOrder.size() > kStencilCacheLimit) {
+          stencilIndex.erase(stencilOrder.back().key);
+          stencilOrder.pop_back();
+        }
+      }
     }
   }
   JS::InstantiateOptions instantiate(options);
@@ -807,10 +1009,12 @@ extern "C" bool mz_call_function(mz_context* mz, uint32_t fn, uint32_t thisv, co
   JSContext* cx = mz->cx;
   JS::RootedValue callee(cx, Slot(mz, fn));
   if (!callee.isObject()) {
-    JS::RootedObject global(cx, &mz->slots.front().get().toObject());
-    JSAutoRealm ar(cx, global);
-    JS_ReportErrorASCII(cx, "callee is not an object");
-    Capture(mz);
+    if (mz->exception.value) {
+      mz_release(mz, mz->exception.value);
+    }
+    mz->exception = CapturedException();
+    mz->exception.present = true;
+    mz->exception.message = "callee is not an object";
     return false;
   }
   JS::RootedObject calleeObject(cx, &callee.toObject());
@@ -1234,7 +1438,7 @@ static bool QueueMicrotask(JSContext* cx, unsigned argc, JS::Value* vp) {
     return ThrowNamed(cx, "TypeError", "Window.queueMicrotask: Argument 1 is not callable.", nullptr);
   }
   JS::JobQueueMayNotBeEmpty(cx);
-  if (!JS::EnqueueMicroTask(cx, args[0])) {
+  if (!JS::EnqueueMicroTask(cx, JS::MicroTask::FromEmbedderValue(args[0]))) {
     return false;
   }
   args.rval().setUndefined();

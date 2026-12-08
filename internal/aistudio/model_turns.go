@@ -176,13 +176,25 @@ func turnLinkDigest(previous string, model bool, parts []Part) string {
 
 // computeTurnLinkDigest 不经缓存计算 turnLinkDigest 的摘要
 func computeTurnLinkDigest(previous string, model bool, parts []Part) string {
+	digest, _ := encodeTurnLinkDigest(previous, model, parts, func(call *FunctionCall) (any, bool) {
+		return []any{call.Name, canonicalJSON(call.Arguments)}, true
+	})
+	return digest
+}
+
+// encodeTurnLinkDigest 按通用规范计算轮次链接摘要，encodeCall 决定如何编码函数调用并返回是否继续
+func encodeTurnLinkDigest(previous string, model bool, parts []Part, encodeCall func(*FunctionCall) (any, bool)) (string, bool) {
 	var text []string
 	items := []any{}
 	for _, part := range parts {
 		switch {
 		case part.Thought:
 		case part.FunctionCall != nil:
-			items = append(items, []any{part.FunctionCall.Name, canonicalJSON(part.FunctionCall.Arguments)})
+			item, ok := encodeCall(part.FunctionCall)
+			if !ok {
+				return "", false
+			}
+			items = append(items, item)
 		case part.FunctionResult != nil:
 			items = append(items, []any{canonicalJSON(part.FunctionResult.Content)})
 		case part.Text != "":
@@ -199,7 +211,7 @@ func computeTurnLinkDigest(previous string, model bool, parts []Part) string {
 	}
 	encoded, _ := json.Marshal([]any{previous, model, strings.TrimSpace(strings.Join(text, "")), items})
 	sum := sha256.Sum256(encoded)
-	return hex.EncodeToString(sum[:])
+	return hex.EncodeToString(sum[:]), true
 }
 
 // turnDigestLimit 是本进程缓存的轮次摘要条数上限

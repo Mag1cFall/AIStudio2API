@@ -1,18 +1,18 @@
 import type { TranslationKey } from './zh-CN'
 
-// serverMessages 是服务日志、错误与状态说明的翻译表，与界面文案打包在同一个文件中
-export { default as serverMessages } from '../../../internal/i18n/messages/en.json'
-
 // messages 是界面文案与管理接口错误码文案
 export const messages: Record<TranslationKey, string> = {
   'auth.username': 'Username',
   'auth.password': 'Password',
+  'auth.showPassword': 'Show',
+  'auth.hidePassword': 'Hide',
   'auth.login': 'Sign in',
   'auth.remember': 'Stay signed in for 30 days',
   'auth.logout': 'Sign out',
   'settings.adminAuth': 'Require console sign-in',
   'settings.adminPassword': 'Console password',
   'settings.keepPassword': 'Leave blank to keep current password',
+  'settings.adminPasswordRequired': 'Set a password to enable admin sign-in',
   'settings.buildNative': 'Prefer Build for non-streaming requests',
   'settings.nonstreamKeepalive': 'Keep non-streaming requests alive',
   'settings.fakeStream': 'Fake streaming',
@@ -36,6 +36,7 @@ export const messages: Record<TranslationKey, string> = {
   'settings.stripThoughtSignaturesHelp':
     "Remove thought signatures from conversation history before sending upstream, and send function calls with skip_thought_signature_validator. Earlier turns' thinking is not passed to the model with the signatures, so long conversations use fewer input tokens",
   'app.offline': 'Service offline',
+  'app.reconnecting': 'Connection lost, reconnecting',
   'app.refresh': 'Refresh data',
   'app.status': 'Service status',
   'app.start': 'Start service',
@@ -76,6 +77,7 @@ export const messages: Record<TranslationKey, string> = {
   'version.confirm': 'Confirm update',
   'version.confirmText':
     'This downloads {version} and restarts the service. {count} in-progress requests will be interrupted.',
+  'version.confirmTextIdle': 'This downloads {version} and restarts the service.',
   'version.downloading': 'Downloading the new version',
   'version.installing': 'Installing the new version',
   'version.restarting': 'Restarting the service. The page reloads when it is back.',
@@ -144,6 +146,8 @@ export const messages: Record<TranslationKey, string> = {
   'accounts.exitFailed': 'Lookup failed',
   'accounts.exitsTotal': '{count} total',
   'accounts.exitsShared': '{count} shared',
+  'accounts.exitsSharedHelp':
+    'Multiple accounts use the same exit IP. To separate them, set an individual proxy in each account’s settings.',
   'accounts.exitsFailed': '{count} failed',
   'accounts.exitsSingle': '1 account each',
   'accounts.exitsExpand': 'Show all {count}',
@@ -869,6 +873,7 @@ export const messages: Record<TranslationKey, string> = {
   'pg.openPrompt': 'Open {title}',
   'pg.historyNoMatch': 'No prompts match your search',
   'pg.historyEmpty': "You don't have any prompts yet.",
+  'pg.historyLoadFailed': 'Couldn’t load prompts',
   'pg.historyLoading': 'Loading your conversations.',
   'pg.historyLoadingMore': 'Loading more...',
   'pg.historyPreviousPage': 'Previous page',
@@ -2175,6 +2180,7 @@ export const messages: Record<TranslationKey, string> = {
   'settings.unsavedCount': '{count} unsaved changes',
   'settings.unsavedCountOne': '{count} unsaved change',
   'settings.leaveUnsaved': 'You have unsaved settings. Leave and discard them?',
+  'settings.leaveConfirm': 'Discard and leave',
   'settings.discard': 'Discard',
   'settings.autoStart': 'Start generation service automatically',
   'settings.autoStartHelp':
@@ -2201,7 +2207,7 @@ export const messages: Record<TranslationKey, string> = {
   'settings.selectionClear': 'Clear selection',
   'settings.buildChatModels': 'Build chat models',
   'settings.buildChatModelsHelp':
-    'Offers a -build variant in the API for each model selectable in the Build chat panel. The Build coding assistant answers with its own system prompt, and usage counts toward the Build chat quota. Accounts that used -build models were once restricted from AI Studio by Google in a batch',
+    'Offers a -build variant in the API for each model selectable in the Build chat panel. The Build coding assistant answers with its own system prompt, and usage counts toward the Build chat quota',
   'settings.buildChatProtocol': 'Build chat protocol',
   'settings.buildChatProtocolHelp':
     'Automatic follows what the official site does for the account. If the official site has switched entirely to the new protocol but this service still requests with the old one, choose the new protocol',
@@ -2273,7 +2279,7 @@ export const messages: Record<TranslationKey, string> = {
     'For reference, {model} first-token p95 over the last 24 hours: {seconds} s',
   'settings.firstEventHedgeModels': 'Models to hedge',
   'settings.firstEventHedgeModelsHelp':
-    'A backup request counts as one request even when cancelled. Only gemini-4-argon on Ultra accounts has a per-token quota; other models have per-request quotas and are not recommended',
+    'A backup request counts as one request even when cancelled, so quota runs out faster',
   'settings.environmentLocked': 'Set by the {key} environment variable; cannot be changed here',
   'settings.proxyHelp':
     'HTTP, HTTPS or SOCKS5 proxy. Separate several with commas to form a pool; empty uses the system proxy',
@@ -2543,6 +2549,7 @@ export const messages: Record<TranslationKey, string> = {
     'Lists models with the current key, then sends the shortest chat request to the selected model',
   'access.testModel': 'Test model',
   'access.testRun': 'Send test request',
+  'access.testNeedService': 'Start the service first',
   'access.testModels': '{count} models returned',
   'access.testReply': 'Model replied: {text}',
   'access.testEmptyReply': 'Request succeeded; the model returned no text',
@@ -2561,6 +2568,8 @@ export const messages: Record<TranslationKey, string> = {
   'access.importCherry': 'Import into Cherry Studio',
   'access.importMagpie': 'Import into Magpie',
   'access.importHelp': 'Requires the app on this computer; confirm the import in the app',
+  'access.or': 'or',
+  'access.orManual': 'Or configure manually',
   'access.dockerNote':
     '{name} in Docker can’t reach this computer’s loopback address: replace the host in the URL with host.docker.internal, and change the listen address host to 0.0.0.0 in Settings',
   'access.client.claude':
@@ -2589,34 +2598,53 @@ export const messages: Record<TranslationKey, string> = {
     'API gateway and distribution system, with a channel for the selected protocol',
   'access.step.envRun': 'Set the environment variables in a terminal and start {name}',
   'access.step.settingsFile':
-    'Or add the following to the settings file and start {name} directly afterwards',
+    'Add the following to the settings file and start {name} directly afterwards',
   'access.step.configFile': 'Add the following to the {name} config file',
   'access.step.keyRun': 'Set the key variable in a terminal and start {name}',
   'access.step.ompSearch': 'Point the web search role at the Gemini provider in config.yml',
-  'access.step.patchFile': 'Save the following as a patch file',
-  'access.step.magpieImport': 'Or import it from a terminal',
+  'access.step.patchFile': 'Save the following as the global patch file',
+  'access.step.magpieImport': 'Run the following command in a terminal to import',
   'access.step.magpieManual':
-    'To add it by hand, open Providers in {name}, choose Add provider, then Custom provider, and enter these fields',
+    'In {name}, open "Providers → Add provider → Custom provider" and fill in the fields below (add the last three protocols under "More endpoints")',
   'access.step.cherry':
-    'In "Settings → Model Provider", add a provider with the fields below, then add the models you want from its model list',
+    'In "Settings → Model Provider", click "Add Custom Provider", fill in the fields under "Endpoint settings" (OpenAI Responses and Gemini are under "More options"), save, then add the models you want',
   'access.step.sillytavern':
     'In the "API Connections" panel, choose or fill in the fields below, then click "Connect"',
+  'access.step.sillytavernGemini':
+    'In the "API Connections" panel, make the selections below, expand "Reverse Proxy" to enter the URL and password, then click "Connect" and confirm the dialog',
+  'access.step.sillytavernModel': 'After connecting, choose the model below',
   'access.step.openWebui':
-    'In "Admin Panel → Settings → Connections", add a connection under OpenAI API with the fields below',
+    'In "Admin Panel → Settings → Connections", click "+", choose the matching "OpenAI-Compatible" connection type, and fill in the fields below',
   'access.step.dockerEnv': 'For Docker deployments you can also use environment variables',
   'access.step.lobechat':
     'In "Settings → Provider", open the provider below, fill in the fields and enable it',
   'access.step.newApi':
-    'In "Channels", click "Create Channel", choose the provider, and fill in the fields below',
-  'access.field.cherryType': 'Provider Type',
+    'In "Channels", click "Create Channel", choose the provider, and fill in the fields below (you can click "Fetch from Upstream" for models; on a fresh instance, unpriced models fail unless you enable "Self-Use Mode" or set model pricing)',
+  'access.field.magpieName': 'Name',
+  'access.field.magpieOpenAI': 'Base URL (OpenAI compatible)',
+  'access.field.magpieAnthropic': 'Anthropic compatible',
+  'access.field.magpieGemini': 'Gemini compatible',
+  'access.field.magpieKey': 'API key',
+  'access.field.cherryName': 'Provider Name',
+  'access.field.cherryEndpoint': 'Endpoint settings',
+  'access.field.cherryEndpointChat': 'OpenAI',
+  'access.field.cherryEndpointResponses': 'OpenAI Responses',
+  'access.field.cherryEndpointAnthropic': 'Anthropic',
+  'access.field.cherryEndpointGemini': 'Gemini',
   'access.field.cherryKey': 'API Key',
   'access.field.cherryHost': 'API Host',
+  'access.field.cherryAnthropicHost': 'Anthropic API Host',
   'access.field.stChat': 'Chat Completion',
   'access.field.stSource': 'Chat Completion Source',
+  'access.field.stCustom': 'Custom (OpenAI-compatible)',
+  'access.field.stCustomUrl': 'Custom Endpoint (Base URL)',
+  'access.field.stCustomKey': 'Custom API Key',
+  'access.field.stCustomModel': 'Enter a Model ID',
   'access.field.stUrl': 'Proxy Server URL',
   'access.field.stPassword': 'Proxy Password',
   'access.field.stModel': 'Model',
-  'access.field.webuiKey': 'Key',
+  'access.field.webuiKey': 'API Key',
+  'access.field.lobeProvider': 'Provider',
   'access.field.lobeKey': 'API Key',
   'access.field.lobeUrl': 'API Proxy URL',
   'access.field.lobeResponses': 'Use Responses API Specification',
@@ -2634,6 +2662,9 @@ export const messages: Record<TranslationKey, string> = {
   'access.cap.imageHelp': 'Generate images from text with an image model, or edit images',
   'access.cap.speech': 'Speech',
   'access.cap.speechHelp': 'Turn text into speech with a chosen voice',
+  'access.cap.voice': 'Custom voices',
+  'access.cap.voiceHelp':
+    'Create a voice from a description or a short recording, then use its voice ID for speech',
   'access.cap.transcription': 'Transcription',
   'access.cap.transcriptionHelp': 'Turn audio into text, or translate it into English',
   'access.cap.music': 'Music',
@@ -2655,6 +2686,7 @@ export const messages: Record<TranslationKey, string> = {
   'access.protocol': 'Protocol',
   'access.language': 'Language',
   'access.noModels': 'No model in the live catalog supports this capability',
+  'access.startForModels': 'Start the service to load models',
   'access.copyValue': 'Copy {name}',
   'access.endpoint.health': 'Health check that returns {"status":"ok"}; no key needed',
   'access.endpoint.models': 'Model list and single-model details in OpenAI and Gemini formats',
@@ -2664,7 +2696,7 @@ export const messages: Record<TranslationKey, string> = {
     'OpenAI Responses, plus token counting, compaction, and reading, deleting, or cancelling stored responses',
   'access.endpoint.anthropic': 'Anthropic Messages and token counting',
   'access.endpoint.gemini':
-    'Gemini generation, streaming generation, token counting, and context caching; Gemini-format paths other than Decisions also work under /v1',
+    'Gemini generation, streaming generation, token counting, and context caching; Gemini-format paths other than Decisions and Voices also work under /v1',
   'access.endpoint.interactions':
     'Gemini Interactions: create, read, delete, and cancel; the same paths also work under /v1',
   'access.endpoint.decisions':
@@ -2672,6 +2704,8 @@ export const messages: Record<TranslationKey, string> = {
   'access.endpoint.embeddings': 'Text embeddings in OpenAI and Gemini formats',
   'access.endpoint.images': 'OpenAI image generation and editing, and Gemini Imagen predict',
   'access.endpoint.audio': 'Speech, transcription, and translation',
+  'access.endpoint.voices':
+    'Gemini Voices: create, list, get, and delete custom voices, and improve a voice description',
   'access.endpoint.videos':
     'Video generation jobs, status, and downloads in OpenAI and Gemini formats',
   'access.endpoint.files':
@@ -2727,6 +2761,11 @@ export const messages: Record<TranslationKey, string> = {
   'access.ep.speech': 'Turn text into speech',
   'access.ep.transcription': 'Transcribe audio into text',
   'access.ep.translation': 'Translate audio into English text',
+  'access.ep.voiceCreate': 'Create a voice from a description or recording',
+  'access.ep.voiceList': 'List custom and prebuilt voices',
+  'access.ep.voiceGet': 'Get a voice with its sample audio',
+  'access.ep.voiceDelete': 'Delete a custom voice',
+  'access.ep.voiceImprove': 'Rewrite a voice description in more detail',
   'access.ep.videoCreate': 'Start a video generation job',
   'access.ep.videoList': 'List video jobs',
   'access.ep.videoGet': 'Get a video job’s status',
@@ -2741,5 +2780,6 @@ export const messages: Record<TranslationKey, string> = {
   'access.ep.fileDelete': 'Delete a file',
   'access.ep.media': 'Fetch an image or audio file generated in a response',
   'access.ep.live': 'Open a Live WebSocket session',
+  'access.ep.liveStandard': 'Open the standard Gemini API Live WebSocket used by the official SDKs',
   'access.ep.robotics': 'Open a Gemini Robotics WebSocket stream',
 }

@@ -45,6 +45,7 @@ func (output *logOutput) set(enabled bool, maxTotalMB int) error {
 		MaxSize:    config.LogFileMB,
 		MaxBackups: maxTotalMB/config.LogFileMB - 1,
 		LocalTime:  true,
+		Compress:   true,
 	}
 	return nil
 }

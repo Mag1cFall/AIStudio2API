@@ -379,7 +379,7 @@ func decodeModelRow(raw json.RawMessage, rowIndex int) (modelEntry, error) {
 	if err != nil {
 		return modelEntry{}, err
 	}
-	defaultVoice, err := decodeDefaultVoice(rawAt(row, 88), path+"[88]", raw, liveVoices, capabilities["speech_translation"])
+	defaultVoice, err := decodeDefaultVoice(rawAt(row, 88), path+"[88]", raw, liveVoices, capabilities["speech_translation"], capabilities["speech_route"])
 	if err != nil {
 		return modelEntry{}, err
 	}
@@ -932,9 +932,9 @@ func decodeVoiceDetails(raw json.RawMessage, path string, evidence json.RawMessa
 	return voices, nil
 }
 
-// decodeDefaultVoice 返回 Live 模型的默认音色：field 89 的第一项，没有时对话模型取 Live 音色列表的第一个，翻译模型默认不选音色；没有 Live 音色的模型返回空
-func decodeDefaultVoice(raw json.RawMessage, path string, evidence json.RawMessage, liveVoices []VoiceDetail, translation bool) (string, error) {
-	if len(liveVoices) == 0 {
+// decodeDefaultVoice 返回 Live 或 TTS 模型的默认音色：Live 取 field 89 第一项（没有时对话模型取 Live 音色列表第一项，翻译模型默认不选），TTS 取 field 89 第二项（没有时返回空）
+func decodeDefaultVoice(raw json.RawMessage, path string, evidence json.RawMessage, liveVoices []VoiceDetail, translation, speech bool) (string, error) {
+	if len(liveVoices) == 0 && !speech {
 		return "", nil
 	}
 	if !isJSONNull(raw) {
@@ -942,12 +942,16 @@ func decodeDefaultVoice(raw json.RawMessage, path string, evidence json.RawMessa
 		if err != nil {
 			return "", withMethod(err, "ListModels")
 		}
-		if name := rawAt(defaults, 0); !isJSONNull(name) {
-			value, err := rawString(name, path+"[0]", evidence)
+		index := 0
+		if len(liveVoices) == 0 {
+			index = 1
+		}
+		if name := rawAt(defaults, index); !isJSONNull(name) {
+			value, err := rawString(name, fmt.Sprintf("%s[%d]", path, index), evidence)
 			return value, withMethod(err, "ListModels")
 		}
 	}
-	if translation {
+	if len(liveVoices) == 0 || translation {
 		return "", nil
 	}
 	return liveVoices[0].Name, nil

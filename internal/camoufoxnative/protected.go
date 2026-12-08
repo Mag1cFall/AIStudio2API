@@ -25,6 +25,22 @@ type ProtectedResponse struct {
 	Proof      string
 }
 
+type protectedSentKey struct{}
+
+// WithProtectedSent 注册受保护请求实际发出到上游时的回调
+func WithProtectedSent(ctx context.Context, onSent func()) context.Context {
+	if onSent == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, protectedSentKey{}, onSent)
+}
+
+// ProtectedSent 返回上下文中注册的受保护请求发出回调，没有时返回 nil
+func ProtectedSent(ctx context.Context) func() {
+	onSent, _ := ctx.Value(protectedSentKey{}).(func())
+	return onSent
+}
+
 // protectedMessage 是受保护请求通道上以 { 开头的控制消息：界面运行时先是带 proof 的发出标记，之后是状态码与响应头，最后是结束标记或错误；其余消息为 Base64 正文块
 type protectedMessage struct {
 	Sent  bool   `json:"sent"`
@@ -130,6 +146,7 @@ const protectedSend = `(page, id, url, headers, body, activate, emit) => {
     removeEventListener("keyup", keyup, true);
   };
   request.release = () => {
+    page.pause?.release(send);
     removeEventListener("keydown", keydown, true);
     removeEventListener("keyup", keyup, true);
     if (xhr.readyState === 0) {
@@ -138,8 +155,12 @@ const protectedSend = `(page, id, url, headers, body, activate, emit) => {
     }
   };
   if (activate) {
-    addEventListener("keydown", keydown, true);
-    addEventListener("keyup", keyup, true);
+    if (page.pause) {
+      page.pause.arm(send);
+    } else {
+      addEventListener("keydown", keydown, true);
+      addEventListener("keyup", keyup, true);
+    }
   } else {
     send();
   }
@@ -219,6 +240,9 @@ func (worker *Worker) sendProtected(ctx context.Context, client *bidiClient, con
 	}
 	if err != nil {
 		return nil, worker.abandonProtectedRequest(ctx, contextID, page, requestID, fmt.Errorf("浏览器发送受保护请求: %w", err))
+	}
+	if onSent := ProtectedSent(ctx); onSent != nil {
+		onSent()
 	}
 	status, header, err := readResponseHead(ctx, channel)
 	if err != nil {

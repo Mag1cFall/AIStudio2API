@@ -55,14 +55,21 @@ var bidiMediaResolutions = map[string]int64{"low": 1, "medium": 2, "high": 3}
 // bidiThinkingLevels 是 Live setup 思考档位的取值与上游编号
 var bidiThinkingLevels = map[string]int64{"low": 1, "medium": 2, "high": 3, "minimal": 4}
 
-// bidiSpeechConfig 编码 SpeechConfig：voice_ 与 voicekey_ 开头的自定义声音写入 VoiceConfig field 5，其余为预置音色，language 非空时写入 field 2
+// bidiSpeechConfig 编码 SpeechConfig：voice_ 与 voicekey_ 开头的自定义声音写入 VoiceConfig field 5，其余为预置音色，voice 为空且 language 非空时返回 [null, language]
 func bidiSpeechConfig(voice, language string) []any {
 	voice = strings.TrimPrefix(voice, "voices/")
-	config := []any{[]any{[]any{voice}}}
-	if strings.HasPrefix(voice, "voice_") || strings.HasPrefix(voice, "voicekey_") {
-		config = []any{[]any{nil, nil, nil, nil, voice}}
+	var config []any
+	if voice != "" {
+		voiceConfig := []any{[]any{voice}}
+		if strings.HasPrefix(voice, "voice_") || strings.HasPrefix(voice, "voicekey_") {
+			voiceConfig = []any{nil, nil, nil, nil, voice}
+		}
+		config = []any{voiceConfig}
 	}
 	if language != "" {
+		if config == nil {
+			config = []any{nil}
+		}
 		config = append(config, language)
 	}
 	return config
@@ -74,12 +81,14 @@ type BidiRequest struct {
 	Model string
 	Mode  BidiMode
 	// OutputModality 表示 Live 会话输出 audio 或 text
-	OutputModality           string
-	Translation              *BidiTranslationConfig
-	Transcription            *BidiTranscriptionConfig
-	Tools                    []FunctionDeclaration
-	SystemInstruction        string
-	Voice                    string
+	OutputModality    string
+	Translation       *BidiTranslationConfig
+	Transcription     *BidiTranscriptionConfig
+	Tools             []FunctionDeclaration
+	SystemInstruction string
+	Voice             string
+	// LanguageCode 是对话模型的语音 BCP-47 语言代码
+	LanguageCode             string
 	MediaResolution          string
 	ThinkingLevel            string
 	ContextWindow            *BidiContextWindow
@@ -146,6 +155,9 @@ func validateLiveVariant(request BidiRequest) error {
 	if request.variant == bidiVariantTranscription && request.Voice != "" {
 		return fmt.Errorf("%w: 模型 %s 不支持 voice", ErrInvalidArgument, request.Model)
 	}
+	if request.variant != bidiVariantConversation && strings.TrimSpace(request.LanguageCode) != "" {
+		return fmt.Errorf("%w: 模型 %s 不支持 %s", ErrInvalidArgument, request.Model, "language_code")
+	}
 	if request.variant == bidiVariantConversation && request.capabilities != nil {
 		// 官网只在目录带有对应能力码的模型上提供这些设置：39 情感对话、40 主动音频、72 主动视频，46 与 56 都没有时才有轮次覆盖范围
 		for _, setting := range []struct {
@@ -194,8 +206,12 @@ const (
 	BidiEventSetupComplete BidiEventKind = "setup_complete"
 	// BidiEventText 表示模型文本增量
 	BidiEventText BidiEventKind = "text"
+	// BidiEventThought 表示模型思考文本增量
+	BidiEventThought BidiEventKind = "thought"
 	// BidiEventMedia 表示模型媒体增量
 	BidiEventMedia BidiEventKind = "media"
+	// BidiEventGrounding 表示搜索来源元数据
+	BidiEventGrounding BidiEventKind = "grounding"
 	// BidiEventInputTranscription 表示输入转写增量
 	BidiEventInputTranscription BidiEventKind = "input_transcription"
 	// BidiEventOutputTranscription 表示输出转写增量
@@ -239,13 +255,16 @@ type BidiEvent struct {
 	Kind          BidiEventKind      `json:"kind"`
 	Text          string             `json:"text,omitempty"`
 	Media         *Blob              `json:"media,omitempty"`
+	Grounding     *GroundingMetadata `json:"grounding,omitempty"`
 	Transcription *BidiTranscription `json:"transcription,omitempty"`
 	ToolCall      *FunctionCall      `json:"tool_call,omitempty"`
 	ToolCallIDs   []string           `json:"tool_call_ids,omitempty"`
 	SessionToken  string             `json:"session_token,omitempty"`
 	Resumable     bool               `json:"resumable,omitempty"`
-	Raw           json.RawMessage    `json:"raw,omitempty"`
-	Err           error              `json:"-"`
+	// TimeLeft 是 go_away 通知的剩余连接时长，格式为 protobuf JSON Duration 字符串
+	TimeLeft string          `json:"time_left,omitempty"`
+	Raw      json.RawMessage `json:"raw,omitempty"`
+	Err      error           `json:"-"`
 }
 
 // EncodeBidiSetupRequest 编码 Live 或 Robotics 的已验证 setup 帧，系统指令按 clientSystemText 改写
@@ -287,8 +306,10 @@ func EncodeBidiSetupRequest(request BidiRequest, runtime RequestContext) ([]byte
 			configuration[14] = []any{int64(1)}
 		default:
 			configuration[14] = []any{int64(3)}
-			if voice := cmp.Or(request.Voice, request.defaultVoice); voice != "" {
-				configuration[15] = bidiSpeechConfig(voice, "")
+			voice := cmp.Or(request.Voice, request.defaultVoice)
+			language := strings.TrimSpace(request.LanguageCode)
+			if voice != "" || language != "" {
+				configuration[15] = bidiSpeechConfig(voice, language)
 			}
 			if request.ThinkingLevel != "" {
 				configuration[16] = []any{int64(1), nil, nil, bidiThinkingLevels[request.ThinkingLevel]}
@@ -514,10 +535,10 @@ func EncodeBidiToolResponseRequest(results []FunctionResult) ([]byte, int, strin
 	return body, proofAt, results[0].ID, nil
 }
 
-// BidiTurn 是 clientContent 的一个对话轮，Texts 为其文本片段
+// BidiTurn 是 clientContent 的一个对话轮，Parts 为其文本或内联媒体片段
 type BidiTurn struct {
 	Role  string
-	Texts []string
+	Parts []Part
 }
 
 // BidiContextUpdate 是会话进行中对系统指令与工具的更新
@@ -535,12 +556,21 @@ func EncodeBidiClientContentRequest(turns []BidiTurn, turnComplete bool) ([]byte
 		return nil, 0, "", fmt.Errorf("%w: bidi client_content 不能为空", ErrInvalidArgument)
 	}
 	contents := make([]any, 0, len(turns))
-	var texts []string
+	var bindingParts []string
 	for _, turn := range turns {
-		parts := make([]any, 0, len(turn.Texts))
-		for _, text := range turn.Texts {
-			parts = append(parts, []any{nil, text})
-			texts = append(texts, text)
+		parts := make([]any, 0, len(turn.Parts))
+		for _, part := range turn.Parts {
+			if part.InlineData != nil {
+				if strings.TrimSpace(part.InlineData.MIME) == "" || len(part.InlineData.Data) == 0 {
+					return nil, 0, "", fmt.Errorf("%w: inline data 缺少 MIME 或数据", ErrInvalidArgument)
+				}
+				encoded := base64.StdEncoding.EncodeToString(part.InlineData.Data)
+				parts = append(parts, []any{nil, nil, []any{strings.TrimSpace(part.InlineData.MIME), encoded}})
+				bindingParts = append(bindingParts, encoded)
+				continue
+			}
+			parts = append(parts, []any{nil, part.Text})
+			bindingParts = append(bindingParts, part.Text)
 		}
 		content := []any{parts}
 		if turn.Role != "" {
@@ -558,7 +588,7 @@ func EncodeBidiClientContentRequest(turns []BidiTurn, turnComplete bool) ([]byte
 	if err != nil {
 		return nil, 0, "", fmt.Errorf("编码 bidi client_content: %w", err)
 	}
-	return body, proofAt, strings.Join(texts, " "), nil
+	return body, proofAt, strings.Join(bindingParts, " "), nil
 }
 
 // EncodeBidiContextUpdateRequest 编码官网客户端消息的 contextUpdate 帧，field 1 为工具列表的包装，field 3 为系统指令
@@ -746,7 +776,11 @@ func parseBidiServerMessage(message []json.RawMessage, evidence json.RawMessage)
 		events = append(events, BidiEvent{Kind: BidiEventUsage, Raw: cloneRaw(usage)})
 	}
 	if goAway := rawAt(message, 6); !isJSONNull(goAway) {
-		events = append(events, BidiEvent{Kind: BidiEventGoAway, Raw: cloneRaw(goAway)})
+		event, err := parseBidiGoAway(goAway, evidence)
+		if err != nil {
+			return nil, err
+		}
+		events = append(events, event)
 	}
 	if resumption := rawAt(message, 7); !isJSONNull(resumption) {
 		event, err := parseBidiSessionResumption(resumption, evidence)
@@ -848,6 +882,15 @@ func parseBidiServerContent(raw json.RawMessage, evidence json.RawMessage) ([]Bi
 		}
 		events = append(events, decoded...)
 	}
+	if groundingRaw := rawAt(content, 3); !isJSONNull(groundingRaw) {
+		grounding, err := decodeGroundingMetadata(groundingRaw, "$message[2][3]", evidence)
+		if err != nil {
+			return nil, withBidiMethod(err)
+		}
+		if hasGroundingMetadata(grounding) {
+			events = append(events, BidiEvent{Kind: BidiEventGrounding, Grounding: &grounding})
+		}
+	}
 	for _, field := range []struct {
 		index int
 		kind  BidiEventKind
@@ -921,6 +964,16 @@ func parseBidiContent(raw json.RawMessage, evidence json.RawMessage) ([]BidiEven
 			switch event.Kind {
 			case EventText:
 				events = append(events, BidiEvent{Kind: BidiEventText, Text: event.Text})
+			case EventReasoning:
+				if event.InlineData == nil {
+					events = append(events, BidiEvent{Kind: BidiEventThought, Text: event.Text})
+					continue
+				}
+				encoded, marshalErr := json.Marshal(event)
+				if marshalErr != nil {
+					return nil, fmt.Errorf("编码 bidi provider event: %w", marshalErr)
+				}
+				events = append(events, BidiEvent{Kind: BidiEventProvider, Raw: encoded})
 			case EventMedia:
 				events = append(events, BidiEvent{Kind: BidiEventMedia, Media: event.InlineData})
 			case EventToolCall:
@@ -968,6 +1021,52 @@ func parseBidiTranscription(raw json.RawMessage, evidence json.RawMessage) (Bidi
 		}
 	}
 	return transcription, nil
+}
+
+func parseBidiGoAway(raw json.RawMessage, evidence json.RawMessage) (BidiEvent, error) {
+	values, err := rawArray(raw, "$message[6]", evidence)
+	if err != nil {
+		return BidiEvent{}, withBidiMethod(err)
+	}
+	event := BidiEvent{Kind: BidiEventGoAway, Raw: cloneRaw(raw)}
+	if timeLeftRaw := rawAt(values, 0); !isJSONNull(timeLeftRaw) {
+		duration, err := decodeTranscriptDuration(timeLeftRaw, "$message[6][0]", evidence)
+		if err != nil {
+			return BidiEvent{}, withBidiMethod(err)
+		}
+		event.TimeLeft = formatBidiDuration(duration)
+	}
+	return event, nil
+}
+
+// formatBidiDuration 按 protobuf JSON 规则把 Duration 写成如 "30s"、"0.500s" 的字符串
+func formatBidiDuration(duration TranscriptDuration) string {
+	sign := ""
+	seconds, nanos := duration.Seconds, duration.Nanos
+	if seconds < 0 || nanos < 0 {
+		sign = "-"
+		if seconds < 0 {
+			seconds = -seconds
+		}
+		if nanos < 0 {
+			nanos = -nanos
+		}
+	}
+	switch {
+	case nanos == 0:
+		return fmt.Sprintf("%s%ds", sign, seconds)
+	case nanos%1_000_000 == 0:
+		return fmt.Sprintf("%s%d.%03ds", sign, seconds, nanos/1_000_000)
+	case nanos%1_000 == 0:
+		return fmt.Sprintf("%s%d.%06ds", sign, seconds, nanos/1_000)
+	}
+	return fmt.Sprintf("%s%d.%09ds", sign, seconds, nanos)
+}
+
+func hasGroundingMetadata(metadata GroundingMetadata) bool {
+	return metadata.SearchEntryPoint != nil || len(metadata.Chunks) > 0 || len(metadata.Supports) > 0 ||
+		metadata.DynamicRetrievalScore != nil || len(metadata.WebSearchQueries) > 0 || len(metadata.ImageSearchQueries) > 0 ||
+		metadata.MapsWidgetContextToken != "" || len(metadata.URLContext) > 0
 }
 
 func parseBidiSessionResumption(raw json.RawMessage, evidence json.RawMessage) (BidiEvent, error) {

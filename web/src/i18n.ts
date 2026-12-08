@@ -19,10 +19,10 @@ const localeLabels: Record<Locale, string> = {
   de: 'Deutsch',
 }
 
-// LocaleModule 是一种语言的界面文案与服务文案翻译表，服务文案以简体中文写成，简体中文没有翻译表
-type LocaleModule = { messages: Messages; serverMessages?: Record<string, string> }
+// LocaleModule 是一种语言的界面文案
+type LocaleModule = { messages: Messages }
 
-// localeModules 按需加载各语言的界面文案与服务文案翻译表，每种语言打包为单独的文件
+// localeModules 按需加载各语言的界面文案，每种语言打包为单独的文件
 const localeModules: Record<Locale, () => Promise<LocaleModule>> = {
   'zh-CN': () => import('@/locales/zh-CN'),
   'zh-TW': () => import('@/locales/zh-TW'),
@@ -42,12 +42,28 @@ const serverCatalogs: Partial<Record<Locale, Catalog>> = {}
 // numberFormats 是首次显示 token 数时建立的各语言数字格式
 const numberFormats: Partial<Record<Locale, Intl.NumberFormat>> = {}
 
-// loadMessages 加载一种语言的界面文案与服务文案翻译表，已加载时直接返回
+// fetchServerMessages 从后端只读接口读取非源语言的服务文案翻译表，与 Go 侧共用一份压缩表
+async function fetchServerMessages(code: Locale): Promise<Record<string, string> | undefined> {
+  try {
+    const response = await fetch(`/api/i18n/${encodeURIComponent(code)}`)
+    if (!response.ok) return undefined
+    return (await response.json()) as Record<string, string>
+  } catch {
+    return undefined
+  }
+}
+
+// loadMessages 并行加载一种语言的界面文案与服务文案翻译表，已加载时直接返回
 async function loadMessages(code: Locale): Promise<void> {
-  if (catalogs[code] !== undefined) return
-  const { messages, serverMessages } = await localeModules[code]()
-  catalogs[code] = messages
-  if (serverMessages) serverTables[code] = serverMessages
+  const needUi = catalogs[code] === undefined
+  const needServer = code !== 'zh-CN' && serverTables[code] === undefined
+  if (!needUi && !needServer) return
+  const [mod, server] = await Promise.all([
+    needUi ? localeModules[code]() : undefined,
+    needServer ? fetchServerMessages(code) : undefined,
+  ])
+  if (mod !== undefined) catalogs[code] = mod.messages
+  if (server !== undefined) serverTables[code] = server
 }
 
 export const availableLocales = (Object.keys(localeLabels) as Locale[]).map((code) => ({
@@ -104,7 +120,9 @@ export function useI18n() {
   const logText = (message: string): string => {
     const code = locale.value
     if (code === 'zh-CN') return message
-    serverCatalogs[code] ??= new Catalog(serverTables[code]!, code)
+    const table = serverTables[code]
+    if (table === undefined) return message
+    serverCatalogs[code] ??= new Catalog(table, code)
     return serverCatalogs[code].translate(message)
   }
 

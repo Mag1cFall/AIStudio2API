@@ -1,18 +1,18 @@
 import type { TranslationKey } from './zh-CN'
 
-// serverMessages 是服务日志、错误与状态说明的翻译表，与界面文案打包在同一个文件中
-export { default as serverMessages } from '../../../internal/i18n/messages/ko.json'
-
 // messages 是界面文案与管理接口错误码文案
 export const messages: Record<TranslationKey, string> = {
   'auth.username': '사용자 이름',
   'auth.password': '비밀번호',
+  'auth.showPassword': '표시',
+  'auth.hidePassword': '숨기기',
   'auth.login': '로그인',
   'auth.remember': '30일 동안 로그인 유지',
   'auth.logout': '로그아웃',
   'settings.adminAuth': '콘솔 로그인 사용',
   'settings.adminPassword': '콘솔 비밀번호',
   'settings.keepPassword': '비워 두면 현재 비밀번호가 유지됩니다',
+  'settings.adminPasswordRequired': '처음 켤 때는 비밀번호를 설정해야 합니다',
   'settings.buildNative': '스트리밍이 아닌 요청에 Build 우선 사용',
   'settings.nonstreamKeepalive': '비스트리밍 요청 연결 유지',
   'settings.fakeStream': '가짜 스트리밍',
@@ -36,6 +36,7 @@ export const messages: Record<TranslationKey, string> = {
   'settings.stripThoughtSignaturesHelp':
     '업스트림으로 보내기 전에 대화 기록에서 생각 서명을 제거하고, 함수 호출에는 skip_thought_signature_validator를 붙입니다. 이전 턴의 생각 내용이 서명과 함께 모델에 전달되지 않아 긴 대화의 입력 토큰이 줄어듭니다',
   'app.offline': '서비스 오프라인',
+  'app.reconnecting': '연결이 끊어져 다시 연결하는 중',
   'app.refresh': '데이터 새로고침',
   'app.status': '서비스 상태',
   'app.start': '서비스 시작',
@@ -77,6 +78,7 @@ export const messages: Record<TranslationKey, string> = {
   'version.confirm': '업데이트',
   'version.confirmText':
     '{version}을(를) 다운로드하고 서비스를 다시 시작합니다. 진행 중인 요청 {count}개가 중단됩니다.',
+  'version.confirmTextIdle': '{version}을(를) 다운로드하고 서비스를 다시 시작합니다.',
   'version.downloading': '새 버전을 다운로드하는 중',
   'version.installing': '새 버전을 설치하는 중',
   'version.restarting': '서비스를 다시 시작하는 중입니다. 완료되면 페이지를 새로 고칩니다',
@@ -141,6 +143,8 @@ export const messages: Record<TranslationKey, string> = {
   'accounts.exits': '공인 IP',
   'accounts.exitsTotal': '총 {count}개',
   'accounts.exitsShared': '{count}개 공유',
+  'accounts.exitsSharedHelp':
+    '여러 계정이 같은 공인 IP를 통해 접속합니다. 분리하려면 각 계정 편집에서 개별 프록시를 설정하세요',
   'accounts.exitsFailed': '{count}개 조회 실패',
   'accounts.exitsSingle': '모두 계정 1개',
   'accounts.exitsExpand': '모두 보기({count}개)',
@@ -866,6 +870,7 @@ export const messages: Record<TranslationKey, string> = {
   'pg.openPrompt': '{title} 열기',
   'pg.historyNoMatch': '검색과 일치하는 프롬프트가 없습니다',
   'pg.historyEmpty': '아직 프롬프트가 없습니다.',
+  'pg.historyLoadFailed': '기록을 불러올 수 없음',
   'pg.historyLoading': '대화를 불러오는 중입니다.',
   'pg.historyLoadingMore': '더 불러오는 중...',
   'pg.historyPreviousPage': '이전 페이지',
@@ -2146,6 +2151,7 @@ export const messages: Record<TranslationKey, string> = {
   'settings.unsavedCount': '저장하지 않은 변경사항 {count}개',
   'settings.unsavedCountOne': '저장하지 않은 변경사항 {count}개',
   'settings.leaveUnsaved': '저장하지 않은 설정 변경사항이 있습니다. 변경사항을 버리고 이동할까요?',
+  'settings.leaveConfirm': '버리고 이동',
   'settings.discard': '변경사항 취소',
   'settings.autoStart': '생성 서비스 자동 시작',
   'settings.autoStartHelp': '관리 프로그램이 시작되면 바로 생성 서비스를 시작합니다.',
@@ -2171,7 +2177,7 @@ export const messages: Record<TranslationKey, string> = {
   'settings.selectionClear': '선택 해제',
   'settings.buildChatModels': 'Build 대화 모델',
   'settings.buildChatModelsHelp':
-    'Build 대화 패널에서 고를 수 있는 모델마다 -build 모델을 API에 제공합니다. Build 코딩 도우미가 자체 시스템 프롬프트와 함께 답하며, 사용량은 Build 대화 할당량에 포함됩니다. -build 모델을 사용한 계정이 Google에 의해 일괄적으로 AI Studio 사용을 제한당한 적이 있습니다',
+    'Build 대화 패널에서 고를 수 있는 모델마다 -build 모델을 API에 제공합니다. Build 코딩 도우미가 자체 시스템 프롬프트와 함께 답하며, 사용량은 Build 대화 할당량에 포함됩니다',
   'settings.buildChatProtocol': 'Build 대화 프로토콜',
   'settings.buildChatProtocolHelp':
     '자동은 공식 사이트가 해당 계정에 쓰는 방식에 맞춥니다. 공식 사이트가 모두 새 프로토콜로 바뀌었는데 이 서비스가 여전히 이전 프로토콜로 요청하면 새 프로토콜로 고정하세요',
@@ -2242,7 +2248,7 @@ export const messages: Record<TranslationKey, string> = {
   'settings.firstEventHedgeCustomHint': '참고: {model}의 최근 24시간 첫 토큰 p95는 {seconds}초',
   'settings.firstEventHedgeModels': '예비 요청을 보낼 모델',
   'settings.firstEventHedgeModelsHelp':
-    '예비 요청은 취소되어도 요청 한 번의 할당량을 씁니다. 토큰제는 Ultra 계정의 gemini-4-argon뿐이며 다른 모델은 횟수제라 권장하지 않습니다',
+    '예비 요청은 취소되어도 요청 한 번의 할당량을 쓰므로 할당량이 더 빨리 소진됩니다',
   'settings.environmentLocked': '환경 변수 {key}(으)로 지정되어 여기서 변경할 수 없습니다',
   'settings.proxyHelp':
     'HTTP, HTTPS 또는 SOCKS5 프록시. 쉼표로 여러 개를 구분하면 프록시 풀이 되며, 비우면 시스템 프록시 사용',
@@ -2512,6 +2518,7 @@ export const messages: Record<TranslationKey, string> = {
     '현재 키로 모델 목록을 가져온 다음, 선택한 모델에 가장 짧은 채팅 요청을 보냅니다',
   'access.testModel': '테스트 모델',
   'access.testRun': '테스트 요청 보내기',
+  'access.testNeedService': '먼저 서비스를 시작하세요',
   'access.testModels': '모델 {count}개를 받았습니다',
   'access.testReply': '모델 응답: {text}',
   'access.testEmptyReply': '요청은 성공했지만 모델이 텍스트를 반환하지 않았습니다',
@@ -2530,6 +2537,8 @@ export const messages: Record<TranslationKey, string> = {
   'access.importCherry': 'Cherry Studio로 가져오기',
   'access.importMagpie': 'Magpie로 가져오기',
   'access.importHelp': '이 컴퓨터에 앱이 설치되어 있어야 합니다. 앱에서 가져오기를 확인하세요',
+  'access.or': '또는',
+  'access.orManual': '또는 아래 단계에 따라 직접 설정합니다',
   'access.dockerNote':
     'Docker에서 실행되는 {name}은(는) 이 컴퓨터의 루프백 주소에 접속할 수 없습니다. URL의 호스트를 host.docker.internal로 바꾸고, 설정에서 수신 주소의 호스트를 0.0.0.0으로 변경하세요',
   'access.client.claude':
@@ -2555,34 +2564,53 @@ export const messages: Record<TranslationKey, string> = {
   'access.client.newApi': 'API 게이트웨이 및 배포 시스템. 선택한 프로토콜의 채널을 추가합니다',
   'access.step.envRun': '터미널에서 환경 변수를 설정하고 {name}을(를) 실행합니다',
   'access.step.settingsFile':
-    '또는 설정 파일에 다음 내용을 추가하면 이후에는 {name}을(를) 바로 실행할 수 있습니다',
+    '설정 파일에 다음 내용을 추가하면 이후에는 {name}을(를) 바로 실행할 수 있습니다',
   'access.step.configFile': '{name} 설정 파일에 다음 내용을 추가합니다',
   'access.step.keyRun': '터미널에서 키 환경 변수를 설정하고 {name}을(를) 실행합니다',
   'access.step.ompSearch': 'config.yml에서 웹 검색 역할을 Gemini 제공자에 맡깁니다',
-  'access.step.patchFile': '다음 내용을 패치 파일로 저장합니다',
-  'access.step.magpieImport': '또는 터미널에서 다음 명령을 실행해 가져옵니다',
+  'access.step.patchFile': '다음 내용을 전역 패치 파일로 저장합니다',
+  'access.step.magpieImport': '터미널에서 다음 명령을 실행해 가져옵니다',
   'access.step.magpieManual':
-    '직접 추가하려면 {name}의 Providers에서 Add provider로 Custom provider를 선택하고 아래 항목을 입력합니다',
+    '{name}의 "Providers → Add provider → Custom provider"에서 아래 항목을 입력합니다(뒤의 세 프로토콜은 "More endpoints"에 입력)',
   'access.step.cherry':
-    '"Settings → Model Provider"에서 제공자를 추가하고 아래 항목을 입력한 다음, 모델 목록에서 사용할 모델을 추가합니다',
+    '"설정 → 모델 제공자"에서 "사용자 지정 제공자 추가"를 클릭하고 "엔드포인트 설정"(OpenAI Responses와 Gemini는 "추가 옵션" 안)에 아래 항목을 입력해 저장한 다음, 모델 목록에서 모델을 추가합니다',
   'access.step.sillytavern':
     '"API 연결" 패널에서 아래 항목을 선택하거나 입력한 다음 "연결"을 클릭합니다',
+  'access.step.sillytavernGemini':
+    '"API 연결" 패널에서 아래와 같이 선택하고 "역방향 프록시"를 펼쳐 URL과 비밀번호를 입력한 다음 "연결"을 클릭해 대화상자를 확인합니다',
+  'access.step.sillytavernModel': '연결 후 아래 모델을 선택합니다',
   'access.step.openWebui':
-    '"관리자 패널 → 설정 → 연결"에서 OpenAI API에 연결을 추가하고 아래 항목을 입력합니다',
+    '"관리자 패널 → 설정 → 연결"에서 "+"를 클릭해 해당하는 "OpenAI 호환" 연결 유형을 선택하고 아래 항목을 입력합니다',
   'access.step.dockerEnv': 'Docker로 배포할 때는 환경 변수로도 설정할 수 있습니다',
   'access.step.lobechat':
     '"설정 → AI 서비스 제공자"에서 아래 제공자를 열고 항목을 입력한 뒤 사용 설정합니다',
   'access.step.newApi':
-    '"Channels"에서 "Create Channel"을 클릭하고 제공자를 선택한 다음 아래 항목을 입력합니다',
-  'access.field.cherryType': 'Provider Type',
-  'access.field.cherryKey': 'API Key',
-  'access.field.cherryHost': 'API Host',
+    '"Channels"에서 "Create Channel"을 클릭하고 제공자를 선택한 다음 아래 항목을 입력합니다(모델은 "Fetch from Upstream"으로 가져올 수 있으며, 새 인스턴스에서는 가격이 없는 모델 호출이 실패하므로 "Self-Use Mode"를 켜거나 가격을 설정하세요)',
+  'access.field.magpieName': 'Name',
+  'access.field.magpieOpenAI': 'Base URL (OpenAI compatible)',
+  'access.field.magpieAnthropic': 'Anthropic compatible',
+  'access.field.magpieGemini': 'Gemini compatible',
+  'access.field.magpieKey': 'API key',
+  'access.field.cherryName': '제공자 이름',
+  'access.field.cherryEndpoint': '엔드포인트 설정',
+  'access.field.cherryEndpointChat': 'OpenAI',
+  'access.field.cherryEndpointResponses': 'OpenAI Responses',
+  'access.field.cherryEndpointAnthropic': 'Anthropic',
+  'access.field.cherryEndpointGemini': 'Gemini',
+  'access.field.cherryKey': 'API 키',
+  'access.field.cherryHost': 'API 호스트',
+  'access.field.cherryAnthropicHost': 'Anthropic API 호스트',
   'access.field.stChat': 'Chat Completion',
   'access.field.stSource': '채팅 완성 근원',
+  'access.field.stCustom': 'Custom (OpenAI-compatible)',
+  'access.field.stCustomUrl': '사용자 정의 엔드포인트(기본 URL)',
+  'access.field.stCustomKey': '커스텀 API 키',
+  'access.field.stCustomModel': 'Enter a Model ID',
   'access.field.stUrl': '프록시 서버 URL',
   'access.field.stPassword': '프록시 비밀번호',
   'access.field.stModel': '모델',
-  'access.field.webuiKey': '키',
+  'access.field.webuiKey': 'API 키',
+  'access.field.lobeProvider': 'AI 서비스 제공자',
   'access.field.lobeKey': 'API Key',
   'access.field.lobeUrl': 'API 프록시 주소',
   'access.field.lobeResponses': 'Responses API 규격 사용',
@@ -2601,6 +2629,9 @@ export const messages: Record<TranslationKey, string> = {
     '이미지 모델로 텍스트에서 이미지를 생성합니다. 이미지 편집도 할 수 있습니다',
   'access.cap.speech': '음성 합성',
   'access.cap.speechHelp': '텍스트를 음성으로 바꿉니다. 목소리를 지정할 수 있습니다',
+  'access.cap.voice': '사용자 지정 음성',
+  'access.cap.voiceHelp':
+    '설명이나 짧은 녹음으로 음성을 만들고, 음성 합성에서 음성 ID로 사용합니다',
   'access.cap.transcription': '음성 전사',
   'access.cap.transcriptionHelp': '오디오를 텍스트로 바꾸거나 영어로 번역합니다',
   'access.cap.music': '음악 생성',
@@ -2621,6 +2652,7 @@ export const messages: Record<TranslationKey, string> = {
   'access.protocol': '프로토콜',
   'access.language': '언어',
   'access.noModels': '실시간 모델 목록에 이 기능을 지원하는 모델이 없습니다',
+  'access.startForModels': '서비스를 시작하면 모델 목록을 불러옵니다',
   'access.copyValue': '{name} 복사',
   'access.endpoint.health': '상태 확인. {"status":"ok"}를 반환하며 키가 필요 없습니다',
   'access.endpoint.models': 'OpenAI 형식과 Gemini 형식의 모델 목록과 개별 모델 정보',
@@ -2630,13 +2662,15 @@ export const messages: Record<TranslationKey, string> = {
     'OpenAI Responses. 토큰 계산, 압축, 저장된 응답의 조회·삭제·취소를 포함합니다',
   'access.endpoint.anthropic': 'Anthropic Messages와 토큰 계산',
   'access.endpoint.gemini':
-    'Gemini 생성, 스트리밍 생성, 토큰 계산, 컨텍스트 캐시. Decisions를 제외한 Gemini 형식 경로는 /v1 접두사로도 사용할 수 있습니다',
+    'Gemini 생성, 스트리밍 생성, 토큰 계산, 컨텍스트 캐시. Decisions와 Voices를 제외한 Gemini 형식 경로는 /v1 접두사로도 사용할 수 있습니다',
   'access.endpoint.interactions':
     'Gemini Interactions: 생성, 조회, 삭제, 취소. /v1 접두사 경로도 사용할 수 있습니다',
   'access.endpoint.decisions': 'Gemini Decisions: 판정 모델로 여러 질문에 한 번에 답변',
   'access.endpoint.embeddings': 'OpenAI 형식과 Gemini 형식의 텍스트 임베딩',
   'access.endpoint.images': 'OpenAI 이미지 생성과 편집, Gemini Imagen predict',
   'access.endpoint.audio': '음성 합성, 전사, 번역',
+  'access.endpoint.voices':
+    'Gemini Voices: 사용자 지정 음성 생성, 목록, 조회, 삭제와 음성 설명 개선',
   'access.endpoint.videos': 'OpenAI 형식과 Gemini 형식의 동영상 생성 작업, 상태 조회, 다운로드',
   'access.endpoint.files': 'OpenAI 형식과 Gemini 형식의 파일 업로드, 목록, 조회, 삭제',
   'access.endpoint.media':
@@ -2690,6 +2724,11 @@ export const messages: Record<TranslationKey, string> = {
   'access.ep.speech': '텍스트를 음성으로 변환',
   'access.ep.transcription': '오디오를 텍스트로 변환',
   'access.ep.translation': '오디오를 영어 텍스트로 번역',
+  'access.ep.voiceCreate': '설명이나 녹음으로 음성 만들기',
+  'access.ep.voiceList': '사용자 지정 음성과 기본 음성 목록',
+  'access.ep.voiceGet': '음성과 미리 듣기 오디오 조회',
+  'access.ep.voiceDelete': '사용자 지정 음성 삭제',
+  'access.ep.voiceImprove': '음성 설명을 더 구체적으로 다시 쓰기',
   'access.ep.videoCreate': '동영상 생성 작업 시작',
   'access.ep.videoList': '동영상 작업 목록',
   'access.ep.videoGet': '동영상 작업 상태 조회',
@@ -2704,5 +2743,6 @@ export const messages: Record<TranslationKey, string> = {
   'access.ep.fileDelete': '파일 삭제',
   'access.ep.media': '응답에서 생성된 이미지나 오디오 가져오기',
   'access.ep.live': 'Live 실시간 대화 WebSocket 열기',
+  'access.ep.liveStandard': '공식 SDK가 연결하는 Gemini API 표준 Live WebSocket 열기',
   'access.ep.robotics': 'Gemini Robotics WebSocket 스트림 열기',
 }

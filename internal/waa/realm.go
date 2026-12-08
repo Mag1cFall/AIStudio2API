@@ -5,11 +5,20 @@ import (
 	"crypto/sha1"
 	"crypto/sha256"
 	"crypto/sha512"
+	"encoding/base64"
+	"encoding/xml"
+	"image"
+	_ "image/gif"
+	_ "image/jpeg"
+	_ "image/png"
+	"io"
+	"math"
+	"strconv"
 	"strings"
-	"unicode/utf8"
 
-	"golang.org/x/text/encoding"
-	"golang.org/x/text/encoding/htmlindex"
+	"github.com/Mag1cFall/AIStudio2API/internal/waa/mozjs"
+	_ "golang.org/x/image/bmp"
+	_ "golang.org/x/image/webp"
 )
 
 // digestBytes 按 SubtleCrypto.digest 的算法名计算摘要
@@ -32,35 +41,219 @@ func digestBytes(name string, data []byte) []byte {
 
 // encodingName 按 WHATWG Encoding 标准把标签解析为编码名，不支持的标签返回空串
 func encodingName(label string) string {
-	encoding, err := htmlindex.Get(strings.TrimSpace(label))
-	if err != nil {
-		return ""
-	}
-	name, err := htmlindex.Name(encoding)
-	if err != nil {
-		return ""
-	}
-	return name
+	return mozjs.EncodingName(label)
 }
 
 // decodeText 以 WHATWG 编码解码字节，fatal 时遇到无效序列返回错误
 func decodeText(name string, data []byte, fatal bool) (string, error) {
-	encoder, err := htmlindex.Get(name)
-	if err != nil {
-		return "", err
-	}
-	decoded, err := encoder.NewDecoder().Bytes(data)
-	if err != nil {
-		return "", err
-	}
-	if fatal && bytes.ContainsRune(decoded, utf8.RuneError) && !reencodes(encoder, decoded, data) {
-		return "", encoding.ErrInvalidUTF8
-	}
-	return string(decoded), nil
+	return mozjs.DecodeText(name, data, fatal)
 }
 
-// reencodes 判断 decoded 按该编码重新编码后与 data 逐字节相同，此时其中的 U+FFFD 都来自合法编码的 U+FFFD
-func reencodes(encoder encoding.Encoding, decoded, data []byte) bool {
-	encoded, err := encoder.NewEncoder().Bytes(decoded)
-	return err == nil && bytes.Equal(encoded, data)
+// decodedImage 描述浏览器解码一张图片后的状态与固有宽高
+type decodedImage struct {
+	OK     bool `json:"ok"`
+	Width  int  `json:"width"`
+	Height int  `json:"height"`
+}
+
+// decodeDataImage 解析 data: 图片地址并按浏览器规则解码其固有宽高
+func decodeDataImage(raw string) decodedImage {
+	data, mimeType, ok := parseDataURL(raw)
+	if !ok {
+		return decodedImage{}
+	}
+	return decodeImageBytes(data, mimeType, false)
+}
+
+// decodeBlobImage 按浏览器规则解码 blob: 图片字节，空 MIME 允许按内容嗅探
+func decodeBlobImage(data []byte, mimeType string) decodedImage {
+	return decodeImageBytes(data, mimeType, true)
+}
+
+// parseDataURL 按 WHATWG Fetch 规则解析 data: URL，返回解码后的字节与小写媒体类型
+func parseDataURL(raw string) ([]byte, string, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if len(trimmed) < 5 || !strings.EqualFold(trimmed[:5], "data:") {
+		return nil, "", false
+	}
+	rest := trimmed[5:]
+	if hash := strings.IndexByte(rest, '#'); hash >= 0 {
+		rest = rest[:hash]
+	}
+	meta, payload, ok := strings.Cut(rest, ",")
+	if !ok {
+		return nil, "", false
+	}
+	parts := strings.Split(meta, ";")
+	isBase64 := false
+	if len(parts) > 0 && strings.EqualFold(strings.TrimSpace(parts[len(parts)-1]), "base64") {
+		isBase64 = true
+		parts = parts[:len(parts)-1]
+	}
+	mimeType := "text/plain"
+	if len(parts) > 0 {
+		if candidate := strings.ToLower(strings.TrimSpace(parts[0])); candidate != "" {
+			mimeType = candidate
+		}
+	}
+	decoded := percentDecodeBytes(payload)
+	if !isBase64 {
+		return decoded, mimeType, true
+	}
+	cleaned := make([]byte, 0, len(decoded))
+	for _, b := range decoded {
+		if b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == '\f' {
+			continue
+		}
+		cleaned = append(cleaned, b)
+	}
+	if len(cleaned)%4 == 1 {
+		return nil, "", false
+	}
+	var out []byte
+	var err error
+	if len(cleaned)%4 == 0 && bytes.Contains(cleaned, []byte("=")) {
+		out, err = base64.StdEncoding.DecodeString(string(cleaned))
+	} else {
+		trimmedPad := bytes.TrimRight(cleaned, "=")
+		out, err = base64.RawStdEncoding.DecodeString(string(trimmedPad))
+	}
+	if err != nil {
+		return nil, "", false
+	}
+	return out, mimeType, true
+}
+
+// percentDecodeBytes 把字符串中的 %XX 十六进制转义解码为原始字节，非法转义保持原样
+func percentDecodeBytes(text string) []byte {
+	out := make([]byte, 0, len(text))
+	for i := 0; i < len(text); i++ {
+		if text[i] == '%' && i+2 < len(text) {
+			hi, ok1 := fromHex(text[i+1])
+			lo, ok2 := fromHex(text[i+2])
+			if ok1 && ok2 {
+				out = append(out, hi<<4|lo)
+				i += 2
+				continue
+			}
+		}
+		out = append(out, text[i])
+	}
+	return out
+}
+
+func fromHex(b byte) (byte, bool) {
+	switch {
+	case b >= '0' && b <= '9':
+		return b - '0', true
+	case b >= 'a' && b <= 'f':
+		return b - 'a' + 10, true
+	case b >= 'A' && b <= 'F':
+		return b - 'A' + 10, true
+	default:
+		return 0, false
+	}
+}
+
+// decodeImageBytes 解码位图（PNG/GIF/JPEG/WebP/BMP）与 SVG 图片
+func decodeImageBytes(data []byte, mimeType string, allowSniff bool) decodedImage {
+	if len(data) == 0 {
+		return decodedImage{}
+	}
+	media := strings.ToLower(strings.TrimSpace(mimeType))
+	if semi := strings.IndexByte(media, ';'); semi >= 0 {
+		media = strings.TrimSpace(media[:semi])
+	}
+	if !allowSniff && !strings.HasPrefix(media, "image/") {
+		return decodedImage{}
+	}
+	if media == "image/svg+xml" {
+		return decodeSVGImage(data)
+	}
+	if len(data) <= 256<<10 {
+		if img, _, err := image.Decode(bytes.NewReader(data)); err == nil {
+			bounds := img.Bounds()
+			if bounds.Dx() > 0 && bounds.Dy() > 0 {
+				return decodedImage{OK: true, Width: bounds.Dx(), Height: bounds.Dy()}
+			}
+			return decodedImage{}
+		}
+	} else if cfg, _, err := image.DecodeConfig(bytes.NewReader(data)); err == nil && cfg.Width > 0 && cfg.Height > 0 {
+		return decodedImage{OK: true, Width: cfg.Width, Height: cfg.Height}
+	}
+	if allowSniff && media == "" {
+		return decodeSVGImage(data)
+	}
+	return decodedImage{}
+}
+
+// decodeSVGImage 严格解析 SVG XML 并提取根元素的固有像素宽高
+func decodeSVGImage(data []byte) decodedImage {
+	decoder := xml.NewDecoder(bytes.NewReader(data))
+	var rootFound bool
+	var width, height int
+	for {
+		tok, err := decoder.Token()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return decodedImage{}
+		}
+		start, ok := tok.(xml.StartElement)
+		if !ok || rootFound {
+			continue
+		}
+		if !strings.EqualFold(start.Name.Local, "svg") {
+			return decodedImage{}
+		}
+		rootFound = true
+		var wAttr, hAttr, viewBox string
+		for _, attr := range start.Attr {
+			switch strings.ToLower(attr.Name.Local) {
+			case "width":
+				wAttr = attr.Value
+			case "height":
+				hAttr = attr.Value
+			case "viewbox":
+				viewBox = attr.Value
+			}
+		}
+		w, okW := parseSVGLength(wAttr)
+		h, okH := parseSVGLength(hAttr)
+		if okW && okH {
+			width, height = w, h
+		} else if vw, vh, okVB := parseSVGViewBox(viewBox); okVB {
+			width, height = vw, vh
+		}
+	}
+	if !rootFound {
+		return decodedImage{}
+	}
+	return decodedImage{OK: true, Width: width, Height: height}
+}
+
+func parseSVGLength(raw string) (int, bool) {
+	text := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(raw), "px"))
+	if text == "" || strings.HasSuffix(text, "%") {
+		return 0, false
+	}
+	value, err := strconv.ParseFloat(text, 64)
+	if err != nil || math.IsNaN(value) || math.IsInf(value, 0) || value <= 0 {
+		return 0, false
+	}
+	return int(math.Round(value)), true
+}
+
+func parseSVGViewBox(raw string) (int, int, bool) {
+	fields := strings.FieldsFunc(raw, func(r rune) bool { return r == ' ' || r == ',' || r == '\t' || r == '\n' || r == '\r' })
+	if len(fields) != 4 {
+		return 0, 0, false
+	}
+	w, errW := strconv.ParseFloat(fields[2], 64)
+	h, errH := strconv.ParseFloat(fields[3], 64)
+	if errW != nil || errH != nil || w <= 0 || h <= 0 {
+		return 0, 0, false
+	}
+	return int(math.Round(w)), int(math.Round(h)), true
 }

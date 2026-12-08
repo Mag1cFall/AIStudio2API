@@ -23,16 +23,21 @@ const submitKeys: { value: SubmitKey; label: 'pg.submitCtrlEnter' | 'pg.submitEn
 // microphones 是浏览器列出的音频输入设备
 const microphones = ref<{ id: string; label: string }[]>([])
 
-// loadMicrophones 列出音频输入设备，未授权时设备名为空并按序号显示
+// loadMicrophones 列出音频输入设备，未授权时设备名为空并按序号显示，非安全上下文无媒体接口时跳过
 async function loadMicrophones(): Promise<void> {
-  const devices = (await navigator.mediaDevices.enumerateDevices()).filter(
-    (device) =>
-      device.kind === 'audioinput' && device.deviceId !== '' && device.deviceId !== 'default',
-  )
-  microphones.value = devices.map((device, index) => ({
-    id: device.deviceId,
-    label: device.label || `${t('pg.microphone')} ${index + 1}`,
-  }))
+  if (!navigator.mediaDevices?.enumerateDevices) return
+  try {
+    const devices = (await navigator.mediaDevices.enumerateDevices()).filter(
+      (device) =>
+        device.kind === 'audioinput' && device.deviceId !== '' && device.deviceId !== 'default',
+    )
+    microphones.value = devices.map((device, index) => ({
+      id: device.deviceId,
+      label: device.label || `${t('pg.microphone')} ${index + 1}`,
+    }))
+  } catch {
+    microphones.value = []
+  }
 }
 
 // shownMicrophone 是下拉框显示的麦克风，所选设备不在设备列表中时录音使用默认设备

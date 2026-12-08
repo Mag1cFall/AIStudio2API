@@ -33,9 +33,14 @@ const avatar = computed(() => ({
       class="account-switcher-button ms-button-primary"
       :aria-label="`${t('app.status')}: ${stateLabel}`"
     >
-      <span class="avatar" :style="{ backgroundColor: avatar.color }" aria-hidden="true">{{
-        avatar.letter
-      }}</span>
+      <span
+        v-if="adminUsername"
+        class="avatar"
+        :style="{ backgroundColor: avatar.color }"
+        aria-hidden="true"
+        >{{ avatar.letter }}</span
+      >
+      <img v-else src="/favicon.svg" alt="" class="avatar-icon" aria-hidden="true" />
       <span class="account-switcher-labels">
         <span
           v-if="adminUsername"
@@ -70,11 +75,13 @@ const avatar = computed(() => ({
         </div>
         <div class="panel-header">
           <span
+            v-if="adminUsername"
             class="avatar large"
             :style="{ backgroundColor: avatar.color }"
             aria-hidden="true"
             >{{ avatar.letter }}</span
           >
+          <img v-else src="/favicon.svg" alt="" class="avatar-icon large" aria-hidden="true" />
           <div class="panel-title">
             <div class="panel-name">{{ name }}</div>
             <div class="panel-detail">{{ version }} · {{ stateLabel }}</div>
@@ -166,6 +173,7 @@ const avatar = computed(() => ({
   padding: 4px 8px;
   border-radius: 8px;
   background-color: var(--color-v3-button-container);
+  color: var(--color-v3-text);
   font-size: 12px;
   font-weight: 400;
   line-height: 18px;
@@ -202,6 +210,17 @@ const avatar = computed(() => ({
   width: 40px;
   height: 40px;
   font-size: 18px;
+}
+
+.avatar-icon {
+  flex-shrink: 0;
+  width: 24px;
+  height: 24px;
+}
+
+.avatar-icon.large {
+  width: 40px;
+  height: 40px;
 }
 
 .status-dot {

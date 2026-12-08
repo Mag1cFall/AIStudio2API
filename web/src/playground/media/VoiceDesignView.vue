@@ -775,7 +775,9 @@ function another(): void {
   background: transparent;
   color: var(--color-v3-text);
   cursor: pointer;
-  transition: all 0.15s ease;
+  transition:
+    border-color 0.15s ease,
+    background-color 0.15s ease;
 }
 
 .take-play:hover {

@@ -193,6 +193,73 @@ console.log(result.answers?.is_refund, result.answers?.department);
   }
 }
 
+// voiceCode 生成 Voices API 按描述创建自定义声音并保存试听音频的示例
+export function voiceCode(language: string, { origin, modelID }: SnippetInput): string {
+  switch (language) {
+    case 'python':
+      return `import base64
+import os
+
+from google import genai
+from google.genai import types
+
+client = genai.Client(
+    api_key=os.environ.get("GEMINI_API_KEY"),
+    http_options=types.HttpOptions(base_url="${origin}", api_version="v1beta"),
+)
+
+voice = client.voices.create(
+    store=True,
+    voice={
+        "model": "${modelID}",
+        "type": "prompted",
+        "display_name": "Warm Narrator",
+        "prompted": {"input": "A warm, calm narrator in her 40s with a gentle British accent."},
+    },
+)
+print(voice.id)
+with open("voice_preview.wav", "wb") as file:
+    file.write(base64.b64decode(voice.sample_audio.data))
+`
+    case 'typescript':
+      return `import fs from 'node:fs';
+import { GoogleGenAI } from '@google/genai';
+
+const ai = new GoogleGenAI({
+  apiKey: process.env.GEMINI_API_KEY,
+  apiVersion: 'v1beta',
+  httpOptions: { baseUrl: '${origin}' },
+});
+
+const voice = await ai.voices.create({
+  store: true,
+  voice: {
+    model: '${modelID}',
+    type: 'prompted',
+    display_name: 'Warm Narrator',
+    prompted: { input: 'A warm, calm narrator in her 40s with a gentle British accent.' },
+  },
+});
+console.log(voice.id);
+fs.writeFileSync('voice_preview.wav', Buffer.from(voice.sample_audio?.data ?? '', 'base64'));
+`
+    default:
+      return `curl "${origin}/v1beta/voices" \\
+  -H "x-goog-api-key: $GEMINI_API_KEY" \\
+  -H "Content-Type: application/json" \\
+  -d '{
+    "store": true,
+    "voice": {
+      "model": "${modelID}",
+      "type": "prompted",
+      "display_name": "Warm Narrator",
+      "prompted": {"input": "A warm, calm narrator in her 40s with a gentle British accent."}
+    }
+  }' | jq -rj '.sample_audio.data' | base64 --decode > voice_preview.wav
+`
+  }
+}
+
 // filesCode 生成上传 document.pdf 后在提问中引用该文件的示例：Gemini SDK 经 Files API，OpenAI SDK 经 Files 与 Responses
 export function filesCode(language: string, { origin, modelID }: SnippetInput): string {
   switch (language) {

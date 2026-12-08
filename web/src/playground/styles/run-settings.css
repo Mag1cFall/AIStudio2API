@@ -17,7 +17,7 @@
   cursor: pointer;
   font-weight: 500;
   text-align: start;
-  transition: all 0.2s ease;
+  transition: box-shadow 0.2s ease;
 }
 
 .ms-run-settings .settings-card:hover {

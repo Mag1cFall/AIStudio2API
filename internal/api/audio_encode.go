@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math"
+	"math/bits"
 	"mime"
 	"strconv"
 
@@ -17,7 +18,6 @@ import (
 	aacpcm "github.com/tphakala/go-aac/pcm"
 	mp3 "github.com/tphakala/go-mp3"
 	mp3pcm "github.com/tphakala/go-mp3/pcm"
-	"github.com/zaf/g711/v2"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
 	"github.com/Mag1cFall/AIStudio2API/internal/resample"
@@ -35,6 +35,23 @@ type audioOutput struct {
 	Format     string
 	SampleRate int
 	BitRate    int
+}
+
+// 音频输出采样率范围（Hz），0 表示沿用源音频采样率
+const (
+	minAudioSampleRate = 8000
+	maxAudioSampleRate = 192000
+)
+
+// validateAudioFormat 校验音频输出采样率与码率，采样率为 0 或 8000..192000，码率非负
+func validateAudioFormat(sampleRate, bitRate int) error {
+	if sampleRate < 0 || sampleRate > 0 && (sampleRate < minAudioSampleRate || sampleRate > maxAudioSampleRate) {
+		return fmt.Errorf("sample_rate must be 0 or between %d and %d", minAudioSampleRate, maxAudioSampleRate)
+	}
+	if bitRate < 0 {
+		return fmt.Errorf("bit_rate must not be negative")
+	}
+	return nil
 }
 
 // mp3SampleRates 为 MPEG-1 Layer III 编码器接受的输入采样率
@@ -86,6 +103,15 @@ func mediaPCM(media aistudio.Blob) (audioPCM, error) {
 
 // encodeAudio 把 PCM 重采样到目标或编码器支持的采样率后编码，返回编码数据与编码时的 PCM 参数
 func encodeAudio(audio audioPCM, output audioOutput) ([]byte, audioPCM, error) {
+	if err := validateAudioFormat(output.SampleRate, output.BitRate); err != nil {
+		return nil, audioPCM{}, err
+	}
+	if audio.Channels <= 0 {
+		return nil, audioPCM{}, fmt.Errorf("audio channels %d must be positive", audio.Channels)
+	}
+	if audio.SampleRate <= 0 {
+		return nil, audioPCM{}, fmt.Errorf("source audio sample_rate %d must be positive", audio.SampleRate)
+	}
 	rate := output.SampleRate
 	if rate == 0 {
 		rate = audio.SampleRate
@@ -97,6 +123,9 @@ func encodeAudio(audio audioPCM, output audioOutput) ([]byte, audioPCM, error) {
 		rate = supportedSampleRate(rate, aacSampleRates)
 	case "opus":
 		rate = supportedSampleRate(rate, opusSampleRates)
+	}
+	if rate != audio.SampleRate && (audio.SampleRate < minAudioSampleRate || audio.SampleRate > maxAudioSampleRate) {
+		return nil, audioPCM{}, fmt.Errorf("source audio sample_rate %d must be between %d and %d", audio.SampleRate, minAudioSampleRate, maxAudioSampleRate)
 	}
 	audio = resamplePCM(audio, rate)
 	var data []byte
@@ -113,9 +142,9 @@ func encodeAudio(audio audioPCM, output audioOutput) ([]byte, audioPCM, error) {
 	case "flac":
 		data, err = encodeFLAC(audio)
 	case "alaw":
-		data = g711.EncodeAlaw(audio.Data)
+		data = encodeAlaw(audio.Data)
 	case "mulaw":
-		data = g711.EncodeUlaw(audio.Data)
+		data = encodeUlaw(audio.Data)
 	}
 	return data, audio, err
 }
@@ -270,3 +299,48 @@ func encodeFLAC(audio audioPCM) ([]byte, error) {
 
 // audioContentTypes 为 OpenAI Speech 中需要转码的 response_format 对应的 Content-Type
 var audioContentTypes = map[string]string{"mp3": "audio/mpeg", "opus": "audio/opus", "aac": "audio/aac", "flac": "audio/flac"}
+
+// encodeAlaw 按 ITU-T G.711 A-law 把 16-bit 小端 PCM 编码为每样本 1 字节
+func encodeAlaw(pcm []byte) []byte {
+	out := make([]byte, len(pcm)>>1)
+	for i := 0; i+1 < len(pcm); i += 2 {
+		frame := int16(binary.LittleEndian.Uint16(pcm[i:]))
+		sign := ((^frame) >> 8) & 0x80
+		if sign == 0 {
+			frame = ^frame
+		}
+		compressed := frame >> 4
+		if compressed > 15 {
+			seg := int16(12 - bits.LeadingZeros16(uint16(compressed)))
+			compressed >>= seg - 1
+			compressed -= 16
+			compressed += seg << 4
+		}
+		out[i>>1] = uint8((sign | compressed) ^ 0x0055)
+	}
+	return out
+}
+
+// encodeUlaw 按 ITU-T G.711 μ-law 把 16-bit 小端 PCM 编码为每样本 1 字节
+func encodeUlaw(pcm []byte) []byte {
+	const (
+		ulawBias = 33
+		ulawClip = 0x1FFF
+	)
+	out := make([]byte, len(pcm)>>1)
+	for i := 0; i+1 < len(pcm); i += 2 {
+		frame := int16(binary.LittleEndian.Uint16(pcm[i:]))
+		sign := ((^frame) >> 8) & 0x80
+		if sign == 0 {
+			frame = ^frame
+		}
+		frame = (frame >> 2) + ulawBias
+		if frame > ulawClip {
+			frame = ulawClip
+		}
+		seg := int16(16 - bits.LeadingZeros16(uint16(frame>>5)))
+		lowNibble := 0x000F - ((frame >> seg) & 0x000F)
+		out[i>>1] = uint8(sign | ((8 - seg) << 4) | lowNibble)
+	}
+	return out
+}

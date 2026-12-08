@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"slices"
+	"strings"
 )
 
 // assistantTrajectoryLimit 是账户运行状态保存的可续接 trajectory 数上限
@@ -22,6 +23,8 @@ type assistantApplet struct {
 type assistantTrajectory struct {
 	// Tip 是请求所用 API key 与到最后一轮模型回复为止的对话摘要合成的续接位置
 	Tip string `json:"tip"`
+	// CallTip 是请求所用 API key 与到最后一轮模型回复为止、函数调用按服务生成的调用 ID 与名称计入的续接位置，不含调用或缺少 ID 时为空
+	CallTip string `json:"call_tip,omitempty"`
 	// ID 是 trajectory ID
 	ID string `json:"id"`
 	// Cursor 是 StreamRunAgentTask 返回的最新游标，用于续接时的 field 8 与 field 13
@@ -50,16 +53,92 @@ func assistantTipLink(links []turnLink) int {
 	return len(links) - 2
 }
 
-// matchAssistantTrajectory 返回应用中续接位置为 tip 的 trajectory
-func matchAssistantTrajectory(applet *assistantApplet, tip string) (assistantTrajectory, bool) {
+// assistantCallLinkDigest 返回在 previous 之后接上一组含函数调用的模型轮、函数调用仅计入非空调用 ID 与名称的摘要；不含函数调用或存在缺少 ID 的调用时返回 false
+func assistantCallLinkDigest(previous string, parts []Part) (string, bool) {
+	calls := 0
+	digest, ok := encodeTurnLinkDigest(previous, true, parts, func(call *FunctionCall) (any, bool) {
+		if call.ID == "" {
+			return nil, false
+		}
+		calls++
+		return []any{call.ID, call.Name}, true
+	})
+	if !ok || calls == 0 {
+		return "", false
+	}
+	return digest, true
+}
+
+// assistantNextTips 返回在 rawContents（其分组为 links）后接上本轮模型回复 reply 后的精确续接位置与按调用 ID 的备选续接位置，分组口径与 turnLinks 一致
+func assistantNextTips(apiKey string, rawContents []Content, links []turnLink, reply []Part) (string, string) {
+	prevDigest := ""
+	parts := reply
+	if last := len(links) - 1; last >= 0 {
+		if links[last].model {
+			groupStart := 0
+			if last > 0 {
+				groupStart = links[last-1].end
+				prevDigest = links[last-1].digest
+			}
+			combined := make([]Part, 0, len(reply))
+			for _, content := range rawContents[groupStart:links[last].end] {
+				combined = append(combined, content.Parts...)
+			}
+			parts = append(combined, reply...)
+		} else {
+			prevDigest = links[last].digest
+		}
+	}
+	tip := assistantTip(apiKey, turnLinkDigest(prevDigest, true, parts))
+	callTip := ""
+	if digest, ok := assistantCallLinkDigest(prevDigest, parts); ok {
+		callTip = assistantTip(apiKey, digest)
+	}
+	return tip, callTip
+}
+
+// assistantMatchTips 返回对话最后一组之前的模型轮的精确续接位置、按调用 ID 的备选续接位置与之后新轮次的开头
+func assistantMatchTips(apiKey string, contents []Content, links []turnLink) (string, string, int, bool) {
+	index := assistantTipLink(links)
+	if index < 0 {
+		return "", "", 0, false
+	}
+	tip := assistantTip(apiKey, links[index].digest)
+	callTip := ""
+	if len(contents) >= links[index].end {
+		groupStart := 0
+		previous := ""
+		if index > 0 {
+			groupStart = links[index-1].end
+			previous = links[index-1].digest
+		}
+		var parts []Part
+		for _, content := range contents[groupStart:links[index].end] {
+			parts = append(parts, content.Parts...)
+		}
+		if digest, ok := assistantCallLinkDigest(previous, parts); ok {
+			callTip = assistantTip(apiKey, digest)
+		}
+	}
+	return tip, callTip, links[index].end, true
+}
+
+// matchAssistantTrajectory 返回应用中续接位置匹配 tip 或 callTip 的 trajectory，优先精确匹配 tip
+func matchAssistantTrajectory(applet *assistantApplet, tip string, callTip string) (assistantTrajectory, bool) {
 	if applet == nil {
 		return assistantTrajectory{}, false
 	}
-	index := slices.IndexFunc(applet.Trajectories, func(trajectory assistantTrajectory) bool { return trajectory.Tip == tip })
-	if index < 0 {
-		return assistantTrajectory{}, false
+	if index := slices.IndexFunc(applet.Trajectories, func(trajectory assistantTrajectory) bool { return trajectory.Tip == tip }); index >= 0 {
+		return applet.Trajectories[index], true
 	}
-	return applet.Trajectories[index], true
+	if callTip != "" {
+		if index := slices.IndexFunc(applet.Trajectories, func(trajectory assistantTrajectory) bool {
+			return trajectory.CallTip != "" && trajectory.CallTip == callTip
+		}); index >= 0 {
+			return applet.Trajectories[index], true
+		}
+	}
+	return assistantTrajectory{}, false
 }
 
 // assistantAppletID 返回账户保存的应用 ID，没有时为空
@@ -73,18 +152,18 @@ func (l *AccountLease) assistantAppletID() string {
 }
 
 // findAssistantTrajectory 返回对话最后一组之前的模型轮在账户应用中可续接的 trajectory 与之后新轮次的开头，没有时返回 nil
-func (l *AccountLease) findAssistantTrajectory(apiKey string, links []turnLink) (*assistantTrajectory, int) {
-	index := assistantTipLink(links)
-	if index < 0 {
+func (l *AccountLease) findAssistantTrajectory(apiKey string, contents []Content, links []turnLink) (*assistantTrajectory, int) {
+	tip, callTip, start, ok := assistantMatchTips(apiKey, contents, links)
+	if !ok {
 		return nil, 0
 	}
 	l.pool.mu.Lock()
 	defer l.pool.mu.Unlock()
-	trajectory, ok := matchAssistantTrajectory(l.account.runtime.Assistant, assistantTip(apiKey, links[index].digest))
-	if !ok {
+	trajectory, matched := matchAssistantTrajectory(l.account.runtime.Assistant, tip, callTip)
+	if !matched {
 		return nil, 0
 	}
-	return &trajectory, links[index].end
+	return &trajectory, start
 }
 
 // setAssistantApplet 把新建的应用写入账户运行状态，替换之前的应用与其中的 trajectory
@@ -104,7 +183,7 @@ func (l *AccountLease) storeAssistantTrajectory(applet string, trajectory assist
 			return false, nil, nil
 		}
 		kept := slices.DeleteFunc(current.Trajectories, func(item assistantTrajectory) bool {
-			return item.ID == trajectory.ID || item.Tip == trajectory.Tip
+			return item.ID == trajectory.ID || item.Tip == trajectory.Tip || trajectory.CallTip != "" && item.CallTip == trajectory.CallTip
 		})
 		kept = append(kept, trajectory)
 		current.Trajectories = kept[max(0, len(kept)-assistantTrajectoryLimit):]
@@ -139,17 +218,16 @@ func (l *AccountLease) finishAssistantGeneration() {
 	l.pool.notifyLocked()
 }
 
-// assistantTrajectoryAccount 返回对话可续接的 trajectory 所在的账户，没有时为空
-func (p *AccountPool) assistantTrajectoryAccount(apiKey string, links []turnLink) string {
-	index := assistantTipLink(links)
-	if index < 0 {
+// assistantTrajectoryAccountFor 返回对话可续接的 trajectory 所在的账户（支持精确摘要与调用 ID 备选匹配），没有时为空
+func (p *AccountPool) assistantTrajectoryAccountFor(apiKey string, contents []Content, links []turnLink) string {
+	tip, callTip, _, ok := assistantMatchTips(apiKey, contents, links)
+	if !ok {
 		return ""
 	}
-	tip := assistantTip(apiKey, links[index].digest)
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	for _, account := range p.accounts {
-		if _, ok := matchAssistantTrajectory(account.runtime.Assistant, tip); ok {
+		if _, matched := matchAssistantTrajectory(account.runtime.Assistant, tip, callTip); matched {
 			return account.ID
 		}
 	}
@@ -161,9 +239,42 @@ type AssistantService interface {
 	AssistantAccount(context.Context, GenerateRequest) string
 }
 
+// assistantSystemFirstTurn 返回把原始系统指令 system 作为首条 user 轮拼到以 assistant 开头对话前面的候选形态；不适用时返回 false
+func assistantSystemFirstTurn(system []string, contents []Content) ([]Content, bool) {
+	if len(contents) == 0 || contents[0].Role != RoleAssistant {
+		return nil, false
+	}
+	text := SystemText(system)
+	if strings.TrimSpace(text) == "" {
+		return nil, false
+	}
+	return append([]Content{{Role: RoleUser, Parts: []Part{{Text: text}}}}, contents...), true
+}
+
+// resolveAssistantSystemTurn 仅在以 assistant 开头且保留系统指令的对话直接续不上、而把原始系统指令作为首轮能续上账户已保存 trajectory 时切换为该形态，否则保留显式 System
+func (l *AccountLease) resolveAssistantSystemTurn(apiKey string, system []string, contents []Content) ([]string, []Content) {
+	alt, ok := assistantSystemFirstTurn(system, contents)
+	if !ok {
+		return system, contents
+	}
+	if trajectory, _ := l.findAssistantTrajectory(apiKey, contents, turnLinks(contents)); trajectory != nil {
+		return system, contents
+	}
+	if trajectory, _ := l.findAssistantTrajectory(apiKey, alt, turnLinks(alt)); trajectory != nil {
+		return nil, alt
+	}
+	return system, contents
+}
+
 // AssistantAccount 返回 -build 请求的对话可续接的 trajectory 所在账户，没有时返回空
 func (s *PooledService) AssistantAccount(ctx context.Context, request GenerateRequest) string {
 	apiKey, _ := ctx.Value(apiKeyContextKey{}).(string)
-	_, contents := s.generateTurns(request)
-	return s.pool.assistantTrajectoryAccount(apiKey, turnLinks(contents))
+	system, contents := s.generateTurns(request)
+	if account := s.pool.assistantTrajectoryAccountFor(apiKey, contents, turnLinks(contents)); account != "" {
+		return account
+	}
+	if alt, ok := assistantSystemFirstTurn(system, contents); ok {
+		return s.pool.assistantTrajectoryAccountFor(apiKey, alt, turnLinks(alt))
+	}
+	return ""
 }

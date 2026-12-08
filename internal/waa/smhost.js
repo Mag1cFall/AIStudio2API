@@ -21,6 +21,7 @@
       shape: parseJSON(config.shapeJSON),
       brands: new WeakMap(),
       storage: {},
+      blobURLs: new Map(),
       topAPI: null,
       notifiers: new Map(),
       reporters: new Map(),
@@ -46,25 +47,47 @@
       if (!value) members.set(name, value = parseJSON(natives.shapeEntry('pr', name)));
       return value;
     };
+    // iface 返回接口 name 的元信息（不含原型成员），首次读取时由宿主的只读形状表解析
+    const ifaces = new Map();
+    shared.shape.iface = name => {
+      let value = ifaces.get(name);
+      if (!value) {
+        const raw = natives.shapeEntry('iface', name);
+        if (!raw) return undefined;
+        ifaces.set(name, value = parseJSON(raw));
+      }
+      return value;
+    };
   }
   const registry = shared.registry;
   const brands = shared.brands;
   const realmName = config.realm;
   const started = config.started;
   let lazy = null;
-  const parents = Object.create(null);
+  let lazySpecs = null;
+  const parents = shared.shape.interfaces.parents;
   const aliases = { Image: 'HTMLImageElement', Audio: 'HTMLAudioElement', Option: 'HTMLOptionElement' };
   const factories = { HTMLImageElement: 'Image', HTMLAudioElement: 'Audio', HTMLOptionElement: 'Option' };
   const numberNames = ['isNaN', 'isFinite', 'parseInt', 'parseFloat', 'NaN', 'Infinity', 'Number'];
   const stringNames = ['escape', 'unescape', 'decodeURI', 'encodeURI', 'decodeURIComponent', 'encodeURIComponent', 'String'];
-  // resolve 在首次使用时恢复名称及同组标准属性、接口祖先与工厂函数
+  const errorDependents = new Set(['InternalError', 'AggregateError', 'EvalError', 'RangeError', 'ReferenceError', 'SuppressedError', 'SyntaxError', 'TypeError', 'URIError', 'WebAssembly']);
+  const hasLazy = name => Boolean((lazy && lazy.has(name)) || (lazySpecs && lazySpecs.has(name)));
+  // resolve 在首次使用时恢复名称及同组标准属性与工厂函数（Firefox 159 访问 WebIDL 子接口不再定义父接口构造器）
   const resolve = name => {
-    if (!lazy || !lazy.has(name)) return false;
+    if (!hasLazy(name)) return false;
     const define = key => {
-      const descriptor = lazy.get(key);
-      if (descriptor === undefined) return;
-      lazy.delete(key);
-      defineProperty(g, key, descriptor);
+      if (lazy && lazy.has(key)) {
+        const descriptor = lazy.get(key);
+        lazy.delete(key);
+        if (descriptor !== undefined) defineProperty(g, key, descriptor);
+        return;
+      }
+      if (lazySpecs && lazySpecs.has(key)) {
+        const spec = lazySpecs.get(key);
+        lazySpecs.delete(key);
+        const descriptor = api.buildGlobal(spec);
+        if (descriptor) defineProperty(g, key, descriptor);
+      }
     };
     if (aliases[name]) name = aliases[name];
     if (numberNames.includes(name)) {
@@ -72,8 +95,7 @@
     } else if (stringNames.includes(name)) {
       for (const key of stringNames) define(key);
     } else {
-      if (/^(Internal|Aggregate|Eval|Range|Reference|Suppressed|Syntax|Type|URI)Error$/.test(name) || name === 'WebAssembly') resolve('Error');
-      if (parents[name]) resolve(parents[name]);
+      if (errorDependents.has(name)) resolve('Error');
       define(name);
       if (factories[name]) define(factories[name]);
     }
@@ -82,11 +104,17 @@
 
   const tasks = new Map();
   let nextTask = 0;
-  // schedule 在 delay 毫秒后由事件循环执行 fn
+  // schedule 在 delay 毫秒后由事件循环执行 fn，返回任务 ID
   const schedule = (delay, fn) => {
     const id = ++nextTask;
     tasks.set(id, fn);
     natives.schedule(delay, id);
+    return id;
+  };
+  // cancelTask 取消尚未执行的宿主任务
+  const cancelTask = id => {
+    if (!tasks.delete(id)) return;
+    natives.cancel(id);
   };
   // dispatch 执行事件循环到期的任务，异常交给 Go 报告
   const dispatch = (id, argument) => {
@@ -96,7 +124,7 @@
     fn(argument);
   };
 
-  const active = new Set();
+  const active = new Map();
   let nextTimer = 0;
   let nesting = 0;
   // toInteger 按 ToIntegerOrInfinity 取整，NaN 为 0
@@ -116,14 +144,13 @@
       source = trusted === undefined ? String(handler) : trusted;
     }
     const id = ++nextTimer;
-    active.add(id);
     let delay = toInteger(delayValue);
     if (delay < 0) delay = 0;
     if ((repeat || nesting >= 4) && delay < 4) delay = 4;
     const level = nesting + 1;
     const fire = () => {
       if (!active.has(id)) return;
-      if (repeat) schedule(delay, fire);
+      if (repeat) active.set(id, schedule(delay, fire));
       else active.delete(id);
       const previous = nesting;
       nesting = level;
@@ -134,25 +161,26 @@
         nesting = previous;
       }
     };
-    schedule(delay, fire);
+    active.set(id, schedule(delay, fire));
     return id;
   };
 
   const ancestors = Object.create(null);
-  // isA 判断 iface 是否为 target 或继承自 target
+  // isA 判断 iface 是否为 target 或继承自 target，按需缓存已访问接口的祖先集合
   const isA = (iface, target) => {
-    const set = ancestors[iface];
-    return set ? set.has(target) : iface === target;
+    if (iface === target) return true;
+    let set = ancestors[iface];
+    if (set === undefined) {
+      set = new Set([iface]);
+      for (let current = parents[iface]; current; current = parents[current]) set.add(current);
+      ancestors[iface] = set;
+    }
+    return set.has(target);
   };
   let resolver = null;
-  // materialize 按模板键顺序定义接口原型的成员
-  const materialize = (object, id, keys) => {
-    for (let index = 0; index < keys.length; index++) {
-      const key = keys[index];
-      const [accessor, value, get, set, writable, enumerable, configurable] = resolver(id, index);
-      const name = typeof key === 'string' && key.startsWith('@@') ? Symbol[key.slice(2)] : key;
-      defineProperty(object, name, accessor ? { get, set, enumerable, configurable } : { value, writable, enumerable, configurable });
-    }
+  // materialize 在接口原型首次被访问或枚举时一次性定义其成员
+  const materialize = (object, id) => {
+    resolver(object, id);
   };
   // orderKeys 把自有字符串键从首个与 names 顺序不同的位置起按 names 顺序重新定义
   const orderKeys = (object, names) => {
@@ -186,19 +214,18 @@
     timers: {
       setTimeout: (callback, delay, ...args) => startTimer(callback, delay, args, false),
       setInterval: (callback, delay, ...args) => startTimer(callback, delay, args, true),
-      clear: id => { active.delete(toInteger(id)); },
+      clear: id => {
+        const key = toInteger(id);
+        const taskID = active.get(key);
+        if (taskID !== undefined) {
+          active.delete(key);
+          cancelTask(taskID);
+        }
+      },
     },
     installDOM,
     shape: shared.shape,
     brands,
-    interfaceParents(table) {
-      Object.assign(parents, table);
-      for (const name of Object.keys(table)) {
-        const set = new Set([name]);
-        for (let parent = table[name]; parent; parent = table[String(parent)]) set.add(String(parent));
-        ancestors[name] = set;
-      }
-    },
     isA: (iface, target) => isA(String(iface), String(target)),
     brandCheck(self, iface) {
       if (self === undefined || self === null) self = g;
@@ -208,6 +235,7 @@
       return null;
     },
     storage: shared.storage,
+    blobURLs: shared.blobURLs,
     realm: realmName,
     profile: parseJSON(config.profileJSON),
     timeOrigin: config.timeOrigin,
@@ -216,8 +244,9 @@
     preciseNow: () => mathFloor((now() - started) * 1000) / 1000,
     queueTask(delay, callback) {
       const wait = +delay;
-      schedule(wait > 0 ? wait : 0, () => { callback(); });
+      return schedule(wait > 0 ? wait : 0, () => { callback(); });
     },
+    cancelTask,
     incumbent: natives.incumbent,
     kindOf: natives.kindOf,
     transferBuffer: (buffer, length) => apply(arrayBufferTransfer, buffer, [length]),
@@ -226,8 +255,8 @@
     callListener: natives.callListener,
     digest: (name, data) => natives.digest(String(name), data),
     encodingName: label => natives.encodingName(String(label)),
-    templatedObject(id, keys, proto) {
-      return natives.templateObject(proto, object => materialize(object, id, keys));
+    templatedObject(id, proto) {
+      return natives.templateObject(proto, object => materialize(object, id));
     },
     setTemplateResolver(resolve) { resolver = resolve; },
     parseURL: (text, base) => record(natives.parseURL(String(text), base === undefined ? undefined : String(base))),
@@ -235,12 +264,8 @@
     randomUUID: () => natives.randomUUID(),
     randomBytes: size => natives.randomBytes(toInteger(size)),
     decodeText: (name, data, fatal) => natives.decodeText(String(name), data, Boolean(fatal)),
-    exposed(value) {
-      const brand = value !== null && (typeof value === 'object' || typeof value === 'function') ? brands.get(value) : undefined;
-      if (brand) resolve(brand.iface);
-      return value;
-    },
-    resolveInterface: resolve,
+    decodeDataImage: address => parseJSON(natives.decodeDataImage(String(address))),
+    decodeBlobImage: (data, mime) => parseJSON(natives.decodeBlobImage(data, String(mime))),
     orderKeys,
   };
   if (shared.topAPI) input.topRealm = shared.topAPI;
@@ -264,19 +289,64 @@
     const split = shared.shape.frame.freshKeys.indexOf('Function');
     orderKeys(g, shared.shape.frame.freshKeys.slice(split));
     const names = shared.shape.frame.freshKeys.slice(0, split);
-    lazy = new Map();
+    lazy = api.lazyResolved;
+    lazySpecs = api.lazySpecs;
+    const toDelete = api.lazyDelete.slice();
     for (const name of names) {
-      if (name !== 'undefined') lazy.set(name, getOwnPropertyDescriptor(g, name));
+      if (name !== 'undefined' && !lazy.has(name) && !lazySpecs.has(name)) {
+        const descriptor = getOwnPropertyDescriptor(g, name);
+        if (descriptor !== undefined) {
+          lazy.set(name, descriptor);
+          toDelete.push(name);
+        }
+      }
     }
     const enumerate = enumerableOnly => {
-      if (enumerableOnly) return names.filter(name => lazy.has(name) && lazy.get(name).enumerable);
-      const result = names.filter(name => name === 'undefined' || lazy.has(name));
+      if (enumerableOnly) return names.filter(name => {
+        if (lazy.has(name)) return lazy.get(name).enumerable;
+        const spec = lazySpecs.get(name);
+        return Boolean(spec && spec.f && spec.f.indexOf('e') >= 0);
+      });
+      const result = names.filter(name => name === 'undefined' || lazy.has(name) || lazySpecs.has(name));
       resolve('globalThis');
       return result;
     };
-    natives.lazyGlobals(resolve, enumerate, names.filter(name => name !== 'undefined'));
+    natives.lazyGlobals(resolve, enumerate, toDelete, names);
+  } else if (realmName === 'top') {
+    const topLazy = api.lazySpecs;
+    const topOrder = shared.shape.top.global.filter(entry => !/^\d+$/.test(entry.n) && !entry.n.startsWith('@@')).map(entry => entry.n);
+    const hasOwn = Object.prototype.hasOwnProperty;
+    const resolveTop = name => {
+      const spec = topLazy.get(name);
+      if (spec === undefined) return false;
+      topLazy.delete(name);
+      const descriptor = api.buildGlobal(spec);
+      if (!descriptor) return false;
+      defineProperty(g, name, descriptor);
+      return true;
+    };
+    const enumerateTop = enumerableOnly => {
+      const result = [];
+      for (let index = 0; hasOwn.call(g, String(index)); index++) result.push(String(index));
+      for (let index = 0; index < topOrder.length; index++) {
+        const name = topOrder[index];
+        const spec = topLazy.get(name);
+        if (spec !== undefined) {
+          if (!enumerableOnly || (spec.f && spec.f.indexOf('e') >= 0)) result.push(name);
+        } else if (hasOwn.call(g, name)) {
+          if (!enumerableOnly) {
+            result.push(name);
+          } else {
+            const descriptor = getOwnPropertyDescriptor(g, name);
+            if (descriptor && descriptor.enumerable) result.push(name);
+          }
+        }
+      }
+      return result;
+    };
+    natives.lazyGlobals(resolveTop, enumerateTop, [], [...topLazy.keys()]);
+    shared.topAPI = api;
   }
-  if (realmName === 'top') shared.topAPI = api;
   shared.notifiers.set(g, api.reportRejection);
   shared.reporters.set(g, api.reportException);
   const queue = shared.rejections;
@@ -290,6 +360,8 @@
     mouseInput: (nodes, rects, target, left, point, movement, blurred, focused, types) => api.mouseInput(nodes, rects, target, left, point, movement, blurred, focused, types),
     // keyInput 在顶层页面按 Firefox 可信键盘输入依次派发事件
     keyInput: (target, text, types) => api.keyInput(target, text, types),
+    // warm 在启动后的宿主空闲中预先物化请求路径热接口，不推进时钟、不改页面状态
+    warm: () => api.warm(),
     shared,
     // track 按 Promise 拒绝跟踪事件维护未处理与已处理队列
     track(promise, handled, global) {
@@ -328,10 +400,6 @@
     reportMicrotask(global, error) {
       const report = shared.reporters.get(global);
       if (report) report(error);
-    },
-    // orderGlobal 按采集时顶层页面的全局键顺序重排顶层全局对象，解释器定义的 botguard 落入其槽位
-    orderGlobal() {
-      orderKeys(g, shared.shape.top.global.map(entry => entry.n));
     },
   };
 })

@@ -57,6 +57,7 @@ type bidiClientSetup struct {
 	Transcription     *aistudio.BidiTranscriptionConfig `json:"transcription,omitempty"`
 	SystemInstruction string                            `json:"system_instruction,omitempty"`
 	Voice             string                            `json:"voice,omitempty"`
+	LanguageCode      string                            `json:"language_code,omitempty"`
 	MediaResolution   string                            `json:"media_resolution,omitempty"`
 	ThinkingLevel     string                            `json:"thinking_level,omitempty"`
 	ContextWindow     *aistudio.BidiContextWindow       `json:"context_window_compression,omitempty"`
@@ -74,11 +75,13 @@ type bidiServerMessage struct {
 	Text          string                      `json:"text,omitempty"`
 	MIMEType      string                      `json:"mime_type,omitempty"`
 	Data          []byte                      `json:"data,omitempty"`
+	Grounding     *aistudio.GroundingMetadata `json:"grounding,omitempty"`
 	Transcription *aistudio.BidiTranscription `json:"transcription,omitempty"`
 	ToolCall      *aistudio.FunctionCall      `json:"tool_call,omitempty"`
 	ToolCallIDs   []string                    `json:"tool_call_ids,omitempty"`
 	SessionToken  string                      `json:"session_token,omitempty"`
 	Resumable     bool                        `json:"resumable,omitempty"`
+	TimeLeft      string                      `json:"time_left,omitempty"`
 	Raw           json.RawMessage             `json:"raw,omitempty"`
 	Error         string                      `json:"error,omitempty"`
 	Code          string                      `json:"code,omitempty"`
@@ -241,6 +244,7 @@ func bidiRequestFromSetup(
 		request.Transcription = setup.Transcription
 		request.SystemInstruction = setup.SystemInstruction
 		request.Voice = strings.TrimSpace(setup.Voice)
+		request.LanguageCode = strings.TrimSpace(setup.LanguageCode)
 		request.MediaResolution = strings.ToLower(strings.TrimSpace(setup.MediaResolution))
 		request.ThinkingLevel = strings.ToLower(strings.TrimSpace(setup.ThinkingLevel))
 		request.ContextWindow = setup.ContextWindow
@@ -267,6 +271,9 @@ func bidiRequestFromSetup(
 		}
 		if setup.Translation != nil || setup.Transcription != nil {
 			return aistudio.BidiRequest{}, nil, fmt.Errorf("%w: robotics 不支持 translation 或 transcription", aistudio.ErrInvalidArgument)
+		}
+		if strings.TrimSpace(setup.LanguageCode) != "" {
+			return aistudio.BidiRequest{}, nil, fmt.Errorf("%w: 模型 %s 不支持 %s", aistudio.ErrInvalidArgument, model, "language_code")
 		}
 		if setup.SystemInstruction != "" || setup.Voice != "" || setup.MediaResolution != "" || setup.ThinkingLevel != "" || setup.ContextWindow != nil || setup.GoogleSearch ||
 			setup.ProactiveAudio || setup.ProactiveVideo || setup.AffectiveDialog || setup.TurnCoverage != "" {
@@ -529,10 +536,10 @@ func waitBidiRoutine(done <-chan struct{}) {
 
 func mapBidiServerEvent(event aistudio.BidiEvent) bidiServerMessage {
 	message := bidiServerMessage{
-		Type: string(event.Kind), Text: event.Text, Transcription: event.Transcription,
+		Type: string(event.Kind), Text: event.Text, Grounding: event.Grounding, Transcription: event.Transcription,
 		ToolCall: event.ToolCall, SessionToken: event.SessionToken, Resumable: event.Resumable,
-		ToolCallIDs: event.ToolCallIDs,
-		Raw:         event.Raw,
+		ToolCallIDs: event.ToolCallIDs, TimeLeft: event.TimeLeft,
+		Raw: event.Raw,
 	}
 	if event.Media != nil {
 		message.MIMEType = event.Media.MIME

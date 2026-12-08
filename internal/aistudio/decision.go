@@ -121,7 +121,9 @@ func (c *Client) CreateDecision(ctx context.Context, request DecisionRequest) (D
 		return DecisionResult{}, err
 	}
 	defer response.Body.Close()
-	return DecodeCreateDecisionResponse(response.Body)
+	result, err := DecodeCreateDecisionResponse(response.Body)
+	response.finish(err)
+	return result, err
 }
 
 // DoProtectedDecision 写入 CreateDecision fresh proof 后经账户的 WAA 运行时发送，binding 为输入各块以空格连接，页面输入框为空

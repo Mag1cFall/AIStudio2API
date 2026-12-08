@@ -35,15 +35,19 @@ type browserProcess struct {
 	profile string
 	lock    *flock.Flock
 	tree    browserTree
-	// cacheDirectory 为账户缓存目录，浏览器退出后把 profile 的启动缓存存回这里
+	// cacheDirectory 为账户缓存目录，浏览器退出后把 profile 的启动缓存与精简持久状态存回这里
 	cacheDirectory string
+	// cleanShutdown 表示本次退出经由 Worker 正常 shutdown 流程，可安全回写精简持久状态
+	cleanShutdown bool
 	// output 是 Camoufox 最近输出的行，drained 在标准输出与标准错误都读完后关闭
 	output  *browserOutput
 	drained chan struct{}
 	mu      sync.Mutex
 	// stopping 表示服务已开始关闭这个进程
 	stopping bool
-	closed   bool
+	// exited 表示浏览器进程树已确认自行退出或被全部终止
+	exited bool
+	closed bool
 }
 
 // browserExitWait 是 BiDi 连接断开后等待 Camoufox 进程退出的最长时间
@@ -107,17 +111,7 @@ func launchBrowser(ctx context.Context, options Options, config map[string]any) 
 		return nil, "", fmt.Errorf("Camoufox 不可用: %w", err)
 	}
 	config = maps.Clone(config)
-	// voices:blockIfNotDefined 为 true 时语音列表只含指纹中的语音，不加入主机语音
-	config["voices:blockIfNotDefined"] = true
-	if runtime.GOOS != "windows" {
-		config["AudioContext:maxChannelCount"] = windowsAudioChannels
-		config["AudioContext:sampleRate"] = windowsAudioSampleRate
-		fonts := fontList(config["fonts"])
-		config["fonts"] = slices.Concat(fonts, windowsFontAliases(fonts))
-		if outer, ok := integer(config, "window.outerHeight"); ok && config["window.innerHeight"] == nil {
-			config["window.innerHeight"] = outer - windowsChromeHeight
-		}
-	}
+	applyLaunchConfig(config, runtime.GOOS)
 	environment, err := camoufoxEnvironment(config)
 	if err != nil {
 		return nil, "", err
@@ -146,42 +140,11 @@ func launchBrowser(ctx context.Context, options Options, config map[string]any) 
 		_ = removeProfile(profile, profileLock)
 		return nil, "", err
 	}
-	// intl.locale.requested 选用 Camoufox 内置语言包，界面语言与 Intl 默认区域随指纹语言
-	prefs["intl.locale.requested"] = requestedLocale(config)
-	if options.Headless && !options.liveView {
-		prefs["layout.frame_rate"] = interactiveFrameRate
-		// gfx.webrender.enable-subpixel-aa 为 false 时 WebRender 把字形光栅化到单通道图集，不分配 RGBA 字形图集
-		prefs["gfx.webrender.enable-subpixel-aa"] = false
-		if runtime.GOOS == "windows" {
-			// timer.maximum_firing_delay_tolerance_ms 为 0 时 Windows 定时器线程在最早的定时器到期时唤醒，界面操作中的短定时器按期触发
-			prefs["timer.maximum_firing_delay_tolerance_ms"] = "0"
-		}
-	}
-	if options.CacheDirectory != "" {
-		for key, value := range cachePreferences(options.CacheDirectory) {
-			prefs[key] = value
-		}
-	}
-	if runtime.GOOS != "windows" {
-		prefs["dom.webgpu.enabled"] = true
-		prefs["widget.non-native-theme.scrollbar.style"] = windowsScrollbarStyle
-		prefs["dom.quotaManager.temporaryStorage.fixedLimit"] = windowsStorageLimit
-		prefs["ui.prefersReducedMotion"] = 0
-		maps.Copy(prefs, windowsFontData.Prefs)
-	}
+	applyLaunchPreferences(prefs, config, options, runtime.GOOS)
 	if runtime.GOOS == "darwin" {
 		if err := addWindowsSubstituteNames(filepath.Join(filepath.Dir(filepath.Dir(options.ExecutablePath)), "Resources", "fonts")); err != nil {
 			_ = removeProfile(profile, profileLock)
 			return nil, "", err
-		}
-		// gfx.font_loader.delay 为 0 时 Firefox 同步加载本地化与带字重的字体族名
-		prefs["gfx.font_loader.delay"] = 0
-		// ui.key.accelKey 为 17 时快捷键修饰键与 Windows 指纹一致为 Control
-		prefs["ui.key.accelKey"] = 17
-		if !options.Headless {
-			// layers.gpu-process.enabled 为 false 时由注册了随包字体的主进程绘制窗口，webgl.allow-in-parent 让 WebGL 随之在主进程运行
-			prefs["layers.gpu-process.enabled"] = false
-			prefs["webgl.allow-in-parent"] = true
 		}
 	}
 	if runtime.GOOS == "linux" {
@@ -213,6 +176,9 @@ func launchBrowser(ctx context.Context, options Options, config map[string]any) 
 	}
 	if options.CacheDirectory != "" {
 		restoreStartupCache(options.CacheDirectory, profile)
+		if !options.deferProfileState {
+			restoreAccountProfileState(options.CacheDirectory, profile)
+		}
 	}
 
 	arguments := []string{"--remote-debugging-port=0"}
@@ -317,6 +283,35 @@ func launchBrowser(ctx context.Context, options Options, config map[string]any) 
 	}
 }
 
+// markCleanShutdown 标记本次退出为正常关闭，允许退出后回写账户精简持久化状态
+func (process *browserProcess) markCleanShutdown() {
+	if process == nil {
+		return
+	}
+	process.mu.Lock()
+	process.cleanShutdown = true
+	process.mu.Unlock()
+}
+
+// terminated 返回浏览器进程树是否已确认自行退出或被全部终止
+func (process *browserProcess) terminated() bool {
+	if process == nil {
+		return true
+	}
+	process.mu.Lock()
+	exited := process.exited
+	process.mu.Unlock()
+	if exited {
+		return true
+	}
+	select {
+	case <-process.done:
+		return true
+	default:
+		return false
+	}
+}
+
 // Close 关闭 Camoufox 并删除隔离 profile
 func (process *browserProcess) Close() error {
 	if process == nil {
@@ -328,27 +323,48 @@ func (process *browserProcess) Close() error {
 		return nil
 	}
 	process.stopping = true
+	clean := process.cleanShutdown
 	process.mu.Unlock()
-	closeCtx, cancel := context.WithTimeout(context.Background(), browserProcessCloseTimeout)
-	defer cancel()
-	closeErr := terminateBrowserProcess(closeCtx, process)
+	termCtx, cancelTerm := context.WithTimeout(context.Background(), browserProcessCloseTimeout)
+	var termErr error
 	select {
 	case <-process.done:
-	case <-closeCtx.Done():
-		closeErr = errors.Join(closeErr, fmt.Errorf("等待 Camoufox 进程退出: %w", closeCtx.Err()))
+	default:
+		termErr = terminateBrowserProcess(termCtx, process)
+	}
+	cancelTerm()
+	exited := termErr == nil
+	waitCtx, cancelWait := context.WithTimeout(context.Background(), browserProcessCloseTimeout)
+	var closeErr error
+	if termErr != nil {
+		closeErr = termErr
+	}
+	select {
+	case <-process.done:
+		exited = true
+	case <-waitCtx.Done():
+		closeErr = errors.Join(closeErr, fmt.Errorf("等待 Camoufox 进程退出: %w", waitCtx.Err()))
+	}
+	cancelWait()
+	if exited {
+		process.mu.Lock()
+		process.exited = true
+		process.mu.Unlock()
 	}
 	if closeErr == nil && process.cacheDirectory != "" {
 		saveStartupCache(process.profile, process.cacheDirectory)
+		if clean {
+			saveAccountProfileState(process.profile, process.cacheDirectory)
+		}
 	}
 	closeErr = errors.Join(closeErr, removeProfile(process.profile, process.lock))
-	if closeErr != nil {
-		return closeErr
+	if exited {
+		process.mu.Lock()
+		process.closed = true
+		process.mu.Unlock()
+		releaseBrowserTree(process.tree)
 	}
-	process.mu.Lock()
-	process.closed = true
-	process.mu.Unlock()
-	releaseBrowserTree(process.tree)
-	return nil
+	return closeErr
 }
 
 // browserOutput 保存 Camoufox 或 Xvfb 最近输出的行，进程在报告 BiDi 端点或显示号前退出、运行中退出时写入错误
@@ -491,8 +507,18 @@ const windowsAudioSampleRate = 48000
 // windowsChromeHeight 为 Windows 版 Camoufox 窗口中浏览器界面占用的高度
 const windowsChromeHeight = 85
 
-// windowsStorageLimit 为使站点存储配额取 Firefox 上限 10 GiB 的全局存储上限，单位 KB
-const windowsStorageLimit = 50 << 20
+// windowsBehaviourPrefs 是 Firefox Windows 与 Linux 构建默认不同且可被页面或输入观测的 9 项行为偏好
+var windowsBehaviourPrefs = map[string]any{
+	"layout.word_select.eat_space_to_next_word":             true,
+	"general.autoScroll":                                    true,
+	"middlemouse.paste":                                     false,
+	"middlemouse.scrollbarPosition":                         false,
+	"full-screen-api.transition-duration.enter":             "200 200",
+	"full-screen-api.transition-duration.leave":             "200 200",
+	"ui.scrollToClick":                                      0,
+	"slider.snapMultiplier":                                 6,
+	"layout.scrollbars.click_and_hold_track.continue_to_end": false,
+}
 
 // hostChromeHeight 为 macOS 与 Linux 版 Camoufox 窗口中浏览器界面占用的高度
 var hostChromeHeight = map[string]int{"darwin": 85, "linux": 86}[runtime.GOOS]
@@ -526,8 +552,9 @@ func windowsFontconfig(executablePath string, profile string) (string, error) {
 	var substitutes strings.Builder
 	// fantasy 族取 Windows 版 Firefox 的平台默认字体 Arial
 	substitutes.WriteString("\t<alias binding=\"same\"><family>fantasy</family><prefer><family>Arial</family></prefer></alias>\n")
-	for _, alias := range slices.Sorted(maps.Keys(windowsFontData.Substitutes)) {
-		fmt.Fprintf(&substitutes, `	<match target="pattern"><test qual="any" name="family"><string>%s</string></test><edit name="family" mode="assign" binding="same"><string>%s</string></edit></match>`+"\n", alias, windowsFontData.Substitutes[alias])
+	substitutesMap := windowsFontData().Substitutes
+	for _, alias := range slices.Sorted(maps.Keys(substitutesMap)) {
+		fmt.Fprintf(&substitutes, `	<match target="pattern"><test qual="any" name="family"><string>%s</string></test><edit name="family" mode="assign" binding="same"><string>%s</string></edit></match>`+"\n", alias, substitutesMap[alias])
 	}
 	content = strings.Replace(content, "</fontconfig>", substitutes.String()+"</fontconfig>", 1)
 	path := filepath.Join(profile, "fonts.conf")
@@ -651,23 +678,102 @@ func requestedLocale(config map[string]any) string {
 	return language
 }
 
+// applyLaunchConfig 写入启动期附加到 CAMOU_CONFIG 的宿主对齐字段
+func applyLaunchConfig(config map[string]any, hostOS string) {
+	// voices:blockIfNotDefined 为 true 时语音列表只含指纹中的语音，不加入主机语音
+	config["voices:blockIfNotDefined"] = true
+	if hostOS != "windows" {
+		config["input:windowsKeyboard"] = true
+		config["AudioContext:maxChannelCount"] = windowsAudioChannels
+		config["AudioContext:sampleRate"] = windowsAudioSampleRate
+		fonts := fontList(config["fonts"])
+		config["fonts"] = slices.Concat(fonts, windowsFontAliases(fonts))
+		if outer, ok := integer(config, "window.outerHeight"); ok && config["window.innerHeight"] == nil {
+			config["window.innerHeight"] = outer - windowsChromeHeight
+		}
+	}
+}
+
+// applyLaunchPreferences 按指纹、无头模式与宿主机平台补全 Firefox 启动首选项
+func applyLaunchPreferences(prefs map[string]any, config map[string]any, options Options, hostOS string) {
+	// intl.locale.requested 选用 Camoufox 内置语言包，界面语言与 Intl 默认区域随指纹语言
+	prefs["intl.locale.requested"] = requestedLocale(config)
+	// layout.css.devPixelsPerPx 同步 window.devicePixelRatio，保证 CSS matchMedia(resolution) 与 DPR 一致
+	if dpr, ok := number(config["window.devicePixelRatio"]); ok && dpr > 0 {
+		prefs["layout.css.devPixelsPerPx"] = strconv.FormatFloat(dpr, 'f', -1, 64)
+	}
+	if options.Headless && !options.liveView {
+		prefs["layout.frame_rate"] = interactiveFrameRate
+		// gfx.webrender.enable-subpixel-aa 为 false 时 WebRender 把字形光栅化到单通道图集，不分配 RGBA 字形图集，对页面 Canvas2D 与 DOM 布局不可观测
+		prefs["gfx.webrender.enable-subpixel-aa"] = false
+		if hostOS == "windows" {
+			// timer.maximum_firing_delay_tolerance_ms 为 0 时 Windows 定时器线程在最早的定时器到期时唤醒，界面操作中的短定时器按期触发
+			prefs["timer.maximum_firing_delay_tolerance_ms"] = "0"
+		}
+	}
+	if options.CacheDirectory != "" {
+		for key, value := range cachePreferences(options.CacheDirectory) {
+			prefs[key] = value
+		}
+	}
+	if hostOS != "windows" {
+		prefs["javascript.options.use_ucrt_math"] = true
+		prefs["widget.non-native-theme.scrollbar.style"] = windowsScrollbarStyle
+		prefs["ui.prefersReducedMotion"] = 0
+		maps.Copy(prefs, windowsBehaviourPrefs)
+		maps.Copy(prefs, windowsFontData().Prefs)
+	}
+	if hostOS == "darwin" {
+		// gfx.font_loader.delay 为 0 时 Firefox 同步加载本地化与带字重的字体族名
+		prefs["gfx.font_loader.delay"] = 0
+		// ui.key.accelKey 为 17 时快捷键修饰键与 Windows 指纹一致为 Control
+		prefs["ui.key.accelKey"] = 17
+		if !options.Headless {
+			// layers.gpu-process.enabled 为 false 时由注册了随包字体的主进程绘制窗口，webgl.allow-in-parent 让 WebGL 随之在主进程运行
+			prefs["layers.gpu-process.enabled"] = false
+			prefs["webgl.allow-in-parent"] = true
+		}
+	}
+}
+
 func firefoxPreferences(proxyValue, bypass string) (map[string]any, error) {
 	prefs := map[string]any{
-		"remote.active-protocols":           1,
-		"devtools.chrome.enabled":           true,
-		"devtools.debugger.remote-enabled":  true,
+		"remote.active-protocols":  1,
+		// remote.prefs.recommended 为 false 时禁止 WebDriver BiDi 自动注入测试偏好
+		"remote.prefs.recommended": false,
+		// browser.tabs.remote.unloadDelayMs 为 0 时切换标签页后立即完成 AsyncTabSwitcher 状态收尾，避免 stopRendering 关闭的 renderLayers 被异步翻回 true
+		"browser.tabs.remote.unloadDelayMs": 0,
+		"devtools.chrome.enabled":           false,
+		"devtools.debugger.remote-enabled":  false,
 		"browser.shell.checkDefaultBrowser": false,
-		"webgl.force-enabled":               true,
+		// Camoufox 159 默认打开 about:home（特权进程），WebDriver BiDi script.addPreloadScript 拒绝特权上下文
+		"browser.startup.page":     0,
+		"browser.startup.homepage": "about:blank",
+		"webgl.force-enabled":      true,
+		// gfx.blacklist.webgpu 为 4 时阻止 WebGPU 暴露宿主真实 GPU，避免与伪造 WebGL 显卡冲突
+		"gfx.blacklist.webgpu": 4,
+		// 恢复真实 Firefox 默认的跨站隔离、BFCache 与输入/脚本安全门限，关闭 Juggler 遗留的测试开关与 window.dump
+		"fission.webContentIsolationStrategy":          1,
+		"browser.sessionhistory.max_total_viewers":     -1,
+		"fission.bfcacheInParent":                     true,
+		// browser.cache.memory.enable 为 false 时复用账户磁盘缓存与 BFCache，减少内存缓存常驻占用，对页面与网络不可观测
+		"browser.cache.memory.enable":                 false,
+		"browser.dom.window.dump.enabled":             false,
+		"focusmanager.testmode":                       false,
+		"geo.provider.testing":                        false,
+		"dom.max_script_run_time":                     10,
+		"dom.input_events.security.minNumTicks":       3,
+		"dom.input_events.security.minTimeElapsedInMS": 100,
 		// extensions.webextensions.remote 为 false 时内置扩展在主进程运行，不单独启动扩展进程
 		"extensions.webextensions.remote": false,
 		// network.process.enabled 为 false 时网络在主进程运行，不单独启动 socket 进程
 		"network.process.enabled": false,
-		// network.http.http2.ping-threshold 为 HTTP/2 连接没有收到数据多少秒后发送 PING 探测连接是否失效
-		"network.http.http2.ping-threshold": 10,
+		// network.http.http2.ping-threshold 对齐真实 Firefox 默认 58 秒
+		"network.http.http2.ping-threshold": 58,
 		// media.rdd-process.enabled 与 media.utility-process.enabled 为 false 时不单独启动 rdd 与媒体 utility 进程
 		"media.rdd-process.enabled":     false,
 		"media.utility-process.enabled": false,
-		// javascript.options.mem.nursery.max_kb 为 SpiderMonkey 新生代的上限
+		// javascript.options.mem.nursery.max_kb 为 SpiderMonkey 新生代的上限，对页面与网络不可观测
 		"javascript.options.mem.nursery.max_kb": 4096,
 		// gfx.webrender.max-shared-surface-size 为 WebRender 共享渲染目标的边长上限
 		"gfx.webrender.max-shared-surface-size": 512,

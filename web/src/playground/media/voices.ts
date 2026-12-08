@@ -6,7 +6,7 @@ export interface CustomVoice {
   id: string
   type: string
   display_name?: string
-  prompted?: { input: string }
+  prompted?: { input: string; base_voice?: string }
   base_voice?: string
   sample_audio?: { data: string; mime_type: string }
 }
@@ -68,8 +68,7 @@ async function createVoice(
           type: 'prompted',
           display_name: displayName,
           model,
-          base_voice: baseVoice || undefined,
-          prompted: { input },
+          prompted: { input, base_voice: baseVoice || undefined },
         },
       }),
       signal,

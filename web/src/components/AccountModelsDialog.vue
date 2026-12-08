@@ -9,6 +9,7 @@ import {
   DialogRoot,
   DialogTitle,
 } from 'reka-ui'
+import { buildChatModel } from '@/apiModels'
 import { splitReason } from '@/cooldowns'
 import { useI18n, type TranslationKey } from '@/i18n'
 import {
@@ -42,11 +43,14 @@ const selectedID = ref('')
 // detailOpen 是窄屏下是否显示详情，宽屏下列表与详情并排
 const detailOpen = ref(false)
 
-// AccountModel 是账户的一个模型：目录中的模型信息、所属产品分类与该账户在这个模型上最晚结束的冷却
+// ModelGroupKey 是账户模型的分组键：数字为官网产品分类，'build' 为 -build 对话模型，undefined 为其他未分类模型
+type ModelGroupKey = number | 'build' | undefined
+
+// AccountModel 是账户的一个模型：目录中的模型信息、所属分组与该账户在这个模型上最晚结束的冷却
 interface AccountModel {
   id: string
   model: Model | undefined
-  family: number | undefined
+  family: ModelGroupKey
   cooldown: Cooldown | undefined
 }
 
@@ -71,24 +75,27 @@ const entries = computed<AccountModel[]>(() => {
   }
   return account.models.map((id) => {
     const model = models.get(id)
+    const official = model && modelFamily(model)
     return {
       id,
       model,
-      family: model && modelFamily(model),
+      family: official !== undefined ? official : buildChatModel({ id }) ? 'build' : undefined,
       cooldown: latest.get(id),
     }
   })
 })
 
-// familyName 返回产品分类的名称，不属于任何产品分类的模型归入其他
-function familyName(family: number | undefined): string {
-  return family === undefined ? t('accounts.modelsOther') : t(categoryLabels[family]!)
+// familyName 返回模型分组的名称：官网产品分类、Build 对话或其余未分类的其他
+function familyName(family: ModelGroupKey): string {
+  if (family === 'build') return t('channel.assistant')
+  if (family === undefined) return t('accounts.modelsOther')
+  return t(categoryLabels[family]!)
 }
 
-// groups 是按产品分类分组的搜索结果，模型 ID、名称或分类名包含搜索词即命中，不区分大小写
+// groups 是按分组整理的搜索结果，模型 ID、名称或分组名包含搜索词即命中，不区分大小写
 const groups = computed(() => {
   const needle = query.value.trim().toLowerCase()
-  const families = new Map<number | undefined, AccountModel[]>()
+  const families = new Map<ModelGroupKey, AccountModel[]>()
   for (const entry of entries.value) {
     const text = [entry.id, entry.model?.name ?? '', familyName(entry.family)].join('\n')
     if (!text.toLowerCase().includes(needle)) continue
@@ -96,9 +103,13 @@ const groups = computed(() => {
     if (items) items.push(entry)
     else families.set(entry.family, [entry])
   }
-  // rank 是分类在模型选择面板中的位置，其他排在最后
-  const rank = (family: number | undefined) =>
-    family === undefined ? Infinity : categoryOrder.indexOf(family)
+  // rank 是分组的排序位置：各官网分类在前，Build 对话在其后，其他排在最后
+  const rank = (family: ModelGroupKey) => {
+    if (family === undefined) return categoryOrder.length + 1
+    if (family === 'build') return categoryOrder.length
+    const index = categoryOrder.indexOf(family)
+    return index === -1 ? categoryOrder.length - 1 : index
+  }
   return [...families.entries()]
     .sort(([left], [right]) => rank(left) - rank(right))
     .map(([family, items]) => ({ name: familyName(family), items }))

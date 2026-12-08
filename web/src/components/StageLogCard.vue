@@ -118,7 +118,8 @@ const blocksTooltip = computed(() =>
 /* stage-blocks 为最近一步另起一行的错误或原因字段，单行截断，悬停或步骤列表中看全文 */
 .stage-blocks {
   overflow: hidden;
-  margin: 2px 0 0;
+  margin: 0;
+  border-top: 2px solid transparent;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -130,7 +131,7 @@ const blocksTooltip = computed(() =>
 .stage-timeline {
   border-left: 1px solid var(--color-line);
   padding-left: 12px;
-  margin: 6px 0 6px 9px;
+  margin: 4px 0 4px 9px;
 }
 .stage-timeline li {
   display: flex;

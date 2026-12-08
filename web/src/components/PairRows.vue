@@ -36,6 +36,7 @@ function parse(value: string): [string, string][] {
 // serialize 只写回左右都已填写的行
 function serialize(rows: [string, string][]): string {
   return rows
+    .map(([left, right]) => [left.trim(), right.trim()] as const)
     .filter(([left, right]) => left !== '' && right !== '')
     .map(([left, right]) => `${left}:${right}`)
     .join(',')
@@ -96,7 +97,8 @@ function remove(index: number): void {
         :aria-label="leftPlaceholder"
         autocomplete="off"
         spellcheck="false"
-        @change="update(index, 0, ($event.target as HTMLInputElement).value.trim())"
+        @input="update(index, 0, ($event.target as HTMLInputElement).value)"
+        @blur="update(index, 0, ($event.target as HTMLInputElement).value.trim())"
       />
     </template>
     <template #right="{ row, index }">

@@ -10,10 +10,9 @@ import (
 	"github.com/Mag1cFall/AIStudio2API/internal/waa/mozjs"
 )
 
-// eventLoop 在一个锁定 OS 线程的 goroutine 中按 VM 时钟顺序串行执行 VM 任务与计时器回调
+// eventLoop 在固定 OS 线程上按 VM 时钟顺序串行执行任务与计时器回调
 // 任务在到期时刻与上一个任务结束时刻中较晚的 VM 时刻开始，开始时刻晚于现在时真实等待
 // VM 时钟在任务执行中始终不超前于真实时间
-// afterTask 在每个执行 JS 的任务结束后执行，cleanup 在循环结束时于同一线程执行
 type eventLoop struct {
 	mu     sync.Mutex
 	tasks  taskQueue
@@ -22,13 +21,13 @@ type eventLoop struct {
 	done   chan struct{}
 	exited chan struct{}
 	closed bool
-	// last 是上一个任务结束时的 VM 时钟毫秒数，只在事件循环中读写
+	// last 是上一个任务结束时的 VM 时钟毫秒数，只在事件循环线程中读写
 	last      float64
 	afterTask func()
 	cleanup   func()
 }
 
-// task 是事件循环中的一个任务：at 为按 VM 时钟的到期毫秒数，pace 见 timedJob，limit 大于 0 时为任务中 VM 时钟最多走过的毫秒数，host 为真时是不执行 JS 的宿主任务，不推进 VM 时钟、不占用空闲区间，rest 是同一串界面操作中本步之后的各步，下一步排在本步开始后的间隔处，halt 见 timedJob
+// task 是事件循环中的一个任务：at 为按 VM 时钟的到期毫秒数，pace 见 timedJob，limit 大于 0 时为任务中 VM 时钟最多走过的毫秒数，host 为真时是宿主维护任务（不推进 VM 时钟、不占用空闲区间，其内若调用宿主 JS 也不得产生页面可见的副作用），rest 是同一串界面操作中本步之后的各步，下一步排在本步开始后的间隔处，halt 见 timedJob
 type task struct {
 	at    float64
 	seq   uint64
@@ -57,7 +56,7 @@ func (queue *taskQueue) Pop() any {
 	return last
 }
 
-// newEventLoop 创建事件循环并在锁定 OS 线程的 goroutine 中运行
+// newEventLoop 创建并启动在独立 OS 线程上运行的事件循环
 func newEventLoop() *eventLoop {
 	loop := &eventLoop{wake: make(chan struct{}, 1), done: make(chan struct{}), exited: make(chan struct{})}
 	go loop.run()
@@ -168,24 +167,42 @@ func (loop *eventLoop) post(job func()) bool {
 	return loop.push(&task{at: mozjs.Now(), job: job})
 }
 
-// postHost 把不执行 JS 的宿主任务排在现在，循环已关闭时返回 false
+// postHost 把宿主维护任务排在现在执行，循环已关闭时返回 false。
+// 这类调用不推进 VM 时钟、不占用空闲区间，其中经 cx.Call 执行宿主 JS（如热接口预热）也不得产生页面可见的副作用。
 func (loop *eventLoop) postHost(job func()) bool {
 	return loop.push(&task{at: mozjs.Now(), job: job, host: true})
 }
 
-// now 返回当前任务中的 VM 时钟毫秒数，只在事件循环中调用
+// now 返回当前任务中的 VM 时钟毫秒数，只在事件循环线程中调用
 func (loop *eventLoop) now() float64 {
 	return mozjs.Clock()
 }
 
-// wall 返回当前任务中 VM 时钟对应的墙上时刻，只在事件循环中调用
+// wall 返回当前任务中 VM 时钟对应的墙上时刻，只在事件循环线程中调用
 func (loop *eventLoop) wall() time.Time {
 	return time.Now().Add(time.Duration((mozjs.Clock() - mozjs.Now()) * float64(time.Millisecond)))
 }
 
-// schedule 在 VM 时钟 delay 之后执行任务，只在事件循环中调用
+// schedule 在 VM 时钟 delay 之后执行任务，只在事件循环线程中调用
 func (loop *eventLoop) schedule(delay time.Duration, job func()) {
 	loop.push(&task{at: loop.now() + milliseconds(max(delay, 0)), job: job})
+}
+
+// scheduleCancelable 在 VM 时钟 delay 之后执行任务，返回取消指针；取消后任务不再等待或推进 VM 时钟
+func (loop *eventLoop) scheduleCancelable(delay time.Duration, job func()) *bool {
+	halted := false
+	loop.push(&task{at: loop.now() + milliseconds(max(delay, 0)), job: job, halt: &halted})
+	return &halted
+}
+
+// cancel 标记可取消任务不再执行
+func (loop *eventLoop) cancel(halted *bool) {
+	if halted == nil {
+		return
+	}
+	loop.mu.Lock()
+	*halted = true
+	loop.mu.Unlock()
 }
 
 // timedJob 是一串界面操作中的一步：after 为与上一步的 VM 时钟间隔；pace 大于 0 时这一步中 VM 时钟按本线程 CPU 时间的 pace 倍走，pace 为 0 时按 taskPace 走；span 大于 0 时这一步的 VM 耗时为 span 毫秒，走到后停住；halt 指向的值为真时这一步与其后各步不再执行，也不推进 VM 时钟
@@ -197,7 +214,7 @@ type timedJob struct {
 	halt  *bool
 }
 
-// arrange 把 build 按此前空闲的 VM 时钟毫秒数给出的 jobs 排进空闲区间：每步在上一步开始后隔 after 执行、上一步未结束时紧接其后，按各步 need 之和最后一步落在现在，第一步不早于上一个任务结束，空闲不够时整体后移，只真实等待差额；build 在事件循环中调用，循环已关闭时返回 false
+// arrange 把 build 按此前空闲的 VM 时钟毫秒数给出的 jobs 排进空闲区间：每步在上一步开始后隔 after 执行、上一步未结束时紧接其后，按各步 need 之和最后一步落在现在，第一步不早于上一个任务结束，空闲不够时整体后移，只真实等待差额；build 在事件循环线程中调用，循环已关闭时返回 false
 func (loop *eventLoop) arrange(build func(idle float64) []timedJob) bool {
 	return loop.push(&task{at: mozjs.Now(), host: true, job: func() {
 		now := mozjs.Now()

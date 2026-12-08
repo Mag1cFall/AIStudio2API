@@ -25,16 +25,49 @@ const voiceSampleText = "Hello! I'm ready to bring your story to life."
 var errVoiceNotFound = errors.New("voice not found")
 
 // storedVoice 是本地保存的一个自定义声音：描述作为风格提示，在 BaseVoice 预置音色上生成语音
-// 约束：Type 为空表示 prompted，复刻声音为 replicated，两者的描述都是生成时的风格
+// 约束：Type 为空表示 prompted，复刻声音为 replicated，两者的描述都是生成时的风格；RemixBase 为 Remix 请求在 prompted.base_voice 指定的基础声音
 type storedVoice struct {
 	ID           string    `json:"id"`
 	Type         string    `json:"type,omitempty"`
 	DisplayName  string    `json:"display_name"`
+	Description  string    `json:"description,omitempty"`
 	Input        string    `json:"input"`
 	BaseVoice    string    `json:"base_voice"`
+	RemixBase    string    `json:"remix_base,omitempty"`
 	Model        string    `json:"model"`
 	LanguageCode string    `json:"language_code,omitempty"`
+	RegionCode   string    `json:"region_code,omitempty"`
+	Accent       string    `json:"accent,omitempty"`
+	Gender       string    `json:"gender,omitempty"`
+	Pitch        string    `json:"pitch,omitempty"`
+	Persona      string    `json:"persona,omitempty"`
+	Context      string    `json:"context,omitempty"`
 	CreateTime   time.Time `json:"create_time"`
+}
+
+// voiceMetadata 是 CreateVoice 请求中可选的发现元数据字段
+type voiceMetadata struct {
+	DisplayName  string `json:"display_name"`
+	Description  string `json:"description"`
+	Model        string `json:"model"`
+	LanguageCode string `json:"language_code"`
+	RegionCode   string `json:"region_code"`
+	Accent       string `json:"accent"`
+	Gender       string `json:"gender"`
+	Pitch        string `json:"pitch"`
+	Persona      string `json:"persona"`
+	Context      string `json:"context"`
+}
+
+// newStoredVoice 构造待保存的自定义声音记录
+func newStoredVoice(voiceType, input, base, remixBase, modelID string, meta voiceMetadata) storedVoice {
+	return storedVoice{
+		ID: newCustomVoiceID(), Type: voiceType, DisplayName: cmp.Or(strings.TrimSpace(meta.DisplayName), "Custom Voice"),
+		Description: strings.TrimSpace(meta.Description), Input: input, BaseVoice: base, RemixBase: remixBase, Model: modelID,
+		LanguageCode: strings.TrimSpace(meta.LanguageCode), RegionCode: strings.TrimSpace(meta.RegionCode),
+		Accent: strings.TrimSpace(meta.Accent), Gender: strings.TrimSpace(meta.Gender), Pitch: strings.TrimSpace(meta.Pitch),
+		Persona: strings.TrimSpace(meta.Persona), Context: strings.TrimSpace(meta.Context), CreateTime: time.Now(),
+	}
 }
 
 // voiceRanking 是一个声音描述的预置音色排名与试听台词
@@ -172,9 +205,10 @@ type voiceObject struct {
 	CreateTime   string          `json:"create_time,omitempty"`
 }
 
-// promptedVoice 是 Voice Design 的自然语言描述
+// promptedVoice 是 Voice Design 与 Voice Remix 的自然语言描述与可选基础声音
 type promptedVoice struct {
-	Input string `json:"input"`
+	Input     string `json:"input"`
+	BaseVoice string `json:"base_voice,omitempty"`
 }
 
 // voiceAudioData 是 Gemini API AudioData
@@ -186,8 +220,10 @@ type voiceAudioData struct {
 // customVoiceObject 返回自定义声音的 Voice 资源，sample 非空时带试听音频
 func customVoiceObject(voice storedVoice, sample []byte) voiceObject {
 	object := voiceObject{
-		ID: voice.ID, Type: cmp.Or(voice.Type, "prompted"), DisplayName: voice.DisplayName, Model: "models/" + voice.Model,
-		LanguageCode: voice.LanguageCode, Prompted: &promptedVoice{Input: voice.Input}, BaseVoice: voice.BaseVoice,
+		ID: voice.ID, Type: cmp.Or(voice.Type, "prompted"), DisplayName: voice.DisplayName, Description: voice.Description,
+		Model: "models/" + voice.Model, LanguageCode: voice.LanguageCode, RegionCode: voice.RegionCode,
+		Accent: voice.Accent, Gender: voice.Gender, Pitch: voice.Pitch, Persona: voice.Persona, Context: voice.Context,
+		Prompted: &promptedVoice{Input: voice.Input, BaseVoice: voice.RemixBase}, BaseVoice: voice.BaseVoice,
 		CreateTime: voice.CreateTime.UTC().Format(time.RFC3339),
 	}
 	if len(sample) > 0 {
@@ -267,8 +303,8 @@ func (s *server) handleVoiceList(w http.ResponseWriter, r *http.Request) {
 	filtered := voices[:0]
 	for _, voice := range voices {
 		description := voice.Description
-		if voice.Prompted != nil {
-			description = voice.Prompted.Input
+		if voice.Prompted != nil && voice.Prompted.Input != "" {
+			description += "\n" + voice.Prompted.Input
 		}
 		if matches(query["language_code"], voice.LanguageCode) && matches(query["region_code"], voice.RegionCode) &&
 			matches(query["accent"], voice.Accent) && matches(query["gender"], voice.Gender) && matches(query["pitch"], voice.Pitch) &&
@@ -319,19 +355,15 @@ func writeVoiceError(w http.ResponseWriter, id string, err error) {
 	writeGeminiError(w, http.StatusInternalServerError, "INTERNAL", err.Error())
 }
 
-// handleVoiceCreate 按 Gemini API CreateVoice 创建 prompted 或 replicated 声音：prompted 挑选最贴近描述的预置音色，以描述为风格生成试听音频后保存
-// 约束：voice.base_voice 是服务扩展字段，指定 remix 的基础预置音色或已保存的自定义声音，不指定时按描述挑选
+// handleVoiceCreate 按 Gemini API CreateVoice 创建 prompted 或 replicated 声音：prompted 挑选最贴近描述的预置音色，以描述为风格生成试听音频后保存；指定 voice.prompted.base_voice 时在该基础声音上改编
 func (s *server) handleVoiceCreate(w http.ResponseWriter, r *http.Request) {
 	var request struct {
 		Store *bool `json:"store"`
 		Voice struct {
-			Type         string          `json:"type"`
-			DisplayName  string          `json:"display_name"`
-			Model        string          `json:"model"`
-			LanguageCode string          `json:"language_code"`
-			BaseVoice    string          `json:"base_voice"`
-			Prompted     *promptedVoice  `json:"prompted"`
-			Replicated   json.RawMessage `json:"replicated"`
+			Type string `json:"type"`
+			voiceMetadata
+			Prompted   *promptedVoice  `json:"prompted"`
+			Replicated json.RawMessage `json:"replicated"`
 		} `json:"voice"`
 	}
 	if err := decodeJSON(r, &request); err != nil {
@@ -345,15 +377,16 @@ func (s *server) handleVoiceCreate(w http.ResponseWriter, r *http.Request) {
 	switch strings.ToLower(strings.TrimSpace(request.Voice.Type)) {
 	case "prompted":
 	case "replicated":
-		s.createReplicatedVoice(w, r, request.Voice.DisplayName, request.Voice.Model, request.Voice.LanguageCode, request.Voice.Replicated)
+		s.createReplicatedVoice(w, r, request.Voice.voiceMetadata, request.Voice.Replicated)
 		return
 	default:
 		writeGeminiError(w, http.StatusBadRequest, "INVALID_ARGUMENT", `voice.type must be "prompted" or "replicated".`)
 		return
 	}
-	input := ""
+	input, remix := "", ""
 	if request.Voice.Prompted != nil {
 		input = strings.TrimSpace(request.Voice.Prompted.Input)
+		remix = voiceID(request.Voice.Prompted.BaseVoice)
 	}
 	if input == "" {
 		writeGeminiError(w, http.StatusBadRequest, "INVALID_ARGUMENT", "voice.prompted.input is required.")
@@ -372,7 +405,7 @@ func (s *server) handleVoiceCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	remixed := ""
-	if remix := voiceID(request.Voice.BaseVoice); remix != "" {
+	if remix != "" {
 		if remixed, input, err = s.remixBase(model, remix, input); err != nil {
 			writeGeminiError(w, http.StatusBadRequest, "INVALID_ARGUMENT", err.Error())
 			return
@@ -393,10 +426,7 @@ func (s *server) handleVoiceCreate(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	voice := storedVoice{
-		ID: newCustomVoiceID(), DisplayName: cmp.Or(strings.TrimSpace(request.Voice.DisplayName), "Custom Voice"),
-		Input: input, BaseVoice: base, Model: model.ID, LanguageCode: strings.TrimSpace(request.Voice.LanguageCode), CreateTime: time.Now(),
-	}
+	voice := newStoredVoice("", input, base, remix, model.ID, request.Voice.voiceMetadata)
 	if err := s.voices.save(voice, sample); err != nil {
 		writeGeminiError(w, http.StatusInternalServerError, "INTERNAL", err.Error())
 		return

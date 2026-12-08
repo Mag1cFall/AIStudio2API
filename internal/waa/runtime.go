@@ -84,10 +84,15 @@ type Runtime struct {
 	closeOnce   sync.Once
 	// idle 在最后一次操作 idleGCDelay 后执行普通 GC
 	idle *time.Timer
+	// longIdle 在最后一次操作 longIdleGCDelay 后执行收缩 GC，释放长期闲置账户的 JIT 代码与空闲堆内存
+	longIdle *time.Timer
 }
 
 // idleGCDelay 为 VM 最后一次操作后执行普通 GC 的空闲时长，普通 GC 回收空闲前的垃圾并保留 JIT 代码
 const idleGCDelay = 5 * time.Minute
+
+// longIdleGCDelay 为 VM 长时间无请求后执行收缩 GC 回收 JIT 代码与空闲内存的空闲时长
+var longIdleGCDelay = 30 * time.Minute
 
 // promptElements 在页面还没有提示词输入框时建出输入框与 Run 按钮
 const promptElements = `
@@ -220,21 +225,20 @@ type pointerStep struct {
 	to     string
 }
 
-// rerunHover 是把指针移到最后一轮中心到 Rerun 按钮出现、指针移到按钮上的间隔
-const rerunHover = time.Second
-
 // streamFrame 是 Firefox 在内容移动后为静止指针补发离开与进入事件的最小间隔，即 60 Hz 下的一帧
 const streamFrame = 16 * time.Millisecond
 
-// click 返回以可信指针移到 to、按账户节奏按下再抬起的各步
+// click 返回以可信指针移到 to、按账户节奏的单次采样按下再抬起的各步
 func (runtime *Runtime) click(to string) []pointerStep {
-	return []pointerStep{{0, "move", to}, {rhythm.Duration(runtime.rhythm.Press), "press", ""}, {rhythm.Duration(runtime.rhythm.Hold), "release", ""}}
+	step := runtime.rhythm.Sample()
+	return []pointerStep{{0, "move", to}, {rhythm.Duration(step.Press), "press", ""}, {rhythm.Duration(step.Hold), "release", ""}}
 }
 
 // rerunClick 返回把指针移到最后一轮中心、等 Rerun 按钮出现后以同样方式点击它的各步
 func (runtime *Runtime) rerunClick() []pointerStep {
+	step := runtime.rhythm.Sample()
 	steps := runtime.click("rerun")
-	steps[0].delay = rerunHover
+	steps[0].delay = rhythm.Duration(step.RerunHover)
 	return append([]pointerStep{{0, "move", "turn"}}, steps...)
 }
 
@@ -244,16 +248,14 @@ type keyStep struct {
 	types []string
 }
 
-// pasteLead 是焦点进入输入框到按下 Control 的间隔
-const pasteLead = 10 * time.Millisecond
-
-// pasteKeys 返回按账户节奏在官网输入框按 Ctrl+V 粘贴的各组事件：按下 Control，再按下 V 并粘贴，抬起 V，抬起 Control
+// pasteKeys 返回按账户节奏的单次采样在官网输入框按 Ctrl+V 粘贴的各组事件：按下 Control，再按下 V 并粘贴，抬起 V，抬起 Control
 func (runtime *Runtime) pasteKeys() []keyStep {
+	step := runtime.rhythm.Sample()
 	return []keyStep{
-		{pasteLead, []string{"keydown:Control"}},
-		{rhythm.Duration(runtime.rhythm.Control), []string{"keydown:v", "paste", "beforeinput", "input"}},
-		{rhythm.Duration(runtime.rhythm.Key), []string{"keyup:v"}},
-		{rhythm.Duration(runtime.rhythm.Release), []string{"keyup:Control"}},
+		{rhythm.Duration(step.PasteLead), []string{"keydown:Control"}},
+		{rhythm.Duration(step.Control), []string{"keydown:v", "paste", "beforeinput", "input"}},
+		{rhythm.Duration(step.Key), []string{"keyup:v"}},
+		{rhythm.Duration(step.Release), []string{"keyup:Control"}},
 	}
 }
 
@@ -307,6 +309,7 @@ func (pointer *Pointer) events(step pointerStep, at time.Time) (from, to, blurre
 		default:
 			return
 		}
+		from = ""
 		types = []string{"pointerover", "mouseover"}
 	case "stream":
 		switch from {
@@ -333,6 +336,7 @@ func (pointer *Pointer) events(step pointerStep, at time.Time) (from, to, blurre
 		types = []string{"pointerout", "pointerover", "mouseout", "mouseover"}
 	case "uncover":
 		to = step.to
+		from = ""
 		types = []string{"pointerover", "mouseover"}
 	}
 	pointer.at, pointer.focus = to, focused
@@ -438,19 +442,36 @@ func newRuntime(ctx context.Context, options Options, prelude string) (*Runtime,
 		}
 	}) {
 		loop.close()
+		<-loop.exited
 		return nil, errors.New("WAA 事件循环未启动")
 	}
 	select {
 	case err := <-ready:
 		if err != nil {
 			loop.close()
+			<-loop.exited
 			return nil, err
 		}
-		loop.postHost(runtime.agent.cx.GC)
+		// 启动就绪后在宿主空闲中先预热请求路径热接口，再执行保留 JIT 代码的普通 GC，不推进 VM 时钟也不占用空闲区间
+		loop.postHost(func() {
+			if runtime.agent.warm != 0 {
+				warm := runtime.agent.warm
+				runtime.agent.warm = 0
+				if value, err := runtime.agent.cx.Call(warm, 0); err == nil {
+					runtime.agent.cx.ReleaseValue(value)
+				} else {
+					runtime.agent.release(err)
+				}
+				runtime.agent.cx.Release(warm)
+			}
+			runtime.agent.cx.GC()
+		})
 		runtime.idle = time.AfterFunc(idleGCDelay, func() { loop.postHost(runtime.agent.cx.GC) })
+		runtime.longIdle = time.AfterFunc(longIdleGCDelay, func() { loop.postHost(runtime.agent.cx.ShrinkGC) })
 		return runtime, nil
 	case <-ctx.Done():
 		loop.close()
+		<-loop.exited
 		return nil, ctx.Err()
 	}
 }
@@ -500,10 +521,6 @@ func (runtime *Runtime) start(options Options, sourceName, prelude string, compl
 	value, err := state.evaluate(top.global, options.Interpreter, sourceName)
 	if err != nil {
 		return fmt.Errorf("执行 WAA 解释器: %w", err)
-	}
-	cx.ReleaseValue(value)
-	if value, err = state.invoke(top.order, 0); err != nil {
-		return fmt.Errorf("排列 WAA 顶层全局键: %w", err)
 	}
 	cx.ReleaseValue(value)
 	object, err := handleOf(cx.Get(top.global, options.Challenge.GlobalName))
@@ -1043,6 +1060,7 @@ func (runtime *Runtime) proof(ctx context.Context, digest string, prompt string,
 	locked := time.Now()
 	prooftime.Observe(ctx, prooftime.Lock, locked.Sub(lockStarted))
 	defer runtime.idle.Reset(idleGCDelay)
+	defer runtime.longIdle.Reset(longIdleGCDelay)
 	defer runtime.loop.post(func() {
 		if value, err := runtime.agent.invoke(runtime.clear, 0); err == nil {
 			runtime.agent.cx.ReleaseValue(value)
@@ -1054,7 +1072,7 @@ func (runtime *Runtime) proof(ctx context.Context, digest string, prompt string,
 	var delay time.Duration
 	if click != nil {
 		tail = runtime.pointerActions(click)
-		delay = rhythm.Duration(runtime.rhythm.Proof)
+		delay = rhythm.Duration(runtime.rhythm.Sample().Proof)
 	}
 	result := make(chan snapshotResult, 1)
 	var computeStarted time.Time
@@ -1198,6 +1216,7 @@ func (runtime *Runtime) RefreshSnapshot(ctx context.Context) (string, error) {
 	runtime.operationMu.Lock()
 	defer runtime.operationMu.Unlock()
 	defer runtime.idle.Reset(idleGCDelay)
+	defer runtime.longIdle.Reset(longIdleGCDelay)
 	result := make(chan snapshotResult, 1)
 	cost := newProofCost()
 	if err := runtime.perform(ctx, []action{{span: cost, pace: proofPace(cost), run: func() error {
@@ -1278,7 +1297,12 @@ func (runtime *Runtime) TakeMetrics(ctx context.Context) ([]BotGuardMetric, erro
 // Close 结束 VM 生命周期并停止事件循环，关闭超时时中断仍在执行的脚本
 func (runtime *Runtime) Close() {
 	runtime.closeOnce.Do(func() {
-		runtime.idle.Stop()
+		if runtime.idle != nil {
+			runtime.idle.Stop()
+		}
+		if runtime.longIdle != nil {
+			runtime.longIdle.Stop()
+		}
 		if runtime.shutdown != 0 {
 			done := make(chan struct{})
 			if runtime.loop.post(func() {

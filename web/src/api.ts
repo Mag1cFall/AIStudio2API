@@ -75,11 +75,22 @@ export class ApiError extends Error {
   }
 }
 
-// responseError 提取管理接口的错误码与错误消息
+// responseError 提取管理接口的错误码与错误消息，网关返回 HTML 错误页时显示状态码与状态文字
 async function responseError(response: Response): Promise<ApiError> {
   const body = await response.text()
   if (body === '') return new ApiError(response.statusText, response.status)
-  if (!response.headers.get('content-type')?.includes('application/json')) {
+  const contentType = response.headers.get('content-type')?.toLowerCase() ?? ''
+  if (!contentType.includes('application/json')) {
+    const trimmed = body.trimStart()
+    if (
+      contentType.includes('text/html') ||
+      /^<(?:!doctype|html|head|body|h1|title)\b/i.test(trimmed)
+    ) {
+      const label = response.statusText
+        ? `HTTP ${response.status} ${response.statusText}`
+        : `HTTP ${response.status}`
+      return new ApiError(label, response.status)
+    }
     return new ApiError(body, response.status)
   }
   const { error } = JSON.parse(body) as { error: { message: string; code: string } }
@@ -347,10 +358,12 @@ export const api = {
 export function openAdminEvents(
   onEvent: (event: AdminEvent) => void,
   onOpen: () => void,
+  onError?: () => void,
 ): EventSource {
   const source = new EventSource('/api/events')
   source.onopen = onOpen
   source.onerror = () => {
+    onError?.()
     void api
       .session()
       .then((session) => {

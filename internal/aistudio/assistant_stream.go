@@ -1,6 +1,7 @@
 package aistudio
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,7 +11,6 @@ import (
 	"strings"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/camoufoxnative"
-	"github.com/google/uuid"
 )
 
 // AssistantStreamDecoder 把写代码助手 StreamRunAgentTask 或旧版 StreamCodeAssistantOfflineGeneration 的步骤快照解码为增量事件
@@ -38,9 +38,11 @@ type AssistantStreamDecoder struct {
 	searches []string
 	// held 是扣下的正文：可能的代码块围栏开头，或尚未结束的调用候选代码块
 	held string
-	// block 表示 held 以调用候选代码块开头，other 表示正处在其他代码块内
-	block bool
-	other bool
+	// block 表示 held 以调用候选代码块开头，other 表示正处在其他代码块内，otherFence 为其开围栏反引号数，lineCols 追踪当前正文距最近换行的缩进列数（>3 表示不在行首）
+	block      bool
+	other      bool
+	otherFence int
+	lineCols   int
 	// called 表示已输出函数调用，malformed 表示 function_calls 代码块无法解码，invalidTool 表示声明了客户端函数时模型调用了被禁止的工作区内置工具
 	called      bool
 	malformed   bool
@@ -318,24 +320,6 @@ func (d *AssistantStreamDecoder) decodeStep(raw json.RawMessage, path string, ev
 		d.usage[number] = usage
 	}
 	var events []Event
-	invalidAction := false
-	missingCallQuestion := false
-	if actionRaw := rawAt(step, 9); !isJSONNull(actionRaw) && status == 1 && !d.searched[number] {
-		action, err := rawArray(actionRaw, path+"[9]", evidence)
-		if err != nil {
-			return nil, withMethod(err, method)
-		}
-		if err := d.decodeSearch(action, path+"[9]", evidence); err != nil {
-			return nil, err
-		}
-		var isQuestion bool
-		if events, isQuestion, err = d.decodeQuestion(action, path+"[9]", evidence); err != nil {
-			return nil, err
-		}
-		invalidAction = !isQuestion && isJSONNull(rawAt(action, 18)) && len(events) == 0
-		missingCallQuestion = isQuestion && len(events) == 0
-		d.searched[number] = true
-	}
 	contentsRaw := rawAt(step, 0)
 	if !isJSONNull(contentsRaw) {
 		contents, err := rawArray(contentsRaw, path+"[0]", evidence)
@@ -383,6 +367,27 @@ func (d *AssistantStreamDecoder) decodeStep(raw json.RawMessage, path string, ev
 				}
 			}
 		}
+	}
+	invalidAction := false
+	missingCallQuestion := false
+	if actionRaw := rawAt(step, 9); !isJSONNull(actionRaw) && status == 1 && !d.searched[number] {
+		action, err := rawArray(actionRaw, path+"[9]", evidence)
+		if err != nil {
+			return nil, withMethod(err, method)
+		}
+		if err := d.decodeSearch(action, path+"[9]", evidence); err != nil {
+			return nil, err
+		}
+		if !d.stopped {
+			questionEvents, isQuestion, err := d.decodeQuestion(action, path+"[9]", evidence)
+			if err != nil {
+				return nil, err
+			}
+			events = append(events, questionEvents...)
+			invalidAction = !isQuestion && isJSONNull(rawAt(action, 18)) && len(questionEvents) == 0
+			missingCallQuestion = isQuestion && len(questionEvents) == 0
+		}
+		d.searched[number] = true
 	}
 	if invalidAction && len(d.Functions) > 0 && !d.called {
 		d.invalidTool = true
@@ -527,14 +532,45 @@ func (d *AssistantStreamDecoder) decodePart(step int64, index int, raw json.RawM
 	return d.text(delta), nil
 }
 
-// text 返回正文增量的事件；声明了函数时扣下调用候选代码块，代码块结束后解码，函数调用之后的正文与模型自写的 function_results 代码块不输出
+// noteLine 按已消耗正文更新行首缩进列数：换行清零，行首空格累加，遇到非空格或超过 3 列记为 4
+func (d *AssistantStreamDecoder) noteLine(s string) {
+	if nl := strings.LastIndexByte(s, '\n'); nl >= 0 {
+		d.lineCols = 0
+		s = s[nl+1:]
+	}
+	for i := 0; i < len(s) && d.lineCols <= 3; i++ {
+		if s[i] == ' ' {
+			d.lineCols++
+		} else {
+			d.lineCols = 4
+		}
+	}
+}
+
+// closingFenceLine 判断不含末尾换行符的一行是否为至少 minTicks 个反引号且不带 info string 的合法闭合围栏
+func closingFenceLine(line string, minTicks int) bool {
+	spaces := 0
+	for spaces < len(line) && spaces < 3 && line[spaces] == ' ' {
+		spaces++
+	}
+	rest := line[spaces:]
+	ticks := 0
+	for ticks < len(rest) && rest[ticks] == '`' {
+		ticks++
+	}
+	return ticks >= minTicks && strings.TrimSpace(rest[ticks:]) == ""
+}
+
+// text 返回正文增量的事件；声明了函数时扣下调用候选代码块，代码块结束后解码，紧随其后仅隔空白的续写调用代码块一并解码，其余正文与模型自写的 function_results 代码块不输出并立即截断
 func (d *AssistantStreamDecoder) text(delta string) []Event {
 	if len(d.Functions) == 0 {
 		return []Event{{Kind: EventText, Text: delta}}
 	}
-	if d.called {
-		d.stopped = d.stopped || strings.TrimSpace(delta) != ""
+	if d.stopped {
 		return nil
+	}
+	if d.called {
+		return d.postCallText(delta)
 	}
 	d.held += delta
 	var events []Event
@@ -543,20 +579,40 @@ func (d *AssistantStreamDecoder) text(delta string) []Event {
 			events = append(events, Event{Kind: EventText, Text: text})
 		}
 	}
+	consume := func(n int) {
+		text := d.held[:n]
+		d.held = d.held[n:]
+		emit(text)
+		d.noteLine(text)
+	}
 	for !d.called {
 		switch {
 		case d.other:
-			end := strings.Index(d.held, "\n"+assistantFence)
-			if end < 0 {
-				keep := min(len(d.held), len(assistantFence))
-				emit(d.held[:len(d.held)-keep])
-				d.held = d.held[len(d.held)-keep:]
+			if d.lineCols > 3 {
+				nl := strings.IndexByte(d.held, '\n')
+				if nl < 0 {
+					consume(len(d.held))
+					return events
+				}
+				consume(nl + 1)
+				continue
+			}
+			nl := strings.IndexByte(d.held, '\n')
+			if nl < 0 {
+				trimmed := strings.TrimLeft(d.held, " ")
+				if len(d.held)-len(trimmed) > 3 || strings.Trim(trimmed, "` \t\r") != "" {
+					consume(len(d.held))
+				}
 				return events
 			}
-			end += 1 + len(assistantFence)
-			emit(d.held[:end])
-			d.held = d.held[end:]
-			d.other = false
+			line := d.held[:nl]
+			if closingFenceLine(line, d.otherFence) {
+				consume(nl + 1)
+				d.other = false
+				d.otherFence = 0
+				continue
+			}
+			consume(nl + 1)
 		case d.block:
 			opening := strings.IndexByte(d.held, '\n')
 			end := strings.Index(d.held[opening:], "\n"+assistantFence)
@@ -567,6 +623,7 @@ func (d *AssistantStreamDecoder) text(delta string) []Event {
 			block := d.held[:end]
 			d.held = d.held[end:]
 			d.block = false
+			d.noteLine(block)
 			events = append(events, d.callBlock(block)...)
 		default:
 			start := strings.Index(d.held, assistantFence)
@@ -577,6 +634,7 @@ func (d *AssistantStreamDecoder) text(delta string) []Event {
 					return events
 				}
 				emit(prefix)
+				d.noteLine(prefix)
 				d.held = d.held[len(d.held)-keep:]
 				return events
 			}
@@ -584,22 +642,104 @@ func (d *AssistantStreamDecoder) text(delta string) []Event {
 			if !d.malformed || strings.TrimSpace(prefix) != "" {
 				emit(prefix)
 			}
+			d.noteLine(prefix)
 			d.held = d.held[start:]
 			newline := strings.IndexByte(d.held, '\n')
 			if newline < 0 {
 				return events
 			}
-			if assistantCallFences[strings.TrimSpace(d.held[len(assistantFence):newline])] {
+			ticks := 0
+			for ticks < newline && d.held[ticks] == '`' {
+				ticks++
+			}
+			info := strings.TrimSpace(d.held[ticks:newline])
+			if ticks == len(assistantFence) && assistantCallFences[info] {
 				d.block = true
 				continue
 			}
-			emit(d.held[:newline+1])
-			d.held = d.held[newline+1:]
-			d.other = true
+			if d.lineCols <= 3 && !strings.ContainsRune(d.held[ticks:newline], '`') {
+				consume(newline + 1)
+				d.other = true
+				d.otherFence = ticks
+				continue
+			}
+			consume(ticks)
 		}
 	}
-	d.stopped = strings.TrimSpace(d.held) != ""
-	d.held = ""
+	return append(events, d.postCallText("")...)
+}
+
+// isAssistantCallFencePrefix 判断 info 是否为除 function_results 之外的调用代码块语言标记前缀
+func isAssistantCallFencePrefix(info string) bool {
+	if info == "" {
+		return true
+	}
+	for fence := range assistantCallFences {
+		if fence != "function_results" && strings.HasPrefix(fence, info) {
+			return true
+		}
+	}
+	return false
+}
+
+// postCallText 在已经解码出函数调用后继续处理增量：允许紧随其后的连续调用代码块，遇到其他非空白正文或 function_results 时立即停止读取
+func (d *AssistantStreamDecoder) postCallText(delta string) []Event {
+	d.held += delta
+	var events []Event
+	for !d.stopped {
+		if d.block {
+			opening := strings.IndexByte(d.held, '\n')
+			end := strings.Index(d.held[opening:], "\n"+assistantFence)
+			if end < 0 {
+				return events
+			}
+			end += opening + 1 + len(assistantFence)
+			block := d.held[:end]
+			d.held = d.held[end:]
+			d.block = false
+			info := strings.TrimSpace(block[len(assistantFence):opening])
+			body := block[opening+1 : len(block)-len(assistantFence)]
+			if calls, ok := assistantCalls(body, info == "function_calls", d.Functions); ok {
+				events = append(events, calls...)
+				continue
+			}
+			d.stopped = true
+			d.held = ""
+			return events
+		}
+		d.held = strings.TrimLeft(d.held, " \t\r\n")
+		if d.held == "" {
+			return events
+		}
+		if len(d.held) < len(assistantFence) {
+			if strings.HasPrefix(assistantFence, d.held) {
+				return events
+			}
+			d.stopped = true
+			d.held = ""
+			return events
+		}
+		if !strings.HasPrefix(d.held, assistantFence) {
+			d.stopped = true
+			d.held = ""
+			return events
+		}
+		newline := strings.IndexByte(d.held, '\n')
+		if newline < 0 {
+			if !isAssistantCallFencePrefix(strings.TrimSpace(d.held[len(assistantFence):])) {
+				d.stopped = true
+				d.held = ""
+			}
+			return events
+		}
+		info := strings.TrimSpace(d.held[len(assistantFence):newline])
+		if info == "function_results" || !assistantCallFences[info] {
+			d.stopped = true
+			d.held = ""
+			return events
+		}
+		d.block = true
+	}
 	return events
 }
 
@@ -644,13 +784,46 @@ func assistantCalls(body string, anyName bool, functions []string) ([]Event, boo
 		if call.Name == "" || !anyName && !slices.Contains(functions, call.Name) {
 			return nil, false
 		}
-		arguments := call.Arguments
-		if isJSONNull(arguments) {
-			arguments = json.RawMessage(`{}`)
+		arguments, ok := normalizeAssistantArguments(call.Arguments)
+		if !ok {
+			return nil, false
 		}
-		events = append(events, Event{Kind: EventToolCall, FunctionCall: &FunctionCall{ID: uuid.NewString(), Name: call.Name, Arguments: arguments}})
+		events = append(events, Event{Kind: EventToolCall, FunctionCall: &FunctionCall{ID: newUUIDv4(), Name: call.Name, Arguments: arguments}})
 	}
 	return events, true
+}
+
+// normalizeAssistantArguments 把函数调用参数规范为 JSON 对象：null 或空串转为 {}，JSON 字符串形式的对象解包，非对象返回 false
+func normalizeAssistantArguments(raw json.RawMessage) (json.RawMessage, bool) {
+	if isJSONNull(raw) {
+		return json.RawMessage(`{}`), true
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return json.RawMessage(`{}`), true
+	}
+	if trimmed[0] == '{' && json.Valid(trimmed) {
+		return raw, true
+	}
+	if trimmed[0] == '"' {
+		var text string
+		if json.Unmarshal(trimmed, &text) != nil {
+			return nil, false
+		}
+		inner := strings.TrimSpace(text)
+		if inner == "" {
+			return json.RawMessage(`{}`), true
+		}
+		if strings.HasPrefix(inner, "{") {
+			if json.Valid([]byte(inner)) {
+				return json.RawMessage(inner), true
+			}
+			if repaired := repairJSONStrings(inner); json.Valid([]byte(repaired)) {
+				return json.RawMessage(repaired), true
+			}
+		}
+	}
+	return nil, false
 }
 
 // repairJSONStrings 修正 JSON 字符串中模型写出的内容并去掉 } 或 ] 之前的尾随逗号：不合法的转义（如按 Python 写出的 \x27、Windows 路径中 \u 之后不是十六进制的部分）写为字面反斜杠，原始控制字符（如多行代码中的换行）写为转义
@@ -840,6 +1013,14 @@ func (d *AssistantStreamDecoder) End() ([]Event, error) {
 	}
 	var events []Event
 	switch {
+	case d.block && d.called:
+		opening := strings.IndexByte(d.held, '\n')
+		info := strings.TrimSpace(d.held[len(assistantFence):opening])
+		if calls, ok := assistantCalls(d.held[opening+1:], info == "function_calls", d.Functions); ok {
+			events = calls
+		} else {
+			d.stopped = true
+		}
 	case d.block:
 		events = d.callBlock(d.held + "\n" + assistantFence)
 	case !d.called && d.held != "" && (!(d.malformed || d.invalidTool) || strings.TrimSpace(d.held) != ""):

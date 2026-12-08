@@ -20,7 +20,6 @@ import (
 	fhttp "github.com/Mag1cFall/fhttp"
 	"github.com/Mag1cFall/fhttp/http2"
 	fhttptrace "github.com/Mag1cFall/fhttp/httptrace"
-	"github.com/bogdanfinn/tls-client/profiles"
 	tls "github.com/bogdanfinn/utls"
 	"github.com/bogdanfinn/utls/dicttls"
 	"golang.org/x/net/proxy"
@@ -678,7 +677,7 @@ func dialBrowserTLS(ctx context.Context, dialer proxy.ContextDialer, sessions *f
 	if sessions.tunnel {
 		session, psk = sessions.take(peer)
 	}
-	connection := tls.UClient(raw, &tls.Config{ServerName: host, OmitEmptyPsk: true, ClientSessionCache: handshakeSessions{sessions, peer, session}}, firefox158ClientHello(psk), false, false, false)
+	connection := tls.UClient(raw, &tls.Config{ServerName: host, OmitEmptyPsk: true, ClientSessionCache: handshakeSessions{sessions, peer, session}}, firefox159ClientHello(psk), false, false, false)
 	handshakeCtx, cancel := context.WithTimeout(ctx, firefoxTLSHandshakeTimeout)
 	defer cancel()
 	if err := connection.HandshakeContext(handshakeCtx); err != nil {
@@ -1021,51 +1020,97 @@ func orderedHeaderNames(headers fhttp.Header, host string) []string {
 	return append(slices.Clone(order), remaining...)
 }
 
-// firefox158ClientHello 返回 Firefox 158 的 ClientHello，以 tls-client 的 Firefox 148 档案为底
+// firefox159ClientHello 返回 Firefox 159 的 ClientHello
 // psk 为 pre_shared_key 扩展长度，非 0 时去掉 session_ticket、末尾加 pre_shared_key
-func firefox158ClientHello(psk int) tls.ClientHelloID {
-	base := profiles.Firefox_148
-	hello := base.GetClientHelloId()
-	hello.Version = "158"
-	hello.SpecFactory = func() (tls.ClientHelloSpec, error) {
-		spec, err := base.GetClientHelloSpec()
-		if err != nil {
-			return tls.ClientHelloSpec{}, err
-		}
-		spec.CipherSuites = []uint16{
-			tls.TLS_AES_128_GCM_SHA256,
-			tls.TLS_CHACHA20_POLY1305_SHA256,
-			tls.TLS_AES_256_GCM_SHA384,
-			tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
-			tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
-			tls.TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
-			tls.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
-			tls.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
-			tls.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
-			tls.TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA,
-			tls.TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA,
-			tls.TLS_RSA_WITH_AES_128_GCM_SHA256,
-			tls.TLS_RSA_WITH_AES_256_GCM_SHA384,
-			tls.TLS_RSA_WITH_AES_128_CBC_SHA,
-			tls.TLS_RSA_WITH_AES_256_CBC_SHA,
-		}
-		for _, extension := range spec.Extensions {
-			switch typed := extension.(type) {
-			case *tls.SupportedCurvesExtension:
-				typed.Curves = []tls.CurveID{tls.X25519MLKEM768, tls.X25519, tls.CurveP256, tls.CurveP384, tls.CurveP521}
-			case *tls.GREASEEncryptedClientHelloExtension:
-				typed.CandidateCipherSuites = []tls.HPKESymmetricCipherSuite{{KdfId: dicttls.HKDF_SHA256, AeadId: dicttls.AEAD_AES_128_GCM}, {KdfId: dicttls.HKDF_SHA256, AeadId: dicttls.AEAD_CHACHA20_POLY1305}}
-				typed.CandidatePayloadLens = []uint16{nssGREASEECHPayload(nssTLSGREASEECHInner, psk)}
+func firefox159ClientHello(psk int) tls.ClientHelloID {
+	return tls.ClientHelloID{
+		Client:  "Firefox",
+		Version: "159",
+		SpecFactory: func() (tls.ClientHelloSpec, error) {
+			extensions := []tls.TLSExtension{
+				&tls.SNIExtension{},
+				&tls.ExtendedMasterSecretExtension{},
+				&tls.RenegotiationInfoExtension{Renegotiation: tls.RenegotiateOnceAsClient},
+				&tls.SupportedCurvesExtension{Curves: []tls.CurveID{
+					tls.X25519MLKEM768,
+					tls.X25519,
+					tls.CurveP256,
+					tls.CurveP384,
+					tls.CurveP521,
+				}},
+				&tls.SupportedPointsExtension{SupportedPoints: []byte{tls.PointFormatUncompressed}},
 			}
-		}
-		if psk > 0 {
-			spec.Extensions = slices.DeleteFunc(spec.Extensions, func(extension tls.TLSExtension) bool {
-				_, ticket := extension.(*tls.SessionTicketExtension)
-				return ticket
-			})
-			spec.Extensions = append(spec.Extensions, &tls.UtlsPreSharedKeyExtension{})
-		}
-		return spec, nil
+			if psk == 0 {
+				extensions = append(extensions, &tls.SessionTicketExtension{})
+			}
+			extensions = append(extensions,
+				&tls.ALPNExtension{AlpnProtocols: []string{"h2", "http/1.1"}},
+				&tls.StatusRequestExtension{},
+				&tls.DelegatedCredentialsExtension{SupportedSignatureAlgorithms: []tls.SignatureScheme{
+					tls.ECDSAWithP256AndSHA256,
+					tls.ECDSAWithP384AndSHA384,
+					tls.ECDSAWithP521AndSHA512,
+					tls.ECDSAWithSHA1,
+				}},
+				&tls.SCTExtension{},
+				&tls.KeyShareExtension{KeyShares: []tls.KeyShare{
+					{Group: tls.X25519MLKEM768},
+					{Group: tls.X25519},
+					{Group: tls.CurveP256},
+				}},
+				&tls.SupportedVersionsExtension{Versions: []uint16{tls.VersionTLS13, tls.VersionTLS12}},
+				&tls.SignatureAlgorithmsExtension{SupportedSignatureAlgorithms: []tls.SignatureScheme{
+					tls.ECDSAWithP256AndSHA256,
+					tls.ECDSAWithP384AndSHA384,
+					tls.ECDSAWithP521AndSHA512,
+					tls.PSSWithSHA256,
+					tls.PSSWithSHA384,
+					tls.PSSWithSHA512,
+					tls.PKCS1WithSHA256,
+					tls.PKCS1WithSHA384,
+					tls.PKCS1WithSHA512,
+					tls.ECDSAWithSHA1,
+					tls.PKCS1WithSHA1,
+				}},
+				&tls.PSKKeyExchangeModesExtension{Modes: []uint8{tls.PskModeDHE}},
+				&tls.FakeRecordSizeLimitExtension{Limit: 0x4001},
+				&tls.UtlsCompressCertExtension{Algorithms: []tls.CertCompressionAlgo{
+					tls.CertCompressionZlib,
+					tls.CertCompressionBrotli,
+					tls.CertCompressionZstd,
+				}},
+				&tls.GREASEEncryptedClientHelloExtension{
+					CandidateCipherSuites: []tls.HPKESymmetricCipherSuite{
+						{KdfId: dicttls.HKDF_SHA256, AeadId: dicttls.AEAD_AES_128_GCM},
+						{KdfId: dicttls.HKDF_SHA256, AeadId: dicttls.AEAD_CHACHA20_POLY1305},
+					},
+					CandidatePayloadLens: []uint16{nssGREASEECHPayload(nssTLSGREASEECHInner, psk)},
+				},
+			)
+			if psk > 0 {
+				extensions = append(extensions, &tls.UtlsPreSharedKeyExtension{})
+			}
+			return tls.ClientHelloSpec{
+				CipherSuites: []uint16{
+					tls.TLS_AES_128_GCM_SHA256,
+					tls.TLS_CHACHA20_POLY1305_SHA256,
+					tls.TLS_AES_256_GCM_SHA384,
+					tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+					tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+					tls.TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+					tls.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+					tls.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+					tls.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+					tls.TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA,
+					tls.TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA,
+					tls.TLS_RSA_WITH_AES_128_GCM_SHA256,
+					tls.TLS_RSA_WITH_AES_256_GCM_SHA384,
+					tls.TLS_RSA_WITH_AES_128_CBC_SHA,
+					tls.TLS_RSA_WITH_AES_256_CBC_SHA,
+				},
+				CompressionMethods: []byte{tls.CompressionNone},
+				Extensions:         extensions,
+			}, nil
+		},
 	}
-	return hello
 }

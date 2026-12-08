@@ -23,8 +23,7 @@ import (
 	"slices"
 	"strings"
 
-	http "github.com/bogdanfinn/fhttp"
-	tls_client "github.com/bogdanfinn/tls-client"
+	http "github.com/Mag1cFall/fhttp"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
 )
@@ -209,7 +208,7 @@ func fetchGoogleCookies(ctx context.Context, identity chromeIdentity, gaiaID str
 }
 
 // fetchBearerCookies 为没有设备绑定的 token 请求一次 OAuthMultilogin，返回明文 Cookie
-func fetchBearerCookies(ctx context.Context, client tls_client.HttpClient, identity chromeIdentity, gaiaID string, token string) ([]multiloginCookie, error) {
+func fetchBearerCookies(ctx context.Context, client *http.Client, identity chromeIdentity, gaiaID string, token string) ([]multiloginCookie, error) {
 	status, response, err := requestMultilogin(ctx, client, identity, gaiaID, token, "")
 	if err != nil {
 		return nil, err
@@ -224,7 +223,7 @@ func fetchBearerCookies(ctx context.Context, client tls_client.HttpClient, ident
 }
 
 // fetchBoundCookies 为设备绑定的 token 取得 DBSC challenge、以设备密钥签发 assertion，再解密服务端返回的 Cookie
-func fetchBoundCookies(ctx context.Context, client tls_client.HttpClient, identity chromeIdentity, gaiaID string, token string, wrappedKey []byte) ([]multiloginCookie, *aistudio.BoundSession, error) {
+func fetchBoundCookies(ctx context.Context, client *http.Client, identity chromeIdentity, gaiaID string, token string, wrappedKey []byte) ([]multiloginCookie, *aistudio.BoundSession, error) {
 	bindingKey, err := openDeviceBindingKey(wrappedKey)
 	if err != nil {
 		return nil, nil, err
@@ -297,7 +296,7 @@ func checkMultiloginCookies(cookies []multiloginCookie) error {
 }
 
 // requestMultilogin 按 Chrome 的请求头发送一次 OAuthMultilogin：带 assertion 时用 MultiOAuth 头，没有设备绑定的 token 用 MultiBearer 头
-func requestMultilogin(ctx context.Context, client tls_client.HttpClient, identity chromeIdentity, gaiaID string, token string, assertion string) (int, multiloginResponse, error) {
+func requestMultilogin(ctx context.Context, client *http.Client, identity chromeIdentity, gaiaID string, token string, assertion string) (int, multiloginResponse, error) {
 	authorization := "MultiBearer " + token + ":" + gaiaID
 	if assertion != "" {
 		authorization = "MultiOAuth " + encodeMultiOAuthHeader(gaiaID, token, assertion)

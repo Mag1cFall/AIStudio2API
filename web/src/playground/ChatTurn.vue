@@ -1010,6 +1010,13 @@ onActivated(observe)
   transition: opacity 0.3s ease-in-out;
 }
 
+@media (hover: none) {
+  .hover-or-edit {
+    opacity: 1;
+    pointer-events: auto;
+  }
+}
+
 .chat-turn-container:focus-within > .actions-container .hover-or-edit,
 .chat-turn-container:focus-within > .turn-footer .hover-or-edit,
 .chat-turn-container:has(> .actions-container [aria-expanded='true'])

@@ -101,13 +101,18 @@ func (admin *runtimeAdmin) RecordAccessLog(entry api.AccessLog) {
 // requestRow 将 POST 请求结果投影为用量账本记录，函数调用之后上游结束生成的错误写入记录的错误详情
 func requestRow(entry api.AccessLog, finished time.Time) requestdb.Row {
 	data, _, _ := finishedRequestLog(entry)
+	calls := entry.UpstreamCalls
+	if calls == nil {
+		calls = []api.UpstreamCall{}
+	}
 	row := requestdb.Row{
 		ID: entry.RequestID, Time: finished, Protocol: requestProtocol(entry.Path), Path: entry.Path,
 		Model: entry.Model, Account: entry.Account, Channel: entry.Channel, APIKey: entry.APIKey, Status: entry.Status, State: data.State,
 		Duration: entry.Latency, FirstEvent: entry.FirstEvent, Queue: entry.QueueWait, Proof: entry.Proof,
 		ToolCalls: entry.ToolCalls, ReplyTool: entry.ReplyTool, ReplyToolCalls: entry.ReplyToolCalls, ReplyToolContinuations: entry.ReplyToolContinuations,
-		Error:    cmp.Or(data.Error, entry.TrailingError),
-		Attempts: entry.Attempts,
+		Error:         cmp.Or(data.Error, entry.TrailingError),
+		Attempts:      entry.Attempts,
+		UpstreamCalls: calls,
 	}
 	if usage := data.Usage; usage != nil {
 		row.InputTokens, row.CachedTokens, row.ReasoningTokens, row.ReplyTokens, row.TotalTokens =

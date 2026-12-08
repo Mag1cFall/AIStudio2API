@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"maps"
 	"slices"
@@ -529,8 +530,11 @@ func optionValues[V any](values map[string]V) []string {
 	return slices.Sorted(maps.Keys(values))
 }
 
-// UsagePairs 返回时间范围内符合筛选的账户与模型组合汇总，按请求数降序、账户与模型升序排列
+// UsagePairs 返回时间范围内符合筛选的账户与模型组合汇总，按请求数降序、账户与模型升序排列；query.Attempts 为真时按实际发往上游的尝试汇总，排除 CountTokens 路径
 func (store *Store) UsagePairs(ctx context.Context, query api.UsageQuery) ([]api.UsagePair, error) {
+	if query.Attempts {
+		return store.usagePairAttempts(ctx, query)
+	}
 	totals := map[[2]string]*aggregate{}
 	visit := func(value *entry) {
 		key := [2]string{value.account, value.model}
@@ -544,6 +548,162 @@ func (store *Store) UsagePairs(ctx context.Context, query api.UsageQuery) ([]api
 			return nil, err
 		}
 	}
+	return sortUsagePairs(totals), nil
+}
+
+// isCountTokensPath 判断请求路径属于只计 token、不消耗生成额度的 CountTokens 入口
+func isCountTokensPath(path string) bool {
+	return strings.HasSuffix(path, ":countTokens") || strings.HasSuffix(path, "/count_tokens") || strings.HasSuffix(path, "/input_tokens")
+}
+
+// finalAttemptRecorded 判断未记录 upstream_calls 的旧行中，最终归属账户这次尝试是否已经记入 attempts
+func finalAttemptRecorded(account, state, rowErr string, firstEventMS int64, attempts []api.RequestAttempt) bool {
+	if len(attempts) == 0 || (state != "failed" && state != "cancelled") {
+		return false
+	}
+	if firstEventMS == 0 {
+		return true
+	}
+	last := attempts[len(attempts)-1]
+	return last.Account == account && !last.Superseded && last.Error == rowErr
+}
+
+// rowUpstreamCalls 返回一条请求记录实际发往上游的生成调用列表：新记录直接读取 upstream_calls，升级前未写入该列的旧记录从 attempts 与最终归属还原，排除 CountTokens 路径
+func rowUpstreamCalls(path, account, channel, state, rowErr string, status int, firstEventMS int64, rawAttempts, rawUpstreamCalls string) ([]api.UpstreamCall, error) {
+	if isCountTokensPath(path) {
+		return nil, nil
+	}
+	if rawUpstreamCalls != "" {
+		if rawUpstreamCalls == "[]" {
+			return nil, nil
+		}
+		var calls []api.UpstreamCall
+		if err := json.Unmarshal([]byte(rawUpstreamCalls), &calls); err != nil {
+			return nil, err
+		}
+		return calls, nil
+	}
+	var attempts []api.RequestAttempt
+	if rawAttempts != "" && rawAttempts != "[]" {
+		if err := json.Unmarshal([]byte(rawAttempts), &attempts); err != nil {
+			return nil, err
+		}
+	}
+	calls := make([]api.UpstreamCall, 0, len(attempts)+1)
+	for _, attempt := range attempts {
+		if attempt.Account == "" || strings.Contains(attempt.Error, "账户已进入冷却") {
+			continue
+		}
+		call := api.UpstreamCall{Account: attempt.Account, Channel: attempt.Channel}
+		if attempt.Superseded {
+			call.State = "cancelled"
+		} else {
+			call.State = "failed"
+			call.RateLimited = strings.Contains(attempt.Error, "HTTP 429")
+		}
+		calls = append(calls, call)
+	}
+	if account != "" && !finalAttemptRecorded(account, state, rowErr, firstEventMS, attempts) {
+		callState := "completed"
+		if state == "failed" || state == "cancelled" {
+			callState = state
+		}
+		calls = append(calls, api.UpstreamCall{Account: account, Channel: channel, State: callState, RateLimited: status == 429})
+	}
+	return calls, nil
+}
+
+// usagePairAttempts 扫描明细表，按每次实际发往上游的生成调用汇总账户与模型组合：account 与 channel 筛选逐次调用判断，其余维度在 SQL 筛选，排除无模型与 CountTokens 路径
+func (store *Store) usagePairAttempts(ctx context.Context, query api.UsageQuery) ([]api.UsagePair, error) {
+	sqlFilters := api.UsageFilters{}
+	for _, dimension := range api.UsageDimensions {
+		if dimension == "account" || dimension == "channel" {
+			continue
+		}
+		if values := query.Filters[dimension]; len(values) > 0 {
+			sqlFilters[dimension] = values
+		}
+	}
+	clause, filterArgs := filterSQL(sqlFilters)
+	args := append([]any{query.From.UnixMilli(), query.To.UnixMilli()}, filterArgs...)
+	rows, err := store.db.QueryContext(ctx, `SELECT time, path, model, account, channel, state, status, first_event_ms, error, attempts, upstream_calls,
+ input_tokens, cached_tokens, reasoning_tokens, reply_tokens, total_tokens
+ FROM requests WHERE time >= ? AND time < ?`+clause, args...)
+	if err != nil {
+		return nil, err
+	}
+	accountFilter := query.Filters["account"]
+	channelFilter := query.Filters["channel"]
+	match := func(allowed []string, value string) bool {
+		return len(allowed) == 0 || slices.Contains(allowed, value)
+	}
+	totals := map[[2]string]*aggregate{}
+	pairFor := func(account, model string) *aggregate {
+		key := [2]string{account, model}
+		if totals[key] == nil {
+			totals[key] = &aggregate{}
+		}
+		return totals[key]
+	}
+	for rows.Next() {
+		var rowTime, firstEventMS, inputTokens, cachedTokens, reasoningTokens, replyTokens, totalTokens int64
+		var path, model, account, channel, state, rowErr, rawAttempts, rawUpstreamCalls string
+		var status int
+		if err := rows.Scan(&rowTime, &path, &model, &account, &channel, &state, &status, &firstEventMS, &rowErr, &rawAttempts, &rawUpstreamCalls,
+			&inputTokens, &cachedTokens, &reasoningTokens, &replyTokens, &totalTokens); err != nil {
+			return nil, errors.Join(err, rows.Close())
+		}
+		if model == "" {
+			continue
+		}
+		calls, err := rowUpstreamCalls(path, account, channel, state, rowErr, status, firstEventMS, rawAttempts, rawUpstreamCalls)
+		if err != nil {
+			return nil, errors.Join(err, rows.Close())
+		}
+		if len(calls) == 0 {
+			continue
+		}
+		hasFinalAccount := false
+		for _, call := range calls {
+			if call.Account == "" || !match(accountFilter, call.Account) || !match(channelFilter, call.Channel) {
+				continue
+			}
+			if call.Account == account && call.Channel == channel {
+				hasFinalAccount = true
+			}
+			total := pairFor(call.Account, model)
+			total.requests++
+			switch call.State {
+			case "failed":
+				total.failed++
+			case "cancelled":
+				total.canceled++
+			default:
+				total.succeeded++
+			}
+			if call.RateLimited {
+				total.rateLimited++
+			}
+			total.lastTime = max(total.lastTime, rowTime)
+		}
+		if !hasFinalAccount || account == "" || !match(accountFilter, account) || !match(channelFilter, channel) {
+			continue
+		}
+		total := pairFor(account, model)
+		total.inputTokens += inputTokens
+		total.cachedTokens += cachedTokens
+		total.reasoningTokens += reasoningTokens
+		total.replyTokens += replyTokens
+		total.totalTokens += totalTokens
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return nil, err
+	}
+	return sortUsagePairs(totals), nil
+}
+
+// sortUsagePairs 把汇总表转为按请求数降序、账户与模型升序排列的切片
+func sortUsagePairs(totals map[[2]string]*aggregate) []api.UsagePair {
 	pairs := make([]api.UsagePair, 0, len(totals))
 	for key, total := range totals {
 		pairs = append(pairs, api.UsagePair{Account: key[0], Model: key[1], UsageStats: total.stats()})
@@ -551,7 +711,7 @@ func (store *Store) UsagePairs(ctx context.Context, query api.UsageQuery) ([]api
 	slices.SortFunc(pairs, func(a, b api.UsagePair) int {
 		return cmp.Or(cmp.Compare(b.Requests, a.Requests), strings.Compare(a.Account, b.Account), strings.Compare(a.Model, b.Model))
 	})
-	return pairs, nil
+	return pairs
 }
 
 // rankGroups 按请求数降序、取值升序排列维度分项

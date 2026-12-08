@@ -10,8 +10,7 @@ import (
 	"regexp"
 	"time"
 
-	http "github.com/bogdanfinn/fhttp"
-	tls_client "github.com/bogdanfinn/tls-client"
+	http "github.com/Mag1cFall/fhttp"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
 )
@@ -70,7 +69,7 @@ func RotateBoundCookies(ctx context.Context, state aistudio.StorageState, extens
 }
 
 // requestBoundRefresh 以 state 中的 Cookie 按 Chrome 的请求头顺序向刷新地址发出一次 DBSC 刷新请求，并把响应 Cookie 合并回 state
-func requestBoundRefresh(ctx context.Context, client tls_client.HttpClient, identity chromeIdentity, state *aistudio.StorageState, session aistudio.BoundSession, signed string, priority chromePriority) (int, http.Header, error) {
+func requestBoundRefresh(ctx context.Context, client *http.Client, identity chromeIdentity, state *aistudio.StorageState, session aistudio.BoundSession, signed string, priority chromePriority) (int, http.Header, error) {
 	cookie, err := state.CookieHeader(session.RefreshURL, time.Now())
 	if err != nil {
 		return 0, nil, err

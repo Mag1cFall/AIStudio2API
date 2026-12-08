@@ -1,12 +1,15 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import MarkdownBlock from './MarkdownBlock'
-import { IncrementalMarkdown } from './markdown'
+import { IncrementalMarkdown, katexVersion } from './markdown'
 
 const props = defineProps<{ text: string; raw?: boolean }>()
 const engine = new IncrementalMarkdown()
-// blocks 是正文的顶层块，流式增长时只有末尾块重新解析与渲染
-const blocks = computed(() => (props.raw ? [] : engine.render(props.text)))
+// blocks 是正文的顶层块，流式增长时只有末尾块重新解析与渲染，KaTeX 插件就绪后重算
+const blocks = computed(() => {
+  void katexVersion.value
+  return props.raw ? [] : engine.render(props.text)
+})
 </script>
 
 <template>

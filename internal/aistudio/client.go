@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"mime"
@@ -45,6 +46,44 @@ type RPCResponse struct {
 	Header     http.Header
 	Body       io.ReadCloser
 	Proof      string
+	finishCall func(error)
+}
+
+// finish 以本次上游调用的读取或解码结果结算调用终态，已结算过时无操作
+func (r *RPCResponse) finish(err error) {
+	if r != nil && r.finishCall != nil {
+		r.finishCall(err)
+	}
+}
+
+// countedUpstreamMethod 判断 RPC 方法属于消耗生成额度的上游模型调用
+func countedUpstreamMethod(method string) bool {
+	switch method {
+	case "GenerateContent", "GenerateImage", "CreateDecision",
+		buildProxyStreamedMethod, buildProxyUnaryMethod,
+		"CreateInteractionStream", "CreateInteraction",
+		assistantStreamMethod, assistantOfflineMethod:
+		return true
+	default:
+		return false
+	}
+}
+
+// settleUpstreamCall 把一次实际发往上游调用的终态与是否 429 写入结算函数
+func settleUpstreamCall(settle func(state string, rateLimited bool), err error) {
+	if settle == nil {
+		return
+	}
+	if err == nil || errors.Is(err, errStopSequenceMatched) {
+		settle("completed", false)
+		return
+	}
+	if errors.Is(err, context.Canceled) {
+		settle("cancelled", false)
+		return
+	}
+	var rpcErr *RPCError
+	settle("failed", errors.As(err, &rpcErr) && rpcErr.StatusCode == http.StatusTooManyRequests)
 }
 
 // RPCTransport 负责认证、账户租约、Cookie 写回和真实网络发送
@@ -257,10 +296,6 @@ func (c *Client) doProtected(ctx context.Context, request GenerateRequest, body 
 	rpc := newRPCRequest("GenerateContent", request.AccountID, request.ID, body, true)
 	rpc.ProofAt = proofAt
 	c.applyBenefitTier(rpc.Method, request.AccountID, rpc.Header)
-	if request.ImageRoute {
-		// 图像请求使用独立于文本预热页的扩展头默认值
-		rpc.Header["X-Goog-Ext-519733851-Bin"] = nil
-	}
 	response, err := c.protected.DoProtected(ctx, request, rpc)
 	if err != nil {
 		return nil, fmt.Errorf("发送 AI Studio GenerateContent: %w", err)
@@ -318,8 +353,10 @@ func validateRPCResponse(method string, response *RPCResponse) (*RPCResponse, er
 	contentType := response.Header.Get("Content-Type")
 	mediaType, _, err := mime.ParseMediaType(contentType)
 	if err != nil || !strings.EqualFold(mediaType, JSONProtobufContentType) {
+		err = fmt.Errorf("AI Studio %s 返回未识别的 Content-Type %q", method, contentType)
+		response.finish(err)
 		response.Body.Close()
-		return nil, fmt.Errorf("AI Studio %s 返回未识别的 Content-Type %q", method, contentType)
+		return nil, err
 	}
 	return response, nil
 }

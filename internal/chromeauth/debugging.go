@@ -10,7 +10,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/shirou/gopsutil/v4/process"
+	"github.com/Mag1cFall/AIStudio2API/internal/procscan"
 )
 
 const (
@@ -23,17 +23,16 @@ const (
 
 // DebugAddresses 从本机进程命令行找出开启远程调试端口的浏览器（Chromium 与 Firefox 内核），返回去重排序后的 127.0.0.1:端口
 func DebugAddresses(ctx context.Context) ([]string, error) {
-	processes, err := process.ProcessesWithContext(ctx)
+	processes, err := procscan.List(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("列出本机进程: %w", err)
 	}
 	var addresses []string
 	for _, item := range processes {
-		args, err := item.CmdlineSliceWithContext(ctx)
-		if err != nil {
+		if len(item.Args) == 0 {
 			continue
 		}
-		if address := debugAddress(args); address != "" && !slices.Contains(addresses, address) {
+		if address := debugAddress(item.Args); address != "" && !slices.Contains(addresses, address) {
 			addresses = append(addresses, address)
 		}
 	}

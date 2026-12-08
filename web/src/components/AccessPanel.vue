@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onUnmounted, reactive, ref, useTemplateRef, watch } from 'vue'
 import { capabilities, chatModel } from '@/access/capabilities'
 import { clients, protocolNames, type Client, type Protocol, type Shell } from '@/access/clients'
 import {
@@ -13,10 +13,12 @@ import {
   type EndpointGroup,
 } from '@/access/endpoints'
 import { maskKey, splitKeys } from '@/apikey'
+import { useConsole } from '@/console'
 import { useI18n, type TranslationKey } from '@/i18n'
 import { truncateCodePoints } from '@/text'
 import type { IconName } from '@/icons'
-import { formatLogNumber } from '@/logs'
+import { formatLogDuration, formatLogNumber } from '@/logs'
+import { useHorizontalNavFade } from '@/navScroll'
 import { defaultChatModel } from '@/playground/catalog'
 import { useRunningClock } from '@/elapsed'
 import { errorMessage } from '@/playground/request'
@@ -34,6 +36,9 @@ defineOptions({ name: 'AccessPanel' })
 const props = defineProps<{ config: ServiceConfig | null; models: Model[] }>()
 const emit = defineEmits<{ settings: [] }>()
 const { t, locale } = useI18n()
+const { serviceState } = useConsole()
+const sectionNav = useTemplateRef<HTMLElement>('sectionNav')
+const navFadeRight = useHorizontalNavFade(sectionNav)
 
 // origin 是浏览器访问本服务所用的地址，客户端与示例代码以它为服务地址
 const origin = window.location.origin
@@ -132,11 +137,11 @@ function keepModel(selected: string, list: readonly Model[]): string {
   return (defaultChatModel(list) ?? list[0])?.id ?? ''
 }
 
-// TestResult 是连通测试中一个请求的结果：请求、是否成功、说明、发出时刻与耗时毫秒数
-// 约束：请求进行中时 ok 为 undefined、elapsed 为 0
+// TestResult 是连通测试中一个请求的结果：请求、状态、说明、发出时刻与耗时毫秒数
+// 约束：请求进行中时 status 为 'running'、elapsed 为 0
 interface TestResult {
   request: string
-  ok?: boolean
+  status: 'running' | 'ok' | 'error' | 'cancelled'
   detail: string
   started: number
   elapsed: number
@@ -147,8 +152,11 @@ watch(chatModels, (list) => (testModel.value = keepModel(testModel.value, list))
 })
 const testing = ref(false)
 const results = ref<TestResult[]>([])
+let testController: AbortController | undefined
 // now 是测试进行中按时钟更新的 performance.now()
 const now = useRunningClock(() => testing.value)
+
+onUnmounted(() => testController?.abort())
 
 // runningText 返回进行中的请求已用的秒数
 function runningText(item: TestResult): string {
@@ -156,66 +164,96 @@ function runningText(item: TestResult): string {
   return formatLogNumber(seconds, locale.value, 0, 'second')
 }
 
-// probe 先放入一行进行中的请求，发送后原地换成结果，read 读取成功响应的说明；连接失败、返回错误或保活的 200 响应带错误正文时记录原因并返回 false
+// cancelTest 取消当前进行中的连通测试
+function cancelTest(): void {
+  testController?.abort()
+}
+
+// probe 先放入一行进行中的请求，发送后原地换成结果，read 读取成功响应的说明；连接失败、主动取消、返回错误或保活的 200 响应带错误正文时记录原因并返回 false
 async function probe(
   request: string,
   init: RequestInit & { path: string },
+  signal: AbortSignal,
   read: (body: unknown) => string,
 ): Promise<boolean> {
   const started = performance.now()
   const index =
-    results.value.push({ request, detail: t('access.testWaiting'), started, elapsed: 0 }) - 1
-  const finish = (ok: boolean, detail: string) => {
+    results.value.push({
+      request,
+      status: 'running',
+      detail: t('access.testWaiting'),
+      started,
+      elapsed: 0,
+    }) - 1
+  const finish = (status: Exclude<TestResult['status'], 'running'>, detail: string) => {
     results.value[index] = {
       request,
-      ok,
+      status,
       detail,
       started,
       elapsed: Math.round(performance.now() - started),
     }
-    return ok
+    return status === 'ok'
   }
   try {
-    const response = await fetch(init.path, init)
-    if (!response.ok) return finish(false, `${response.status} ${await errorMessage(response)}`)
+    const response = await fetch(init.path, { ...init, signal })
+    if (!response.ok) return finish('error', `${response.status} ${await errorMessage(response)}`)
     const body = (await response.json()) as { error?: { message?: string } }
-    if (body.error) return finish(false, body.error.message ?? '')
-    return finish(true, read(body))
+    if (body.error) return finish('error', body.error.message ?? '')
+    return finish('ok', read(body))
   } catch (error) {
-    return finish(false, error instanceof TypeError ? t('access.testUnreachable') : String(error))
+    if (signal.aborted) return finish('cancelled', t('state.cancelled'))
+    return finish('error', error instanceof TypeError ? t('access.testUnreachable') : String(error))
   }
 }
 
 // runTest 先读取 /v1/models，成功后向所选模型发一次最短的 Chat Completions 请求
 async function runTest(): Promise<void> {
+  if (testing.value) return
+  const controller = new AbortController()
+  testController = controller
   testing.value = true
   results.value = []
-  const headers = { Authorization: `Bearer ${key.value}`, 'Content-Type': 'application/json' }
-  const listed = await probe('GET /v1/models', { path: '/v1/models', headers }, (body) =>
-    t('access.testModels').replace('{count}', String((body as { data: unknown[] }).data.length)),
-  )
-  if (listed && testModel.value !== '')
-    await probe(
-      'POST /v1/chat/completions',
-      {
-        path: '/v1/chat/completions',
-        method: 'POST',
-        headers,
-        body: JSON.stringify({
-          model: testModel.value,
-          messages: [{ role: 'user', content: 'Reply with OK' }],
-        }),
-      },
-      (body) => {
-        const text =
-          (body as { choices: { message: { content: string | null } }[] }).choices[0]?.message
-            .content ?? ''
-        return text.trim() === ''
-          ? t('access.testEmptyReply')
-          : t('access.testReply').replace('{text}', truncateCodePoints(text.trim(), 200))
-      },
+  try {
+    const headers = { Authorization: `Bearer ${key.value}`, 'Content-Type': 'application/json' }
+    const listed = await probe(
+      'GET /v1/models',
+      { path: '/v1/models', headers },
+      controller.signal,
+      (body) =>
+        t('access.testModels').replace(
+          '{count}',
+          String((body as { data: unknown[] }).data.length),
+        ),
     )
-  testing.value = false
+    if (listed && !controller.signal.aborted && testModel.value !== '')
+      await probe(
+        'POST /v1/chat/completions',
+        {
+          path: '/v1/chat/completions',
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            model: testModel.value,
+            messages: [{ role: 'user', content: 'Reply with OK' }],
+          }),
+        },
+        controller.signal,
+        (body) => {
+          const text =
+            (body as { choices: { message: { content: string | null } }[] }).choices[0]?.message
+              .content ?? ''
+          return text.trim() === ''
+            ? t('access.testEmptyReply')
+            : t('access.testReply').replace('{text}', truncateCodePoints(text.trim(), 200))
+        },
+      )
+  } finally {
+    if (testController === controller) {
+      testController = undefined
+      testing.value = false
+    }
+  }
 }
 
 // groups 是客户端分组与组名
@@ -240,13 +278,23 @@ const clientGroups = computed(() =>
   })),
 )
 const clientModel = ref('')
-const tiers = reactive({ fable: '', opus: '', sonnet: '', haiku: '' })
+// Tier 是 Claude Code 的模型档位
+type Tier = 'fable' | 'opus' | 'sonnet' | 'haiku'
+// tierChoices 是用户单独选过模型的档位与所选模型
+const tierChoices = reactive<Partial<Record<Tier, string>>>({})
+// tiers 是各档位的模型，没有单独选过的档位跟随主模型
+const tiers = computed<Record<Tier, string>>(() => ({
+  fable: tierChoices.fable ?? clientModel.value,
+  opus: tierChoices.opus ?? clientModel.value,
+  sonnet: tierChoices.sonnet ?? clientModel.value,
+  haiku: tierChoices.haiku ?? clientModel.value,
+}))
 watch(
   chatModels,
   (list) => {
     clientModel.value = keepModel(clientModel.value, list)
     for (const tier of ['fable', 'opus', 'sonnet', 'haiku'] as const)
-      tiers[tier] = list.some((model) => model.id === tiers[tier]) ? tiers[tier] : clientModel.value
+      if (!list.some((model) => model.id === tierChoices[tier])) delete tierChoices[tier]
   },
   { immediate: true },
 )
@@ -260,7 +308,7 @@ const clientProtocol = computed<Protocol>({
   },
 })
 // tierLabels 是 Claude Code 四档模型的选择框名称
-const tierLabels: { tier: keyof typeof tiers; label: TranslationKey }[] = [
+const tierLabels: { tier: Tier; label: TranslationKey }[] = [
   { tier: 'fable', label: 'access.tierFable' },
   { tier: 'opus', label: 'access.tierOpus' },
   { tier: 'sonnet', label: 'access.tierSonnet' },
@@ -273,10 +321,10 @@ const clientInput = computed(() => ({
   model: chatModels.value.find((model) => model.id === clientModel.value),
   modelID: clientModel.value || modelPlaceholder,
   tiers: {
-    fable: tiers.fable || modelPlaceholder,
-    opus: tiers.opus || modelPlaceholder,
-    sonnet: tiers.sonnet || modelPlaceholder,
-    haiku: tiers.haiku || modelPlaceholder,
+    fable: tiers.value.fable || modelPlaceholder,
+    opus: tiers.value.opus || modelPlaceholder,
+    sonnet: tiers.value.sonnet || modelPlaceholder,
+    haiku: tiers.value.haiku || modelPlaceholder,
   },
   models: chatModels.value,
   catalog: props.models,
@@ -285,6 +333,75 @@ const clientInput = computed(() => ({
   t,
 }))
 const steps = computed(() => client.value.steps(clientInput.value))
+// displayKey 在密钥隐藏时用圆点代替真实密钥，只用于界面展示，复制与导入链接仍用真实密钥
+const displayKey = computed(() =>
+  keys.value.length === 0 || keyShown.value ? key.value : '••••••••',
+)
+const displaySteps = computed(() =>
+  client.value.steps({
+    ...clientInput.value,
+    key: displayKey.value,
+    masked: keys.value.length > 0 && !keyShown.value,
+  }),
+)
+type StepView =
+  | {
+      kind: 'code'
+      text: TranslationKey
+      file: string | undefined
+      language: string
+      code: string
+      copy: string
+      alternative: boolean
+    }
+  | {
+      kind: 'fields'
+      text: TranslationKey
+      fields: { label: string; value: string; display: string; choice: boolean }[]
+      alternative: boolean
+    }
+// stepViews 把每一步的脱敏展示与真实复制值配对，避免全局替换误伤短密钥对应的地址与字段名
+const stepViews = computed<StepView[]>(() =>
+  steps.value.map((step, index) => {
+    const shown = displaySteps.value[index]!
+    if (step.kind === 'code' && shown.kind === 'code') {
+      return {
+        kind: 'code',
+        text: step.text,
+        file: step.file,
+        language: step.language,
+        code: shown.code,
+        copy: step.code,
+        alternative: Boolean(step.alternative),
+      }
+    }
+    const shownFields = shown.kind === 'fields' ? shown.fields : []
+    return {
+      kind: 'fields',
+      text: step.text,
+      fields:
+        step.kind === 'fields'
+          ? step.fields.map((field, fieldIndex) => ({
+              label: field.label,
+              value: field.value,
+              display: shownFields[fieldIndex]?.value ?? field.value,
+              choice: Boolean(field.choice),
+            }))
+          : [],
+      alternative: Boolean(step.alternative),
+    }
+  }),
+)
+// hasAlternatives 表示当前步骤含并列替代方式，不编顺序号
+const hasAlternatives = computed(() => steps.value.some((step) => step.alternative))
+// hasClientControls 表示用户端控件栏至少有一项可见控件
+const hasClientControls = computed(
+  () =>
+    !client.value.noModel ||
+    (client.value.protocols.length > 1 && !client.value.importsAll) ||
+    Boolean(client.value.shell) ||
+    keys.value.length > 0,
+)
 const links = computed(() => client.value.links?.(clientInput.value) ?? [])
 
 const capabilityID = useQueryParam(
@@ -412,27 +529,33 @@ function methodClass(method: string): string {
 
     <div class="min-h-0 flex-1 overflow-auto [scrollbar-gutter:stable]">
       <div class="page-x flex flex-col @max-3xl:px-0 @3xl:flex-row">
-        <nav
-          class="sticky top-0 z-10 flex shrink-0 gap-1 overflow-x-auto border-b border-line bg-canvas px-4 py-2 @3xl:w-56 @3xl:flex-col @3xl:self-start @3xl:border-b-0 @3xl:px-0 @3xl:py-8"
-          :aria-label="t('section.access.title')"
+        <div
+          class="sticky top-0 z-10 shrink-0 border-b border-line bg-canvas @3xl:w-56 @3xl:self-start @3xl:border-b-0"
         >
-          <button
-            v-for="item in sections"
-            :key="item.id"
-            type="button"
-            class="flex shrink-0 items-center gap-2 rounded-md px-3 py-2 text-left text-sm whitespace-nowrap transition-colors @3xl:whitespace-normal"
-            :class="
-              section === item.id
-                ? 'bg-raised text-white'
-                : 'text-gray-400 hover:bg-raised/60 hover:text-gray-200'
-            "
-            :aria-current="section === item.id ? 'page' : undefined"
-            @click="section = item.id"
+          <nav
+            ref="sectionNav"
+            class="nav-scroll-x flex gap-1 overflow-x-auto px-4 py-2 @3xl:flex-col @3xl:px-0 @3xl:py-8"
+            :class="{ 'nav-fade-right': navFadeRight }"
+            :aria-label="t('section.access.title')"
           >
-            <UiIcon :name="item.icon" :size="15" />
-            <span class="flex-1">{{ t(item.label) }}</span>
-          </button>
-        </nav>
+            <button
+              v-for="item in sections"
+              :key="item.id"
+              type="button"
+              class="flex shrink-0 items-center gap-2 rounded-md px-3 py-2 text-left text-sm whitespace-nowrap transition-colors @3xl:whitespace-normal"
+              :class="
+                section === item.id
+                  ? 'bg-raised text-white'
+                  : 'text-gray-400 hover:bg-raised/60 hover:text-gray-200'
+              "
+              :aria-current="section === item.id ? 'page' : undefined"
+              @click="section = item.id"
+            >
+              <UiIcon :name="item.icon" :size="15" />
+              <span class="flex-1">{{ t(item.label) }}</span>
+            </button>
+          </nav>
+        </div>
 
         <div class="@container min-w-0 flex-1 px-4 pt-4 pb-16 @3xl:pt-8 @3xl:pr-0 @3xl:pl-8">
           <h3 class="text-base font-semibold text-white">{{ t(current.label) }}</h3>
@@ -560,13 +683,24 @@ function methodClass(method: string): string {
                 <button
                   type="button"
                   class="flex items-center gap-2 rounded bg-blue-600 px-4 py-2 text-sm font-medium text-white transition hover:bg-blue-500 disabled:opacity-50"
-                  :disabled="testing"
+                  :disabled="testing || serviceState !== 'running'"
                   :aria-busy="testing"
                   @click="runTest"
                 >
                   <UiIcon :name="testing ? 'spinner' : 'play'" :size="14" />
                   {{ t('access.testRun') }}
                 </button>
+                <button
+                  v-if="testing"
+                  type="button"
+                  class="rounded border border-line bg-raised px-3 py-2 text-sm font-medium text-gray-200 transition hover:bg-line"
+                  @click="cancelTest"
+                >
+                  {{ t('common.cancel') }}
+                </button>
+                <span v-if="serviceState !== 'running'" class="text-xs text-gray-500">
+                  {{ t('access.testNeedService') }}
+                </span>
               </div>
               <ul
                 v-if="results.length > 0"
@@ -579,10 +713,18 @@ function methodClass(method: string): string {
                   class="flex items-start gap-2 py-2 text-sm"
                 >
                   <UiIcon
-                    :name="item.ok === undefined ? 'spinner' : item.ok ? 'success' : 'warning'"
+                    :name="
+                      item.status === 'running'
+                        ? 'spinner'
+                        : item.status === 'ok'
+                          ? 'success'
+                          : item.status === 'cancelled'
+                            ? 'close'
+                            : 'warning'
+                    "
                     :size="15"
                     class="mt-0.5"
-                    :class="item.ok === false ? 'text-red-400' : 'text-gray-400'"
+                    :class="item.status === 'error' ? 'text-red-400' : 'text-gray-400'"
                   />
                   <code class="shrink-0 font-mono text-xs leading-5 text-gray-400">{{
                     item.request
@@ -590,17 +732,21 @@ function methodClass(method: string): string {
                   <span
                     class="min-w-0 flex-1 break-words"
                     :class="
-                      item.ok === undefined
-                        ? 'text-gray-400'
-                        : item.ok
-                          ? 'text-gray-200'
-                          : 'text-red-300'
+                      item.status === 'ok'
+                        ? 'text-gray-200'
+                        : item.status === 'error'
+                          ? 'text-red-300'
+                          : 'text-gray-400'
                     "
                     >{{ item.detail }}</span
                   >
                   <span
                     class="min-w-16 shrink-0 text-right font-mono text-xs leading-5 text-gray-500 tabular-nums"
-                    >{{ item.ok === undefined ? runningText(item) : `${item.elapsed} ms` }}</span
+                    >{{
+                      item.status === 'running'
+                        ? runningText(item)
+                        : formatLogDuration(item.elapsed, locale)
+                    }}</span
                   >
                 </li>
               </ul>
@@ -671,20 +817,25 @@ function methodClass(method: string): string {
                 </a>
               </div>
 
-              <div class="flex flex-wrap items-end gap-3 border-b border-line/60 py-4">
+              <div
+                v-if="hasClientControls"
+                class="flex flex-wrap items-end gap-3 border-b border-line/60 py-4"
+              >
                 <label v-if="!client.noModel" class="flex min-w-0 flex-col gap-1">
                   <span class="text-xs text-gray-500">{{ t('access.model') }}</span>
                   <UiSelect
                     v-if="chatModels.length > 0"
                     v-model="clientModel"
-                    class="w-64 max-w-full rounded border border-line bg-canvas px-3 py-2 text-sm text-gray-300"
+                    class="h-[38px] w-64 max-w-full rounded border border-line bg-canvas px-3 text-sm text-gray-300"
                     :aria-label="t('access.model')"
                   >
                     <option v-for="model in chatModels" :key="model.id" :value="model.id">
                       {{ model.id }}
                     </option>
                   </UiSelect>
-                  <span v-else class="py-2 text-sm text-gray-500">{{ t('access.noModels') }}</span>
+                  <span v-else class="flex h-[38px] items-center text-sm text-gray-500">{{
+                    serviceState !== 'running' ? t('access.startForModels') : t('access.noModels')
+                  }}</span>
                 </label>
                 <template v-if="client.tiers && chatModels.length > 0">
                   <label
@@ -694,9 +845,10 @@ function methodClass(method: string): string {
                   >
                     <span class="text-xs text-gray-500">{{ t(item.label) }}</span>
                     <UiSelect
-                      v-model="tiers[item.tier]"
-                      class="w-56 max-w-full rounded border border-line bg-canvas px-3 py-2 text-sm text-gray-300"
+                      :model-value="tiers[item.tier]"
+                      class="h-[38px] w-56 max-w-full rounded border border-line bg-canvas px-3 text-sm text-gray-300"
                       :aria-label="t(item.label)"
+                      @update:model-value="tierChoices[item.tier] = String($event)"
                     >
                       <option v-for="model in chatModels" :key="model.id" :value="model.id">
                         {{ model.id }}
@@ -711,7 +863,7 @@ function methodClass(method: string): string {
                   <span class="text-xs text-gray-500">{{ t('access.protocol') }}</span>
                   <UiSelect
                     v-model="clientProtocol"
-                    class="w-64 max-w-full rounded border border-line bg-canvas px-3 py-2 text-sm text-gray-300"
+                    class="h-[38px] w-64 max-w-full rounded border border-line bg-canvas px-3 text-sm text-gray-300"
                     :aria-label="t('access.protocol')"
                   >
                     <option v-for="item in client.protocols" :key="item" :value="item">
@@ -719,33 +871,47 @@ function methodClass(method: string): string {
                     </option>
                   </UiSelect>
                 </label>
-                <div
-                  v-if="client.shell"
-                  class="flex rounded-md border border-line p-0.5"
-                  role="group"
-                  :aria-label="t('access.shell')"
-                >
-                  <button
-                    v-for="item in shells"
-                    :key="item.value"
-                    type="button"
-                    class="rounded px-2.5 py-1.5 text-xs transition"
-                    :class="
-                      shell === item.value
-                        ? 'bg-raised text-white'
-                        : 'text-gray-400 hover:text-gray-200'
-                    "
-                    :aria-pressed="shell === item.value"
-                    @click="shell = item.value"
+                <div v-if="client.shell" class="flex min-w-0 flex-col gap-1">
+                  <span class="text-xs text-gray-500">{{ t('access.shell') }}</span>
+                  <div
+                    class="flex h-[38px] items-center rounded-md border border-line p-0.5"
+                    role="group"
+                    :aria-label="t('access.shell')"
                   >
-                    {{ t(item.label) }}
-                  </button>
+                    <button
+                      v-for="item in shells"
+                      :key="item.value"
+                      type="button"
+                      class="h-full rounded px-2.5 text-xs transition"
+                      :class="
+                        shell === item.value
+                          ? 'bg-raised text-white'
+                          : 'text-gray-400 hover:text-gray-200'
+                      "
+                      :aria-pressed="shell === item.value"
+                      @click="shell = item.value"
+                    >
+                      {{ t(item.label) }}
+                    </button>
+                  </div>
                 </div>
+                <label v-if="keys.length > 1" class="flex min-w-0 flex-col gap-1">
+                  <span class="text-xs text-gray-500">{{ t('settings.apiKey') }}</span>
+                  <UiSelect
+                    v-model="keyIndex"
+                    class="h-[38px] max-w-full rounded border border-line bg-canvas px-3 text-sm text-gray-300"
+                    :aria-label="t('access.keySelect')"
+                  >
+                    <option v-for="(item, index) in keys" :key="index" :value="index">
+                      {{ index + 1 }} · {{ maskKey(item) }}
+                    </option>
+                  </UiSelect>
+                </label>
                 <button
                   v-if="keys.length > 0"
                   type="button"
                   :class="revealClass"
-                  class="py-1.5"
+                  class="h-[38px] px-3"
                   :aria-pressed="keyShown"
                   @click="keyShown = !keyShown"
                 >
@@ -766,22 +932,36 @@ function methodClass(method: string): string {
                   </a>
                   <span class="text-xs text-gray-500">{{ t('access.importHelp') }}</span>
                 </div>
+                <p v-if="config !== null && keys.length === 0" class="text-xs text-gray-500">
+                  {{ t('access.keyNone') }}
+                </p>
                 <p v-if="client.docker && loopback" class="text-xs text-gray-500">
                   {{ t('access.dockerNote').replace('{name}', client.name) }}
                 </p>
-                <ol class="space-y-5">
-                  <li v-for="(step, index) in steps" :key="index" class="flex gap-3">
-                    <span class="w-4 shrink-0 text-right text-sm text-gray-500 tabular-nums">{{
-                      index + 1
-                    }}</span>
-                    <div class="min-w-0 flex-1">
+                <p v-if="links.length > 0" class="text-xs text-gray-500">
+                  {{ t('access.orManual') }}
+                </p>
+                <ol class="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-5">
+                  <li
+                    v-for="(step, index) in stepViews"
+                    :key="index"
+                    class="col-span-2 grid grid-cols-subgrid"
+                  >
+                    <span
+                      class="min-w-4 shrink-0 text-right text-gray-500 tabular-nums"
+                      :class="step.alternative ? 'text-xs leading-5' : 'text-sm'"
+                      >{{
+                        step.alternative ? t('access.or') : hasAlternatives ? '·' : index + 1
+                      }}</span
+                    >
+                    <div class="min-w-0">
                       <p class="mb-2 text-sm text-gray-300">
                         {{ t(step.text).replace('{name}', client.name) }}
                       </p>
                       <AccessCode
                         v-if="step.kind === 'code'"
-                        :code="masked(step.code)"
-                        :copy="step.code"
+                        :code="step.code"
+                        :copy="step.copy"
                         :language="step.language"
                         :label="
                           step.file ??
@@ -797,14 +977,14 @@ function methodClass(method: string): string {
                             v-if="field.choice"
                             class="col-span-2 min-h-7 py-1 text-sm text-gray-200 @lg:col-span-2"
                           >
-                            {{ field.value }}
+                            {{ field.display }}
                           </dd>
                           <template v-else>
                             <dd
-                              v-tooltip.overflow="masked(field.value)"
+                              v-tooltip.overflow="field.display"
                               class="min-w-0 truncate font-mono text-sm text-white"
                             >
-                              {{ masked(field.value) }}
+                              {{ field.display }}
                             </dd>
                             <CopyButton
                               :text="field.value"

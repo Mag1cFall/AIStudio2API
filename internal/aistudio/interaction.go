@@ -1,6 +1,7 @@
 package aistudio
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/base64"
@@ -180,7 +181,7 @@ func encodeInteractionRequest(request GenerateRequest, model Model, defaults Gen
 	return body, proofAt, binding, nil
 }
 
-// encodeModelInteraction 编码 field 79 kind == 2 模型目标的 Interaction 正文（写入 field 18，保留多轮历史，仅视频输出聊天模型发送 field 54 与 config[24]）
+// encodeModelInteraction 编码 field 79 kind == 2 模型目标的 Interaction 正文（写入 field 18，保留多轮历史；文本响应格式与视频输出聊天模型的视频格式写入 field 54，仅视频输出聊天模型写入 config[24]）
 func encodeModelInteraction(request GenerateRequest, model Model, defaults GenerationDefaults) ([]any, []Content, error) {
 	if request.AgentConfig != nil {
 		return nil, nil, fmt.Errorf("模型 %s 不接受 agent_config", request.Model)
@@ -277,14 +278,35 @@ func encodeModelInteraction(request GenerateRequest, model Model, defaults Gener
 
 	system := request.System
 	responseMIME := strings.TrimSpace(request.Config.ResponseMIMEType)
+	var textFormat []any
 	if schema := request.Config.responseSchema(); len(schema) > 0 {
 		if _, err := encodeResponseSchema(schema); err != nil {
 			return nil, nil, fmt.Errorf("response schema: %w", err)
 		}
-		system = append(slices.Clone(system), describedSchema("", schema))
 		if responseMIME == "" {
 			responseMIME = "application/json"
 		}
+		schemaRaw := schema
+		if len(request.Config.ResponseSchema) > 0 {
+			schemaRaw, err = normalizeInteractionSchema(schema)
+			if err != nil {
+				return nil, nil, fmt.Errorf("response schema: %w", err)
+			}
+		}
+		if strings.EqualFold(responseMIME, "application/json") && bytes.HasPrefix(bytes.TrimSpace(schemaRaw), []byte("{")) {
+			schemaStruct, err := encodeWireStructJSON(schemaRaw)
+			if err != nil {
+				return nil, nil, fmt.Errorf("response schema: %w", err)
+			}
+			textFormat = []any{int64(1), schemaStruct}
+		} else {
+			system = append(slices.Clone(system), describedSchema("", schema))
+			if mimeCode := interactionTextMIMEType(responseMIME); mimeCode != 0 {
+				textFormat = []any{mimeCode}
+			}
+		}
+	} else if mimeCode := interactionTextMIMEType(responseMIME); mimeCode != 0 {
+		textFormat = []any{mimeCode}
 	}
 	var tools []any
 	if !isVideo && request.Tools.ToolConfig.Mode != "none" {
@@ -311,9 +333,6 @@ func encodeModelInteraction(request GenerateRequest, model Model, defaults Gener
 	if len(modalities) > 0 {
 		interaction[13] = modalities
 	}
-	if responseMIME != "" {
-		interaction[15] = responseMIME
-	}
 	if request.PreviousInteractionID != "" {
 		interaction[16] = request.PreviousInteractionID
 	}
@@ -323,13 +342,41 @@ func encodeModelInteraction(request GenerateRequest, model Model, defaults Gener
 	}
 	interaction[17] = target
 	interaction[26] = []any{steps}
-	// field 54 输出格式：官网仅对视频输出聊天模型（_.rl）且非编辑任务发送，其余模型截止到索引 26
+	// field 54 ResponseFormatList：文本格式写入 field 2 (TextResponseFormat)，视频输出聊天模型（_.rl）非编辑任务写入 field 4 (VideoResponseFormat)
+	var formats []any
+	if len(textFormat) > 0 {
+		formats = append(formats, []any{nil, textFormat})
+	}
 	if isVideo && task != interactionVideoTasks["edit"] && interactionVideoFormatNonEmpty(video) {
-		interaction[53] = []any{[]any{[]any{nil, nil, nil, video}}}
+		formats = append(formats, []any{nil, nil, nil, video})
+	}
+	if len(formats) > 0 {
+		interaction[53] = []any{formats}
 	} else {
 		interaction = interaction[:27]
 	}
 	return interaction, binding, nil
+}
+
+// interactionTextMIMEType 把文本响应 MIME 映射为 TextResponseFormat.mimeType 枚举（1=APPLICATION_JSON、2=TEXT_PLAIN）
+func interactionTextMIMEType(mime string) int64 {
+	switch strings.ToLower(strings.TrimSpace(mime)) {
+	case "application/json":
+		return 1
+	case "text/plain":
+		return 2
+	default:
+		return 0
+	}
+}
+
+// normalizeInteractionSchema 清理 OpenAPI Schema 空值与整数写法，并复用 validationSchema 转换大写类型名与 nullable
+func normalizeInteractionSchema(raw json.RawMessage) (json.RawMessage, error) {
+	cleaned, err := cleanSchemaInput(raw, true)
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(validationSchema(decodeSchemaValue(cleaned)))
 }
 
 // encodeAgentInteraction 编码 field 79 kind == 1 agent 目标的 Interaction 正文（写入 field 19）
@@ -513,7 +560,7 @@ func encodeInteractionSteps(contents []Content, nativeTools bool, continued bool
 			bindingParts = append(bindingParts, carriedBinding...)
 			carried, carriedBinding = nil, nil
 		}
-		// signature 是本轮紧邻函数调用之前、只带思考签名的 Part 的签名，signed 表示本轮已写出签名步骤
+		// signature 是本轮函数调用之前待写出的思考签名，signed 表示本轮已写出签名步骤
 		signature, signed := "", false
 		for _, part := range content.Parts {
 			if part.Text == "" && part.ThoughtSignature != "" && part.InlineData == nil && part.File == nil && part.FunctionCall == nil && part.FunctionResult == nil &&
@@ -522,10 +569,11 @@ func encodeInteractionSteps(contents []Content, nativeTools bool, continued bool
 				continue
 			}
 			if part.Thought {
+				if part.ThoughtSignature != "" {
+					signature = part.ThoughtSignature
+				}
 				continue
 			}
-			pending := signature
-			signature = ""
 			switch {
 			case part.VideoMetadata != nil || part.MediaProcessing != "":
 				return nil, nil, false, fmt.Errorf("Interaction 模型的 contents[%d] 不接受视频截取、采样、处理方式与处理步骤", index)
@@ -538,7 +586,8 @@ func encodeInteractionSteps(contents []Content, nativeTools bool, continued bool
 			case nativeTools && part.FunctionCall != nil:
 				flushText()
 				// 函数调用历史之前写出思考步骤签名（Ww field 3 MZa field 1），本轮第一个调用没有签名时写跳过校验的占位签名
-				sig := cmp.Or(part.ThoughtSignature, part.FunctionCall.ThoughtSignature, pending)
+				sig := cmp.Or(part.ThoughtSignature, part.FunctionCall.ThoughtSignature, signature)
+				signature = ""
 				if sig == "" && !signed {
 					sig = "skip_thought_signature_validator"
 				}
@@ -636,6 +685,9 @@ func encodeInteractionSteps(contents []Content, nativeTools bool, continued bool
 				appendTextPart(model, []any{[]any{transcript}})
 				bindingParts = append(bindingParts, Part{Text: transcript})
 			case part.Text != "" && part.InlineData == nil && part.File == nil:
+				if part.ThoughtSignature != "" {
+					signature = part.ThoughtSignature
+				}
 				appendTextPart(model, []any{[]any{part.Text}})
 				bindingParts = append(bindingParts, Part{Text: part.Text})
 			case part.File != nil && strings.TrimSpace(part.File.ID) != "" && part.Text == "":
@@ -955,6 +1007,7 @@ func (c *Client) interactionEvents(ctx context.Context, request GenerateRequest,
 			}
 		}()
 		err = DecodeInteractionStream(method, observeStreamActivity(ctx, response.Body), emit)
+		response.finish(err)
 		if errors.Is(err, errStopSequenceMatched) {
 			_ = response.Body.Close()
 			if len(held) > 0 {
@@ -2022,15 +2075,19 @@ func (c *Client) generateInteractionTask(ctx context.Context, request GenerateRe
 		return nil, err
 	}
 	created, err := io.ReadAll(response.Body)
-	if closeErr := response.Body.Close(); err == nil {
-		err = closeErr
-	}
 	if err != nil {
+		response.finish(err)
+		_ = response.Body.Close()
 		return nil, fmt.Errorf("读取 AI Studio CreateInteraction: %w", err)
 	}
 	id, err := decodeCreateInteractionResponse(created)
 	if err != nil {
+		response.finish(err)
+		_ = response.Body.Close()
 		return nil, err
+	}
+	if closeErr := response.Body.Close(); closeErr != nil {
+		return nil, fmt.Errorf("读取 AI Studio CreateInteraction: %w", closeErr)
 	}
 	accountID := request.AccountID
 	if lease, ok := AccountLeaseFromContext(ctx); ok {
