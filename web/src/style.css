@@ -1,4 +1,6 @@
-@import 'tailwindcss';
+@import 'tailwindcss' source('.');
+@source '../index.html';
+@source not './locales';
 
 @theme {
   --color-canvas: #0d1117;
@@ -272,13 +274,23 @@ pre,
     transform: translateY(-1px) rotate(-45deg);
   }
 
-  input[type='checkbox']:checked {
+  input[type='checkbox']:checked,
+  input[type='checkbox']:indeterminate {
     border-color: var(--color-blue-600);
     background-color: var(--color-blue-600);
   }
 
   input[type='checkbox']:checked::after {
     opacity: 1;
+  }
+
+  input[type='checkbox']:indeterminate::after {
+    width: 0.55rem;
+    height: 0;
+    border-bottom: 2px solid #fff;
+    border-left: 0;
+    opacity: 1;
+    transform: none;
   }
 
   input[type='number'] {
@@ -290,6 +302,10 @@ pre,
     margin: 0;
     appearance: none;
   }
+
+  button[aria-busy='true']:not(:has(> svg)) {
+    position: relative;
+  }
 }
 
 button[aria-busy='true'] {
@@ -297,21 +313,22 @@ button[aria-busy='true'] {
   opacity: 1;
 }
 
-button[aria-busy='true']::before {
-  display: inline-block;
-  width: 0.85em;
-  height: 0.85em;
-  margin-right: 0.4em;
+/* 无图标按钮忙碌时隐藏文字并保留占位，在按钮中心叠放加载指示器 */
+button[aria-busy='true']:not(:has(> svg)) {
+  -webkit-text-fill-color: transparent;
+}
+
+button[aria-busy='true']:not(:has(> svg))::before {
+  position: absolute;
+  inset: 0;
+  width: 0.9em;
+  height: 0.9em;
+  margin: auto;
   border: 2px solid currentColor;
   border-right-color: transparent;
   border-radius: 50%;
   animation: busy-spin 700ms linear infinite;
   content: '';
-  vertical-align: -0.12em;
-}
-
-button[aria-busy='true']:has(> svg)::before {
-  content: none;
 }
 
 @keyframes busy-spin {
@@ -360,7 +377,7 @@ button[aria-busy='true']:has(> svg)::before {
   opacity: 0;
   pointer-events: none;
   transition: opacity 120ms ease;
-  word-break: break-all;
+  overflow-wrap: anywhere;
 }
 
 .ui-tooltip.visible {
@@ -371,12 +388,40 @@ button[aria-busy='true']:has(> svg)::before {
   box-shadow: 0 4px 12px rgb(15 23 42 / 12%);
 }
 
+/* 横向导航隐藏原生滚动条，右缘仍有更多项时以渐隐提示继续右滑 */
+.nav-scroll-x {
+  scrollbar-width: none;
+}
+
+.nav-scroll-x::-webkit-scrollbar {
+  display: none;
+}
+
+.nav-fade-right {
+  mask-image: linear-gradient(to right, #000 calc(100% - 2.5rem), transparent);
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,
   *::after {
     scroll-behavior: auto !important;
     transition-duration: 0.01ms !important;
+  }
+
+  *:not(
+    .animate-spin,
+    .spin,
+    .staged-refresh,
+    .staged-refresh *,
+    .camoufox-indeterminate,
+    .update-indeterminate,
+    .gradient-spinner,
+    .gradient-spinner *,
+    [role='progressbar'] > *
+  ),
+  *:not(button[aria-busy='true'])::before,
+  *::after {
     animation-duration: 0.01ms !important;
     animation-iteration-count: 1 !important;
   }

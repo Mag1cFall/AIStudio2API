@@ -56,11 +56,12 @@ const segments: { status: QuotaStatus; color: string; label: () => string }[] = 
   { status: 'unavailable', color: 'bg-line-strong', label: () => t('quota.statusUnavailable') },
 ]
 
-// loadPairs 读取配额日至今各账户各模型的请求数与 Token
+// loadPairs 读取配额日至今各账户各模型的上游尝试次数与 Token
 async function loadPairs(): Promise<void> {
   const query = new URLSearchParams({
     from: quotaDayStart(new Date()).toISOString(),
     to: new Date().toISOString(),
+    attempts: '1',
   })
   try {
     pairs.value = await api.usagePairs(query)

@@ -1,6 +1,42 @@
 import { nextTick, ref, watch, type Ref } from 'vue'
 import { reducedMotion, standardDuration, standardEasing, type CollapseResize } from '@/motion'
 
+// exceedsLines 按行高乘以 lines 判断元素内容是否超过指定行数，不依赖当前是否已截断
+export function exceedsLines(element: HTMLElement | null, lines: number): boolean {
+  if (element === null) return false
+  const lineHeight = parseFloat(getComputedStyle(element).lineHeight)
+  if (!Number.isFinite(lineHeight) || lineHeight <= 0) return false
+  return element.scrollHeight > Math.ceil(lineHeight * lines) + 1
+}
+
+// useNoticeClamp 统一管理提示正文的截断、展开收起与超行判定，正文字串变化时重置为收起并按行高乘以 lines 重算
+export function useNoticeClamp(
+  body: Readonly<Ref<HTMLElement | null>>,
+  text: Readonly<Ref<string>>,
+  lines = 3,
+): {
+  open: Ref<boolean>
+  clamped: Ref<boolean>
+  clipped: Ref<boolean>
+  sync: () => void
+} {
+  const open = ref(false)
+  const clamped = useClampToggle(body, open, lines)
+  const clipped = ref(false)
+  const sync = (): void => {
+    clipped.value = exceedsLines(body.value, lines)
+  }
+  watch(
+    text,
+    () => {
+      open.value = false
+      sync()
+    },
+    { flush: 'post', immediate: true },
+  )
+  return { open, clamped, clipped, sync }
+}
+
 // useClampToggle 管理截断为 lines 行的正文的展开收起：open 变化时以展开收起的时长与缓动过渡正文高度并向上派发 collapse-resize 事件，收起时在过渡结束后才截断；返回正文当前是否截断
 export function useClampToggle(
   body: Readonly<Ref<HTMLElement | null>>,
@@ -23,7 +59,7 @@ export function useClampToggle(
     await nextTick()
     const to = next
       ? element.offsetHeight
-      : lines * parseFloat(getComputedStyle(element).lineHeight)
+      : Math.min(element.offsetHeight, lines * parseFloat(getComputedStyle(element).lineHeight))
     const duration = reducedMotion() ? 0 : standardDuration
     element.dispatchEvent(
       new CustomEvent<CollapseResize>('collapse-resize', {

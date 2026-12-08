@@ -32,7 +32,7 @@ type UpdateStatus struct {
 	LogDir string `json:"log_dir"`
 }
 
-// UpdateProgress 表示在线更新的阶段（download、verify、install、restart）与发行包的已下载和总字节数，总字节数未知时为 0
+// UpdateProgress 表示在线更新的阶段（download、install、restart）与发行包的已下载和总字节数，总字节数未知时为 0
 type UpdateProgress struct {
 	Stage      string `json:"stage"`
 	Downloaded int64  `json:"downloaded"`

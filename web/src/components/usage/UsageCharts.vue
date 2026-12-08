@@ -1,23 +1,15 @@
 <script setup lang="ts">
-import {
-  computed,
-  defineAsyncComponent,
-  onMounted,
-  onUnmounted,
-  reactive,
-  ref,
-  shallowReactive,
-  useTemplateRef,
-  watch,
-} from 'vue'
-import type { Exposed } from 'vue-echarts'
-import type { EChartsCoreOption } from 'echarts/core'
+import { computed, onMounted, onUnmounted, reactive, ref, useTemplateRef, watch } from 'vue'
 import { useI18n } from '@/i18n'
-import { afterTask } from '@/lazy'
 import { useTheme } from '@/theme'
 import type { UsageDimension, UsageReport } from '@/types'
 import UiSelect from '../UiSelect.vue'
 import ChartLegend from './ChartLegend.vue'
+import UsageChart, {
+  type ChartSeries,
+  type ChartSpec,
+  type ChartTooltipData,
+} from './UsageChart.vue'
 import { useUsageFormat } from './format'
 import { readPreference, writePreference } from '@/preference'
 import { assignColors, otherColor, successRate } from './model'
@@ -29,11 +21,6 @@ const props = defineProps<{
   dimensions: UsageDimension[]
 }>()
 const emit = defineEmits<{ 'update:stack': [value: UsageDimension] }>()
-
-// chartModule 是随用量图表一同开始载入的 ECharts 块，载入与求值在之后的任务中完成
-const chartModule = import('./chart')
-// VChart 是 ECharts 图表组件，块求值后的下一个任务才挂载首张图表
-const VChart = defineAsyncComponent(() => chartModule.then(afterTask))
 
 const { t } = useI18n()
 const { theme: uiTheme } = useTheme()
@@ -68,29 +55,16 @@ const hidden = reactive<Record<ChartKey, string[]>>({
   outcomes: [],
   latency: [],
 })
-const charts: Record<ChartKey, Readonly<{ value: Exposed | null }>> = {
-  traffic: useTemplateRef<Exposed>('traffic'),
-  outcomes: useTemplateRef<Exposed>('outcomes'),
-  latency: useTemplateRef<Exposed>('latency'),
-}
-
-// Series 是图例需要的序列名与颜色
-interface Series {
-  name: string
-  color: string
-}
-
-// withLegend 用页面图例的开关状态生成 ECharts 图例选择，图表内不绘制图例
-function withLegend<T extends { series: Series[] }>(key: ChartKey, option: T) {
-  const selected = Object.fromEntries(
-    option.series.map((item) => [item.name, !hidden[key].includes(item.name)]),
-  )
-  return { ...option, legend: { show: false, selected } }
-}
+// focused 是图例悬停高亮的序列名
+const focused = reactive<Record<ChartKey, string | null>>({
+  traffic: null,
+  outcomes: null,
+  latency: null,
+})
 
 // legendItems 返回页面图例的条目
-function legendItems(option: { series: Series[] }): Series[] {
-  return option.series.map((item) => ({ name: item.name, color: item.color }))
+function legendItems(spec: ChartSpec): { name: string; color: string }[] {
+  return spec.series.map((item) => ({ name: item.name, color: item.color }))
 }
 
 // toggle 切换一个序列的显示
@@ -102,9 +76,7 @@ function toggle(key: ChartKey, name: string): void {
 
 // focus 在悬停图例时突出对应序列，离开时恢复
 function focus(key: ChartKey, name: string | null): void {
-  charts[key].value?.dispatchAction(
-    name === null ? { type: 'downplay' } : { type: 'highlight', seriesName: name },
-  )
+  focused[key] = name
 }
 
 const theme = computed(() =>
@@ -131,87 +103,47 @@ const labels = computed(() => {
   return buckets.map((bucket) => bucketLabel(bucket.at, seconds, multiDay))
 })
 
-// TooltipItem 是 ECharts 坐标轴提示框传入的单个序列值
-interface TooltipItem {
-  axisValueLabel: string
-  seriesName: string
-  seriesType: string
-  value: number | null
-  color: string
-}
-
 // barData 把柱状序列的零值写成 null，零高的柱不生成图形元素，提示框仍按 0 显示
 const barData = (values: number[]): (number | null)[] => values.map((value) => value || null)
 
-// lonePoints 把折线中前后都没有数据的点标成圆点，折线本身画不出它们
-const lonePoints = (data: (number | null)[]) => ({
-  symbol: 'circle',
-  symbolSize: 5,
-  silent: true,
-  label: { show: false },
-  data: data.flatMap((value, index) =>
-    value !== null && data[index - 1] == null && data[index + 1] == null
-      ? [{ coord: [index, value] }]
-      : [],
-  ),
-})
-
-// tooltipRows 生成坐标轴提示框内容，可按数值降序并追加合计
-function tooltipRows(
-  items: TooltipItem[],
-  format: (value: number, item: TooltipItem) => string,
+// buildTooltip 生成坐标轴提示框数据，可按数值降序并追加合计
+function buildTooltip(
+  index: number,
+  visibleSeries: ChartSeries[],
+  format: (value: number, series: ChartSeries) => string,
   options: { sort?: boolean; total?: boolean } = {},
-): string {
-  const rows = items
-    .map((item) => (item.seriesType === 'bar' ? { ...item, value: item.value ?? 0 } : item))
-    .filter((item) => item.value !== null && item.value !== undefined)
-  if (options.sort) rows.sort((a, b) => (b.value ?? 0) - (a.value ?? 0))
-  const escape = (value: string): string =>
-    value.replace(/[&<>"]/g, (char) => `&#${char.charCodeAt(0)};`)
-  const lines = rows.map(
-    (item) =>
-      `<div style="display:flex;gap:12px;justify-content:space-between"><span><span style="display:inline-block;width:8px;height:8px;border-radius:2px;margin-right:6px;background:${item.color}"></span>${escape(item.seriesName)}</span><span style="font-variant-numeric:tabular-nums">${format(item.value ?? 0, item)}</span></div>`,
-  )
-  if (options.total && rows[0]) {
-    const total = rows.reduce((sum, item) => sum + (item.value ?? 0), 0)
-    lines.push(
-      `<div style="display:flex;justify-content:space-between;margin-top:4px;padding-top:4px;border-top:1px solid ${theme.value.line}"><span>${escape(t('usage.total'))}</span><span style="font-variant-numeric:tabular-nums">${format(total, rows[0])}</span></div>`,
+): ChartTooltipData | null {
+  const entries = visibleSeries
+    .map((series) => {
+      const raw = series.data[index]
+      const value = series.type === 'bar' ? (raw ?? 0) : raw
+      return { series, value }
+    })
+    .filter(
+      (entry): entry is { series: ChartSeries; value: number } =>
+        entry.value !== null && entry.value !== undefined,
     )
-  }
-  return `<div style="min-width:180px"><div style="margin-bottom:4px;color:${theme.value.axis}">${escape(items[0]?.axisValueLabel ?? '')}</div>${lines.join('')}</div>`
+  if (entries.length === 0) return null
+  if (options.sort) entries.sort((a, b) => b.value - a.value)
+  const rows = entries.map((entry) => ({
+    name: entry.series.name,
+    color: entry.series.color,
+    text: format(entry.value, entry.series),
+  }))
+  const total =
+    options.total && entries[0]
+      ? {
+          label: t('usage.total'),
+          text: format(
+            entries.reduce((sum, entry) => sum + entry.value, 0),
+            entries[0].series,
+          ),
+        }
+      : undefined
+  return { title: labels.value[index] ?? '', rows, total }
 }
 
-// base 返回各图共用的坐标轴、网格与提示框配置
-function base(format: (value: number) => string, rightAxis?: (value: number) => string) {
-  const palette = theme.value
-  const axis = (formatter: (value: number) => string, split: boolean) => ({
-    type: 'value',
-    splitLine: split ? { lineStyle: { color: palette.grid } } : { show: false },
-    axisLabel: { color: palette.axis, formatter },
-  })
-  return {
-    animationDuration: 250,
-    aria: { enabled: true },
-    grid: { left: 8, right: 8, top: 12, bottom: 4, containLabel: true },
-    tooltip: {
-      trigger: 'axis',
-      confine: true,
-      backgroundColor: palette.surface,
-      borderColor: palette.line,
-      textStyle: { color: palette.text, fontSize: 12 },
-    },
-    xAxis: {
-      type: 'category',
-      data: labels.value,
-      axisLine: { lineStyle: { color: palette.line } },
-      axisTick: { show: false },
-      axisLabel: { color: palette.axis, hideOverlap: true },
-    },
-    yAxis: rightAxis ? [axis(format, true), axis(rightAxis, false)] : [axis(format, true)],
-  }
-}
-
-const trafficOption = computed(() => {
+const trafficSpec = computed<ChartSpec>(() => {
   const { series, stack_by: stackBy } = props.report
   const colors = assignColors(series.filter((item) => !item.other).map((item) => item.key))
   const usedNames = new Set<string>()
@@ -226,26 +158,26 @@ const trafficOption = computed(() => {
     usedNames.add(name)
     return name
   }
-  return withLegend('traffic', {
-    ...base(compact),
-    tooltip: {
-      ...base(compact).tooltip,
-      axisPointer: { type: 'shadow' },
-      formatter: (items: TooltipItem[]) => tooltipRows(items, integer, { sort: true, total: true }),
-    },
+  return {
+    labels: labels.value,
+    theme: theme.value,
+    leftAxis: { formatter: compact },
+    axisPointer: 'shadow',
+    ariaLabel: t('usage.chartTraffic'),
+    tooltip: (index, visibleSeries) =>
+      buildTooltip(index, visibleSeries, (value) => integer(value), { sort: true, total: true }),
     series: series.map((item) => ({
       name: uniqueName(item),
       type: 'bar',
       stack: 'traffic',
       barMaxWidth: 22,
-      emphasis: { focus: 'series' },
       color: item.other ? otherColor : colors.get(item.key)!,
       data: barData(metric.value === 'tokens' ? item.tokens : item.requests),
     })),
-  })
+  }
 })
 
-const outcomesOption = computed(() => {
+const outcomesSpec = computed<ChartSpec>(() => {
   const buckets = props.report.buckets
   const rateName = t('usage.successRate')
   const rates = buckets.map((item) => {
@@ -253,7 +185,7 @@ const outcomesOption = computed(() => {
     return value === null ? null : Math.round(value * 1000) / 10
   })
   const rate = (value: number) => percent(value / 100, 0)
-  const bar = (name: string, color: string, data: number[]) => ({
+  const bar = (name: string, color: string, data: number[]): ChartSeries => ({
     name,
     type: 'bar',
     stack: 'outcomes',
@@ -261,26 +193,17 @@ const outcomesOption = computed(() => {
     color,
     data: barData(data),
   })
-  return withLegend('outcomes', {
-    ...base(compact, rate),
-    tooltip: {
-      ...base(compact).tooltip,
-      axisPointer: { type: 'shadow' },
-      formatter: (items: TooltipItem[]) =>
-        tooltipRows(items, (value, item) =>
-          item.seriesName === rateName ? percent(value / 100) : integer(value),
-        ),
-    },
-    yAxis: [
-      base(compact).yAxis[0],
-      {
-        type: 'value',
-        min: 0,
-        max: 100,
-        splitLine: { show: false },
-        axisLabel: { color: theme.value.axis, formatter: rate },
-      },
-    ],
+  return {
+    labels: labels.value,
+    theme: theme.value,
+    leftAxis: { formatter: compact },
+    rightAxis: { min: 0, max: 100, formatter: rate },
+    axisPointer: 'shadow',
+    ariaLabel: t('usage.chartOutcomes'),
+    tooltip: (index, visibleSeries) =>
+      buildTooltip(index, visibleSeries, (value, item) =>
+        item.name === rateName ? percent(value / 100) : integer(value),
+      ),
     series: [
       bar(
         t('usage.succeeded'),
@@ -306,16 +229,11 @@ const outcomesOption = computed(() => {
         name: rateName,
         type: 'line',
         yAxisIndex: 1,
-        symbol: 'circle',
-        symbolSize: 4,
-        showSymbol: false,
-        connectNulls: false,
         color: '#60a5fa',
         data: rates,
-        markPoint: lonePoints(rates),
       },
     ],
-  })
+  }
 })
 
 // durationSteps 是耗时坐标轴可选的刻度间隔，单位毫秒
@@ -345,7 +263,7 @@ const latencyRows = computed(() => {
 // axisDuration 格式化耗时坐标轴刻度，零刻度显示 0
 const axisDuration = (value: number): string => (value === 0 ? '0' : duration(value))
 
-const latencyOption = computed(() => {
+const latencySpec = computed<ChartSpec>(() => {
   const { buckets, totals } = props.report
   const zeroToNull = (value: number) => (value > 0 ? Math.round(value) : null)
   const peak = Math.max(
@@ -353,31 +271,24 @@ const latencyOption = computed(() => {
     ...buckets.flatMap((item) => [item.duration.p95_ms, item.first_event.p95_ms]),
   )
   const step = durationSteps.find((item) => peak / item <= 5) ?? 3_600_000
-  const line = (name: string, color: string, data: (number | null)[]) => ({
+  const line = (name: string, color: string, data: (number | null)[]): ChartSeries => ({
     name,
     type: 'line',
-    symbol: 'circle',
-    symbolSize: 4,
-    showSymbol: false,
-    connectNulls: false,
     color,
     data,
-    markPoint: lonePoints(data),
   })
-  const options = base(axisDuration)
-  return withLegend('latency', {
-    ...options,
-    grid: totals.duration.p95_ms > 0 ? { ...options.grid, right: 72 } : options.grid,
-    yAxis: [
-      {
-        ...options.yAxis[0],
-        ...(peak > 0 ? { interval: step, max: Math.ceil(peak / step) * step } : {}),
-      },
-    ],
-    tooltip: {
-      ...options.tooltip,
-      formatter: (items: TooltipItem[]) => tooltipRows(items, duration),
+  return {
+    labels: labels.value,
+    theme: theme.value,
+    leftAxis: {
+      formatter: axisDuration,
+      ...(peak > 0 ? { interval: step, max: Math.ceil(peak / step) * step } : {}),
     },
+    rightPadding: totals.duration.p95_ms > 0 ? 72 : 8,
+    axisPointer: 'line',
+    ariaLabel: t('usage.chartLatency'),
+    tooltip: (index, visibleSeries) =>
+      buildTooltip(index, visibleSeries, (value) => duration(value)),
     series: [
       line(
         `${t('usage.duration')} P50`,
@@ -393,15 +304,9 @@ const latencyOption = computed(() => {
         markLine:
           totals.duration.p95_ms > 0
             ? {
-                silent: true,
-                symbol: 'none',
-                lineStyle: { type: 'dashed', color: '#a78bfa', opacity: 0.6 },
-                label: {
-                  color: theme.value.axis,
-                  position: 'end',
-                  formatter: () => `P95\n${duration(totals.duration.p95_ms)}`,
-                },
-                data: [{ yAxis: Math.round(totals.duration.p95_ms) }],
+                value: Math.round(totals.duration.p95_ms),
+                color: '#a78bfa',
+                label: `P95\n${duration(totals.duration.p95_ms)}`,
               }
             : undefined,
       },
@@ -411,41 +316,7 @@ const latencyOption = computed(() => {
         buckets.map((item) => zeroToNull(item.first_event.p95_ms)),
       ),
     ],
-  })
-})
-
-// shown 是各图表已交给 ECharts 的配置，进入视口或配置变化后每帧绘制之后只更新一张图，重绘不与页面更新及其布局挤在同一个长任务里
-const shown = shallowReactive<Partial<Record<ChartKey, EChartsCoreOption>>>({})
-const options: Record<ChartKey, Readonly<{ value: EChartsCoreOption }>> = {
-  traffic: trafficOption,
-  outcomes: outcomesOption,
-  latency: latencyOption,
-}
-let frame = 0
-let staging = 0
-
-// scheduleStage 在下一帧绘制之后的任务中更新下一张图表
-function scheduleStage(): void {
-  cancelAnimationFrame(frame)
-  clearTimeout(staging)
-  frame = requestAnimationFrame(() => {
-    staging = window.setTimeout(stageCharts)
-  })
-}
-
-// stageCharts 把下一张可见且配置有变化的图表交给 ECharts，其余图表排到后续帧
-function stageCharts(): void {
-  const key = (Object.keys(options) as ChartKey[]).find(
-    (name) => visible[name] && shown[name] !== options[name].value,
-  )
-  if (key === undefined) return
-  shown[key] = options[key].value
-  scheduleStage()
-}
-watch([visible, trafficOption, outcomesOption, latencyOption], scheduleStage)
-onUnmounted(() => {
-  cancelAnimationFrame(frame)
-  clearTimeout(staging)
+  }
 })
 </script>
 
@@ -487,13 +358,18 @@ onUnmounted(() => {
         </div>
       </div>
       <ChartLegend
-        :items="legendItems(trafficOption)"
+        :items="legendItems(trafficSpec)"
         :hidden="hidden.traffic"
         @toggle="toggle('traffic', $event)"
         @focus="focus('traffic', $event)"
       />
       <div data-chart="traffic" class="h-72">
-        <VChart v-if="shown.traffic" ref="traffic" :option="shown.traffic" autoresize />
+        <UsageChart
+          v-if="visible.traffic"
+          :spec="trafficSpec"
+          :hidden="hidden.traffic"
+          :focused="focused.traffic"
+        />
       </div>
     </figure>
     <figure class="flex min-w-0 flex-col rounded-lg border border-line bg-panel p-4">
@@ -501,13 +377,18 @@ onUnmounted(() => {
         {{ t('usage.chartOutcomes') }}
       </figcaption>
       <ChartLegend
-        :items="legendItems(outcomesOption)"
+        :items="legendItems(outcomesSpec)"
         :hidden="hidden.outcomes"
         @toggle="toggle('outcomes', $event)"
         @focus="focus('outcomes', $event)"
       />
       <div data-chart="outcomes" class="min-h-60 flex-1">
-        <VChart v-if="shown.outcomes" ref="outcomes" :option="shown.outcomes" autoresize />
+        <UsageChart
+          v-if="visible.outcomes"
+          :spec="outcomesSpec"
+          :hidden="hidden.outcomes"
+          :focused="focused.outcomes"
+        />
       </div>
     </figure>
     <figure class="flex min-w-0 flex-col rounded-lg border border-line bg-panel p-4">
@@ -550,13 +431,18 @@ onUnmounted(() => {
         </tbody>
       </table>
       <ChartLegend
-        :items="legendItems(latencyOption)"
+        :items="legendItems(latencySpec)"
         :hidden="hidden.latency"
         @toggle="toggle('latency', $event)"
         @focus="focus('latency', $event)"
       />
       <div data-chart="latency" class="min-h-60 flex-1">
-        <VChart v-if="shown.latency" ref="latency" :option="shown.latency" autoresize />
+        <UsageChart
+          v-if="visible.latency"
+          :spec="latencySpec"
+          :hidden="hidden.latency"
+          :focused="focused.latency"
+        />
       </div>
     </figure>
   </div>

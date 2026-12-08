@@ -81,12 +81,4 @@
     transform: scale(1);
   }
 }
-
-@media (prefers-reduced-motion: reduce) {
-  .staged-refresh,
-  .arc,
-  .head {
-    animation: none;
-  }
-}
 </style>

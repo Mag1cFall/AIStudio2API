@@ -1,22 +1,33 @@
 name: Static Libraries
-description: 下载 Mag1cFall/firefox 与 Mag1cFall/libwebp Release 中指定目标的 SpiderMonkey 与 libwebp 静态库与头文件，并设置 cgo 的头文件与链接路径
+description: 并行下载 Mag1cFall/firefox 与 Mag1cFall/libwebp Release 中指定目标的 SpiderMonkey 与 libwebp 静态库与头文件，单目标时自动设置 cgo 环境变量
 inputs:
   target:
-    description: 静态库目标，如 linux-amd64、linux-amd64-gnu、windows-amd64、darwin-arm64
+    description: 静态库目标（支持逗号分隔多目标，如 darwin-arm64,darwin-amd64）
     required: true
 runs:
   using: composite
   steps:
     - shell: bash
       env:
-        TARGET: ${{ inputs.target }}
-        SPIDERMONKEY: v158.0.1-aistudio2api.2
+        TARGETS: ${{ inputs.target }}
+        SPIDERMONKEY: v159.0-aistudio2api.3
         LIBWEBP: v1.6.0-aistudio2api.1
       run: |
-        spidermonkey="$RUNNER_TEMP/spidermonkey/$TARGET"
-        libwebp="$RUNNER_TEMP/libwebp/$TARGET"
-        mkdir -p "$spidermonkey" "$libwebp"
-        curl -fsSL "https://github.com/Mag1cFall/firefox/releases/download/$SPIDERMONKEY/spidermonkey-$SPIDERMONKEY-$TARGET.tar.gz" | tar -xz -C "$spidermonkey"
-        curl -fsSL "https://github.com/Mag1cFall/libwebp/releases/download/$LIBWEBP/libwebp-$LIBWEBP-$TARGET.tar.gz" | tar -xz -C "$libwebp"
-        echo "CGO_CPPFLAGS=-I$spidermonkey/include -I$libwebp/include" >> "$GITHUB_ENV"
-        echo "CGO_LDFLAGS=-L$spidermonkey/lib -L$libwebp/lib" >> "$GITHUB_ENV"
+        set -euo pipefail
+        IFS=',' read -r -a targets <<< "$TARGETS"
+        pids=()
+        for t in "${targets[@]}"; do
+          sm="$RUNNER_TEMP/spidermonkey/$t"
+          wp="$RUNNER_TEMP/libwebp/$t"
+          mkdir -p "$sm" "$wp"
+          (curl -fsSL "https://github.com/Mag1cFall/firefox/releases/download/$SPIDERMONKEY/spidermonkey-$SPIDERMONKEY-$t.tar.gz" | tar -xz -C "$sm") &
+          pids+=($!)
+          (curl -fsSL "https://github.com/Mag1cFall/libwebp/releases/download/$LIBWEBP/libwebp-$LIBWEBP-$t.tar.gz" | tar -xz -C "$wp") &
+          pids+=($!)
+        done
+        for p in "${pids[@]}"; do wait "$p"; done
+        if [[ "${#targets[@]}" -eq 1 ]]; then
+          t="${targets[0]}"
+          echo "CGO_CPPFLAGS=-I$RUNNER_TEMP/spidermonkey/$t/include -I$RUNNER_TEMP/libwebp/$t/include" >> "$GITHUB_ENV"
+          echo "CGO_LDFLAGS=-L$RUNNER_TEMP/spidermonkey/$t/lib -L$RUNNER_TEMP/libwebp/$t/lib" >> "$GITHUB_ENV"
+        fi

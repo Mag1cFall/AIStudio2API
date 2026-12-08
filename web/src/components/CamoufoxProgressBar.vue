@@ -14,8 +14,8 @@ defineProps<{ label: string; percent: number | null; sizeText: string }>()
   >
     <div
       v-if="percent !== null"
-      class="h-full rounded-full bg-blue-500 transition-[width] duration-200 ease-out"
-      :style="{ width: `${percent}%` }"
+      class="h-full w-full origin-left rounded-full bg-blue-500 transition-transform duration-200 ease-out"
+      :style="{ transform: `scaleX(${percent / 100})` }"
     />
     <div v-else class="camoufox-indeterminate h-full w-1/3 rounded-full bg-blue-500" />
   </div>
@@ -31,11 +31,6 @@ defineProps<{ label: string; percent: number | null; sizeText: string }>()
   }
   to {
     transform: translateX(300%);
-  }
-}
-@media (prefers-reduced-motion: reduce) {
-  .camoufox-indeterminate {
-    animation: none;
   }
 }
 </style>

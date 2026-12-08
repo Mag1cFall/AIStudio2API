@@ -184,7 +184,9 @@ func (c *Client) embedBatch(ctx context.Context, transport BuildProtectedTranspo
 		return EmbeddingResult{}, err
 	}
 	defer response.Body.Close()
-	return DecodeBuildEmbedResponse(response.Body, len(requests))
+	result, err := DecodeBuildEmbedResponse(response.Body, len(requests))
+	response.finish(err)
+	return result, err
 }
 
 // Embed 在支持模型的账户 Build 通道上调用 batchEmbedContents，额度错误写入 build:<模型> 冷却后换账户重试

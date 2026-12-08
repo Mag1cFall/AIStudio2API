@@ -66,8 +66,8 @@ var firefoxThreads = []weighted[[]weighted[int]]{
 	{[]weighted[int]{{24, 0.5}, {32, 0.5}}, 0.0332},
 }
 
-// firefoxGPUVendors 是 Firefox 硬件报告中 Windows 可能的显卡厂商占比，Microsoft 为没有显卡驱动时的基本显示驱动
-var firefoxGPUVendors = map[string]float64{"Intel": 0.6381, "AMD": 0.1422, "NVIDIA": 0.1308, "Microsoft": 0.0122}
+// firefoxGPUVendors 是 Firefox 硬件报告中 Windows 硬件显卡厂商占比，剔除 Microsoft Basic Render Driver 软件渲染器
+var firefoxGPUVendors = map[string]float64{"Intel": 0.6381, "AMD": 0.1422, "NVIDIA": 0.1308}
 
 // windowsMediaDeviceCounts 是 BrowserForge 指纹数据（apify_fingerprint_datapoints 0.10.0）中 Windows 桌面 Chrome 与 Edge 未授权时列出的麦克风、摄像头、扬声器个数组合的占比，每类至多一个
 var windowsMediaDeviceCounts = []weighted[[3]int]{
@@ -115,11 +115,11 @@ func firefoxHardwareConcurrency() int {
 	return draw(draw(firefoxThreads))
 }
 
-// windowsWebGLByVendor 按 Firefox 硬件报告的显卡厂商占比抽取一组 Firefox 158 模糊化后的 Windows WebGL 配置，同一厂商内按官方启动器的权重
+// windowsWebGLByVendor 按 Firefox 硬件报告的显卡厂商占比抽取一组 Firefox 159 模糊化后的 Windows WebGL 配置，同一厂商内按官方启动器的权重
 func windowsWebGLByVendor() map[string]any {
-	vendor := draw([]weighted[string]{{"Intel", firefoxGPUVendors["Intel"]}, {"AMD", firefoxGPUVendors["AMD"]}, {"NVIDIA", firefoxGPUVendors["NVIDIA"]}, {"Microsoft", firefoxGPUVendors["Microsoft"]}})
+	vendor := draw([]weighted[string]{{"Intel", firefoxGPUVendors["Intel"]}, {"AMD", firefoxGPUVendors["AMD"]}, {"NVIDIA", firefoxGPUVendors["NVIDIA"]}})
 	var profiles []weighted[map[string]any]
-	for _, profile := range windowsWebGLProfiles {
+	for _, profile := range windowsWebGLProfiles() {
 		renderer, _ := profile.Config["webGl:renderer"].(string)
 		if profile.Config["webGl:vendor"] == "Google Inc. ("+vendor+")" && strings.HasSuffix(renderer, ", or similar") {
 			profiles = append(profiles, weighted[map[string]any]{profile.Config, profile.Weight})

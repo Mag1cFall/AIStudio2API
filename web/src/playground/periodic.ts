@@ -219,6 +219,11 @@ export const elements: Element[] = elementSymbols.map((symbol, index) => {
   }
 })
 
+// elementsBySymbol 把元素符号映射到元素定义
+export const elementsBySymbol = new Map<ElementSymbol, Element>(
+  elements.map((element) => [element.symbol, element]),
+)
+
 // codenameSymbols 把模型 ID 中的元素代号映射到元素符号
 const codenameSymbols = new Map(elements.map((element) => [element.codename, element.symbol]))
 
@@ -229,6 +234,11 @@ const elementModelID = /^gemini-4-([a-z]+)(-|$)/
 export function elementOfID(id: string): ElementSymbol | undefined {
   const codename = elementModelID.exec(id)?.[1]
   return codename === undefined ? undefined : codenameSymbols.get(codename)
+}
+
+// hasReleasedElements 返回目录中是否包含 Gemini 4 元素代号模型
+export function hasReleasedElements(models: readonly Model[]): boolean {
+  return models.some((model) => elementOfID(model.id) !== undefined)
 }
 
 // releasedElements 从实时目录取出各元素对应的 Gemini 4 模型，同一元素有多个模型时取 ID 为 preferred 的，其次取 ID 最短的

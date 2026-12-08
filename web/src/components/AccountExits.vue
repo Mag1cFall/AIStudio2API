@@ -70,18 +70,19 @@ const groups = computed(() => {
     )
 })
 
-// summaryParts 是出口总数与共用、查询失败的出口数，tone 是该段文字的颜色
+// summaryParts 是出口总数与共用、查询失败的出口数，tone 是该段文字的颜色，help 为悬停说明
 const summaryParts = computed(() => {
   if (groups.value.length === 0) return []
   const shared = groups.value.filter((group) => !group.error && group.accounts > 1).length
   const failed = groups.value.filter((group) => group.error).length
-  const parts = [
+  const parts: { text: string; tone: string; help?: string }[] = [
     { text: t('accounts.exitsTotal').replace('{count}', String(groups.value.length)), tone: '' },
   ]
   if (shared > 0)
     parts.push({
       text: t('accounts.exitsShared').replace('{count}', String(shared)),
       tone: 'text-yellow-300',
+      help: t('accounts.exitsSharedHelp'),
     })
   if (failed > 0)
     parts.push({
@@ -147,18 +148,27 @@ function proxyText(proxies: string[]): string {
     <span v-else v-tooltip.overflow="summary" class="truncate text-gray-500 tabular-nums">
       <template v-for="(part, index) in summaryParts" :key="part.text"
         ><template v-if="index > 0"> · </template
-        ><span :class="part.tone">{{ part.text }}</span></template
+        ><span
+          v-if="part.help"
+          v-tooltip="part.help"
+          :class="[
+            part.tone,
+            'cursor-help underline decoration-yellow-400/50 decoration-dotted underline-offset-4',
+          ]"
+          >{{ part.text }}</span
+        ><span v-else :class="part.tone">{{ part.text }}</span></template
       >
     </span>
     <div
       id="account-exit-list"
       ref="list"
       class="relative flex flex-wrap gap-2"
-      :class="
+      :class="[
         expanded
           ? 'col-span-full mt-2 max-h-40 cursor-auto overflow-y-auto rounded-md border border-line bg-panel p-2'
-          : 'h-6 overflow-hidden max-md:col-span-full max-md:mt-2'
-      "
+          : 'h-6 overflow-hidden max-md:col-span-full max-md:mt-2',
+        { invisible: groups.length === 0 },
+      ]"
     >
       <span
         v-for="(group, index) in groups"

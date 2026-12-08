@@ -17,6 +17,7 @@ interface Formats {
   compact: Intl.NumberFormat
   integer: Intl.NumberFormat
   usd: Intl.NumberFormat
+  decimal: Intl.NumberFormat
   percent: Record<0 | 1, Intl.NumberFormat>
   millisecond: Intl.NumberFormat
   second: Intl.NumberFormat
@@ -48,6 +49,7 @@ function formatsFor(locale: string): Formats {
     compact: new Intl.NumberFormat(locale, { notation: 'compact', maximumFractionDigits: 1 }),
     integer: new Intl.NumberFormat(locale),
     usd: new Intl.NumberFormat(locale, { minimumFractionDigits: 2, maximumFractionDigits: 2 }),
+    decimal: new Intl.NumberFormat(locale, { minimumFractionDigits: 1, maximumFractionDigits: 1 }),
     percent: {
       0: new Intl.NumberFormat(locale, { maximumFractionDigits: 0 }),
       1: new Intl.NumberFormat(locale, { maximumFractionDigits: 1 }),
@@ -87,6 +89,9 @@ export function useUsageFormat() {
   // usd 以千分位与两位小数显示美元金额，不足 1 美分的正数显示为 < $0.01
   const usd = (value: number): string =>
     value > 0 && value < 0.01 ? '< $0.01' : `$${formats.value.usd.format(value)}`
+
+  // decimal 按界面语言以一位小数显示数值
+  const decimal = (value: number): string => formats.value.decimal.format(value)
 
   // percent 显示比例，空值显示破折号，digits 为 0 或 1 位小数
   const percent = (value: number | null, digits: 0 | 1 = 1): string =>
@@ -143,6 +148,7 @@ export function useUsageFormat() {
     compact,
     integer,
     usd,
+    decimal,
     percent,
     duration,
     dateTime,

@@ -36,6 +36,7 @@ func lockAccountCache(storageStatePath string) (string, *flock.Flock, bool, erro
 		return "", nil, false, fmt.Errorf("锁定账户浏览器缓存: %w", err)
 	}
 	if locked {
+		cleanStaleProfileStaging(directory)
 		return directory, lock, false, nil
 	}
 	if _, retiring := retiringCaches.Load(directory); retiring {

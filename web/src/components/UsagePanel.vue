@@ -36,7 +36,8 @@ import {
 
 const props = defineProps<{ models: Model[]; accounts: Account[]; cooldowns: Cooldown[] }>()
 const { t, errorText } = useI18n()
-const { compact, integer, usd, percent, duration, dateTime, dimensionLabel } = useUsageFormat()
+const { compact, integer, usd, decimal, percent, duration, dateTime, dimensionLabel } =
+  useUsageFormat()
 const state = useUsageState()
 
 // filterOptions 返回筛选候选，模型按模型目录顺序排列，目录外的取值排在最后
@@ -212,7 +213,7 @@ function relative(current: number, previous: number): number | null {
   return previous > 0 ? (current - previous) / previous : null
 }
 
-// delta 生成相对上一周期的变化标注
+// delta 生成相对上一周期的变化标注，持平时不带方向箭头与加号
 function delta(
   change: number | null,
   text: (value: number) => string,
@@ -221,7 +222,7 @@ function delta(
   | {
       text: string
       tone: 'good' | 'bad' | 'neutral'
-      direction: 'up' | 'down'
+      direction: 'up' | 'down' | null
       help: string
     }
   | undefined {
@@ -231,9 +232,9 @@ function delta(
   const range = `${dateTime(new Date(new Date(value.from).getTime() - span))} – ${dateTime(value.from)}`
   const flat = Math.abs(change) < 0.0005
   return {
-    text: `${change >= 0 ? '+' : '−'}${text(Math.abs(change))}`,
+    text: flat ? text(0) : `${change > 0 ? '+' : '−'}${text(Math.abs(change))}`,
     tone: flat || better === 'none' ? 'neutral' : change > 0 === (better === 'up') ? 'good' : 'bad',
-    direction: change >= 0 ? 'up' : 'down',
+    direction: flat ? null : change > 0 ? 'up' : 'down',
     help: t('usage.vsPrevious').replace('{range}', range),
   }
 }
@@ -287,7 +288,7 @@ const kpis = computed(() => {
       ],
       delta: delta(
         rate === null || previousRate === null ? null : rate - previousRate,
-        (item) => t('usage.points').replace('{value}', (item * 100).toFixed(1)),
+        (item) => t('usage.points').replace('{value}', decimal(item * 100)),
         'up',
       ),
       spark: series((bucket) => {
@@ -518,7 +519,11 @@ const statusOptions = computed(() =>
       </div>
 
       <template v-else-if="report !== null">
-        <div class="space-y-4" :aria-busy="loading">
+        <div
+          class="space-y-4 transition-opacity duration-150"
+          :class="{ 'opacity-50': loading }"
+          :aria-busy="loading"
+        >
           <div
             v-if="report.totals.requests === 0"
             class="flex flex-col items-center justify-center rounded-lg border border-dashed border-line px-6 py-20 text-center"

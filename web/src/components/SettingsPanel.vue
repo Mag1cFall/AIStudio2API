@@ -1,5 +1,16 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
+import {
+  computed,
+  nextTick,
+  onActivated,
+  onDeactivated,
+  onMounted,
+  onUnmounted,
+  reactive,
+  ref,
+  useTemplateRef,
+  watch,
+} from 'vue'
 import { useRouter } from 'vue-router'
 import { parseAccountBindings } from '@/accountBindings'
 import { api } from '@/api'
@@ -8,6 +19,7 @@ import { useConsole } from '@/console'
 import { desktopPlatform, keepPage, sendDesktop } from '@/desktop'
 import { channelLabelKey, useI18n, type TranslationKey } from '@/i18n'
 import type { IconName } from '@/icons'
+import { useHorizontalNavFade } from '@/navScroll'
 import { maskedProxy } from '@/proxy'
 import type { Account, FirstEventLatency, Model, ServiceConfig, UpstreamChannel } from '@/types'
 import { useQueryParam } from '@/url'
@@ -43,6 +55,8 @@ const { t, locale, errorText } = useI18n()
 const saving = ref(false)
 const revealKey = ref(false)
 const adminPassword = ref('')
+const adminPasswordError = ref('')
+const adminPasswordInput = useTemplateRef<HTMLInputElement>('adminPasswordInput')
 // form 是编辑中的配置，读到 props.config 后由 resetForm 填入，表单只在读到配置后显示
 const form = reactive({} as ServiceConfig)
 
@@ -272,6 +286,8 @@ const changedCount = computed(() => changedFields.value.size + (adminPassword.va
 // formEl 是设置表单的滚动区域，contentEl 是其中的内容列
 const formEl = ref<HTMLFormElement>()
 const contentEl = ref<HTMLElement>()
+const sectionNav = useTemplateRef<HTMLElement>('sectionNav')
+const navFadeRight = useHorizontalNavFade(sectionNav)
 // contentFits 表示内容列不加底部留白时放得下滚动区域，放得下时不留底部留白
 const contentFits = ref(true)
 
@@ -514,7 +530,39 @@ watch(apiKeyList, () => {
     form.sillytavern_api_keys = sillyTavernKeys.value.join(',')
 })
 
-const { status, serviceState } = useConsole()
+const {
+  status,
+  serviceState,
+  floatBottomOffset,
+  settingsUnsaved,
+  registerSettingsDiscard,
+  requestUnsavedLeave,
+} = useConsole()
+// unsavedBar 是底部的未保存修改栏，显示期间把右下浮层栈抬到它上方
+const unsavedBar = useTemplateRef<HTMLElement>('unsavedBar')
+const panelActive = ref(true)
+// syncFloatOffset 按未保存栏的实际高度计算浮层栈底距（底边 16 px 加间距 12 px）
+function syncFloatOffset(): void {
+  const el = unsavedBar.value
+  if (!panelActive.value || el === null) {
+    floatBottomOffset.value = 0
+    return
+  }
+  const height = Math.ceil(el.getBoundingClientRect().height)
+  floatBottomOffset.value = height > 0 ? height + 28 : 0
+}
+const unsavedBarResize = new ResizeObserver(syncFloatOffset)
+watch(
+  [unsavedBar, panelActive],
+  ([el, active]) => {
+    unsavedBarResize.disconnect()
+    if (active && el !== null) unsavedBarResize.observe(el)
+    syncFloatOffset()
+  },
+  { flush: 'post', immediate: true },
+)
+onActivated(() => (panelActive.value = true))
+onDeactivated(() => (panelActive.value = false))
 // restartPending 表示已保存的 WAA 后端或账户状态目录要在生成服务重启后生效，生成服务停止后清除
 const restartPending = ref(false)
 watch(
@@ -561,19 +609,43 @@ async function restartService(): Promise<void> {
   }
 }
 
+// editableFields 是设置页全部可编辑字段集合
+const editableFields = new Set<keyof ServiceConfig>(sections.flatMap((item) => item.fields))
+
 // resetForm 用已保存配置覆盖表单
 function resetForm(config: ServiceConfig): void {
   Object.assign(form, JSON.parse(JSON.stringify(config)) as ServiceConfig)
   adminPassword.value = ''
+  adminPasswordError.value = ''
+}
+
+// syncConfig 在外部保存配置（如模型目录切换开关）时只同步用户未改动的字段，保留未保存修改
+function syncConfig(next: ServiceConfig, previous: ServiceConfig | null | undefined): void {
+  if (previous === null || previous === undefined) {
+    resetForm(next)
+    return
+  }
+  const cloned = JSON.parse(JSON.stringify(next)) as ServiceConfig
+  for (const key of Object.keys(cloned) as (keyof ServiceConfig)[]) {
+    if (editableFields.has(key) && JSON.stringify(form[key]) !== JSON.stringify(previous[key])) {
+      continue
+    }
+    ;(form as Record<string, unknown>)[key] = cloned[key]
+  }
 }
 
 watch(
   () => props.config,
-  (config) => {
-    if (config !== null) resetForm(config)
+  (next, previous) => {
+    if (next !== null) syncConfig(next, previous)
   },
   { immediate: true },
 )
+
+watch(changedCount, (count) => (settingsUnsaved.value = count > 0), { immediate: true })
+watch([() => form.admin_auth_enabled, adminPassword], () => {
+  if (!form.admin_auth_enabled || adminPassword.value.trim() !== '') adminPasswordError.value = ''
+})
 
 // warnUnsaved 在存在未保存修改时请求浏览器确认离开页面
 function warnUnsaved(event: BeforeUnloadEvent): void {
@@ -583,12 +655,25 @@ function warnUnsaved(event: BeforeUnloadEvent): void {
 // releasePage 撤销关闭桌面窗口时为未保存修改保留页面的登记
 const releasePage = keepPage(() => changedCount.value > 0)
 
-// removeLeaveGuard 撤销离开管理端时对未保存修改的确认，确认离开时放弃修改
-const removeLeaveGuard = useRouter().beforeEach((to) => {
-  if (to.name === 'console' || changedCount.value === 0) return true
-  if (!window.confirm(t('settings.leaveUnsaved'))) return false
+const router = useRouter()
+let allowLeave = false
+
+registerSettingsDiscard(() => {
   if (props.config !== null) resetForm(props.config)
-  return true
+})
+
+// removeLeaveGuard 撤销离开管理端时对未保存修改的确认，拦截后由站内对话框询问
+const removeLeaveGuard = router.beforeEach((to) => {
+  if (allowLeave || to.name === 'console' || to.path === '/login' || changedCount.value === 0)
+    return true
+  const target = to.fullPath
+  requestUnsavedLeave(() => {
+    allowLeave = true
+    void router.push(target).finally(() => {
+      allowLeave = false
+    })
+  })
+  return false
 })
 
 onMounted(() => {
@@ -602,12 +687,24 @@ onMounted(() => {
 })
 onUnmounted(() => {
   window.removeEventListener('beforeunload', warnUnsaved)
+  unsavedBarResize.disconnect()
+  floatBottomOffset.value = 0
+  settingsUnsaved.value = false
+  registerSettingsDiscard(null)
   releasePage()
   removeLeaveGuard()
 })
 
 // saveConfig 原子保存全局配置
 async function saveConfig(): Promise<void> {
+  if (form.admin_auth_enabled && !form.admin_password_set && adminPassword.value.trim() === '') {
+    adminPasswordError.value = t('settings.adminPasswordRequired')
+    section.value = 'security'
+    await nextTick()
+    adminPasswordInput.value?.focus()
+    return
+  }
+  adminPasswordError.value = ''
   saving.value = true
   const restartFields =
     changedFields.value.has('waa_backend') || changedFields.value.has('auth_states')
@@ -622,6 +719,7 @@ async function saveConfig(): Promise<void> {
       warm_startup_concurrency: Math.min(form.warm_startup_concurrency, form.max_active_workers),
       ...(adminPassword.value ? { admin_password: adminPassword.value } : {}),
     })
+    resetForm(saved)
     emit('saved', saved)
     if (desktopPlatform === 'darwin') sendDesktop(`dock:${saved.hide_dock_icon ? 'hide' : 'show'}`)
     if (sessionFields) window.dispatchEvent(new Event('admin-session-changed'))
@@ -663,33 +761,39 @@ async function saveConfig(): Promise<void> {
       @submit.prevent="saveConfig"
     >
       <div class="page-x flex flex-col @max-3xl:px-0 @3xl:flex-row">
-        <nav
-          class="sticky top-0 z-10 flex shrink-0 gap-1 overflow-x-auto border-b border-line bg-canvas px-4 py-2 @3xl:w-56 @3xl:flex-col @3xl:self-start @3xl:border-b-0 @3xl:px-0 @3xl:py-8"
-          :aria-label="t('section.settings.title')"
+        <div
+          class="sticky top-0 z-10 shrink-0 border-b border-line bg-canvas @3xl:w-56 @3xl:self-start @3xl:border-b-0"
         >
-          <button
-            v-for="item in sections"
-            :key="item.id"
-            type="button"
-            class="flex shrink-0 items-center gap-2 rounded-md px-3 py-2 text-left text-sm whitespace-nowrap transition-colors @3xl:whitespace-normal"
-            :class="
-              section === item.id
-                ? 'bg-raised text-white'
-                : 'text-gray-400 hover:bg-raised/60 hover:text-gray-200'
-            "
-            :aria-current="section === item.id ? 'page' : undefined"
-            @click="section = item.id"
+          <nav
+            ref="sectionNav"
+            class="nav-scroll-x flex gap-1 overflow-x-auto px-4 py-2 @3xl:flex-col @3xl:px-0 @3xl:py-8"
+            :class="{ 'nav-fade-right': navFadeRight }"
+            :aria-label="t('section.settings.title')"
           >
-            <UiIcon :name="item.icon" :size="15" />
-            <span class="flex-1">{{ t(item.label) }}</span>
-            <span
-              v-if="sectionChanged(item)"
-              v-tooltip="t('settings.unsavedSection')"
-              class="h-1.5 w-1.5 rounded-full bg-gray-400"
-              ><span class="sr-only">{{ t('settings.unsavedSection') }}</span></span
+            <button
+              v-for="item in sections"
+              :key="item.id"
+              type="button"
+              class="flex shrink-0 items-center gap-2 rounded-md px-3 py-2 text-left text-sm whitespace-nowrap transition-colors @3xl:whitespace-normal"
+              :class="
+                section === item.id
+                  ? 'bg-raised text-white'
+                  : 'text-gray-400 hover:bg-raised/60 hover:text-gray-200'
+              "
+              :aria-current="section === item.id ? 'page' : undefined"
+              @click="section = item.id"
             >
-          </button>
-        </nav>
+              <UiIcon :name="item.icon" :size="15" />
+              <span class="flex-1">{{ t(item.label) }}</span>
+              <span
+                v-if="sectionChanged(item)"
+                v-tooltip="t('settings.unsavedSection')"
+                class="h-1.5 w-1.5 rounded-full bg-gray-400"
+                ><span class="sr-only">{{ t('settings.unsavedSection') }}</span></span
+              >
+            </button>
+          </nav>
+        </div>
 
         <div
           ref="contentEl"
@@ -1702,13 +1806,23 @@ async function saveConfig(): Promise<void> {
               >
                 <input
                   id="setting-admin-password"
+                  ref="adminPasswordInput"
                   v-model="adminPassword"
                   name="admin_password"
                   type="password"
                   autocomplete="new-password"
-                  :placeholder="form.admin_password_set ? t('settings.keepPassword') : ''"
+                  :required="form.admin_auth_enabled && !form.admin_password_set"
+                  :aria-invalid="adminPasswordError !== '' || undefined"
+                  :placeholder="
+                    form.admin_password_set
+                      ? t('settings.keepPassword')
+                      : t('settings.adminPasswordRequired')
+                  "
                   :class="inputClass"
                 />
+                <p v-if="adminPasswordError" role="alert" class="mt-1 text-xs text-red-300">
+                  {{ adminPasswordError }}
+                </p>
               </SettingRow>
             </template>
             <SettingRow
@@ -1754,6 +1868,7 @@ async function saveConfig(): Promise<void> {
       <Transition name="notice">
         <div
           v-if="changedCount > 0"
+          ref="unsavedBar"
           class="fixed right-4 bottom-4 left-4 z-40 flex items-center gap-3 rounded-lg border border-line bg-overlay px-4 py-3 shadow-2xl shadow-black/50 md:left-auto md:min-w-[26rem]"
           role="region"
           :aria-label="t('settings.unsavedBar')"

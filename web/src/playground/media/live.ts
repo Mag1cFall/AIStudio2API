@@ -448,6 +448,10 @@ function onConversationMessage(message: LiveServerMessage): void {
     case 'text':
       lastPart('model', 'text', () => ({ type: 'text', text: '' })).text += message.text ?? ''
       break
+    case 'thought':
+      if (message.text)
+        lastPart('model', 'thought', () => ({ type: 'thought', text: '' })).text += message.text
+      break
     case 'provider':
       if (message.raw?.kind === 'reasoning' && message.raw.text)
         lastPart('model', 'thought', () => ({ type: 'thought', text: '' })).text += message.raw.text

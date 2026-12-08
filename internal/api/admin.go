@@ -5,10 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strconv"
 	"time"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
 	"github.com/Mag1cFall/AIStudio2API/internal/camoufoxnative"
+	"github.com/Mag1cFall/AIStudio2API/internal/i18n"
+	"github.com/Mag1cFall/AIStudio2API/internal/webui"
 )
 
 // AdminService 定义管理端需要的权威状态能力
@@ -184,6 +187,7 @@ type AccessLog struct {
 	Canceled               bool
 	Generation             bool
 	Attempts               []RequestAttempt
+	UpstreamCalls          []UpstreamCall
 	Authorized             bool
 	// APIKey 是请求所用 API key 的标识，没有配置 key 时为空
 	APIKey string
@@ -792,4 +796,39 @@ func writeAdminUpstreamError(w http.ResponseWriter, err error) {
 		return
 	}
 	writeAdminError(w, statusFromError(err), codeFromError(err, "upstream_error"), err.Error())
+}
+
+// handleI18nMessages 只读返回指定语言的服务文案翻译表，接受 gzip 时直接透传内嵌压缩字节
+func (s *server) handleI18nMessages(w http.ResponseWriter, r *http.Request) {
+	locale := r.PathValue("locale")
+	header := w.Header()
+	header.Set("Cache-Control", "no-store")
+	header.Set("Content-Type", "application/json; charset=utf-8")
+	if locale == i18n.Source {
+		header.Set("Content-Length", "2")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("{}"))
+		return
+	}
+	gz, ok := i18n.MessagesGzip(locale)
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+	header.Add("Vary", "Accept-Encoding")
+	if webui.AcceptsGzip(r.Header.Get("Accept-Encoding")) {
+		header.Set("Content-Encoding", "gzip")
+		header.Set("Content-Length", strconv.Itoa(len(gz)))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(gz)
+		return
+	}
+	raw, ok := i18n.Messages(locale)
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+	header.Set("Content-Length", strconv.Itoa(len(raw)))
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(raw)
 }

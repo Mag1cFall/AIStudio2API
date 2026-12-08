@@ -175,6 +175,14 @@ function hideRow(key: string): void {
   shown.value = next
 }
 
+// selectTabByKey 用左右方向键切换维度标签，并把键盘焦点同步到新选中的标签
+function selectTabByKey(current: Tab, step: 1 | -1): void {
+  const list = tabs.value
+  const next = list[(list.indexOf(current) + step + list.length) % list.length]!
+  tab.value = next
+  document.getElementById(`${id}-tab-${next}`)?.focus()
+}
+
 // applyFilter 把行取值加入筛选；状态码行筛选请求记录
 function applyFilter(key: string): void {
   if (tab.value === 'status') emit('status', key)
@@ -218,8 +226,8 @@ function childCells(stats: UsageStats): { key: string; text: string; tone?: stri
               : 'border-transparent text-gray-400 hover:text-gray-200'
           "
           @click="tab = item"
-          @keydown.right.prevent="tab = tabs[(tabs.indexOf(item) + 1) % tabs.length]!"
-          @keydown.left.prevent="tab = tabs[(tabs.indexOf(item) + tabs.length - 1) % tabs.length]!"
+          @keydown.right.prevent="selectTabByKey(item, 1)"
+          @keydown.left.prevent="selectTabByKey(item, -1)"
         >
           {{ t(`usage.dimension.${item}`) }}
           <span class="ml-1 text-gray-500 tabular-nums">{{ report.groups[item].length }}</span>

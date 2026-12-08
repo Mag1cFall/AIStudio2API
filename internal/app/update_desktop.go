@@ -61,23 +61,31 @@ func (p *releaseProvider) Check(context.Context, updater.CheckRequest) (*updater
 	}, nil
 }
 
-// Download 下载并按发行版本记录的 SHA-256 校验发行包，Windows 写出其中的可执行文件，macOS 写出整个 zip
+// Download 下载当前平台的发行包，Windows 流式写出其中的可执行文件，macOS 写出整个 zip
 func (p *releaseProvider) Download(ctx context.Context, _ *updater.Release, dst io.Writer, onProgress func(written, total int64)) error {
 	name, binary := desktopPackage(p.release.TagName)
 	archive, err := p.updater.download(ctx, p.release, name)
 	if err != nil {
 		return err
 	}
-	payload := archive
+	var src io.Reader = bytes.NewReader(archive)
+	total := int64(len(archive))
 	if binary != "" {
-		if payload, err = extractExecutable(archive, name, binary); err != nil {
+		opened, size, err := openArchiveExecutable(archive, name, binary)
+		if err != nil {
 			return err
 		}
+		defer opened.Close()
+		src = opened
+		total = size
 	}
 	p.updater.setStage("install")
 	p.updater.requests.logStage("service", "INFO", api.LogStage{Name: "在线更新", Step: 2, Steps: 2}, "暂存新版本", "version", p.release.TagName)
-	written, err := io.Copy(dst, bytes.NewReader(payload))
-	onProgress(written, int64(len(payload)))
+	written, err := io.Copy(dst, src)
+	if total <= 0 {
+		total = written
+	}
+	onProgress(written, total)
 	if err != nil {
 		return fmt.Errorf("暂存新版本: %w", err)
 	}

@@ -53,6 +53,8 @@ type UsageQuery struct {
 	Location *time.Location
 	Filters  UsageFilters
 	Stack    string
+	// Attempts 为真时 UsagePairs 按实际发往上游的尝试汇总各账户与模型的次数，含对冲落败、换号前失败与内容策略失败
+	Attempts bool
 }
 
 // UsageLatency 汇总一组请求的平均值与分位耗时
@@ -146,6 +148,14 @@ type RequestAttempt struct {
 	// Hedge 表示首事件超时后发起的备用请求，Superseded 表示另一方先返回首事件后被取消
 	Hedge      bool `json:"hedge,omitempty"`
 	Superseded bool `json:"superseded,omitempty"`
+}
+
+// UpstreamCall 记录一次实际发往上游的生成调用
+type UpstreamCall struct {
+	Account     string `json:"account"`
+	Channel     string `json:"channel"`
+	State       string `json:"state,omitempty"`
+	RateLimited bool   `json:"rate_limited,omitempty"`
 }
 
 // FirstEventLatency 是一个模型与通道近期原请求首事件等待的 p95 与样本数
@@ -355,7 +365,8 @@ func (s *server) handleUsagePairs(w http.ResponseWriter, r *http.Request) {
 		writeAdminError(w, http.StatusBadRequest, "invalid_request", err.Error())
 		return
 	}
-	pairs, err := s.config.Ledger.UsagePairs(r.Context(), UsageQuery{From: from, To: to, Filters: parseUsageFilters(values)})
+	attempts := values.Get("attempts") == "1" || strings.EqualFold(values.Get("attempts"), "true")
+	pairs, err := s.config.Ledger.UsagePairs(r.Context(), UsageQuery{From: from, To: to, Filters: parseUsageFilters(values), Attempts: attempts})
 	if err != nil {
 		writeAdminError(w, statusFromError(err), "usage_failed", err.Error())
 		return

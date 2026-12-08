@@ -22,7 +22,7 @@ func platformUpdateMode() string {
 	return "binary"
 }
 
-// install 下载并校验当前架构的新版本：AppImage 运行时替换 APPIMAGE 指向的文件，deb 安装时由 pkexec 取得管理员权限后以 apt-get 安装
+// install 下载当前架构的新版本：AppImage 运行时替换 APPIMAGE 指向的文件，deb 安装时由 pkexec 取得管理员权限后以 apt-get 安装
 func (u *selfUpdater) install(ctx context.Context, release *githubRelease) error {
 	image := os.Getenv("APPIMAGE")
 	format := "deb"

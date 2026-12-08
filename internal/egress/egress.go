@@ -12,8 +12,6 @@ import (
 	"net/url"
 	"strings"
 	"time"
-
-	"golang.org/x/text/language"
 )
 
 // Exit 是一个出口的公网 IP 与按 IP 定位的国家、时区和语言
@@ -151,8 +149,8 @@ func parse(body []byte) (Exit, error) {
 	if code == "" {
 		code = value.Country
 	}
-	region, err := language.ParseRegion(strings.TrimSpace(code))
-	if err != nil || !region.IsCountry() {
+	country, locale, ok := resolveCountry(strings.TrimSpace(code))
+	if !ok {
 		return Exit{}, fmt.Errorf("响应中的国家代码无效: %q", code)
 	}
 	var zone string
@@ -167,8 +165,5 @@ func parse(body []byte) (Exit, error) {
 	if _, err := time.LoadLocation(zone); err != nil || zone == "" || zone == "Local" {
 		return Exit{}, fmt.Errorf("响应中的时区无效: %q", zone)
 	}
-	likely, _ := language.Compose(language.Und, region)
-	base, _ := likely.Base()
-	locale, _ := language.Compose(base, region)
-	return Exit{IP: address.Unmap().String(), Country: region.String(), Timezone: zone, Locale: locale.String()}, nil
+	return Exit{IP: address.Unmap().String(), Country: country, Timezone: zone, Locale: locale}, nil
 }

@@ -22,8 +22,8 @@ import (
 	"strings"
 	"time"
 
-	// nativewebp 为 image.Decode 注册 WebP 解码器
-	_ "github.com/HugoSmits86/nativewebp"
+	// x/image/webp 为 image.Decode 注册 WebP 解码器
+	_ "golang.org/x/image/webp"
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
 	"github.com/Mag1cFall/AIStudio2API/internal/imagecodec"
 	jpegdecode "github.com/Mag1cFall/AIStudio2API/internal/imagecodec/jpeg"

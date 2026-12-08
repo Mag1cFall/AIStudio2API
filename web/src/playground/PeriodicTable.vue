@@ -1,6 +1,32 @@
-<script setup lang="ts">
-import { computed, ref, useTemplateRef } from 'vue'
+<script lang="ts">
+import { computed } from 'vue'
 import { useI18n } from '@/i18n'
+
+const { locale: formatLocale } = useI18n()
+// dateFormat、monthFormat 与 numberFormat 是周期表复用的发布日期、知识截止月份与 token 数格式
+const dateFormat = computed(
+  () =>
+    new Intl.DateTimeFormat(formatLocale.value, {
+      year: 'numeric',
+      month: 'short',
+      day: 'numeric',
+      timeZone: 'UTC',
+    }),
+)
+const monthFormat = computed(
+  () =>
+    new Intl.DateTimeFormat(formatLocale.value, {
+      year: 'numeric',
+      month: 'short',
+      timeZone: 'UTC',
+    }),
+)
+const numberFormat = computed(() => new Intl.NumberFormat(formatLocale.value))
+</script>
+
+<script setup lang="ts">
+import { onBeforeUnmount, ref, useTemplateRef, watch } from 'vue'
+import { reducedMotion } from '@/motion'
 import type { Model } from '@/types'
 import UiIcon from '@/playground/ui/UiIcon.vue'
 import type { IconName } from '@/playground/ui/icons'
@@ -8,22 +34,61 @@ import { priceLines } from './catalog'
 import {
   elementOfID,
   elements,
+  elementsBySymbol,
   lanthanides,
   releasedElements,
   type Element,
   type ElementSymbol,
 } from './periodic'
 
-const props = defineProps<{
-  models: Model[]
-  // selected 是当前页面已选模型的 ID
-  selected: string
-  // query 是面板搜索框中的文字
-  query: string
-}>()
+const props = withDefaults(
+  defineProps<{
+    models: Model[]
+    // selected 是当前页面已选模型的 ID
+    selected: string
+    // query 是面板搜索框中的文字
+    query: string
+    // visible 表示周期表当前可见，切入时播放入场动画
+    visible?: boolean
+  }>(),
+  { visible: true },
+)
 const emit = defineEmits<{ choose: [model: Model] }>()
-const { t, locale } = useI18n()
+const { t } = useI18n()
 const grid = useTemplateRef<HTMLElement>('grid')
+
+// hovered 与 focused 是指针悬停与键盘聚焦的元素
+const hovered = ref<ElementSymbol>()
+const focused = ref<ElementSymbol>()
+// entering 在切入周期表期间为真，波纹入场结束后清除，不残留已完成的动画对象
+const entering = ref(false)
+let enterTimer = 0
+function startEnter(): void {
+  window.clearTimeout(enterTimer)
+  if (reducedMotion()) {
+    entering.value = false
+    return
+  }
+  entering.value = true
+  enterTimer = window.setTimeout(() => {
+    entering.value = false
+  }, 680)
+}
+watch(
+  () => props.visible,
+  (value) => {
+    if (value) {
+      startEnter()
+    } else {
+      window.clearTimeout(enterTimer)
+      entering.value = false
+      hovered.value = undefined
+      focused.value = undefined
+    }
+  },
+  { immediate: true },
+)
+onBeforeUnmount(() => window.clearTimeout(enterTimer))
 
 // released 是实时目录中各元素对应的模型，已选模型所在的元素取已选模型
 const released = computed(() => releasedElements(props.models, props.selected))
@@ -39,19 +104,17 @@ const latestSymbol = computed(() => {
   }
   return latest
 })
-// hovered 与 focused 是指针悬停与键盘聚焦的元素
-const hovered = ref<ElementSymbol>()
-const focused = ref<ElementSymbol>()
-// restingSymbol 是没有悬停与聚焦时元素卡片展示的元素：已选模型的元素，其次为最新发布的元素与第一个已发布的元素
-const restingSymbol = computed(() =>
-  selectedSymbol.value !== undefined && released.value.has(selectedSymbol.value)
-    ? selectedSymbol.value
-    : (latestSymbol.value ?? released.value.keys().next().value),
+// restingSymbol 是没有悬停与聚焦时元素卡片展示的元素：已选模型的元素，其次为最新发布的元素与第一个已发布的元素，目录清空时回退到首元素
+const restingSymbol = computed<ElementSymbol>(
+  () =>
+    (selectedSymbol.value !== undefined && released.value.has(selectedSymbol.value)
+      ? selectedSymbol.value
+      : (latestSymbol.value ?? released.value.keys().next().value)) ?? elements[0]!.symbol,
 )
 // active 是元素卡片展示的元素
 const active = computed(() => {
   const symbol = hovered.value ?? focused.value ?? restingSymbol.value
-  return elements.find((element) => element.symbol === symbol)!
+  return elementsBySymbol.get(symbol) ?? elements[0]!
 })
 // activeModel 是元素卡片展示的元素对应的模型
 const activeModel = computed(() => released.value.get(active.value.symbol))
@@ -71,10 +134,10 @@ function matches(element: Element, query: string): boolean {
   )
 }
 
-// tiles 是各元素格的展示状态，enterDelay 让元素格从没有悬停与聚焦时卡片展示的元素向外依次出现
+// tiles 是各元素格的展示状态，enterDelay 让元素格从当前焦点元素向外依次出现
 const tiles = computed(() => {
   const query = props.query.trim().toLowerCase()
-  const origin = elements.find((element) => element.symbol === restingSymbol.value)!
+  const origin = elementsBySymbol.get(restingSymbol.value) ?? elements[0]!
   return elements.map((element) => {
     const matched = query !== '' && matches(element, query)
     return {
@@ -83,7 +146,7 @@ const tiles = computed(() => {
       matched,
       dimmed: query !== '' && !matched,
       enterDelay: Math.round(
-        30 + Math.hypot(element.period - origin.period, element.group - origin.group) * 18,
+        40 + Math.hypot(element.period - origin.period, element.group - origin.group) * 18,
       ),
     }
   })
@@ -91,20 +154,6 @@ const tiles = computed(() => {
 
 // legend 是“已发布 N 个”中数字前后的文字
 const legend = computed(() => t('pg.periodicReleased').split('{count}'))
-
-const dateFormat = computed(
-  () =>
-    new Intl.DateTimeFormat(locale.value, {
-      year: 'numeric',
-      month: 'short',
-      day: 'numeric',
-      timeZone: 'UTC',
-    }),
-)
-const monthFormat = computed(
-  () => new Intl.DateTimeFormat(locale.value, { year: 'numeric', month: 'short', timeZone: 'UTC' }),
-)
-const numberFormat = computed(() => new Intl.NumberFormat(locale.value))
 
 // facts 是元素卡片中模型的规格：token 上限、价格、知识截止与发布日期
 const facts = computed(() => {
@@ -146,6 +195,14 @@ function tileLabel(element: Element, model: Model): string {
   return parts.join(', ')
 }
 
+// onGridOver 通过网格级事件委托更新当前悬停的元素符号
+function onGridOver(event: MouseEvent): void {
+  const target =
+    event.target instanceof HTMLElement ? event.target.closest<HTMLElement>('[data-symbol]') : null
+  const symbol = target?.dataset.symbol as ElementSymbol | undefined
+  if (symbol !== undefined && symbol !== hovered.value) hovered.value = symbol
+}
+
 // move 以方向键、Home 与 End 在已发布的元素格之间移动焦点
 function move(event: KeyboardEvent): void {
   const buttons = [...grid.value!.querySelectorAll<HTMLButtonElement>('button.tile')]
@@ -167,13 +224,14 @@ function move(event: KeyboardEvent): void {
 </script>
 
 <template>
-  <div class="periodic-board">
+  <div class="periodic-board" :class="{ entering }">
     <div class="periodic-stage">
       <div
         ref="grid"
         class="periodic-grid"
         role="group"
         :aria-label="t('pg.periodicLabel')"
+        @mouseover="onGridOver"
         @mouseleave="hovered = undefined"
       >
         <div class="saddle">
@@ -199,6 +257,8 @@ function move(event: KeyboardEvent): void {
                 dimmed: tile.dimmed,
               },
             ]"
+            :data-symbol="tile.element.symbol"
+            :data-number="tile.element.number"
             :style="{
               gridColumn: tile.element.group,
               gridRow: tile.element.period,
@@ -207,13 +267,11 @@ function move(event: KeyboardEvent): void {
             :aria-pressed="tile.element.symbol === selectedSymbol"
             :aria-label="tileLabel(tile.element, tile.model)"
             @click="emit('choose', tile.model)"
-            @mouseenter="hovered = tile.element.symbol"
             @focus="focused = tile.element.symbol"
             @blur="focused = undefined"
             @keydown="move"
           >
-            <span class="tile-number">{{ tile.element.number }}</span>
-            <span class="tile-symbol">{{ tile.element.symbol }}</span>
+            {{ tile.element.symbol }}
             <span v-if="tile.element.symbol === latestSymbol" class="tile-pip"></span>
           </button>
           <div
@@ -224,16 +282,16 @@ function move(event: KeyboardEvent): void {
               matched: tile.matched,
               dimmed: tile.dimmed,
             }"
+            :data-symbol="tile.element.symbol"
+            :data-number="tile.element.number"
             :style="{
               gridColumn: tile.element.group,
               gridRow: tile.element.period,
               '--enter-delay': `${tile.enterDelay}ms`,
             }"
             aria-hidden="true"
-            @mouseenter="hovered = tile.element.symbol"
           >
-            <span class="tile-number">{{ tile.element.number }}</span>
-            <span class="tile-symbol">{{ tile.element.symbol }}</span>
+            {{ tile.element.symbol }}
           </div>
         </template>
         <div
@@ -252,10 +310,10 @@ function move(event: KeyboardEvent): void {
         <div
           class="tile swatch"
           :class="activeModel ? ['released', `family-${active.family}`] : []"
+          :data-number="active.number"
           aria-hidden="true"
         >
-          <span class="tile-number">{{ active.number }}</span>
-          <span class="tile-symbol">{{ active.symbol }}</span>
+          {{ active.symbol }}
         </div>
         <div class="specimen-text">
           <div class="specimen-heading">
@@ -303,7 +361,6 @@ function move(event: KeyboardEvent): void {
   display: flex;
   flex-direction: column;
   gap: 12px;
-  container-type: inline-size;
 }
 
 :root[data-theme='dark'] .periodic-board {
@@ -314,6 +371,7 @@ function move(event: KeyboardEvent): void {
 }
 
 .periodic-stage {
+  contain: layout style;
   padding: 16px 14px 10px;
   border: 1px solid var(--color-v3-outline-var);
   border-radius: 12px;
@@ -327,6 +385,7 @@ function move(event: KeyboardEvent): void {
 .periodic-grid {
   display: grid;
   grid-template-columns: repeat(18, minmax(0, 1fr));
+  grid-template-rows: repeat(6, auto);
   gap: 5px 4px;
 }
 
@@ -344,7 +403,7 @@ function move(event: KeyboardEvent): void {
 
 .eyebrow {
   color: var(--color-v3-text-var);
-  font-size: clamp(9px, 1.35cqi, 12px);
+  font-size: clamp(9px, 0.9vw, 12px);
   font-weight: 700;
   line-height: 1.15;
   letter-spacing: 0.16em;
@@ -355,7 +414,7 @@ function move(event: KeyboardEvent): void {
   margin: 4px 0 0;
   color: var(--color-v3-text);
   font-family: var(--font-heading);
-  font-size: clamp(22px, 5.9cqi, 50px);
+  font-size: clamp(22px, 3.6vw, 50px);
   font-weight: 700;
   line-height: 0.96;
   letter-spacing: -0.04em;
@@ -366,9 +425,9 @@ function move(event: KeyboardEvent): void {
   display: flex;
   align-items: center;
   gap: 6px;
-  margin: clamp(6px, 1.3cqi, 12px) 0 0;
+  margin: clamp(6px, 0.85vw, 12px) 0 0;
   color: var(--color-v3-text-var);
-  font-size: clamp(10px, 1.5cqi, 13px);
+  font-size: clamp(10px, 0.95vw, 13px);
   font-weight: 500;
   line-height: 1.2;
 }
@@ -399,7 +458,7 @@ function move(event: KeyboardEvent): void {
   justify-content: center;
   aspect-ratio: 1 / 1.12;
   min-width: 0;
-  padding: 0;
+  padding: 6px 0 0;
   border: 0;
   border-radius: 3px;
   background-color: var(--tile-surface);
@@ -408,32 +467,27 @@ function move(event: KeyboardEvent): void {
     inset 0 -2px 0 var(--tile-shade),
     0 1px 1px var(--tile-shade);
   color: var(--tile-ink);
-  font: inherit;
+  font-family: var(--font-heading);
+  font-size: clamp(10px, 1.45vw, 18px);
+  font-weight: 700;
+  line-height: 1;
+  letter-spacing: -0.025em;
   user-select: none;
-  transition:
-    opacity 0.15s ease-out,
-    transform 0.15s cubic-bezier(0.23, 1, 0.32, 1),
-    box-shadow 0.15s ease-out;
+  transition: opacity 0.15s cubic-bezier(0.23, 1, 0.32, 1);
 }
 
-.tile-number {
+.tile[data-number]::before {
   position: absolute;
   top: 3px;
   left: 4px;
+  content: attr(data-number);
+  font-family: var(--font-sans);
   font-size: 9px;
   font-weight: 500;
   font-variant-numeric: tabular-nums;
   line-height: 1;
+  letter-spacing: normal;
   opacity: 0.7;
-}
-
-.tile-symbol {
-  padding-top: 6px;
-  font-family: var(--font-heading);
-  font-size: clamp(9px, 1.95cqi, 18px);
-  font-weight: 700;
-  line-height: 1;
-  letter-spacing: -0.025em;
 }
 
 .tile.dimmed {
@@ -452,9 +506,12 @@ function move(event: KeyboardEvent): void {
 }
 
 .tile.range {
-  font-size: clamp(6px, 1cqi, 9px);
+  padding-top: 0;
+  font-family: var(--font-sans);
+  font-size: clamp(6px, 0.7vw, 9px);
   font-weight: 500;
   font-variant-numeric: tabular-nums;
+  letter-spacing: normal;
   pointer-events: auto;
 }
 
@@ -512,6 +569,10 @@ function move(event: KeyboardEvent): void {
 
 button.tile.released {
   cursor: pointer;
+  transition:
+    opacity 0.15s cubic-bezier(0.23, 1, 0.32, 1),
+    transform 0.15s cubic-bezier(0.23, 1, 0.32, 1),
+    box-shadow 0.15s ease-out;
 }
 
 /* latest 为最新发布的元素格，以分类色实底显示 */
@@ -564,6 +625,7 @@ button.tile.released.selected {
 }
 
 .specimen {
+  contain: layout style;
   display: flex;
   flex-direction: column;
   gap: 12px;
@@ -586,15 +648,12 @@ button.tile.released.selected {
   width: 38px;
   height: 42px;
   aspect-ratio: auto;
-}
-
-.tile.swatch .tile-number {
-  font-size: 8.5px;
-}
-
-.tile.swatch .tile-symbol {
   padding-top: 4px;
   font-size: 16px;
+}
+
+.tile.swatch[data-number]::before {
+  font-size: 8.5px;
 }
 
 .specimen-text {
@@ -687,7 +746,7 @@ button.tile.released.selected {
   background-color: var(--color-v3-surface-container-high);
 }
 
-@container (max-width: 520px) {
+@media (max-width: 560px) {
   .periodic-stage {
     padding: 10px 8px 6px;
   }
@@ -701,10 +760,11 @@ button.tile.released.selected {
   }
 
   .tile {
+    padding-top: 0;
     border-radius: 2px;
   }
 
-  .tile-number {
+  .tile[data-number]::before {
     display: none;
   }
 
@@ -712,11 +772,11 @@ button.tile.released.selected {
     font-size: 0;
   }
 
-  .tile-symbol {
-    padding-top: 0;
+  .tile.swatch {
+    padding-top: 4px;
   }
 
-  .tile.swatch .tile-number {
+  .tile.swatch[data-number]::before {
     display: inline;
   }
 
@@ -729,7 +789,11 @@ button.tile.released.selected {
 }
 
 @media (prefers-reduced-motion: no-preference) {
-  .periodic-grid .tile {
+  .periodic-board.entering {
+    animation: board-enter 0.2s cubic-bezier(0.23, 1, 0.32, 1) 40ms backwards;
+  }
+
+  .periodic-board.entering .periodic-grid .tile {
     animation: tile-enter 0.24s cubic-bezier(0.23, 1, 0.32, 1) var(--enter-delay, 0ms) backwards;
   }
 
@@ -738,10 +802,22 @@ button.tile.released.selected {
   }
 }
 
+@keyframes board-enter {
+  from {
+    opacity: 0;
+    transform: translateY(4px) scale(0.985);
+  }
+
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
 @keyframes tile-enter {
   from {
     opacity: 0;
-    transform: scale(0.82);
+    transform: translateY(5px) scale(0.92);
   }
 }
 

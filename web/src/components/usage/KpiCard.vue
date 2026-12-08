@@ -11,7 +11,12 @@ const props = defineProps<{
   help: string
   details: { label: string; value: string; tone?: string | undefined }[]
   delta?:
-    | { text: string; tone: 'good' | 'bad' | 'neutral'; direction: 'up' | 'down'; help: string }
+    | {
+        text: string
+        tone: 'good' | 'bad' | 'neutral'
+        direction: 'up' | 'down' | null
+        help: string
+      }
     | undefined
   spark: number[]
   color: string
@@ -56,7 +61,7 @@ const deltaClass = computed(() => {
         class="ml-auto flex shrink-0 items-center tabular-nums"
         :class="deltaClass"
       >
-        <UiIcon :name="delta.direction" :size="12" />{{ delta.text }}
+        <UiIcon v-if="delta.direction" :name="delta.direction" :size="12" />{{ delta.text }}
         <span class="sr-only">{{ delta.help }}</span>
       </span>
     </div>

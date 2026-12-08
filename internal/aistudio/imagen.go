@@ -70,7 +70,9 @@ func (c *Client) GenerateImage(ctx context.Context, request ImageRequest) ([]Gen
 		return nil, err
 	}
 	defer response.Body.Close()
-	return ParseGenerateImageResponse(response.Body)
+	images, err := ParseGenerateImageResponse(response.Body)
+	response.finish(err)
+	return images, err
 }
 
 // DoProtectedImage 写入 GenerateImage fresh proof 后经 Worker 页面发送请求，binding 与页面输入框均为提示词

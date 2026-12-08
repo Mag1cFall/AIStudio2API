@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, reactive, ref, useTemplateRef } from 'vue'
+import { computed, nextTick, onBeforeUnmount, reactive, ref, useTemplateRef } from 'vue'
 import { maskKey, splitKeys } from '@/apikey'
 import { useI18n } from '@/i18n'
 import UiIcon from './UiIcon.vue'
@@ -87,10 +87,12 @@ function pasted(event: ClipboardEvent): void {
   add(draft.value + text)
   draft.value = ''
 }
+
+onBeforeUnmount(() => window.clearTimeout(duplicateTimer))
 </script>
 
 <template>
-  <div>
+  <div class="relative">
     <div
       class="overflow-hidden rounded-md border border-line bg-canvas transition focus-within:border-blue-500"
     >
@@ -171,8 +173,18 @@ function pasted(event: ClipboardEvent): void {
         </button>
       </div>
     </div>
-    <p v-if="duplicate" class="mt-1 text-xs text-amber-300" role="status">
-      {{ t('settings.keyDuplicate').replace('{key}', maskKey(duplicate)) }}
-    </p>
+    <Transition name="notice">
+      <p
+        v-if="duplicate"
+        role="status"
+        class="pointer-events-none absolute top-full left-0 z-30 mt-1.5 max-w-full rounded border border-amber-500/50 bg-overlay px-2.5 py-1.5 text-xs text-amber-200 shadow-xl"
+      >
+        <span
+          class="absolute -top-1 left-3 size-2 rotate-45 border-t border-l border-amber-500/50 bg-overlay"
+          aria-hidden="true"
+        ></span>
+        {{ t('settings.keyDuplicate').replace('{key}', maskKey(duplicate)) }}
+      </p>
+    </Transition>
   </div>
 </template>

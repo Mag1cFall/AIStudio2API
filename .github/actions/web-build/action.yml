@@ -1,0 +1,47 @@
+name: Web Check And Build
+description: 安装前端依赖并在同一节点内并行执行格式检查、Oxlint、ESLint、vue-tsc 类型检查与生产构建
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-node@v7
+      with:
+        node-version: '22.18.0'
+    - id: npm-cache
+      uses: actions/cache/restore@v5
+      with:
+        path: ~/.npm
+        key: npm-linux-${{ hashFiles('web/package-lock.json') }}
+        restore-keys: npm-linux-
+    - name: Install And Check Frontend
+      shell: bash
+      working-directory: web
+      run: |
+        set -euo pipefail
+        npm ci --no-audit --no-fund --prefer-offline
+        pids=()
+        run_bg() {
+          local name=$1; shift
+          ("$@") > "$RUNNER_TEMP/web-$name.log" 2>&1 &
+          pids+=("$!:$name")
+        }
+        run_bg fmt npx vp fmt --check .
+        run_bg oxlint npx vp lint . --max-warnings=0
+        run_bg eslint npx eslint . --max-warnings=0
+        run_bg tsc npx vue-tsc --noEmit
+        run_bg build npx vp build
+        fail=0
+        for item in "${pids[@]}"; do
+          pid="${item%%:*}"
+          name="${item#*:}"
+          if ! wait "$pid"; then
+            echo "::error::frontend check failed: $name"
+            cat "$RUNNER_TEMP/web-$name.log"
+            fail=1
+          fi
+        done
+        exit "$fail"
+    - uses: actions/cache/save@v5
+      if: github.ref == 'refs/heads/main' && steps.npm-cache.outputs.cache-hit != 'true'
+      with:
+        path: ~/.npm
+        key: npm-linux-${{ hashFiles('web/package-lock.json') }}

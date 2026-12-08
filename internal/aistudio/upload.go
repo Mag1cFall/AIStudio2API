@@ -824,7 +824,7 @@ func (s *PooledService) UploadFile(ctx context.Context, request UploadRequest) (
 			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(attemptCtx), driveCleanupTimeout)
 			cleanupErr := s.client.deleteDriveFile(cleanupCtx, request.AccountID, token, file.ID)
 			cancel()
-			if cleanupErr != nil {
+			if cleanupErr != nil && !driveFileNotFound(cleanupErr, "DriveDelete") {
 				slog.Warn("Drive 文件回收失败", "account", request.AccountID, "file", file.ID, "error", cleanupErr)
 			}
 		}
@@ -922,19 +922,20 @@ func (p *AccountPool) bindFileResource(ctx context.Context, file FileRef, accoun
 	return err
 }
 
-// FileMetadata 返回 runtime-state 中的公开文件元数据
+// FileMetadata 返回 runtime-state 中的公开文件元数据，受 API key 账户范围限制时范围外文件返回 ErrResourceNotFound
 func (p *AccountPool) FileMetadata(ctx context.Context, fileID string) (FileMetadata, error) {
 	fileID = strings.TrimSpace(fileID)
 	if fileID == "" {
 		return FileMetadata{}, fmt.Errorf("%w: 文件 ID 为空", ErrResourceNotFound)
 	}
-	if err := p.refreshResource(ctx, fileID); err != nil {
+	bound, allowed := p.apiKeyScope(ctx)
+	if err := p.refreshScopedResource(ctx, fileID, bound, allowed); err != nil {
 		return FileMetadata{}, err
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	accountID, exists := p.resources[fileID]
-	if !exists {
+	if !exists || bound && !accountAllowed(allowed, accountID) {
 		return FileMetadata{}, fmt.Errorf("%w: %s", ErrResourceNotFound, fileID)
 	}
 	binding, exists := p.byID[accountID].runtime.Resources[fileID]
@@ -957,10 +958,15 @@ func (s *PooledService) ListFiles(ctx context.Context) ([]FileMetadata, error) {
 	return s.pool.ListFiles(ctx)
 }
 
-// refreshAllRuntimes 刷新全部账户的 runtime-state，账户目录已删除的账户标记为不可用
-func (p *AccountPool) refreshAllRuntimes(ctx context.Context) error {
+// refreshRuntimes 刷新账户的 runtime-state，bound 为 true 时只刷新 allowed 中的账户，账户目录已删除的账户标记为不可用
+func (p *AccountPool) refreshRuntimes(ctx context.Context, bound bool, allowed map[string]struct{}) error {
 	p.mu.Lock()
-	accounts := append([]*Account(nil), p.accounts...)
+	accounts := make([]*Account, 0, len(p.accounts))
+	for _, account := range p.accounts {
+		if !bound || accountAllowed(allowed, account.ID) {
+			accounts = append(accounts, account)
+		}
+	}
 	p.mu.Unlock()
 	var failures []error
 	for _, result := range p.refreshAccountRuntimes(ctx, accounts) {
@@ -973,15 +979,19 @@ func (p *AccountPool) refreshAllRuntimes(ctx context.Context) error {
 	return errors.Join(failures...)
 }
 
-// ListFiles 刷新全部账户 runtime-state 后返回公开上传文件，按创建时间从新到旧排列
+// ListFiles 刷新可见账户 runtime-state 后返回当前 API key 可见的公开上传文件，按创建时间从新到旧排列
 func (p *AccountPool) ListFiles(ctx context.Context) ([]FileMetadata, error) {
-	if err := p.refreshAllRuntimes(ctx); err != nil {
+	bound, allowed := p.apiKeyScope(ctx)
+	if err := p.refreshRuntimes(ctx, bound, allowed); err != nil {
 		return nil, err
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	files := []FileMetadata{}
 	for fileID, accountID := range p.resources {
+		if bound && !accountAllowed(allowed, accountID) {
+			continue
+		}
 		binding := p.byID[accountID].runtime.Resources[fileID]
 		if binding.Kind != "drive-file" || binding.Name == "" || binding.MIME == "" || binding.Size <= 0 || binding.Purpose == "" {
 			continue
@@ -1089,19 +1099,81 @@ func driveFileNotFound(err error, method string) bool {
 	return errors.As(err, &rpcError) && rpcError.Method == method && rpcError.StatusCode == http.StatusNotFound
 }
 
-// driveAuthorizationMissing 判断 GenerateAccessToken 或 GetAppFolder 因账户仅缺少 Google Drive 授权被拒绝
-func driveAuthorizationMissing(err error) bool {
-	var rpcError *RPCError
-	return errors.As(err, &rpcError) && (rpcError.Method == "GenerateAccessToken" || rpcError.Method == "GetAppFolder") &&
-		rpcError.StatusCode == http.StatusUnauthorized && rpcError.Code == 16 &&
-		strings.Contains(strings.ToLower(rpcError.Message), "unauthorized_client")
+// uploadFailureSummary 汇总一次内联附件上传批次的逐项失败，区分满额、缺 Drive 授权与其他错误，并保留首个确定认证失效
+type uploadFailureSummary struct {
+	quota       int
+	authMissing int
+	other       int
+	authErr     error
 }
 
-// driveStorageQuotaExceeded 判断 Drive 上传因账户存储空间已满被拒绝
+// add 记录一条失败；callerCanceled 为 false 时跳过同批 cancelUploads 引发的 context.Canceled
+func (s *uploadFailureSummary) add(cause error, callerCanceled bool) {
+	if cause == nil {
+		return
+	}
+	if s.authErr == nil && DefinitiveAuthenticationFailure(cause) {
+		s.authErr = cause
+	}
+	switch {
+	case driveStorageQuotaExceeded(cause):
+		s.quota++
+	case driveAuthorizationMissing(cause):
+		s.authMissing++
+	case errors.Is(cause, context.Canceled) && !callerCanceled:
+	default:
+		s.other++
+	}
+}
+
+func (s uploadFailureSummary) allAuthMissing() bool {
+	return s.authMissing > 0 && s.quota == 0 && s.other == 0
+}
+
+func (s uploadFailureSummary) allQuotaExceeded() bool {
+	return s.quota > 0 && s.authMissing == 0 && s.other == 0
+}
+
+// allErrorsMatch 判断 err 非空且展开合并错误后的每个非空子错误都满足 match
+func allErrorsMatch(err error, match func(error) bool) bool {
+	if err == nil {
+		return false
+	}
+	for cur := err; cur != nil; cur = errors.Unwrap(cur) {
+		if joined, ok := cur.(interface{ Unwrap() []error }); ok {
+			matched := false
+			for _, sub := range joined.Unwrap() {
+				if sub == nil {
+					continue
+				}
+				if !allErrorsMatch(sub, match) {
+					return false
+				}
+				matched = true
+			}
+			return matched
+		}
+	}
+	return match(err)
+}
+
+// driveAuthorizationMissing 判断错误（及合并错误的全部子错误）均因账户仅缺少 Google Drive 授权被拒绝
+func driveAuthorizationMissing(err error) bool {
+	return allErrorsMatch(err, func(item error) bool {
+		var rpcError *RPCError
+		return errors.As(item, &rpcError) && (rpcError.Method == "GenerateAccessToken" || rpcError.Method == "GetAppFolder") &&
+			rpcError.StatusCode == http.StatusUnauthorized && rpcError.Code == 16 &&
+			strings.Contains(strings.ToLower(rpcError.Message), "unauthorized_client")
+	})
+}
+
+// driveStorageQuotaExceeded 判断错误（及合并错误的全部子错误）均因 Drive 账户存储空间已满被拒绝
 func driveStorageQuotaExceeded(err error) bool {
-	var rpcError *RPCError
-	return errors.As(err, &rpcError) && rpcError.Method == "DriveUpload" &&
-		rpcError.StatusCode == http.StatusForbidden && strings.Contains(rpcError.Message, `"storageQuotaExceeded"`)
+	return allErrorsMatch(err, func(item error) bool {
+		var rpcError *RPCError
+		return errors.As(item, &rpcError) && rpcError.Method == "DriveUpload" &&
+			rpcError.StatusCode == http.StatusForbidden && strings.Contains(rpcError.Message, `"storageQuotaExceeded"`)
+	})
 }
 
 // pageCachedDriveToken 读取账户当前常驻 WAA 页面中仍在有效期的 Drive access token
@@ -1238,15 +1310,19 @@ func (s *PooledService) CopyFileReferencesToLease(
 	var targetLookupErr error
 	var sourceLookupErr error
 	var lookupWG sync.WaitGroup
+	recordTargetLookupErr := func(err error) {
+		lookupErrMu.Lock()
+		if targetLookupErr == nil || errors.Is(targetLookupErr, context.Canceled) && ctx.Err() == nil ||
+			!DefinitiveAuthenticationFailure(targetLookupErr) && DefinitiveAuthenticationFailure(err) {
+			targetLookupErr = err
+		}
+		lookupErrMu.Unlock()
+	}
 	if targetToken == "" {
 		lookupWG.Go(func() {
 			tok, err := s.client.fetchDriveTokenFor(ContextWithAccountLease(lookupCtx, target), targetID, targetAccount, targetAuthGen)
 			if err != nil {
-				lookupErrMu.Lock()
-				if targetLookupErr == nil {
-					targetLookupErr = err
-				}
-				lookupErrMu.Unlock()
+				recordTargetLookupErr(err)
 				cancelLookup()
 				return
 			}
@@ -1257,11 +1333,7 @@ func (s *PooledService) CopyFileReferencesToLease(
 		lookupWG.Go(func() {
 			folder, err := s.client.fetchAppFolderFor(ContextWithAccountLease(lookupCtx, target), targetID, targetAccount, targetAuthGen, startDiscovery)
 			if err != nil {
-				lookupErrMu.Lock()
-				if targetLookupErr == nil {
-					targetLookupErr = err
-				}
-				lookupErrMu.Unlock()
+				recordTargetLookupErr(err)
 				cancelLookup()
 				return
 			}
@@ -1291,7 +1363,7 @@ func (s *PooledService) CopyFileReferencesToLease(
 					err = errors.Join(err, st.lease.ConfirmAuthenticationFailure(ctx, err))
 				}
 				lookupErrMu.Lock()
-				if sourceLookupErr == nil {
+				if sourceLookupErr == nil || errors.Is(sourceLookupErr, context.Canceled) && ctx.Err() == nil {
 					sourceLookupErr = err
 				}
 				lookupErrMu.Unlock()
@@ -1458,7 +1530,7 @@ func (s *PooledService) CopyFileReferencesToLease(
 	sourceStateErr = errors.Join(sourceStateErr, releaseSources())
 
 	var firstErr error
-	var firstTargetErr error
+	var targetAuthErr error
 	for index, res := range results {
 		copyIdx := -1
 		if res.file.ID != "" {
@@ -1469,8 +1541,8 @@ func (s *PooledService) CopyFileReferencesToLease(
 			if firstErr == nil {
 				firstErr = res.err
 			}
-			if res.targetOp && firstTargetErr == nil {
-				firstTargetErr = res.err
+			if res.targetOp && targetAuthErr == nil && DefinitiveAuthenticationFailure(res.err) {
+				targetAuthErr = res.err
 			}
 			continue
 		}
@@ -1483,7 +1555,9 @@ func (s *PooledService) CopyFileReferencesToLease(
 			Size: job.metadata.Size, Purpose: job.metadata.Purpose, CreatedAt: createdAt, ExpiresAt: createdAt.Add(temporaryFileRetention),
 		}); bindErr != nil {
 			firstErr = bindErr
-			firstTargetErr = bindErr
+			if targetAuthErr == nil && DefinitiveAuthenticationFailure(bindErr) {
+				targetAuthErr = bindErr
+			}
 			continue
 		}
 		if copyIdx >= 0 {
@@ -1503,14 +1577,14 @@ func (s *PooledService) CopyFileReferencesToLease(
 	}
 	if cause >= 0 {
 		firstErr = results[cause].err
-		if results[cause].targetOp {
-			firstTargetErr = firstErr
-		}
 	}
 	if firstErr != nil {
-		if DefinitiveAuthenticationFailure(firstTargetErr) {
+		if targetAuthErr != nil {
 			s.client.InvalidateDriveCache(targetID)
-			firstErr = errors.Join(firstErr, target.ConfirmAuthenticationFailure(targetCtx, firstTargetErr))
+			if firstErr != targetAuthErr {
+				firstErr = errors.Join(firstErr, targetAuthErr)
+			}
+			firstErr = errors.Join(firstErr, target.ConfirmAuthenticationFailure(targetCtx, targetAuthErr))
 		}
 		return nil, nil, errors.Join(firstErr, sourceStateErr, copies.Cleanup())
 	}
@@ -2042,17 +2116,30 @@ func (s *PooledService) UploadInlineMediaToLease(
 		if timing != nil {
 			timing.TokenFolder = time.Since(lookupStart)
 		}
-		if driveAuthorizationMissing(err) || driveAuthorizationMissing(folderErr) {
+		var lookupSummary uploadFailureSummary
+		callerCanceled := targetCtx.Err() != nil
+		lookupSummary.add(err, callerCanceled)
+		lookupSummary.add(folderErr, callerCanceled)
+		if lookupSummary.allAuthMissing() {
 			temporary.release = s.useInlineMedia(used)
 			if token == "" {
 				inlineOnPage()
 			}
 			return rewritten, temporary, nil
 		}
-		if err != nil && errors.Is(err, context.Canceled) && targetCtx.Err() == nil && folderErr != nil {
+		isInternalCancel := func(cause error) bool {
+			return errors.Is(cause, context.Canceled) && !callerCanceled
+		}
+		if err != nil && isInternalCancel(err) && folderErr != nil {
 			err = nil
 		}
+		if folderErr != nil && isInternalCancel(folderErr) && err != nil {
+			folderErr = nil
+		}
 		if err != nil {
+			if folderErr != nil {
+				err = errors.Join(err, folderErr)
+			}
 			temporary.release = s.useInlineMedia(used)
 			if DefinitiveAuthenticationFailure(err) {
 				s.client.InvalidateDriveCache(targetID)
@@ -2064,6 +2151,8 @@ func (s *PooledService) UploadInlineMediaToLease(
 		timing.TokenFolder = time.Since(lookupStart)
 	}
 	uploadErr := folderErr
+	var summary uploadFailureSummary
+	summary.add(folderErr, targetCtx.Err() != nil)
 	state := &driveUploadState{token: token, folder: folder, tokenFromCache: tokenFromCache, folderFromCache: folderFromCache}
 	uploadStart := time.Now()
 	uploadedCount := 0
@@ -2137,10 +2226,19 @@ func (s *PooledService) UploadInlineMediaToLease(
 		}
 		cancelUploads()
 		var failures GroupedErrors
+		var canceledErr error
+		callerCanceled := targetCtx.Err() != nil
 		bindings := make([]inlineMediaBinding, 0, len(pending))
 		boundIndices := make([]int, 0, len(pending))
 		for index, result := range results {
 			if result.err != nil {
+				summary.add(result.err, callerCanceled)
+				if !callerCanceled && errors.Is(result.err, context.Canceled) {
+					if canceledErr == nil {
+						canceledErr = result.err
+					}
+					continue
+				}
 				failures.Add("", result.err)
 				continue
 			}
@@ -2169,6 +2267,7 @@ func (s *PooledService) UploadInlineMediaToLease(
 				}
 				orphanWG.Wait()
 				failures.Add("", bindErr)
+				summary.add(bindErr, callerCanceled)
 			} else {
 				for _, index := range boundIndices {
 					job := pending[index]
@@ -2178,6 +2277,9 @@ func (s *PooledService) UploadInlineMediaToLease(
 					uploadedCount++
 				}
 			}
+		}
+		if len(failures) == 0 && canceledErr != nil {
+			failures.Add("", canceledErr)
 		}
 		uploadErr = failures.Join(nil)
 	}
@@ -2190,14 +2292,14 @@ func (s *PooledService) UploadInlineMediaToLease(
 		temporary.copies = append(temporary.copies, temporaryDriveCopy{id: id, token: finalToken, bound: true})
 	}
 	temporary.release = s.useInlineMedia(used)
-	if driveAuthorizationMissing(uploadErr) {
+	if summary.allAuthMissing() {
 		replaceUploaded()
 		return rewritten, temporary, nil
 	}
-	if uploadErr != nil && (keepImages || !driveStorageQuotaExceeded(uploadErr)) {
-		if DefinitiveAuthenticationFailure(uploadErr) {
+	if uploadErr != nil && (keepImages || !summary.allQuotaExceeded()) {
+		if summary.authErr != nil {
 			s.client.InvalidateDriveCache(targetID)
-			uploadErr = errors.Join(uploadErr, target.ConfirmAuthenticationFailure(targetCtx, uploadErr))
+			uploadErr = errors.Join(uploadErr, target.ConfirmAuthenticationFailure(targetCtx, summary.authErr))
 		}
 		return nil, nil, errors.Join(uploadErr, temporary.Cleanup())
 	}
@@ -2277,13 +2379,17 @@ func cloneContentsForFileCopies(contents []Content) []Content {
 }
 
 func (p *AccountPool) fileReferenceMetadata(ctx context.Context, fileID, targetID string) (string, FileMetadata, error) {
-	if err := p.refreshResource(ctx, fileID); err != nil {
+	bound, allowed := p.apiKeyScope(ctx)
+	if err := p.refreshScopedResource(ctx, fileID, bound, allowed); err != nil {
+		if errors.Is(err, ErrResourceNotFound) {
+			return "", FileMetadata{}, &fileReferenceNotFoundError{fileID: fileID}
+		}
 		return "", FileMetadata{}, err
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	owner, exists := p.resources[fileID]
-	if !exists {
+	if !exists || bound && !accountAllowed(allowed, owner) {
 		return "", FileMetadata{}, &fileReferenceNotFoundError{fileID: fileID}
 	}
 	binding, exists := p.byID[owner].runtime.Resources[fileID]
@@ -2948,6 +3054,7 @@ func driveFilename(disposition string) string {
 
 // ResourceIDForContents 校验全部文件引用并返回首个资源供生成账户选择
 func (pool *AccountPool) ResourceIDForContents(ctx context.Context, contents []Content) (string, error) {
+	bound, allowed := pool.apiKeyScope(ctx)
 	for _, content := range contents {
 		for _, part := range content.Parts {
 			if part.File == nil {
@@ -2957,7 +3064,10 @@ func (pool *AccountPool) ResourceIDForContents(ctx context.Context, contents []C
 			if id == "" {
 				return "", fmt.Errorf("%w: 文件引用缺少 ID", ErrInvalidArgument)
 			}
-			if err := pool.refreshResource(ctx, id); err != nil {
+			if err := pool.refreshScopedResource(ctx, id, bound, allowed); err != nil {
+				if errors.Is(err, ErrResourceNotFound) {
+					return "", &fileReferenceNotFoundError{fileID: id}
+				}
 				return "", err
 			}
 		}
@@ -2972,7 +3082,7 @@ func (pool *AccountPool) ResourceIDForContents(ctx context.Context, contents []C
 			}
 			id := strings.TrimSpace(part.File.ID)
 			accountID, exists := pool.resources[id]
-			if !exists {
+			if !exists || bound && !accountAllowed(allowed, accountID) {
 				return "", &fileReferenceNotFoundError{fileID: id}
 			}
 			account := pool.byID[accountID]

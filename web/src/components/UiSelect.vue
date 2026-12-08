@@ -65,7 +65,7 @@ export function keepSelected<T extends string>(values: T[], selected: string, al
 
 // selectTriggerClass 是下拉框触发器的公共样式
 export const selectTriggerClass =
-  'group flex items-center justify-between gap-2 text-left transition-colors hover:border-gray-600 data-[state=open]:border-blue-500'
+  'group flex items-center justify-between gap-2 text-left transition-colors hover:border-gray-600 data-[state=open]:border-blue-500 disabled:opacity-60'
 
 // keepPrimarySelect 拦截非左键松开，中键滚动结束时不选中停留项
 export function keepPrimarySelect(event: PointerEvent) {
@@ -90,13 +90,14 @@ import UiIcon from './UiIcon.vue'
 defineOptions({ inheritAttrs: false })
 
 const model = defineModel<string | number>()
+defineProps<{ disabled?: boolean }>()
 const { options, selectedLabel, selectedKey } = useSelectOptions(model)
 // primed 在触发器首次获得焦点或首次打开后为真，此前不挂载选项列表
 const primed = ref(false)
 </script>
 
 <template>
-  <SelectRoot v-model="selectedKey" @update:open="primed = true">
+  <SelectRoot v-model="selectedKey" :disabled="disabled" @update:open="primed = true">
     <SelectTrigger v-bind="$attrs" :class="selectTriggerClass" @focus="primed = true">
       <span class="min-w-0 flex-1 truncate">{{ selectedLabel }}</span>
       <UiIcon

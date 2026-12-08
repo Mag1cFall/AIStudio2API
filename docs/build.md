@@ -108,7 +108,8 @@ The tools listed earlier in your instructions (<工具名>) act on an empty remo
 
 - 函数声明以 JSON 写入函数调用说明
 - 对话轮中的函数调用与结果 Part 转录为代码块文本：同一轮内相邻的调用合为一个 `function_calls` 块，相邻的结果合为一个 `function_results` 块
-- 代码块元素分别为 `{"name","arguments"}` 与 `{"name","response"}`
+- 函数结果按前置模型轮的函数调用顺序重排，单轮多个结果与连续的 `RoleTool` 轮同样重排，结果附带的媒体附件随对应结果移动
+- 代码块元素分别为 `{"name","arguments"}` 与 `{"name","response"}`；多调用批次仅返回部分结果时，对应结果附带不超过 512 字节的 `"arguments"` 以标明所属调用
 - 转录在上传附件与计算 WAA binding 之前完成
 
 ### 对话历史转录
@@ -309,6 +310,7 @@ field 19 的 thinking level 取值：
 | --- | --- |
 | `id` | 账户的应用 ID |
 | `trajectories[].tip` | 请求所用 API key 与到本轮回复为止的对话摘要合成的 SHA-256，不含明文 key |
+| `trajectories[].call_tip` | 请求所用 API key 与到本轮回复为止、函数调用改按服务生成的非空调用 ID 与名称计入的备选续接位置，不含调用或缺少 ID 时省略 |
 | `trajectories[].id` | trajectory ID |
 | `trajectories[].cursor` | `agency` 协议最近一轮末尾哨兵帧的游标整数，无游标时省略 |
 | `trajectories[].interaction_id` | `agency` 协议该 trajectory 对应的 `interactionId`，缺失时省略 |
@@ -316,7 +318,11 @@ field 19 的 thinking level 取值：
 | `trajectories[].history_groups` | 开启 trajectory 时转录在自定义指令中的开头分组数，没有转录时省略 |
 | `trajectories[].context` | trajectory 中最近一个说明文件的系统提示与函数声明的 SHA-256，没有说明文件时省略 |
 
-- 对话轮按连续的 model 轮与其余轮次分组，逐组累积 SHA-256 摘要。每组计入非思考正文 Part 直接连接后按空白归一的结果、函数调用的名称与键排序的参数、函数结果键排序的内容，其余 Part 去掉思考签名计入，内联数据以其 SHA-256 计入；调用 ID 不计入，客户端以不同格式回传同一回复时摘要相同
+- 对话轮按连续的 model 轮与其余轮次分组，逐组累积 SHA-256 摘要：
+  - 每组计入非思考正文 Part 直接连接后按空白归一的结果、函数调用的名称与键排序的参数、函数结果键排序的内容
+  - 其余 Part 去掉思考签名计入，内联数据以其 SHA-256 计入
+  - 调用 ID 不计入，客户端以不同格式回传同一回复时摘要相同
+  - 本轮回复含函数调用且均有非空调用 ID 时同时记入 `call_tip`，其中该模型轮的函数调用改按调用 ID 与名称计入；续接时优先匹配 `tip`，客户端补齐默认参数或 Responses `shell` / `local_shell` 投影空字段使 `tip` 失配时按 `call_tip` 匹配
 - 本轮回复完整结束、没有以 `malformed_function_call` 结束、没有调用被禁止的工作区内置工具、也没有在函数调用之后继续输出正文时，把“请求的对话 + 本轮回复的正文与函数调用”的续接位置写入该 trajectory，替换它之前的续接位置；最多保存 200 个 trajectory，超过时丢弃最早续接的
 - 新请求最后一组之前最近的 model 轮组与某个续接位置相同时，续接该 trajectory：field 1 只提交该组之后的轮次，field 21 为 trajectory ID；回复没有完整结束时删除该续接位置
 - 找不到时在账户的应用中开启新 trajectory，最后一组之前的对话轮转录在 field 9 或说明文件中，见第 3 节；包括新对话、重新生成、编辑或压缩过的历史、回到较早的回复另起分支、另一个 API key、上一轮回复没有完整结束或最后一组是 model 轮
@@ -337,7 +343,10 @@ field 19 的 thinking level 取值：
 
 两次请求都不带 `Authorization` 与 `X-Goog-Api-Key`。
 
-请求头顺序与官网一致：start 依次为 `user-agent`、`accept`、`accept-language`、`accept-encoding`、`referer`、`x-goog-hash`、`x-goog-upload-header-content-length`、`x-goog-upload-header-content-type`、`x-goog-upload-protocol`、`x-goog-upload-command`、`content-type`、`content-length: 0`、`origin`、`cookie`、`sec-fetch-*`、`te`；upload 依次为 `user-agent`、`accept`、`accept-language`、`accept-encoding`、`referer`、`content-type`、`x-goog-hash`、`x-goog-upload-command`、`x-goog-upload-offset`、`content-length`、`origin`、`cookie`、`sec-fetch-*`、`te`。
+请求头顺序与官网一致：
+
+- start：`user-agent`、`accept`、`accept-language`、`accept-encoding`、`referer`、`x-goog-hash`、`x-goog-upload-header-content-length`、`x-goog-upload-header-content-type`、`x-goog-upload-protocol`、`x-goog-upload-command`、`content-type`、`content-length: 0`、`origin`、`cookie`、`sec-fetch-*`、`te`
+- upload：`user-agent`、`accept`、`accept-language`、`accept-encoding`、`referer`、`content-type`、`x-goog-hash`、`x-goog-upload-command`、`x-goog-upload-offset`、`content-length`、`origin`、`cookie`、`sec-fetch-*`、`te`
 
 | 步骤 | 地址 | 请求头 | 正文 | 响应 |
 | --- | --- | --- | --- | --- |
@@ -552,11 +561,11 @@ Part 的 field 2 为文本，field 13 为 `1` 或 `true` 时是思考。只修�
    - 语言标记为 `function_calls`、`function_results`、`function_call`、`tool_calls`、`tool_call` 与 `tool_code` 的代码块暂缓，到以换行加 ```` ``` ```` 结束时再判定，流结束时补上结尾；围栏可以出现在行中
    - 其他代码块按原文输出为 text；可能是围栏开头的结尾反引号暂缓输出
    - 判定取代码块中的第一个 JSON 值。解码失败时修正后再解码一次：字符串中不合法转义（如 `\x27`，以及 `\u` 之后不是 4 位十六进制的 Windows 路径 `C:\users`）的反斜杠按字面字符，原始控制字符（如多行代码中的换行）按转义，去掉 `}` 或 `]` 前的尾随逗号
-   - 值为调用数组或单个调用对象时，每个元素输出为一个函数调用：调用 ID 为新的 UUID，`arguments` 为 `null` 或缺失时为 `{}`
+   - 值为调用数组或单个调用对象时，每个元素输出为一个函数调用：调用 ID 为新的 UUID，`arguments` 为 `null`、空串或缺失时为 `{}`，字符串形式的 JSON 对象自动解包，非 JSON 对象视为无效调用
    - `function_calls` 块接受任意函数名；其余标记的块只在函数均已声明时解码为调用，否则按原文输出
-   - `function_results` 块不输出；输出函数调用之后的正文不再输出
+   - `function_results` 块不输出；输出函数调用之后紧随其后仅隔空白的连续调用代码块一并解码，其余非空白正文与 `function_results` 不输出并立即截断
    - 无法解码的 `function_calls` 块不输出，回复记为 `malformed_function_call`
-7. 状态为 `1` 的步骤的 field 10 按工具处理：
+7. 状态为 `1` 的步骤先解码 `field 1` 对话轮，再按工具处理 `field 10`：
    - `search_web`：查询记入 `webSearchQueries`，每个 `[标题, 地址]` 记为一个网页来源块；同一步骤只记录一次
    - `ask_question` 且本轮还没有输出函数调用：各问题输出为正文，选项各占一行 `- <选项>`
    - `ask_question` 的问题为说明中交回函数调用的那句时不输出；此时本轮还没有输出函数调用且没有待闭合的调用代码块，则记为 `malformed_function_call`

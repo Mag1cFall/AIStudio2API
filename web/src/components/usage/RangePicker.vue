@@ -120,13 +120,21 @@ const weekdayFormat = computed<'narrow' | 'short'>(() =>
   locale.value.startsWith('zh') ? 'narrow' : 'short',
 )
 
+const presetGroups = [
+  { label: 'usage.rangeRecent' as const, items: relativePresets },
+  { label: 'usage.rangeCalendar' as const, items: calendarPresets },
+]
+
 // retentionFloor 是按分钟对齐的 90 天保留起点，与近 90 天预设保持一致
 const retentionFloor = computed(() => Math.floor(now.value.getTime() / 60_000) * 60_000 - retention)
-const retentionDay = computed(() => toCalendarDate(new Date(retentionFloor.value)))
+const retentionDayNum = computed(() => {
+  const d = new Date(retentionFloor.value)
+  return d.getFullYear() * 10_000 + (d.getMonth() + 1) * 100 + d.getDate()
+})
 
 // isBeforeRetentionDay 判断日历日期是否早于 90 天记录保留期所在日期
 function isBeforeRetentionDay(day: DateValue): boolean {
-  return day.compare(retentionDay.value) < 0
+  return day.year * 10_000 + day.month * 100 + day.day < retentionDayNum.value
 }
 
 const selectingEnd = computed(
@@ -301,13 +309,7 @@ function applyCustom(): void {
       >
         <div class="grid gap-4 sm:grid-cols-[1fr_1.1fr]">
           <div class="space-y-3">
-            <section
-              v-for="group in [
-                { label: 'usage.rangeRecent' as const, items: relativePresets },
-                { label: 'usage.rangeCalendar' as const, items: calendarPresets },
-              ]"
-              :key="group.label"
-            >
+            <section v-for="group in presetGroups" :key="group.label">
               <h4 class="mb-1.5 text-xs font-medium tracking-wide text-gray-500 uppercase">
                 {{ t(group.label) }}
               </h4>

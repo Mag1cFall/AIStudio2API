@@ -82,7 +82,10 @@ go run ./cmd/aistudio2api
 
 - 文件导入：`--storage-state`
 - Cookie 导入：`--cookie`、`--cookie-file` 或 `--cdp`，账户邮箱按 Cookie 识别，也可用一个 `--email` 指定；`--authuser N` 选择 Cookie 中第 N 个 Google 会话（官网 `/u/N/`）的账户并验证其邮箱；只保留 google.com 及其子域的 Cookie，缺少 `__Secure-1PSID`、`SAPISID`、`__Secure-1PAPISID` 或 `__Secure-3PAPISID` 时报告缺少的 Cookie
-- `--cdp` 接受 `host:port`、HTTP 调试地址或浏览器级 `ws://` 地址：Chromium 经 CDP `Storage.getCookies` 读取全部未分区 Cookie；Firefox 内核浏览器（`/json/version` 无 CDP 信息、产品名为 Firefox，或 `ws://` 根路径与 `/session`）经 WebDriver BiDi `session.new` 与 `storage.getCookies` 按默认用户上下文和 `https://aistudio.google.com` 的 `storageKey` 分区读取，同键保留先出现的未分区项，排除第三方站点与其余容器的 Cookie
+- `--cdp` 接受 `host:port`、HTTP 调试地址或浏览器级 `ws://` 地址：
+  - Chromium 经 CDP `Storage.getCookies` 读取全部未分区 Cookie
+  - Firefox 内核浏览器（`/json/version` 无 CDP 信息、产品名为 Firefox，或 `ws://` 根路径与 `/session`）经 WebDriver BiDi `session.new` 与 `storage.getCookies` 按默认用户上下文和 `https://aistudio.google.com` 的 `storageKey` 分区读取
+  - 同键保留先出现的未分区项，排除第三方站点与其余容器的 Cookie
 - 管理页面导入 Cookie 只需粘贴 Cookie 或选择 Cookie 文件：页面在粘贴或输入停顿后自动识别，服务以 Cookie 打开 AI Studio 对话页，从页面全局数据 `oPEP7c` 读取登录账户邮箱，再读取 `ListModels` 确认可用；页面转到登录页时返回 `signed_out`；账户池中已有的账户标为 `imported`，其中需要重新登录的另标 `sign_in_required` 并默认勾选，导入时原地更新该账户，冷却与运行状态保留
 - 管理页面的添加、导入与重新登录在服务端的账户任务中运行（`internal/api/account_tasks.go`）：请求返回 202 与任务后对话框即关闭，任务在请求结束后继续运行，逐个处理账户并把每个账户的状态、当前步骤、错误码与原因推送到管理事件流的 `account_tasks`，账户页据此显示任务行；浏览器登录任务带登录窗口 ID，页内登录窗口隐藏或页面刷新后以同一 ID 重新连接
 - “从指纹浏览器导入”从本机进程命令行找出带 `--remote-debugging-port` 的浏览器（端口为 0 时读取 Chromium 用户数据目录的 `DevToolsActivePort` 或外部 Firefox profile 目录的 `WebDriverBiDiServer.json`，不给端口值时按 Firefox 默认端口 9222），逐个读取 Cookie 并识别账户，列出可导入、已导入与未登录的浏览器
@@ -392,8 +395,8 @@ Camoufox 运行中与服务的 WebDriver BiDi 连接断开时，服务最多等 
 
 - `LISTEN_ADDR`：HTTP 服务监听地址；端口被 Windows 保留（Hyper-V、WSL2 或 Docker 的 WinNAT 保留端口段）时改用其后第一个可监听的端口，管理页面顶部显示改用的地址
 - `PREVIEW_LISTEN_ADDR`：只提供 `/shim.html`；端口与 `LISTEN_ADDR` 不同，无法监听时改用同一主机上的空闲端口，实际地址为管理端配置中的 `active_preview_listen_addr`；管理进程重启后生效
-- `PROXY_API_KEY`：多个用逗号分隔
-- `API_KEY_ACCOUNTS`：逗号分隔，每项以最后一个 `:` 分成 `PROXY_API_KEY` 中的 key 与以 `|` 分隔的账户 ID，该 key 的请求与文件上传只在这些账户中选号；未列出的 key 可用全部账户；只有 `PROXY_API_KEY` 中的 key 的项起作用；保存后立即生效，同时修改 `PROXY_API_KEY` 时，管理服务重启前仍被接受的 key 沿用原来的绑定
+- `PROXY_API_KEY`：多个用逗号分隔；保存后立即生效
+- `API_KEY_ACCOUNTS`：逗号分隔，每项以最后一个 `:` 分成 `PROXY_API_KEY` 中的 key 与以 `|` 分隔的账户 ID，该 key 的请求、文件与视频资源只在这些账户范围内生效；未列出的 key 可用全部账户；只有 `PROXY_API_KEY` 中的 key 的项起作用；保存后立即生效，在途请求沿用准入时的账户绑定
 - `AUTO_START`：失败时记录 `ERROR` 日志，管理服务继续运行；账户与配置以外的原因失败时以 5 秒起、翻倍至 5 分钟的间隔重试，手动启动或停止后结束重试
 - `HIDE_DOCK_ICON`：macOS 桌面版以 Accessory 激活策略启动，只显示菜单栏图标；设置页保存后管理页面向桌面壳发送 `dock:hide` 或 `dock:show`，桌面壳在主线程切换激活策略
 - `REQUEST_BODY_LOG`：保存 POST 请求与响应正文，各截断到 64 KiB，只保留最近 1000 条；保存后立即生效
@@ -681,7 +684,7 @@ Worker 容量由热池目标、活动上限和单账户并发共同约束。
 - `RetryInfo` 与 `Retry-After` 提供的重试时间优先；同范围已有更晚恢复的冷却时保留它
 - 错误列出的额度项上限全部为 0（`limit: 0`）时冷却类型为无配额，期限同样按上述规则
 - 全局范围由额度元数据确认，其余错误只冷却失败模型或能力 scope；正文后的额度错误与 Live 会话错误使用同一规则
-- 订阅模型遇到额度错误时，后台立即刷新该账户的权益与目录，同一账户每分钟最多一次
+- 收到不带周期、重试时间与限额详情的 429 时，后台刷新该账户的权益与目录，同一账户每分钟最多一次；档位变化时清除该账户的短期限额冷却
 
 全部候选账户都在冷却，且本请求累计排队已到 1 分钟、最早恢复晚于剩余时长或最早恢复的是权限拒绝冷却时，套餐限额、每日限额与权限拒绝冷却中的账户仍接收请求。上游按每个请求判定是否放行：额度用尽后较短的请求仍可能完成，权限拒绝也是间歇出现。
 
@@ -789,6 +792,14 @@ Worker 容量由热池目标、活动上限和单账户并发共同约束。
 - 节点写入在释放节点表的锁之后按顺序提交，提交期间其他续接与查询照常进行
 - 对话库与续接状态库在服务就绪后交还空闲页，请求账本在后台清理过期记录后交还
 - Drive 文件、视频任务和产物文件的账户绑定写入 `runtime-state.json`，重启后仍可轮询和下载
+
+请求账本（`runtime/requests.db`）：
+
+- 表结构只维护 `internal/requestdb/requestdb.go` 中的一份 `schema`，不写按版本的 migration；打开数据库时由 `internal/sqlitedb` 与 `schema` 对齐：
+  - 明细表 `requests` 与正文表 `request_bodies` 缺少的列按 `schema` 的列定义以 `ALTER TABLE ... ADD COLUMN` 补齐（新增列须带默认值）
+  - 汇总表 `hours` 与 `days` 是可从 `requests` 重算的派生表，建表定义变化时删掉重建，随后从 `requests` 逐日重算；服务器本地时区变化导致 `days` 起点不对齐，或 `requests` 非空而汇总表为空时同样从 `requests` 重建
+  - 索引定义变化时删掉重建；`schema` 中不再定义的表、索引、视图与触发器一并删除
+- 明细与汇总的维度列只收请求发生时就确定、用于用量页筛选与分组的事实（当前为模型、账户、通道、协议、状态、API key 六个维度）；限额、预算、分组、用户这类业务状态不进入账本
 
 新增上游能力从 `internal/aistudio` 开始：编码真实数组槽位、解码服务器事件，再由 `internal/api` 投影到公开协议。模型方法、上下文、输出上限、工具、声音、图片规格和视频规格均来自实时 `ListModels`。
 
@@ -1028,15 +1039,18 @@ Linux 命令行版与 Docker 镜像中的程序由 `zig cc` 以 musl 静态链�
 
 | 步骤 | 行为 |
 | --- | --- |
-| 读取版本 | `GET /api/update` 读取 `https://api.github.com/repos/Mag1cFall/AIStudio2API/releases/latest`，结果缓存一小时，`?refresh=1` 立即重新读取；请求经 `PROXY` 的第一个代理，未设置时经系统代理 |
+| 读取版本 | `GET /api/update` 经 `https://github.com/Mag1cFall/AIStudio2API/releases/latest` 跳转提取最新正式版本号，再读取 `https://github.com/Mag1cFall/AIStudio2API/releases.atom` 获取更新说明与发布时间，结果缓存一小时，`?refresh=1` 立即重新读取；请求经 `PROXY` 的第一个代理，未设置时经系统代理 |
 | 更新方式 | 链接时写入更新管理方的构建为 `managed`；当前版本为正式版本号时为 `binary`；源码构建的伪版本、`(devel)` 与带 `+dirty` 的版本为 `development`；存在 `/.dockerenv` 或 `/run/.containerenv` 时为 `container` |
-| 下载与校验 | `POST /api/update` 只在 `binary` 且有更新版本时执行，按当前系统与架构下载 `aistudio2api-<版本>-<系统>-<架构>.zip`（Windows）或 `.tar.gz`，macOS 桌面版下载 `aistudio2api-<版本>-darwin-universal.zip`，Linux 桌面版下载 `aistudio2api-<版本>-linux-<架构>.AppImage` 或 `.deb`，与 Release 资产的 `digest` 核对一致后取出其中的可执行文件或 `AIStudio2API.app` |
-| 替换 | `minio/selfupdate` 替换当前可执行文件，失败时恢复原文件；Windows 上原文件改名为 `.aistudio2api.exe.old` |
+| 下载 | `POST /api/update` 只在 `binary` 且有更新版本时执行，经 `https://github.com/Mag1cFall/AIStudio2API/releases/download/<版本>/<文件名>` 下载当前系统与架构的发布包；命令行版与 Windows 桌面版从中取出可执行文件，macOS 桌面版将 zip 交给 Wails 更新器，Linux 桌面版直接使用下载的 AppImage 或 deb |
+| 替换 | `replaceExecutable` 先解析符号链接定位真实可执行文件，在同目录写出 `.<文件名>.new`，把原文件改名为 `.<文件名>.old` 后换入新文件，失败时恢复原文件；Windows 上原文件改名为 `.aistudio2api.exe.old` 并隐藏，重启后由 `removeReplacedExecutables` 清理 |
 | 重启 | 返回 202 后按收到 SIGTERM 的顺序停止 HTTP 服务、生成服务与 Camoufox（HTTP 服务最多等待进行中的连接 10 秒，之后断开），再以原参数加 `-open-ui=false` 启动新程序：Windows 上新进程沿用当前控制台，其他系统以 exec 替换当前进程 |
 | 桌面版替换与重启 | Windows 与 macOS 桌面版经 Wails 更新器把新版本暂存到系统临时目录，返回 202 后启动更新辅助进程并按上一行的顺序退出；辅助进程等待原进程结束（最多 30 秒），替换可执行文件或 `AIStudio2API.app`，启动新版本后删除备份与暂存文件 |
-| Linux 桌面版替换与重启 | 从 AppImage 运行时把新版本写到 `APPIMAGE` 所在目录后改名覆盖原文件；deb 安装时经 `pkexec apt-get install` 安装，桌面环境弹出管理员认证；返回 202 后启动等待原进程结束的 `sh`，按收到 SIGTERM 的顺序退出，原进程结束后以无参数启动 AppImage 文件或 `/usr/bin/aistudio2api`，与 Windows 和 macOS 一样显示主窗口 |
+| Linux 桌面版替换与重启 | 从 AppImage 运行时把新版本写到 `APPIMAGE` 所在目录后改名覆盖原文件；deb 安装时经 `pkexec apt-get install` 安装，桌面环境弹出管理员认证 |
 
 `managed`、`development`、`container` 与已是最新版本时 `POST /api/update` 返回 409；页面每秒读取 `/api/status`，版本变化或返回 401 时刷新。
+
+- 下载的发布包按当前系统与架构为 `aistudio2api-<版本>-<系统>-<架构>.zip`（Windows）或 `.tar.gz`，macOS 桌面版为 `aistudio2api-<版本>-darwin-universal.zip`，Linux 桌面版为 `aistudio2api-<版本>-linux-<架构>.AppImage` 或 `.deb`
+- Linux 桌面版返回 202 后启动等待原进程结束的 `sh`，按收到 SIGTERM 的顺序退出，原进程结束后以无参数启动 AppImage 文件或 `/usr/bin/aistudio2api`，与 Windows 和 macOS 一样显示主窗口
 
 分发方从源码编译时用两个链接参数写入版本号与更新管理方：
 

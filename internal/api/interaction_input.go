@@ -374,8 +374,8 @@ func (request interactionRequest) toGenerateRequest(id string) (aistudio.Generat
 			if _, ok := outputAudioEncodings[format.MIME]; format.MIME != "" && !ok {
 				return generate, fmt.Errorf("audio mime_type must be audio/wav, audio/l16, audio/mp3, audio/ogg_opus, audio/alaw or audio/mulaw")
 			}
-			if format.SampleRate < 0 || format.BitRate < 0 {
-				return generate, fmt.Errorf("audio sample_rate and bit_rate must not be negative")
+			if err := validateAudioFormat(format.SampleRate, format.BitRate); err != nil {
+				return generate, fmt.Errorf("audio %w", err)
 			}
 			generate.Config.ResponseModalities = append(generate.Config.ResponseModalities, aistudio.ResponseModalityAudio)
 		case "image":

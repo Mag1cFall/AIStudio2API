@@ -1,23 +1,28 @@
-import { markRaw } from 'vue'
+import { markRaw, ref } from 'vue'
 import MarkdownIt, { type Env, type Token } from 'markdown-it'
-import katexPlugin from '@vscode/markdown-it-katex'
 import { gfmLinkify } from '@/markdown'
-import './katex.scss'
 import type { Support } from './types'
 
-// KaTeX 的正文与变量字体在模块载入时开始下载，公式首次出现时字体已就绪，不因字体晚到而重排
-for (const font of ['1em KaTeX_Main', 'italic 1em KaTeX_Math']) void document.fonts.load(font)
+// katexVersion 在 KaTeX 插件就绪后递增，触发已渲染的正文重新解析
+export const katexVersion = ref(0)
 
-// markdown 是 Playground 正文解析器：原始 HTML 按文本转义，公式由 KaTeX 渲染
+// markdown 是 Playground 正文解析器：原始 HTML 按文本转义，公式在 KaTeX 插件就绪后由它渲染
 const markdown = new MarkdownIt({ linkify: true, breaks: false, html: false })
 gfmLinkify(markdown)
-const katex = (katexPlugin as unknown as { default?: typeof katexPlugin }).default ?? katexPlugin
-markdown.use(katex, { throwOnError: false, enableBareBlocks: true })
 markdown.renderer.rules.link_open = (tokens, index, options, _env, self) => {
   tokens[index]!.attrSet('target', '_blank')
   tokens[index]!.attrSet('rel', 'noopener noreferrer')
   return self.renderToken(tokens, index, options)
 }
+
+// KaTeX 插件、样式与常用数学字体随本模块开始载入，是独立分块，就绪后递增 katexVersion
+void Promise.all([import('@vscode/markdown-it-katex'), import('./katex.scss')]).then(([module]) => {
+  const katex =
+    (module.default as unknown as { default?: typeof module.default }).default ?? module.default
+  markdown.use(katex, { throwOnError: false, enableBareBlocks: true })
+  for (const font of ['1em KaTeX_Main', 'italic 1em KaTeX_Math']) void document.fonts.load(font)
+  katexVersion.value += 1
+})
 
 // MarkdownNode 是正文的渲染节点：块元素、块内行内 HTML、代码块或整段 HTML 的块
 export type MarkdownNode =
@@ -111,15 +116,22 @@ function parseBlocks(text: string, base: number, firstKey: number, env: Env): Bl
   return blocks
 }
 
-// IncrementalMarkdown 增量解析流式正文：原文只在末尾增长且不含引用定义时，只重新解析最后一个顶层块之后的部分，之前的块保持同一对象；含引用定义时整篇解析
+// IncrementalMarkdown 增量解析流式正文：原文只在末尾增长且不含引用定义时，只重新解析最后一个顶层块之后的部分，之前的块保持同一对象；含引用定义或公式插件刚就绪时整篇解析
 export class IncrementalMarkdown {
   private text = ''
   private blocks: Block[] = []
   private references = false
+  private katexSeq = 0
 
   render(text: string): Block[] {
+    const version = katexVersion.value
     const last = this.blocks.at(-1)
-    if (last !== undefined && !this.references && text.startsWith(this.text)) {
+    if (
+      last !== undefined &&
+      !this.references &&
+      this.katexSeq === version &&
+      text.startsWith(this.text)
+    ) {
       const env: Env = {}
       const tail = parseBlocks(text.slice(last.offset), last.offset, last.key, env)
       if (env.references === undefined) {
@@ -131,6 +143,7 @@ export class IncrementalMarkdown {
     const env: Env = {}
     this.blocks = parseBlocks(text, 0, 0, env)
     this.references = env.references !== undefined
+    this.katexSeq = version
     this.text = text
     return this.blocks
   }

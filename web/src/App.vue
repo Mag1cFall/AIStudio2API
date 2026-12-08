@@ -1,7 +1,18 @@
 <script setup lang="ts">
 defineProps<{ adminUsername?: string }>()
 const emit = defineEmits<{ logout: [] }>()
-import { computed, defineAsyncComponent, h, onMounted, ref, useTemplateRef, watch } from 'vue'
+import {
+  computed,
+  defineAsyncComponent,
+  h,
+  onActivated,
+  onDeactivated,
+  onMounted,
+  onUnmounted,
+  ref,
+  useTemplateRef,
+  watch,
+} from 'vue'
 import type { AsyncComponentLoader } from 'vue'
 import {
   DropdownMenuContent,
@@ -15,14 +26,17 @@ import { useConsole } from '@/console'
 import { useI18n, type TranslationKey } from '@/i18n'
 import { elapsedText, serverTime, useSecondClock } from '@/elapsed'
 import type { ServiceTransition, TabID } from '@/types'
+import AutoDismissRow from '@/components/AutoDismissRow.vue'
 import CamoufoxBanner from '@/components/CamoufoxBanner.vue'
 import UiDisclosure from '@/components/UiDisclosure.vue'
 import LogsPanel from '@/components/LogsPanel.vue'
 import PageBoundary from '@/components/PageBoundary.vue'
 import ThemeToggle from '@/components/ThemeToggle.vue'
 import UiIcon from '@/components/UiIcon.vue'
-import { useClampToggle } from '@/clamp'
+import { useNoticeClamp } from '@/clamp'
+import { editable } from '@/keyboard'
 import { afterTask } from '@/lazy'
+import { useHorizontalNavFade } from '@/navScroll'
 import { readPreference, writePreference } from '@/preference'
 import { useTabParam } from '@/url'
 import { useRoute, useRouter } from 'vue-router'
@@ -44,13 +58,41 @@ function lazyPanel(loader: AsyncComponentLoader) {
     },
   })
 }
-const UsagePanel = lazyPanel(() => import('@/components/UsagePanel.vue'))
-const VersionPanel = lazyPanel(() => import('@/components/VersionPanel.vue'))
-const AccessPanel = lazyPanel(() => import('@/components/AccessPanel.vue'))
-const AccountsPanel = lazyPanel(() => import('@/components/AccountsPanel.vue'))
-const ModelsTable = lazyPanel(() => import('@/components/ModelsTable.vue'))
-const RequestsPanel = lazyPanel(() => import('@/components/RequestsPanel.vue'))
-const SettingsPanel = lazyPanel(() => import('@/components/SettingsPanel.vue'))
+// panelLoaders 是按需加载的各页面与试用页模块加载器，供组件挂载与侧栏悬停/聚焦预取共用
+const panelLoaders: Partial<Record<TabID, AsyncComponentLoader>> = {
+  accounts: () => import('@/components/AccountsPanel.vue'),
+  access: () => import('@/components/AccessPanel.vue'),
+  models: () => import('@/components/ModelsTable.vue'),
+  requests: () => import('@/components/RequestsPanel.vue'),
+  usage: () => import('@/components/UsagePanel.vue'),
+  settings: () => import('@/components/SettingsPanel.vue'),
+  version: () => import('@/components/VersionPanel.vue'),
+  playground: () =>
+    Promise.all([
+      import('@/playground/StudioLayout.vue'),
+      import('@/playground/PlaygroundPage.vue'),
+    ]).then(([, page]) => page),
+}
+const prefetchedTabs = new Set<TabID>()
+
+// prefetchTab 在悬停或键盘聚焦侧栏项时预取对应页面代码，失败时允许下次重试
+function prefetchTab(tab: TabID): void {
+  if (prefetchedTabs.has(tab)) return
+  const loader = panelLoaders[tab]
+  if (loader === undefined) return
+  prefetchedTabs.add(tab)
+  void loader().catch(() => {
+    prefetchedTabs.delete(tab)
+  })
+}
+
+const UsagePanel = lazyPanel(panelLoaders.usage!)
+const VersionPanel = lazyPanel(panelLoaders.version!)
+const AccessPanel = lazyPanel(panelLoaders.access!)
+const AccountsPanel = lazyPanel(panelLoaders.accounts!)
+const ModelsTable = lazyPanel(panelLoaders.models!)
+const RequestsPanel = lazyPanel(panelLoaders.requests!)
+const SettingsPanel = lazyPanel(panelLoaders.settings!)
 const validTabs: TabID[] = [
   'logs',
   'accounts',
@@ -94,6 +136,8 @@ function openTab(tab: TabID): void {
   else selectTab(tab)
 }
 const navigationBar = ref<HTMLElement | null>(null)
+const navFadeRight = useHorizontalNavFade(navigationBar)
+const mainEl = useTemplateRef<HTMLElement>('mainEl')
 
 // wideQuery 匹配导航纵向排列的宽屏
 const wideQuery = window.matchMedia('(min-width: 48rem)')
@@ -167,6 +211,9 @@ const {
   loading,
   errors,
   notice,
+  floatBottomOffset,
+  settingsUnsaved,
+  disconnected,
   pendingDelete,
   serviceState,
   startPending,
@@ -175,6 +222,7 @@ const {
   closeNotice,
   loadAccountData,
   loadRequestData,
+  refreshingRequests,
   updateAccount,
   deleteAccounts,
   undoDelete,
@@ -197,21 +245,12 @@ const deletedNotice = computed(() => {
     : t('accounts.deletedCount').replace('{count}', String(accounts.length))
 })
 const noticeBody = useTemplateRef<HTMLElement>('noticeBody')
-// noticeOpen 是提示是否显示全文
-const noticeOpen = ref(false)
-// noticeClamped 是提示正文当前是否截断为三行，收起过渡结束后才截断
-const noticeClamped = useClampToggle(noticeBody, noticeOpen, 3)
-// noticeClipped 是提示正文是否超过三行
-const noticeClipped = ref(false)
-watch(
-  noticeText,
-  () => {
-    noticeOpen.value = false
-    noticeClipped.value =
-      noticeBody.value !== null && noticeBody.value.scrollHeight > noticeBody.value.clientHeight
-  },
-  { flush: 'post' },
-)
+// noticeOpen、noticeClamped、noticeClipped 管理提示正文的展开收起与三行超行判定
+const {
+  open: noticeOpen,
+  clamped: noticeClamped,
+  clipped: noticeClipped,
+} = useNoticeClamp(noticeBody, noticeText)
 
 const navigation: { id: TabID; label: TranslationKey; icon: IconName }[] = [
   { id: 'logs', label: 'nav.logs', icon: 'logs' },
@@ -225,7 +264,7 @@ const navigation: { id: TabID; label: TranslationKey; icon: IconName }[] = [
   { id: 'version', label: 'nav.version', icon: 'version' },
 ]
 
-// camoufoxInTask 表示账户页的浏览器登录任务行正在显示 Camoufox 下载进度，此时不再显示顶部横幅
+// camoufoxInTask 表示账户页的浏览器登录任务行正在显示 Camoufox 下载进度，此时不再单独显示下载卡片
 const camoufoxInTask = computed(
   () =>
     currentTab.value === 'accounts' &&
@@ -237,17 +276,21 @@ const switching = computed(
   () => serviceState.value === 'launching' || serviceState.value === 'stopping',
 )
 const statusColor = computed(() => {
+  if (disconnected.value) return 'bg-amber-400 animate-pulse'
   if (serviceState.value === 'running') return 'bg-green-500'
   if (switching.value) return 'bg-cyan-400 animate-pulse'
   return 'bg-gray-600'
 })
 const statusTextColor = computed(() => {
+  if (disconnected.value) return 'text-amber-300'
   if (serviceState.value === 'running') return 'text-green-400'
   if (switching.value) return 'text-cyan-300'
   return 'text-gray-500'
 })
 // serviceStateLabel 是生成服务状态在当前语言下的文案
-const serviceStateLabel = computed(() => t(`state.${serviceState.value}`))
+const serviceStateLabel = computed(() =>
+  disconnected.value ? t('app.reconnecting') : t(`state.${serviceState.value}`),
+)
 // serviceStates 是状态区可能显示的服务状态，各状态文案叠放在同一格，宽度取最长的一项
 const serviceStates = ['running', 'launching', 'stopping', 'stopped', 'unavailable'] as const
 // transitionLabels 是生成服务各启动与停止步骤的文字
@@ -275,13 +318,59 @@ const transitionElapsed = computed(() => {
   return elapsedText(since === undefined ? now.value : serverTime(since), now.value, locale.value)
 })
 
-// logout 先在当前会话内提交等待中的删除再退出登录
-async function logout(): Promise<void> {
-  await commitDelete()
+// handleStartService 在 0 账户时引导前往账户页，其余情况启动生成服务
+function handleStartService(): void {
+  if (!loading.accounts && visibleAccounts.value.length === 0) {
+    openTab('accounts')
+    showNotice(logText('请先添加一个可用账户'), 'info')
+    return
+  }
+  void startService()
+}
+
+// logout 交由根组件在确认未保存设置后提交待删账户并退出登录
+function logout(): void {
   emit('logout')
 }
 
-onMounted(revealCurrentTab)
+// updateTitle 随当前页面与界面语言更新浏览器标签页标题，与 API 试用页保持同一分隔符
+function updateTitle(): void {
+  if (route.name !== 'console') return
+  const item = navigation.find((entry) => entry.id === currentTab.value)
+  document.title = item ? `${t(item.label)} | AIStudio2API` : 'AIStudio2API'
+}
+watch([currentTab, locale, () => route.name], updateTitle, { immediate: true, flush: 'post' })
+
+// onGlobalKeydown 在非输入态且无弹窗打开时按 / 聚焦当前页的搜索框
+function onGlobalKeydown(event: KeyboardEvent): void {
+  if (route.name !== 'console') return
+  if (event.key !== '/' || event.ctrlKey || event.metaKey || event.altKey || event.isComposing)
+    return
+  if (editable(event.target)) return
+  if (document.querySelector('[role="dialog"], [role="alertdialog"], .modal-overlay') !== null)
+    return
+  const input = mainEl.value?.querySelector<HTMLInputElement>('input[type="search"]')
+  if (!input || input.disabled || input.offsetParent === null) return
+  event.preventDefault()
+  input.focus()
+  input.select()
+}
+
+onMounted(() => {
+  revealCurrentTab()
+  window.addEventListener('keydown', onGlobalKeydown)
+})
+onActivated(() => {
+  updateTitle()
+  window.addEventListener('keydown', onGlobalKeydown)
+})
+onDeactivated(() => {
+  window.removeEventListener('keydown', onGlobalKeydown)
+  void commitDelete()
+})
+onUnmounted(() => {
+  window.removeEventListener('keydown', onGlobalKeydown)
+})
 </script>
 
 <template>
@@ -356,7 +445,8 @@ onMounted(revealCurrentTab)
 
       <nav
         ref="navigationBar"
-        class="flex w-full min-w-0 gap-1 overflow-x-auto p-2 [grid-area:nav] md:flex-col md:overflow-x-hidden md:overflow-y-auto"
+        class="nav-scroll-x flex w-full min-w-0 gap-1 overflow-x-auto p-2 [grid-area:nav] md:flex-col md:overflow-x-hidden md:overflow-y-auto"
+        :class="{ 'nav-fade-right': navFadeRight }"
       >
         <button
           v-for="item in navigation"
@@ -369,6 +459,8 @@ onMounted(revealCurrentTab)
           ]"
           type="button"
           :aria-current="currentTab === item.id ? 'page' : undefined"
+          @pointerenter="prefetchTab(item.id)"
+          @focus="prefetchTab(item.id)"
           @click="openTab(item.id)"
         >
           <UiIcon :name="item.icon" :size="16" class="shrink-0" />
@@ -377,17 +469,34 @@ onMounted(revealCurrentTab)
           }}</span>
           <span
             v-if="item.id === 'version' && update?.available"
+            v-tooltip="t('version.available').replace('{version}', update.latest!)"
             class="size-2 shrink-0 rounded-full bg-amber-400 md:ml-auto"
-            aria-hidden="true"
-            :title="t('version.available').replace('{version}', update.latest!)"
-          />
+            ><span class="sr-only">{{
+              t('version.available').replace('{version}', update.latest!)
+            }}</span></span
+          >
+          <span
+            v-else-if="item.id === 'settings' && settingsUnsaved"
+            v-tooltip="t('settings.unsavedBar')"
+            class="size-2 shrink-0 rounded-full bg-amber-400 md:ml-auto"
+            ><span class="sr-only">{{ t('settings.unsavedBar') }}</span></span
+          >
         </button>
       </nav>
 
       <div class="min-w-0 overflow-hidden border-t border-line p-2 [grid-area:status] md:p-4">
         <div class="flex min-h-6 items-center justify-between gap-2 md:mb-4">
           <div
-            v-if="transitionStep"
+            v-if="disconnected"
+            class="flex min-w-0 flex-1 items-center gap-2 text-sm text-amber-300"
+            role="status"
+          >
+            <span v-tooltip.overflow="t('app.reconnecting')" class="truncate">{{
+              t('app.reconnecting')
+            }}</span>
+          </div>
+          <div
+            v-else-if="transitionStep"
             class="flex min-w-0 flex-1 justify-between gap-2 text-sm"
             :class="statusTextColor"
           >
@@ -416,12 +525,12 @@ onMounted(revealCurrentTab)
             </span>
           </div>
           <button
-            v-if="serviceState === 'stopped' || serviceState === 'unavailable'"
-            :class="{ invisible: serviceState === 'unavailable' }"
+            v-if="serviceState === 'stopped' || serviceState === 'unavailable' || disconnected"
+            :class="{ invisible: serviceState === 'unavailable' || disconnected }"
             class="flex shrink-0 items-center gap-1.5 rounded bg-green-600 px-3 py-1 text-xs font-bold text-white shadow transition hover:bg-green-500 disabled:opacity-50 md:hidden"
             type="button"
-            :disabled="startPending || stopPending"
-            @click="startService"
+            :disabled="startPending || stopPending || disconnected"
+            @click="handleStartService"
           >
             <UiIcon :name="startPending ? 'spinner' : 'play'" :size="13" />
             {{ t('app.start') }}
@@ -441,12 +550,12 @@ onMounted(revealCurrentTab)
           </button>
         </div>
         <button
-          v-if="serviceState === 'stopped' || serviceState === 'unavailable'"
-          :class="{ invisible: serviceState === 'unavailable' }"
+          v-if="serviceState === 'stopped' || serviceState === 'unavailable' || disconnected"
+          :class="{ invisible: serviceState === 'unavailable' || disconnected }"
           class="hidden w-full items-center justify-center gap-2 rounded bg-green-600 py-2 font-bold text-white shadow transition hover:bg-green-500 disabled:opacity-50 md:flex"
           type="button"
-          :disabled="startPending || stopPending"
-          @click="startService"
+          :disabled="startPending || stopPending || disconnected"
+          @click="handleStartService"
         >
           <UiIcon :name="startPending ? 'spinner' : 'play'" :size="16" />
           {{ t('app.start') }}
@@ -484,7 +593,7 @@ onMounted(revealCurrentTab)
       ></div>
     </aside>
 
-    <main class="@container flex min-h-0 min-w-0 flex-1 flex-col bg-canvas">
+    <main ref="mainEl" class="@container flex min-h-0 min-w-0 flex-1 flex-col bg-canvas">
       <div
         v-if="config?.reserved_listen_addr"
         role="alert"
@@ -496,11 +605,6 @@ onMounted(revealCurrentTab)
             .replace('{active}', config.active_listen_addr)
         }}
       </div>
-      <CamoufoxBanner
-        v-if="status && !camoufoxInTask"
-        :camoufox="status.camoufox"
-        @retry="retryCamoufox"
-      />
       <div
         v-if="config?.invalid.length"
         role="alert"
@@ -562,6 +666,7 @@ onMounted(revealCurrentTab)
             :cooldowns="cooldowns"
             :requests="requests"
             :loading="loading.requests || loading.cooldowns"
+            :refreshing="refreshingRequests"
             :cooldown-error="errors.cooldowns"
             :request-error="errors.requests"
             @refresh="loadRequestData"
@@ -593,68 +698,93 @@ onMounted(revealCurrentTab)
           />
         </KeepAlive>
       </PageBoundary>
+      <div
+        id="app-float-stack"
+        class="pointer-events-none fixed right-5 bottom-5 left-5 z-50 flex flex-col items-end gap-2 transition-transform duration-150 ease-out sm:left-auto sm:max-w-md"
+        :style="
+          floatBottomOffset > 0
+            ? { transform: `translateY(${20 - floatBottomOffset}px)` }
+            : undefined
+        "
+      >
+        <CamoufoxBanner
+          v-if="status && !camoufoxInTask"
+          :camoufox="status.camoufox"
+          @retry="retryCamoufox"
+        />
+        <Transition name="notice">
+          <AutoDismissRow
+            v-if="notice.message"
+            tag="div"
+            :active="notice.tone !== 'error'"
+            :duration="3200"
+            :bar="false"
+            :reset-key="notice.id"
+            role="status"
+            class="pointer-events-auto flex max-w-full items-start gap-2 rounded border bg-panel py-3 pr-2 pl-4 text-sm shadow-xl"
+            :class="
+              notice.tone === 'error'
+                ? 'border-red-500/50 text-red-300'
+                : notice.tone === 'info'
+                  ? 'border-line-strong text-gray-200'
+                  : 'border-green-500/50 text-green-300'
+            "
+            @dismiss="closeNotice(notice.id)"
+          >
+            <UiDisclosure v-if="noticeClipped" v-model="noticeOpen" />
+            <p
+              ref="noticeBody"
+              class="min-w-0 flex-1 break-words"
+              :class="noticeClamped ? 'line-clamp-3' : 'max-h-[40vh] overflow-y-auto'"
+            >
+              {{ noticeText }}
+            </p>
+            <button
+              v-tooltip="t('common.close')"
+              type="button"
+              class="-my-1 shrink-0 rounded p-1 text-gray-500 transition hover:bg-raised hover:text-gray-200"
+              :aria-label="t('common.close')"
+              @click="closeNotice()"
+            >
+              <UiIcon name="close" :size="14" />
+            </button>
+          </AutoDismissRow>
+        </Transition>
+        <Transition name="notice">
+          <AutoDismissRow
+            v-if="pendingDelete"
+            tag="div"
+            :active="true"
+            :duration="6000"
+            :reset-key="pendingDelete.id"
+            class="pointer-events-auto flex max-w-full items-center gap-2 overflow-hidden rounded border border-line-strong bg-panel py-3 pr-2 pl-4 text-sm text-gray-200 shadow-xl"
+            role="status"
+            @dismiss="commitDelete(false, pendingDelete.id)"
+          >
+            <span v-tooltip.overflow="deletedNotice" class="mr-2 min-w-0 truncate">{{
+              deletedNotice
+            }}</span>
+            <button
+              type="button"
+              class="flex shrink-0 items-center gap-1.5 rounded px-2 py-1 font-medium text-blue-400 hover:bg-raised"
+              @click="undoDelete"
+            >
+              <UiIcon name="undo" :size="14" />
+              {{ t('common.undo') }}
+            </button>
+            <button
+              v-tooltip="t('common.close')"
+              type="button"
+              class="shrink-0 rounded p-1 text-gray-500 transition hover:bg-raised hover:text-gray-200"
+              :aria-label="t('common.close')"
+              @click="commitDelete()"
+            >
+              <UiIcon name="close" :size="14" />
+            </button>
+          </AutoDismissRow>
+        </Transition>
+      </div>
     </main>
-
-    <div
-      class="pointer-events-none fixed right-5 bottom-5 left-5 z-50 flex flex-col items-end gap-2 sm:left-auto sm:max-w-md"
-    >
-      <Transition name="notice">
-        <div
-          v-if="notice.message"
-          role="status"
-          class="pointer-events-auto flex max-w-full items-start gap-2 rounded border bg-panel py-3 pr-2 pl-4 text-sm shadow-xl"
-          :class="
-            notice.tone === 'error'
-              ? 'border-red-500/50 text-red-300'
-              : 'border-green-500/50 text-green-300'
-          "
-        >
-          <UiDisclosure v-if="noticeClipped" v-model="noticeOpen" />
-          <p
-            ref="noticeBody"
-            class="min-w-0 flex-1 break-words"
-            :class="noticeClamped ? 'line-clamp-3' : 'max-h-[40vh] overflow-y-auto'"
-          >
-            {{ noticeText }}
-          </p>
-          <button
-            type="button"
-            class="-my-1 shrink-0 rounded p-1 text-gray-500 transition hover:bg-raised hover:text-gray-200"
-            :aria-label="t('common.close')"
-            @click="closeNotice"
-          >
-            <UiIcon name="close" :size="14" />
-          </button>
-        </div>
-      </Transition>
-      <Transition name="notice">
-        <div
-          v-if="pendingDelete"
-          class="pointer-events-auto flex max-w-full items-center gap-2 rounded border border-line-strong bg-panel py-3 pr-2 pl-4 text-sm text-gray-200 shadow-xl"
-          role="status"
-        >
-          <span v-tooltip.overflow="deletedNotice" class="mr-2 min-w-0 truncate">{{
-            deletedNotice
-          }}</span>
-          <button
-            type="button"
-            class="flex shrink-0 items-center gap-1.5 rounded px-2 py-1 font-medium text-blue-400 hover:bg-raised"
-            @click="undoDelete"
-          >
-            <UiIcon name="undo" :size="14" />
-            {{ t('common.undo') }}
-          </button>
-          <button
-            type="button"
-            class="shrink-0 rounded p-1 text-gray-500 transition hover:bg-raised hover:text-gray-200"
-            :aria-label="t('common.close')"
-            @click="commitDelete()"
-          >
-            <UiIcon name="close" :size="14" />
-          </button>
-        </div>
-      </Transition>
-    </div>
   </div>
 </template>
 

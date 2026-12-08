@@ -132,7 +132,7 @@ type functionContinuer interface {
 // skipFunctionTabKey 标记请求在函数调用标签页不可用后改走非界面取 proof 路径
 type skipFunctionTabKey struct{}
 
-// generator 返回在页面界面运行该请求的 runtime：Camoufox 后端、未带 proof 的 GenerateContent，最后一个轮次是带文本的 user 轮次，或是回应页面最后一轮函数调用的函数结果
+// generator 返回在页面界面运行该请求的 runtime：Camoufox 后端、未带 proof 的 GenerateContent，最后一个轮次是带文本或附件的 user 轮次，或是回应页面最后一轮函数调用的函数结果
 func (worker *NativeWorker) generator(ctx context.Context, request ProtectedRequest) (pageGenerator, bool) {
 	runtime := worker.current()
 	generator, ok := runtime.(pageGenerator)
@@ -142,12 +142,17 @@ func (worker *NativeWorker) generator(ctx context.Context, request ProtectedRequ
 	if _, typed := camoufoxnative.GeneratePrompt(request.Body); typed {
 		return generator, true
 	}
-	if ctx.Value(skipFunctionTabKey{}) != nil {
-		return nil, false
+	if _, result := wireFunctionResult(request.Body); result {
+		if ctx.Value(skipFunctionTabKey{}) != nil {
+			return nil, false
+		}
+		continuer, ok := runtime.(functionContinuer)
+		return generator, ok && continuer.ContinuesFunctionCall(request.Body)
 	}
-	continuer, ok := runtime.(functionContinuer)
-	_, result := wireFunctionResult(request.Body)
-	return generator, ok && result && continuer.ContinuesFunctionCall(request.Body)
+	if camoufoxnative.GenerateAttachments(request.Body) > 0 {
+		return generator, true
+	}
+	return nil, false
 }
 
 // missingFunctionTab 判断请求本应在 Camoufox 函数调用标签页由页面取 proof，但该标签页已不可用
@@ -417,6 +422,9 @@ func (worker *NativeWorker) generate(ctx context.Context, generator pageGenerato
 		Body: request.Body, ProofStart: request.ProofAt, ProofEnd: request.ProofAt + len("null"), Digest: fmt.Sprintf("%x", digest), Result: result,
 		Step: func(step camoufoxnative.GenerateStep) {
 			if step == camoufoxnative.StepSent {
+				if onSent := camoufoxnative.ProtectedSent(ctx); onSent != nil {
+					onSent()
+				}
 				reportRequestPhase(ctx, RequestPhaseSendingUpstream)
 				return
 			}

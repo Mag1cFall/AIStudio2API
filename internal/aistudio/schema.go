@@ -140,6 +140,8 @@ func geminiSchema(raw json.RawMessage) (map[string]any, error) {
 		"pattern": true, "example": true, "oneOf": true, "anyOf": true,
 		"allOf": true, "not": true, "propertyOrdering": true,
 		"$schema": true, "additionalProperties": true, "default": true, "exclusiveMinimum": true,
+		"exclusiveMaximum": true, "uniqueItems": true, "multipleOf": true, "examples": true,
+		"deprecated": true, "readOnly": true, "writeOnly": true,
 		"propertyNames": true, "prefixItems": true,
 	}
 	for name := range schema {
@@ -448,7 +450,7 @@ func cleanSchemaInput(raw json.RawMessage, preserveCombinations bool) (json.RawM
 	if json.Unmarshal(raw, &schema) != nil || schema == nil {
 		return nil, fmt.Errorf("schema 必须是 JSON object 或 boolean")
 	}
-	for _, name := range []string{"type", "format", "description", "nullable", "enum", "items", "properties", "required", "minItems", "maxItems", "minProperties", "maxProperties", "minimum", "maximum", "minLength", "maxLength", "pattern", "oneOf", "anyOf", "allOf", "not", "propertyOrdering"} {
+	for _, name := range []string{"type", "format", "description", "nullable", "enum", "items", "properties", "required", "minItems", "maxItems", "minProperties", "maxProperties", "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "uniqueItems", "multipleOf", "minLength", "maxLength", "pattern", "oneOf", "anyOf", "allOf", "not", "propertyOrdering"} {
 		if bytes.Equal(bytes.TrimSpace(schema[name]), []byte("null")) {
 			delete(schema, name)
 		}
@@ -861,57 +863,111 @@ func inlineSchemaRefs(raw json.RawMessage) json.RawMessage {
 		return raw
 	}
 	definitions := map[string]any{}
+	hasDefs := false
 	for _, key := range []string{"$defs", "definitions"} {
 		if entries, ok := root[key].(map[string]any); ok {
+			hasDefs = true
 			for name, definition := range entries {
 				definitions["#/"+key+"/"+name] = definition
 			}
 		}
 	}
-	if len(definitions) == 0 {
+	if !hasDefs {
 		return raw
 	}
 	delete(root, "$defs")
 	delete(root, "definitions")
+	if len(definitions) == 0 {
+		encoded, _ := json.Marshal(root)
+		return encoded
+	}
 	budget := maxSchemaRefExpansions
 	encoded, _ := json.Marshal(resolveSchemaRefs(root, definitions, nil, &budget))
 	return encoded
 }
 
-// resolveSchemaRefs 递归替换本地 $ref，节点自身的其他字段优先于被引用定义的同名字段，budget 为剩余的展开次数
-func resolveSchemaRefs(value any, definitions map[string]any, active []string, budget *int) any {
-	switch node := value.(type) {
-	case map[string]any:
-		if ref, ok := node["$ref"].(string); ok {
-			if definition, ok := definitions[ref]; ok && !slices.Contains(active, ref) && *budget > 0 {
-				*budget--
-				merged := map[string]any{}
-				if target, ok := resolveSchemaRefs(definition, definitions, append(slices.Clip(active), ref), budget).(map[string]any); ok {
-					for key, item := range target {
-						merged[key] = item
-					}
+// lookupSchemaRef 在本地定义表中查找 $ref，支持 JSON Pointer 的 ~1 与 ~0 转义
+func lookupSchemaRef(ref string, definitions map[string]any) (any, bool) {
+	if definition, ok := definitions[ref]; ok {
+		return definition, true
+	}
+	if strings.Contains(ref, "~") {
+		for _, prefix := range []string{"#/$defs/", "#/definitions/"} {
+			if name, ok := strings.CutPrefix(ref, prefix); ok {
+				unescaped := strings.NewReplacer("~1", "/", "~0", "~").Replace(name)
+				if definition, ok := definitions[prefix+unescaped]; ok {
+					return definition, true
 				}
-				for key, item := range node {
-					if key != "$ref" {
-						merged[key] = resolveSchemaRefs(item, definitions, active, budget)
-					}
-				}
-				return merged
 			}
 		}
-		result := make(map[string]any, len(node))
-		for key, item := range node {
-			result[key] = resolveSchemaRefs(item, definitions, active, budget)
-		}
-		return result
-	case []any:
-		result := make([]any, len(node))
-		for index, item := range node {
-			result[index] = resolveSchemaRefs(item, definitions, active, budget)
-		}
-		return result
 	}
-	return value
+	return nil, false
+}
+
+// schemaMapKeywords、schemaNodeKeywords 与 schemaArrayKeywords 是值为子 Schema（映射、单节点或数组）的 JSON Schema 关键字，遍历 Schema 时只在这些位置递归
+var (
+	schemaMapKeywords   = []string{"properties", "patternProperties", "$defs", "definitions", "dependentSchemas"}
+	schemaNodeKeywords  = []string{"items", "not", "additionalProperties", "contains", "if", "then", "else", "propertyNames", "unevaluatedProperties", "unevaluatedItems"}
+	schemaArrayKeywords = []string{"anyOf", "oneOf", "allOf", "prefixItems"}
+)
+
+// resolveSchemaRefs 递归替换本地 $ref，节点自身的其他字段优先于被引用定义的同名字段，budget 为剩余的展开次数
+func resolveSchemaRefs(value any, definitions map[string]any, active []string, budget *int) any {
+	node, ok := value.(map[string]any)
+	if !ok {
+		return value
+	}
+	if ref, ok := node["$ref"].(string); ok {
+		if definition, ok := lookupSchemaRef(ref, definitions); ok && !slices.Contains(active, ref) && *budget > 0 {
+			*budget--
+			merged := map[string]any{}
+			if target, ok := resolveSchemaRefs(definition, definitions, append(slices.Clip(active), ref), budget).(map[string]any); ok {
+				for key, item := range target {
+					merged[key] = item
+				}
+			}
+			for key, item := range resolveSchemaChildren(node, "$ref", definitions, active, budget) {
+				merged[key] = item
+			}
+			return merged
+		}
+	}
+	return resolveSchemaChildren(node, "", definitions, active, budget)
+}
+
+// resolveSchemaChildren 复制 Schema 节点并只在子 Schema 位置递归展开 $ref，skip 非空时跳过该键
+func resolveSchemaChildren(node map[string]any, skip string, definitions map[string]any, active []string, budget *int) map[string]any {
+	result := make(map[string]any, len(node))
+	for key, item := range node {
+		if key == skip {
+			continue
+		}
+		switch {
+		case slices.Contains(schemaMapKeywords, key):
+			if entries, ok := item.(map[string]any); ok {
+				copied := make(map[string]any, len(entries))
+				for name, child := range entries {
+					copied[name] = resolveSchemaRefs(child, definitions, active, budget)
+				}
+				result[key] = copied
+				continue
+			}
+		case slices.Contains(schemaNodeKeywords, key):
+			result[key] = resolveSchemaRefs(item, definitions, active, budget)
+			continue
+		case slices.Contains(schemaArrayKeywords, key):
+			if entries, ok := item.([]any); ok {
+				copied := make([]any, len(entries))
+				for index, child := range entries {
+					copied[index] = resolveSchemaRefs(child, definitions, active, budget)
+				}
+				result[key] = copied
+				continue
+			}
+		}
+		result[key] = item
+	}
+	return result
 }
 
 // responseSchemaNote 为附加在结构化输出根说明或系统指令中的完整 Schema 前缀
@@ -919,9 +975,10 @@ const responseSchemaNote = "The response must follow this JSON Schema: "
 
 // encodeResponseSchema 编码结构化输出 Schema；无法直接表达的 Schema 按层级与类型编码并在根说明附完整 Schema
 func encodeResponseSchema(raw json.RawMessage) (map[string]any, error) {
-	encoded, err := geminiSchema(raw)
+	inlined := inlineSchemaRefs(raw)
+	encoded, err := geminiSchema(inlined)
 	if err == nil {
-		if schemaHasEmptyEnum(raw) {
+		if schemaHasEmptyEnum(inlined) {
 			description, _ := encoded["description"].(string)
 			encoded["description"] = describedSchema(description, raw)
 		}
@@ -931,7 +988,7 @@ func encodeResponseSchema(raw json.RawMessage) (map[string]any, error) {
 		return nil, err
 	}
 	var schema any
-	if json.Unmarshal(raw, &schema) != nil {
+	if json.Unmarshal(inlined, &schema) != nil {
 		return nil, err
 	}
 	if _, ok := schema.(map[string]any); !ok {
@@ -954,18 +1011,31 @@ func schemaHasEmptyEnum(raw json.RawMessage) bool {
 
 // schemaEnums 返回 Schema 各层节点的 enum 取值
 func schemaEnums(value any) [][]any {
+	node, ok := value.(map[string]any)
+	if !ok {
+		return nil
+	}
 	var enums [][]any
-	switch node := value.(type) {
-	case map[string]any:
-		if values, ok := node["enum"].([]any); ok {
-			enums = append(enums, values)
+	if values, ok := node["enum"].([]any); ok {
+		enums = append(enums, values)
+	}
+	for _, key := range schemaMapKeywords {
+		if entries, ok := node[key].(map[string]any); ok {
+			for _, child := range entries {
+				enums = append(enums, schemaEnums(child)...)
+			}
 		}
-		for _, item := range node {
-			enums = append(enums, schemaEnums(item)...)
+	}
+	for _, key := range schemaNodeKeywords {
+		if child, ok := node[key]; ok {
+			enums = append(enums, schemaEnums(child)...)
 		}
-	case []any:
-		for _, item := range node {
-			enums = append(enums, schemaEnums(item)...)
+	}
+	for _, key := range schemaArrayKeywords {
+		if entries, ok := node[key].([]any); ok {
+			for _, child := range entries {
+				enums = append(enums, schemaEnums(child)...)
+			}
 		}
 	}
 	return enums
@@ -983,7 +1053,7 @@ func describedSchema(description string, raw json.RawMessage) string {
 
 // responseSchemaBeyondPlayground 判断结构化输出 Schema 含 Playground Schema 无法表达的开放值或约束，wire 为该 Schema 的 Playground 编码
 func responseSchemaBeyondPlayground(config GenerationConfig, wire []any) bool {
-	return schemaWireNeedsBuild(wire) || len(config.ResponseJSONSchema) > 0 && jsonSchemaBeyondPlayground(config.responseSchema())
+	return schemaWireNeedsBuild(wire) || jsonSchemaBeyondPlayground(inlineSchemaRefs(config.responseSchema()))
 }
 
 // RequestNeedsBuild 判断请求是否含 Playground 无法完整表达的设置
@@ -994,8 +1064,10 @@ func RequestNeedsBuild(request GenerateRequest) bool {
 		}
 	}
 	if schema := request.Config.responseSchema(); len(schema) > 0 {
-		wire, err := encodeJSONSchema(schema)
-		if err != nil || responseSchemaBeyondPlayground(request.Config, wire) {
+		inlined := inlineSchemaRefs(schema)
+		wire, err := encodeJSONSchema(inlined)
+		// Build 仅对 ResponseJSONSchema 原样发送 responseFormat.text.schema；ResponseSchema 经 Build 会丢弃 JSON Schema 约束，留在 Playground 退回 JSON 模式并在系统指令保留完整约束
+		if err != nil || schemaWireNeedsBuild(wire) || len(request.Config.ResponseJSONSchema) > 0 && jsonSchemaBeyondPlayground(inlined) {
 			return true
 		}
 	}
@@ -1017,25 +1089,40 @@ func jsonSchemaBeyondPlayground(raw json.RawMessage) bool {
 	_ = json.Unmarshal(raw, &node)
 	var walk func(any) bool
 	walk = func(value any) bool {
-		switch typed := value.(type) {
-		case map[string]any:
-			for key, item := range typed {
-				switch key {
-				case "prefixItems", "propertyNames", "exclusiveMinimum", "exclusiveMaximum", "uniqueItems":
-					return true
-				case "additionalProperties":
-					if item != false {
+		typed, ok := value.(map[string]any)
+		if !ok {
+			return false
+		}
+		for _, key := range []string{"prefixItems", "propertyNames", "exclusiveMinimum", "exclusiveMaximum", "multipleOf"} {
+			if item, exists := typed[key]; exists && item != nil {
+				return true
+			}
+		}
+		for _, key := range []string{"additionalProperties", "uniqueItems"} {
+			if item, exists := typed[key]; exists && item != nil && item != false {
+				return true
+			}
+		}
+		for _, key := range schemaMapKeywords {
+			if entries, ok := typed[key].(map[string]any); ok {
+				for _, child := range entries {
+					if walk(child) {
 						return true
 					}
 				}
-				if walk(item) {
-					return true
-				}
 			}
-		case []any:
-			for _, item := range typed {
-				if walk(item) {
-					return true
+		}
+		for _, key := range schemaNodeKeywords {
+			if child, ok := typed[key]; ok && walk(child) {
+				return true
+			}
+		}
+		for _, key := range schemaArrayKeywords {
+			if entries, ok := typed[key].([]any); ok {
+				for _, child := range entries {
+					if walk(child) {
+						return true
+					}
 				}
 			}
 		}

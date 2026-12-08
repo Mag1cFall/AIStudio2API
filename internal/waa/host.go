@@ -22,7 +22,7 @@ import (
 //go:embed dom.js
 var domJavaScript string
 
-//go:embed firefox158.json.gz
+//go:embed firefox159.json.gz
 var firefoxShapeGzip []byte
 
 //go:embed smhost.js
@@ -37,24 +37,26 @@ func gunzip(data []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	defer reader.Close()
 	return io.ReadAll(reader)
 }
 
 // firefoxShapeJSON 解压内嵌的 Firefox 形状表
-var firefoxShapeJSON = sync.OnceValues(func() (string, error) {
+func firefoxShapeJSON() (string, error) {
 	data, err := gunzip(firefoxShapeGzip)
 	return string(data), err
-})
+}
 
 // shapeTable 是进程内准备一次、各 VM 共用的只读形状表
-// parts 为把 defaults 换成空对象、各接口的 pr 换成成员名与种类 pk 后在 Closure 监听表全局名处切开的各段，各 VM 以自己的随机名拼回
-// defaults 与 members 为各接口默认值与原型成员的 JSON，names 为 defaults 的接口名按原顺序的 JSON 数组
-// 各 VM 只在首次读取某接口的 defaults 与 members 时解析它
+// parts 为把 defaults 与 builtins 换成空对象、interfaces 换成仅含继承关系与迭代器列表的紧凑索引后在 Closure 监听表全局名处切开的各段，各 VM 以自己的随机名拼回
+// defaults、members 与 ifaces 为各接口默认值、原型成员与接口元信息的 JSON，names 为 defaults 的接口名按原顺序的 JSON 数组
+// 各 VM 只在首次读取某接口时解析它
 type shapeTable struct {
 	parts    []string
 	names    string
 	defaults map[string]string
 	members  map[string]string
+	ifaces   map[string]string
 }
 
 // firefoxShape 从内嵌的 Firefox 形状表准备 shapeTable
@@ -63,7 +65,7 @@ var firefoxShape = sync.OnceValues(func() (*shapeTable, error) {
 	if err != nil {
 		return nil, err
 	}
-	table := &shapeTable{defaults: map[string]string{}, members: map[string]string{}}
+	table := &shapeTable{defaults: map[string]string{}, members: map[string]string{}, ifaces: map[string]string{}}
 	var text strings.Builder
 	last := 0
 	decoder := json.NewDecoder(strings.NewReader(shape))
@@ -84,7 +86,9 @@ var firefoxShape = sync.OnceValues(func() (*shapeTable, error) {
 		case "defaults":
 			replaced, err = "{}", table.splitDefaults(value)
 		case "interfaces":
-			replaced, err = table.splitMembers(value)
+			replaced, err = table.splitInterfaces(value)
+		case "builtins":
+			replaced, err = "{}", nil
 		default:
 			continue
 		}
@@ -125,47 +129,70 @@ func (table *shapeTable) splitDefaults(value json.RawMessage) error {
 	return err
 }
 
-// splitMembers 把接口表中各接口的 pr 按接口名移入 members，原处换成成员名与种类的 pk，有 entries 成对迭代器的接口记 pi，返回改写后的接口表 JSON
-func (table *shapeTable) splitMembers(value json.RawMessage) (string, error) {
+// splitInterfaces 把接口表中各接口的 pr 移入 members、其余元信息移入 ifaces，只把继承链 parents、别名 aliases 与成对迭代器列表 pi 留在形状表中
+func (table *shapeTable) splitInterfaces(value json.RawMessage) (string, error) {
 	var interfaces []map[string]json.RawMessage
 	if err := json.Unmarshal(value, &interfaces); err != nil {
 		return "", err
 	}
+	parents := make(map[string]any, len(interfaces))
+	aliases := make(map[string]string)
+	var pi []string
+	seen := make(map[string]bool, len(interfaces))
 	for _, info := range interfaces {
-		var name string
+		var name, cn, p, pp string
 		if err := json.Unmarshal(info["n"], &name); err != nil {
 			return "", err
 		}
+		_ = json.Unmarshal(info["cn"], &cn)
+		_ = json.Unmarshal(info["p"], &p)
+		_ = json.Unmarshal(info["pp"], &pp)
 		var members []struct {
 			N  string `json:"n"`
-			K  string `json:"k"`
 			Fn string `json:"fn"`
 		}
 		if err := json.Unmarshal(info["pr"], &members); err != nil {
 			return "", err
 		}
-		keys := make([][2]string, len(members))
-		for index, member := range members {
-			keys[index] = [2]string{member.N, member.K}
+		for _, member := range members {
 			if member.N == "@@iterator" && member.Fn == "entries" {
-				info["pi"] = json.RawMessage("true")
+				pi = append(pi, name)
+				break
 			}
 		}
-		encoded, err := json.Marshal(keys)
+		table.members[name] = string(info["pr"])
+		delete(info, "pr")
+		seen[name] = true
+		if cn != name {
+			aliases[name] = cn
+			continue
+		}
+		var parent any
+		if pp != "" && pp != "Object" && seen[pp] {
+			parent = pp
+		} else if p != "" {
+			parent = p
+		}
+		parents[name] = parent
+		encodedInfo, err := json.Marshal(info)
 		if err != nil {
 			return "", err
 		}
-		table.members[name] = string(info["pr"])
-		info["pk"] = encoded
-		delete(info, "pr")
+		table.ifaces[name] = string(encodedInfo)
 	}
-	encoded, err := json.Marshal(interfaces)
+	encoded, err := json.Marshal(struct {
+		Parents map[string]any    `json:"parents"`
+		Aliases map[string]string `json:"aliases"`
+		PI      []string          `json:"pi"`
+	}{Parents: parents, Aliases: aliases, PI: pi})
 	return string(encoded), err
 }
 
 // Profile 保存账户指纹与页面状态决定的宿主现场值
 type Profile struct {
-	PageURL      string
+	PageURL string
+	// BaseURI 是顶层页面首个带 href 属性的 base 元素解析后的地址，没有 base 元素时为空
+	BaseURI      string
 	Locale       string
 	TimeZone     string
 	Window       map[string]any
@@ -218,37 +245,126 @@ const hostJavaScript = `
   globalThis.clearTimeout = nativeFunction('clearTimeout', function clearTimeout(id) { timers.clear(id); });
   globalThis.clearInterval = nativeFunction('clearInterval', function clearInterval(id) { timers.clear(id); });
   let domAPI;
-  let idleCallbackCount = 0;
   let idleHandle = 0;
-  const idleCallbacks = new Set();
-  globalThis.requestIdleCallback = nativeFunction('requestIdleCallback', function requestIdleCallback(callback, options = {}) {
-    const timeout = options.timeout > 0 ? Math.min(options.timeout, 50) : 0;
-    const requested = input.preciseNow();
-    const timedOut = timeout > 0 && idleCallbackCount++ % 2 === 1;
-    const handle = ++idleHandle;
-    idleCallbacks.add(handle);
-    input.queueTask(timedOut ? timeout : 1, () => {
-      if (!idleCallbacks.delete(handle)) return;
-      const deadline = timedOut ? 0 : timeout > 0 ? requested + timeout : input.preciseNow() + 50;
-      callback(domAPI.idleDeadline(timedOut, () => Math.max(0, Math.min(50, deadline - input.performanceNow()))));
+  let inIdlePeriod = false;
+  let drainingIdle = false;
+  let currentIdleTask = 0;
+  let nextIdleTask = 0;
+  const idleFrameMs = 1000 / 60;
+  const idleEntries = new Map();
+  const currentIdleQueue = [];
+  const nextIdleQueue = [];
+  const hasLiveIdle = queue => queue.some(entry => idleEntries.has(entry.handle));
+  const cancelNextIdleIfEmpty = () => {
+    if (!hasLiveIdle(nextIdleQueue)) nextIdleQueue.length = 0;
+    if (nextIdleTask && !hasLiveIdle(nextIdleQueue) && !hasLiveIdle(currentIdleQueue)) {
+      input.cancelTask(nextIdleTask);
+      nextIdleTask = 0;
+    }
+    if (currentIdleTask && !hasLiveIdle(currentIdleQueue)) {
+      input.cancelTask(currentIdleTask);
+      currentIdleTask = 0;
+      currentIdleQueue.length = 0;
+    }
+  };
+  const runIdleEntry = (entry, timedOut, periodEnd) => {
+    if (!idleEntries.delete(entry.handle)) return;
+    if (entry.timeoutTask) {
+      input.cancelTask(entry.timeoutTask);
+      entry.timeoutTask = 0;
+    }
+    cancelNextIdleIfEmpty();
+    const previous = inIdlePeriod;
+    inIdlePeriod = !timedOut;
+    try {
+      const deadline = timedOut ? 0 : (entry.timeout > 0 ? Math.min(periodEnd, entry.requested + entry.timeout) : periodEnd);
+      entry.callback(domAPI.idleDeadline(timedOut, timedOut ? () => 0 : () => Math.max(0, Math.min(50, deadline - input.performanceNow()))));
+    } finally {
+      inIdlePeriod = previous;
+    }
+  };
+  const drainIdleQueue = () => {
+    const periodEnd = input.preciseNow() + 50;
+    drainingIdle = true;
+    try {
+      while (currentIdleQueue.length > 0) {
+        const entry = currentIdleQueue.shift();
+        if (!idleEntries.has(entry.handle)) continue;
+        const now = input.preciseNow();
+        const timedOut = entry.timeout > 0 && now >= entry.requested + entry.timeout;
+        if (!timedOut && now >= periodEnd) {
+          currentIdleQueue.unshift(entry);
+          scheduleNextIdle();
+          break;
+        }
+        runIdleEntry(entry, timedOut, periodEnd);
+      }
+    } finally {
+      drainingIdle = false;
+      if (hasLiveIdle(nextIdleQueue)) scheduleNextIdle();
+    }
+  };
+  const scheduleCurrentIdle = () => {
+    if (currentIdleTask || !hasLiveIdle(currentIdleQueue)) return;
+    currentIdleTask = input.queueTask(1, () => {
+      currentIdleTask = 0;
+      drainIdleQueue();
     });
+  };
+  const scheduleNextIdle = () => {
+    if (nextIdleTask || (!hasLiveIdle(nextIdleQueue) && !hasLiveIdle(currentIdleQueue))) return;
+    nextIdleTask = input.queueTask(idleFrameMs, () => {
+      nextIdleTask = 0;
+      while (nextIdleQueue.length > 0) currentIdleQueue.push(nextIdleQueue.shift());
+      if (hasLiveIdle(currentIdleQueue)) drainIdleQueue();
+    });
+  };
+  globalThis.requestIdleCallback = nativeFunction('requestIdleCallback', function requestIdleCallback(callback, options = {}) {
+    if (typeof callback !== 'function') throw new TypeError('Window.requestIdleCallback: Argument 1 is not callable.');
+    const rawTimeout = options && options.timeout !== undefined ? Number(options.timeout) : 0;
+    const timeout = rawTimeout > 0 && Number.isFinite(rawTimeout) ? rawTimeout : 0;
+    const handle = ++idleHandle;
+    const entry = { handle, callback, requested: input.preciseNow(), timeout, timeoutTask: 0 };
+    idleEntries.set(handle, entry);
+    if (inIdlePeriod || drainingIdle) {
+      nextIdleQueue.push(entry);
+    } else {
+      currentIdleQueue.push(entry);
+      scheduleCurrentIdle();
+    }
+    if (timeout > 0) {
+      entry.timeoutTask = input.queueTask(timeout, () => {
+        entry.timeoutTask = 0;
+        if (!idleEntries.has(handle)) return;
+        runIdleEntry(entry, true, 0);
+      });
+    }
     return handle;
   });
-  globalThis.cancelIdleCallback = nativeFunction('cancelIdleCallback', function cancelIdleCallback(handle) { idleCallbacks.delete(handle); });
+  globalThis.cancelIdleCallback = nativeFunction('cancelIdleCallback', function cancelIdleCallback(handle) {
+    const entry = idleEntries.get(handle);
+    if (!entry) return;
+    idleEntries.delete(handle);
+    if (entry.timeoutTask) {
+      input.cancelTask(entry.timeoutTask);
+      entry.timeoutTask = 0;
+    }
+    cancelNextIdleIfEmpty();
+  });
   domAPI = input.installDOM(input.shape, input.profile, {
     markNative,
     brands: input.brands,
-    interfaceParents: input.interfaceParents,
     isA: input.isA,
     brandCheck: input.brandCheck,
-    exposed: input.exposed,
     storage: input.storage,
+    blobURLs: input.blobURLs,
     realm: input.realm,
     topRealm: input.topRealm,
     trust: input.trust,
     setTimeout: globalThis.setTimeout,
     clearTimeout: globalThis.clearTimeout,
     queueTask: input.queueTask,
+    cancelTask: input.cancelTask,
     incumbent: input.incumbent,
     kindOf: input.kindOf,
     transferBuffer: input.transferBuffer,
@@ -258,6 +374,8 @@ const hostJavaScript = `
     digest: input.digest,
     encodingName: input.encodingName,
     decodeText: input.decodeText,
+    decodeDataImage: input.decodeDataImage,
+    decodeBlobImage: input.decodeBlobImage,
     parseURL: input.parseURL,
     updateURL: input.updateURL,
     randomUUID: input.randomUUID,
@@ -277,13 +395,13 @@ const hostJavaScript = `
 })
 `
 
-// realmHost 是一个 Realm 的全局对象与宿主的任务派发、异常报告、全局键排序函数
+// realmHost 是一个 Realm 的全局对象与宿主的任务派发、异常报告函数
 type realmHost struct {
 	name     string
 	global   mozjs.Handle
 	dispatch mozjs.Handle
 	report   mozjs.Handle
-	order    mozjs.Handle
+	tasks    map[float64]*bool
 }
 
 // agent 保存一个 SpiderMonkey 上下文内各 Realm 共享的宿主数据
@@ -305,9 +423,9 @@ type agent struct {
 	activate            mozjs.Handle
 	mouseInput          mozjs.Handle
 	keyInput            mozjs.Handle
+	warm                mozjs.Handle
 	array               mozjs.Handle
 	top                 *realmHost
-	realms              []*realmHost
 }
 
 // invoke 调用 JS 函数，最外层调用返回后执行微任务检查点
@@ -419,7 +537,7 @@ func (state *agent) installRealm(name string, same mozjs.Handle) (*realmHost, er
 	if err != nil {
 		return nil, fmt.Errorf("新建 WAA %s Realm: %w", name, err)
 	}
-	realm := &realmHost{name: name, global: global}
+	realm := &realmHost{name: name, global: global, tasks: map[float64]*bool{}}
 	if err := cx.InstallWindowNatives(global); err != nil {
 		return nil, err
 	}
@@ -502,15 +620,11 @@ func (state *agent) installRealm(name string, same mozjs.Handle) (*realmHost, er
 	if realm.report, err = handleOf(cx.Get(result, "report")); err != nil {
 		return nil, err
 	}
-	if realm.order, err = handleOf(cx.Get(result, "orderGlobal")); err != nil {
-		return nil, err
-	}
 	if state.shared == 0 {
 		if err := state.installAgent(result); err != nil {
 			return nil, err
 		}
 	}
-	state.realms = append(state.realms, realm)
 	return realm, nil
 }
 
@@ -534,6 +648,9 @@ func (state *agent) installAgent(result mozjs.Handle) error {
 		return err
 	}
 	if state.keyInput, err = handleOf(cx.Get(result, "keyInput")); err != nil {
+		return err
+	}
+	if state.warm, err = handleOf(cx.Get(result, "warm")); err != nil {
 		return err
 	}
 	reporter, err := handleOf(cx.Get(result, "reportMicrotask"))
@@ -578,7 +695,30 @@ func (state *agent) natives(realm *realmHost) map[string]hostNative {
 			if delay != delay || wait < 0 {
 				wait = 0
 			}
-			state.loop.schedule(wait, func() { state.dispatch(realm, id, mozjs.Undefined()) })
+			halted := state.loop.scheduleCancelable(wait, func() {
+				delete(realm.tasks, id)
+				state.dispatch(realm, id, mozjs.Undefined())
+			})
+			realm.tasks[id] = halted
+			return nil
+		}},
+		"cancel": {1, func(call *mozjs.Call) error {
+			id := call.ArgNumber(0)
+			if halted, ok := realm.tasks[id]; ok {
+				delete(realm.tasks, id)
+				state.loop.cancel(halted)
+			}
+			return nil
+		}},
+		"decodeDataImage": {1, func(call *mozjs.Call) error {
+			data, _ := json.Marshal(decodeDataImage(call.ArgString(0)))
+			call.Return(mozjs.String(string(data)))
+			return nil
+		}},
+		"decodeBlobImage": {2, func(call *mozjs.Call) error {
+			raw, _ := call.ArgBytes(0)
+			data, _ := json.Marshal(decodeBlobImage(raw, call.ArgString(1)))
+			call.Return(mozjs.String(string(data)))
 			return nil
 		}},
 		"digest": {2, func(call *mozjs.Call) error {
@@ -658,9 +798,14 @@ func (state *agent) natives(realm *realmHost) map[string]hostNative {
 			if err != nil {
 				return err
 			}
-			entries := shape.defaults
-			if call.ArgString(0) == "pr" {
+			var entries map[string]string
+			switch call.ArgString(0) {
+			case "pr":
 				entries = shape.members
+			case "iface":
+				entries = shape.ifaces
+			default:
+				entries = shape.defaults
 			}
 			call.Return(mozjs.String(entries[call.ArgString(1)]))
 			return nil
@@ -767,6 +912,9 @@ func (state *agent) realmProfile(realm string) map[string]any {
 	}
 	if realm == "top" && profile.PageURL != "" {
 		result["location"] = locationProfile(profile.PageURL)
+	}
+	if realm == "top" && profile.BaseURI != "" {
+		result["baseURI"] = profile.BaseURI
 	}
 	return result
 }

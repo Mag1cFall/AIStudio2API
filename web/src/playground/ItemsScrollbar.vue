@@ -26,12 +26,45 @@ const atTop = ref(true)
 const atBottom = ref(false)
 let grab = 0
 let resize: ResizeObserver | undefined
+let trackResize: ResizeObserver | undefined
+// cachedButtons 与 cachedCenters 缓存导航点按钮和相对轨道顶部的中心纵坐标，避免滚动与流式输出时重复查询与测量
+let cachedButtons: HTMLButtonElement[] | null = null
+let cachedCenters: number[] | null = null
+let cachedRailHeight = -1
+
+// invalidateRail 在轮次增减或轨道尺寸变化时清空导航点几何缓存
+function invalidateRail(): void {
+  cachedButtons = null
+  cachedCenters = null
+  cachedRailHeight = -1
+}
 
 // buttons 按显示顺序返回导航点按钮
 function buttons(): HTMLButtonElement[] {
-  return [
+  if (cachedButtons !== null) return cachedButtons
+  cachedButtons = [
     ...(host.value?.querySelectorAll<HTMLButtonElement>('.items-scrollbar-item button') ?? []),
   ]
+  return cachedButtons
+}
+
+// ensureCenters 计算并缓存各导航点相对轨道顶部的中心纵坐标
+function ensureCenters(rail: HTMLElement): number[] {
+  const height = rail.clientHeight
+  if (
+    cachedCenters !== null &&
+    cachedRailHeight === height &&
+    cachedCenters.length === props.items.length
+  )
+    return cachedCenters
+  const list = buttons()
+  const railTop = rail.getBoundingClientRect().top
+  cachedCenters = list.map((button) => {
+    const box = button.getBoundingClientRect()
+    return box.top + box.height / 2 - railTop
+  })
+  cachedRailHeight = height
+  return cachedCenters
 }
 
 // turnElement 返回导航点对应的轮次元素
@@ -39,16 +72,11 @@ function turnElement(id: string): HTMLElement | null {
   return document.getElementById(`turn-${id}`)
 }
 
-// center returns the dot vertical center relative to the track top.
-function center(
-  index: number,
-  list = buttons(),
-  railTop = track.value?.getBoundingClientRect().top,
-): number | undefined {
-  const button = list[index]
-  if (button === undefined || railTop === undefined) return undefined
-  const box = button.getBoundingClientRect()
-  return box.top + box.height / 2 - railTop
+// center 返回指定下标导航点相对轨道顶部的中心纵坐标
+function center(index: number): number | undefined {
+  const rail = track.value
+  if (rail === undefined) return undefined
+  return ensureCenters(rail)[index]
 }
 
 // updateActive selects the topmost visible turn or the closest turn above the viewport.
@@ -96,10 +124,9 @@ function updateHandle(): void {
   }
   const count = props.items.length
   if (count === 0) return
-  const list = buttons()
-  const railTop = rail.getBoundingClientRect().top
-  const first = center(0, list, railTop)
-  const last = center(count - 1, list, railTop)
+  const centers = ensureCenters(rail)
+  const first = centers[0]
+  const last = centers[count - 1]
   if (first === undefined || last === undefined) return
   const max = scroller.scrollHeight - scroller.clientHeight
   const ratio = max > 0 ? scroller.scrollTop / max : 0
@@ -108,27 +135,30 @@ function updateHandle(): void {
       Math.max((scroller.clientHeight / scroller.scrollHeight) * rail.clientHeight, 80),
       rail.clientHeight,
     )
-    handleHeight.value = height
+    if (handleHeight.value === 0 || Math.abs(height - handleHeight.value) >= 2)
+      handleHeight.value = height
     if (dragging.value || jumping.value) return
-    const room = rail.clientHeight - height
+    const room = rail.clientHeight - handleHeight.value
     handleTop.value = room > first ? Math.max(first, first + ratio * (room - first)) : first
     return
   }
   const span = last - first
   const height = Math.max((scroller.clientHeight / scroller.scrollHeight) * span, 80)
-  handleHeight.value = height
+  if (handleHeight.value === 0 || Math.abs(height - handleHeight.value) >= 2)
+    handleHeight.value = height
   if (dragging.value || jumping.value) return
-  const range = span - height
+  const currentHeight = handleHeight.value
+  const range = span - currentHeight
   const index = props.items.findIndex((item) => item.id === active.value)
-  const anchor = index < 0 ? undefined : center(index, list, railTop)
+  const anchor = index < 0 ? undefined : centers[index]
   const snapped =
     anchor === undefined
       ? first + ratio * range
       : index === 0
         ? anchor
         : index === count - 1
-          ? anchor - height
-          : anchor - height / 2
+          ? anchor - currentHeight
+          : anchor - currentHeight / 2
   handleTop.value = Math.max(first, Math.min(snapped, first + range))
 }
 
@@ -224,10 +254,10 @@ function drag(clientY: number): void {
   const scroller = props.scroller
   const rail = track.value
   if (scroller === undefined || rail === undefined) return
-  const list = buttons()
+  const centers = ensureCenters(rail)
   const top = rail.getBoundingClientRect().top
-  const first = center(0, list, top)
-  const last = center(props.items.length - 1, list, top)
+  const first = centers[0]
+  const last = centers[props.items.length - 1]
   if (first === undefined || last === undefined) return
   const end =
     props.items.length === 1 ? rail.clientHeight - handleHeight.value : last - handleHeight.value
@@ -311,10 +341,13 @@ function onFocusIn(event: FocusEvent): void {
 }
 
 let frame = 0
-// schedule coalesces rail updates onto the next animation frame.
+// schedule 将高频滚动与内容尺寸回调合并到同一动画帧执行
 function schedule(): void {
-  cancelAnimationFrame(frame)
-  frame = requestAnimationFrame(() => sync())
+  if (frame !== 0) return
+  frame = requestAnimationFrame(() => {
+    frame = 0
+    sync()
+  })
 }
 
 watch(
@@ -333,11 +366,23 @@ watch(
 )
 watch(
   () => props.items.map((item) => item.id).join(),
-  () => void nextTick(schedule),
+  () => {
+    invalidateRail()
+    void nextTick(schedule)
+  },
 )
 
 onMounted(() => {
   cancelAnimationFrame(frame)
+  frame = 0
+  invalidateRail()
+  if (track.value !== undefined) {
+    trackResize = new ResizeObserver(() => {
+      invalidateRail()
+      schedule()
+    })
+    trackResize.observe(track.value)
+  }
   sync(true)
   document.addEventListener('mousemove', onPointerMove)
   document.addEventListener('touchmove', onPointerMove, { passive: false })
@@ -346,13 +391,16 @@ onMounted(() => {
 })
 
 onActivated(() => {
+  invalidateRail()
   if (host.value) sync(true)
 })
 
 onUnmounted(() => {
   props.scroller?.removeEventListener('scroll', schedule)
   resize?.disconnect()
+  trackResize?.disconnect()
   cancelAnimationFrame(frame)
+  frame = 0
   document.removeEventListener('mousemove', onPointerMove)
   document.removeEventListener('touchmove', onPointerMove)
   document.removeEventListener('mouseup', stopDrag)
@@ -563,7 +611,10 @@ defineExpose({ focusActive })
   border-radius: 9999px;
   background-color: var(--color-v3-text-disable);
   transform: translate(-50%, -50%);
-  transition: all 0.2s ease-in-out;
+  transition:
+    transform 0.2s ease-in-out,
+    background-color 0.2s ease-in-out,
+    box-shadow 0.2s ease-in-out;
 }
 
 .items-scrollbar-item button:hover:not(.ms-button-active):not(:focus-visible) .items-scrollbar-dot {

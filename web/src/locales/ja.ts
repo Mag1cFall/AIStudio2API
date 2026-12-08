@@ -1,18 +1,18 @@
 import type { TranslationKey } from './zh-CN'
 
-// serverMessages 是服务日志、错误与状态说明的翻译表，与界面文案打包在同一个文件中
-export { default as serverMessages } from '../../../internal/i18n/messages/ja.json'
-
 // messages 是界面文案与管理接口错误码文案
 export const messages: Record<TranslationKey, string> = {
   'auth.username': 'ユーザー名',
   'auth.password': 'パスワード',
+  'auth.showPassword': '表示',
+  'auth.hidePassword': '非表示',
   'auth.login': 'ログイン',
   'auth.remember': '30 日間ログインしたままにする',
   'auth.logout': 'ログアウト',
   'settings.adminAuth': 'コンソールのログインを必須にする',
   'settings.adminPassword': 'コンソールのパスワード',
   'settings.keepPassword': '空欄で現在のパスワードを維持',
+  'settings.adminPasswordRequired': '初回有効化時はパスワードの設定が必要です',
   'settings.buildNative': 'ストリーミング以外のリクエストで Build を優先する',
   'settings.nonstreamKeepalive': '非ストリーミング リクエストのキープアライブ',
   'settings.fakeStream': '疑似ストリーミング',
@@ -36,6 +36,7 @@ export const messages: Record<TranslationKey, string> = {
   'settings.stripThoughtSignaturesHelp':
     '上流へ送信する前に会話履歴から思考署名を取り除き、関数呼び出しには skip_thought_signature_validator を付けます。以前のターンの思考内容は署名とともにモデルへ渡されないため、長い会話の入力トークンが少なくなります',
   'app.offline': 'サービス停止中',
+  'app.reconnecting': '接続が切れました。再接続中',
   'app.refresh': 'データを更新',
   'app.status': 'サービスの状態',
   'app.start': 'サービスを開始',
@@ -77,6 +78,7 @@ export const messages: Record<TranslationKey, string> = {
   'version.confirm': '更新する',
   'version.confirmText':
     '{version} をダウンロードしてサービスを再起動します。進行中の {count} 件のリクエストは中断されます。',
+  'version.confirmTextIdle': '{version} をダウンロードしてサービスを再起動します。',
   'version.downloading': '新しいバージョンをダウンロードしています',
   'version.installing': '新しいバージョンをインストールしています',
   'version.restarting': 'サービスを再起動しています。完了するとページを再読み込みします',
@@ -143,6 +145,8 @@ export const messages: Record<TranslationKey, string> = {
   'accounts.exits': 'グローバル IP',
   'accounts.exitsTotal': '計 {count} 件',
   'accounts.exitsShared': '{count} 件が共用',
+  'accounts.exitsSharedHelp':
+    '複数のアカウントが同じグローバル IP からアクセスしています。分けたい場合は各アカウントの編集画面で個別にプロキシを設定してください',
   'accounts.exitsFailed': '{count} 件の取得に失敗',
   'accounts.exitsSingle': 'いずれも 1 アカウント',
   'accounts.exitsExpand': 'すべて表示（{count} 件）',
@@ -873,6 +877,7 @@ export const messages: Record<TranslationKey, string> = {
   'pg.openPrompt': '{title} を開く',
   'pg.historyNoMatch': '検索に一致するプロンプトはありません',
   'pg.historyEmpty': 'プロンプトはまだありません。',
+  'pg.historyLoadFailed': '履歴を読み込めませんでした',
   'pg.historyLoading': '会話を読み込んでいます。',
   'pg.historyLoadingMore': 'さらに読み込んでいます...',
   'pg.historyPreviousPage': '前のページ',
@@ -2163,6 +2168,7 @@ export const messages: Record<TranslationKey, string> = {
   'settings.unsavedCount': '未保存の変更が {count} 件あります',
   'settings.unsavedCountOne': '未保存の変更が {count} 件あります',
   'settings.leaveUnsaved': '保存されていない設定の変更があります。破棄して移動しますか？',
+  'settings.leaveConfirm': '破棄して移動',
   'settings.discard': '変更を破棄',
   'settings.autoStart': '生成サービスを自動的に開始',
   'settings.autoStartHelp': '管理プログラムの起動直後に生成サービスを開始します。',
@@ -2188,7 +2194,7 @@ export const messages: Record<TranslationKey, string> = {
   'settings.selectionClear': '選択を解除',
   'settings.buildChatModels': 'Build チャットモデル',
   'settings.buildChatModelsHelp':
-    'Build チャットパネルで選べるモデルごとに -build 版を API で提供します。Build コーディングアシスタントが自身のシステムプロンプトとともに回答し、使用量は Build チャットの割り当てに計上されます。-build モデルを使ったアカウントが Google にまとめて AI Studio の利用を制限されたことがあります',
+    'Build チャットパネルで選べるモデルごとに -build 版を API で提供します。Build コーディングアシスタントが自身のシステムプロンプトとともに回答し、使用量は Build チャットの割り当てに計上されます',
   'settings.buildChatProtocol': 'Build チャットのプロトコル',
   'settings.buildChatProtocolHelp':
     '自動は公式サイトがそのアカウントに使っている方式に合わせます。公式サイトがすべて新プロトコルに切り替わったのに本サービスが旧プロトコルで要求しているときは、新プロトコルに固定します',
@@ -2260,7 +2266,7 @@ export const messages: Record<TranslationKey, string> = {
     '参考：{model} の直近 24 時間の初回トークン p95 は {seconds} 秒',
   'settings.firstEventHedgeModels': '予備リクエストを送るモデル',
   'settings.firstEventHedgeModelsHelp':
-    '予備リクエストは取り消されても 1 回分のリクエスト枠を消費します。トークン制は Ultra アカウントの gemini-4-argon のみで、その他のモデルは回数制のため推奨しません',
+    '予備リクエストは取り消されても 1 回分のリクエスト枠を消費するため、クォータを早く使い切ります',
   'settings.environmentLocked': '環境変数 {key} で指定されているため、ここでは変更できません',
   'settings.proxyHelp':
     'HTTP、HTTPS、SOCKS5 プロキシ。カンマ区切りで複数指定するとプールになり、空欄ではシステム プロキシを使用',
@@ -2534,6 +2540,7 @@ export const messages: Record<TranslationKey, string> = {
     '現在のキーでモデル一覧を取得し、選んだモデルに最短のチャットリクエストを送ります',
   'access.testModel': 'テストするモデル',
   'access.testRun': 'テストリクエストを送信',
+  'access.testNeedService': '先にサービスを開始してください',
   'access.testModels': '{count} 個のモデルを取得しました',
   'access.testReply': 'モデルの応答：{text}',
   'access.testEmptyReply': 'リクエストは成功しましたが、モデルはテキストを返しませんでした',
@@ -2553,6 +2560,8 @@ export const messages: Record<TranslationKey, string> = {
   'access.importMagpie': 'Magpie にインポート',
   'access.importHelp':
     'このコンピュータにアプリがインストールされている必要があります。アプリ側でインポートを確認してください',
+  'access.or': 'または',
+  'access.orManual': 'または手動で設定します',
   'access.dockerNote':
     'Docker 内の {name} からはこのコンピュータのループバックアドレスに接続できません。URL のホストを host.docker.internal に置き換え、設定で待ち受けアドレスのホストを 0.0.0.0 に変更してください',
   'access.client.claude':
@@ -2583,33 +2592,52 @@ export const messages: Record<TranslationKey, string> = {
     'API ゲートウェイ兼配信システム。選択したプロトコルのチャネルを追加します',
   'access.step.envRun': 'ターミナルで環境変数を設定して {name} を起動します',
   'access.step.settingsFile':
-    'または設定ファイルに次の内容を追加すれば、以後はそのまま {name} を起動できます',
+    '設定ファイルに次の内容を追加すれば、以後はそのまま {name} を起動できます',
   'access.step.configFile': '{name} の設定ファイルに次の内容を追加します',
   'access.step.keyRun': 'ターミナルでキーの環境変数を設定して {name} を起動します',
   'access.step.ompSearch': 'config.yml でウェブ検索のロールを Gemini プロバイダーに割り当てます',
-  'access.step.patchFile': '次の内容をパッチファイルとして保存します',
-  'access.step.magpieImport': 'またはターミナルで次のコマンドを実行してインポートします',
+  'access.step.patchFile': '次の内容をグローバルパッチファイルとして保存します',
+  'access.step.magpieImport': 'ターミナルで次のコマンドを実行してインポートします',
   'access.step.magpieManual':
-    '手動で追加する場合は {name} の Providers で Add provider から Custom provider を選び、次の項目を入力します',
+    '{name} の「Providers → Add provider → Custom provider」で次の項目を入力します（後半 3 つのプロトコルは「More endpoints」に入力）',
   'access.step.cherry':
-    '「設定 → モデルプロバイダー」でプロバイダーを追加して次の項目を入力し、モデル一覧から使うモデルを追加します',
+    '「設定 → モデルプロバイダー」で「カスタムプロバイダーを追加」をクリックし、「エンドポイント設定」（OpenAI レスポンスと Google Gemini は「その他のオプション」内）に次の項目を入力して保存した後、モデル一覧からモデルを追加します',
   'access.step.sillytavern': '「API接続」パネルで次の項目を選択・入力し、「接続」をクリックします',
+  'access.step.sillytavernGemini':
+    '「API接続」パネルで次のように選択し、「リバースプロキシ」を展開して URL とパスワードを入力した後、「接続」をクリックして確認ダイアログを承認します',
+  'access.step.sillytavernModel': '接続後に次のモデルを選択します',
   'access.step.openWebui':
-    '「管理者パネル → 設定 → 接続」で OpenAI API に接続を追加し、次の項目を入力します',
+    '「管理者パネル → 設定 → 接続」で「+」をクリックし、対応する「OpenAI互換」の接続タイプを選んで次の項目を入力します',
   'access.step.dockerEnv': 'Docker でデプロイする場合は環境変数でも設定できます',
   'access.step.lobechat':
     '「設定 → AIサービスプロバイダー」で下記のプロバイダーを開き、項目を入力して有効にします',
   'access.step.newApi':
-    '「チャネル」で「チャネルを作成」をクリックし、プロバイダーを選んで次の項目を入力します',
-  'access.field.cherryType': 'プロバイダータイプ',
+    '「チャネル」で「チャネルを作成」をクリックし、プロバイダーを選んで次の項目を入力します（モデルは「Upstreamからフェッチ」でも取得できます。新規インスタンスでは価格未設定モデルの呼び出しがエラーになるため、「セルフユースモード」を有効にするか価格を設定してください）',
+  'access.field.magpieName': 'Name',
+  'access.field.magpieOpenAI': 'Base URL (OpenAI compatible)',
+  'access.field.magpieAnthropic': 'Anthropic compatible',
+  'access.field.magpieGemini': 'Gemini compatible',
+  'access.field.magpieKey': 'API key',
+  'access.field.cherryName': 'プロバイダー名',
+  'access.field.cherryEndpoint': 'エンドポイント設定',
+  'access.field.cherryEndpointChat': 'OpenAI',
+  'access.field.cherryEndpointResponses': 'OpenAI レスポンス',
+  'access.field.cherryEndpointAnthropic': 'Anthropic メッセージ',
+  'access.field.cherryEndpointGemini': 'Google Gemini',
   'access.field.cherryKey': 'APIキー',
   'access.field.cherryHost': 'APIホスト',
+  'access.field.cherryAnthropicHost': 'Anthropic APIアドレス',
   'access.field.stChat': 'チャット完了',
   'access.field.stSource': 'チャット補完ソース',
+  'access.field.stCustom': 'Custom (OpenAI-compatible)',
+  'access.field.stCustomUrl': 'カスタムエンドポイント (ベース URL)',
+  'access.field.stCustomKey': 'カスタム API キー',
+  'access.field.stCustomModel': 'Enter a Model ID',
   'access.field.stUrl': 'プロキシサーバー URL',
   'access.field.stPassword': 'プロキシパスワード',
   'access.field.stModel': 'モデル',
-  'access.field.webuiKey': 'キー',
+  'access.field.webuiKey': 'API キー',
+  'access.field.lobeProvider': 'AIサービスプロバイダー',
   'access.field.lobeKey': 'API キー',
   'access.field.lobeUrl': 'API プロキシアドレス',
   'access.field.lobeResponses': 'Responses API 規格の使用',
@@ -2627,6 +2655,8 @@ export const messages: Record<TranslationKey, string> = {
   'access.cap.imageHelp': '画像モデルでテキストから画像を生成します。画像の編集もできます',
   'access.cap.speech': '音声合成',
   'access.cap.speechHelp': 'テキストを音声に変換します。声を指定できます',
+  'access.cap.voice': 'カスタム音声',
+  'access.cap.voiceHelp': '説明文や短い録音から音声を作成し、音声合成で音声 ID を指定して使います',
   'access.cap.transcription': '文字起こし',
   'access.cap.transcriptionHelp': '音声をテキストに変換するか、英語に翻訳します',
   'access.cap.music': '音楽生成',
@@ -2647,6 +2677,7 @@ export const messages: Record<TranslationKey, string> = {
   'access.protocol': 'プロトコル',
   'access.language': '言語',
   'access.noModels': 'リアルタイムのモデル一覧にこの機能を使えるモデルがありません',
+  'access.startForModels': 'サービスを開始するとモデル一覧を読み込みます',
   'access.copyValue': '{name}をコピー',
   'access.endpoint.health': 'ヘルスチェック。{"status":"ok"} を返します。キーは不要です',
   'access.endpoint.models': 'OpenAI 形式と Gemini 形式のモデル一覧と個別モデルの情報',
@@ -2656,13 +2687,15 @@ export const messages: Record<TranslationKey, string> = {
     'OpenAI Responses。トークン数の計算、コンパクション、保存済みレスポンスの取得・削除・キャンセルを含みます',
   'access.endpoint.anthropic': 'Anthropic Messages とトークン数の計算',
   'access.endpoint.gemini':
-    'Gemini の生成、ストリーミング生成、トークン数の計算、コンテキストキャッシュ。Decisions を除く Gemini 形式のパスは /v1 プレフィックスでも使えます',
+    'Gemini の生成、ストリーミング生成、トークン数の計算、コンテキストキャッシュ。Decisions と Voices を除く Gemini 形式のパスは /v1 プレフィックスでも使えます',
   'access.endpoint.interactions':
     'Gemini Interactions：作成、取得、削除、キャンセル。/v1 プレフィックスのパスも使えます',
   'access.endpoint.decisions': 'Gemini Decisions：判定モデルで複数の質問に一度に回答',
   'access.endpoint.embeddings': 'OpenAI 形式と Gemini 形式のテキスト埋め込み',
   'access.endpoint.images': 'OpenAI の画像生成と編集、Gemini Imagen の predict',
   'access.endpoint.audio': '音声合成、文字起こし、翻訳',
+  'access.endpoint.voices':
+    'Gemini Voices：カスタム音声の作成、一覧表示、取得、削除と、音声の説明の改善',
   'access.endpoint.videos': 'OpenAI 形式と Gemini 形式の動画生成ジョブ、状態確認、ダウンロード',
   'access.endpoint.files': 'OpenAI 形式と Gemini 形式のファイルのアップロード、一覧、取得、削除',
   'access.endpoint.media':
@@ -2716,6 +2749,11 @@ export const messages: Record<TranslationKey, string> = {
   'access.ep.speech': 'テキストを音声に変換',
   'access.ep.transcription': '音声を文字に書き起こす',
   'access.ep.translation': '音声を英語のテキストに翻訳',
+  'access.ep.voiceCreate': '説明文または録音から音声を作成',
+  'access.ep.voiceList': 'カスタム音声とプリセット音声を一覧表示',
+  'access.ep.voiceGet': '音声と試聴用のオーディオを取得',
+  'access.ep.voiceDelete': 'カスタム音声を削除',
+  'access.ep.voiceImprove': '音声の説明をより具体的に書き直す',
   'access.ep.videoCreate': '動画生成ジョブを開始',
   'access.ep.videoList': '動画ジョブを一覧表示',
   'access.ep.videoGet': '動画ジョブの状態を取得',
@@ -2730,5 +2768,6 @@ export const messages: Record<TranslationKey, string> = {
   'access.ep.fileDelete': 'ファイルを削除',
   'access.ep.media': '回答で生成された画像や音声を取得',
   'access.ep.live': 'Live のリアルタイム会話の WebSocket を開く',
+  'access.ep.liveStandard': '公式 SDK が接続する Gemini API 標準の Live WebSocket を開く',
   'access.ep.robotics': 'Gemini Robotics の WebSocket ストリームを開く',
 }

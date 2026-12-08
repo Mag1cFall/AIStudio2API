@@ -41,6 +41,7 @@ func (s *PooledService) generateOmniVideo(ctx context.Context, request VideoRequ
 	if err != nil {
 		return VideoOperation{}, err
 	}
+	taskCtx = ContextWithSelectionScope(taskCtx, ctx)
 	selection := AccountSelection{
 		ModelID: model.ID, Method: "generateContent", AccountID: cmp.Or(strings.TrimSpace(request.AccountID), contextAccount(ctx)),
 		ResourceID: videoImageResourceID(request),

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, defineAsyncComponent, ref } from 'vue'
 import {
   DropdownMenuCheckboxItem,
   DropdownMenuContent,
@@ -15,13 +15,14 @@ import UiIcon from '@/playground/ui/UiIcon.vue'
 import UiSelect from '@/playground/ui/UiSelect.vue'
 import UiSlider from '@/playground/ui/UiSlider.vue'
 import UiSwitch from '@/playground/ui/UiSwitch.vue'
-import JsonEditorDialog from '../JsonEditorDialog.vue'
 import ModelCard from '../ModelCard.vue'
 import RunSettingsFrame from '../RunSettingsFrame.vue'
 import { Capability, hasCode, thinkingLevelLabels } from '../catalog'
 import LiveSystemInstructions from './LiveSystemInstructions.vue'
 import LiveVoiceSelect from './LiveVoiceSelect.vue'
 import { minContext, useLive } from './live'
+
+const JsonEditorDialog = defineAsyncComponent(() => import('../JsonEditorDialog.vue'))
 
 defineProps<{ open: boolean; narrow: boolean }>()
 const emit = defineEmits<{ close: []; code: [] }>()
@@ -505,6 +506,7 @@ function addVocabulary(): void {
     @update="live.updateInstructions() && (systemOpen = false)"
   />
   <JsonEditorDialog
+    v-if="functionsOpen"
     v-model:open="functionsOpen"
     v-model:text="settings.functionDeclarations"
     kind="functions"

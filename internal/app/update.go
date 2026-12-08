@@ -493,12 +493,12 @@ func atomEntryMatchesTag(entry atomEntry, tag string) bool {
 	return strings.HasSuffix(strings.TrimSpace(entry.ID), "/"+tag)
 }
 
-// extractExecutable 从 zip 或 tar.gz 发行包中取出可执行文件
-func extractExecutable(archive []byte, name, binary string) ([]byte, error) {
+// openArchiveExecutable 从 zip 或 tar.gz 发行包中打开目标可执行文件条目并返回其读取器与未压缩大小
+func openArchiveExecutable(archive []byte, name, binary string) (io.ReadCloser, int64, error) {
 	if strings.HasSuffix(name, ".zip") {
 		reader, err := zip.NewReader(bytes.NewReader(archive), int64(len(archive)))
 		if err != nil {
-			return nil, fmt.Errorf("读取发行包: %w", err)
+			return nil, 0, fmt.Errorf("读取发行包: %w", err)
 		}
 		for _, file := range reader.File {
 			if path.Base(file.Name) != binary {
@@ -506,46 +506,61 @@ func extractExecutable(archive []byte, name, binary string) ([]byte, error) {
 			}
 			opened, err := file.Open()
 			if err != nil {
-				return nil, fmt.Errorf("读取发行包: %w", err)
+				return nil, 0, fmt.Errorf("读取发行包: %w", err)
 			}
-			defer opened.Close()
-			return io.ReadAll(opened)
+			return opened, int64(file.UncompressedSize64), nil
 		}
-		return nil, fmt.Errorf("发行包中没有 %s", binary)
+		return nil, 0, fmt.Errorf("发行包中没有 %s", binary)
 	}
 	compressed, err := gzip.NewReader(bytes.NewReader(archive))
 	if err != nil {
-		return nil, fmt.Errorf("读取发行包: %w", err)
+		return nil, 0, fmt.Errorf("读取发行包: %w", err)
 	}
 	reader := tar.NewReader(compressed)
 	for {
 		header, err := reader.Next()
 		if errors.Is(err, io.EOF) {
-			return nil, fmt.Errorf("发行包中没有 %s", binary)
+			_ = compressed.Close()
+			return nil, 0, fmt.Errorf("发行包中没有 %s", binary)
 		}
 		if err != nil {
-			return nil, fmt.Errorf("读取发行包: %w", err)
+			_ = compressed.Close()
+			return nil, 0, fmt.Errorf("读取发行包: %w", err)
 		}
 		if header.Typeflag == tar.TypeReg && path.Base(header.Name) == binary {
-			return io.ReadAll(reader)
+			return struct {
+				io.Reader
+				io.Closer
+			}{reader, compressed}, header.Size, nil
 		}
 	}
 }
 
-// removeReplacedExecutables 删除在线更新替换后留在可执行文件旁的旧版本：Wails 更新器改名的 <文件名>.old.<时间> 与 selfupdate 隐藏的 .<文件名>.old
+// removeReplacedExecutables 删除在线更新替换后留在可执行文件旁的旧版本：先解析符号链接定位真实可执行文件，再清理 Wails 更新器改名的 <文件名>.old.<时间> 与隐藏的 .<文件名>.old
 func removeReplacedExecutables(executable string) error {
+	if resolved, err := filepath.EvalSymlinks(executable); err == nil {
+		executable = resolved
+	}
 	directory, name := filepath.Split(executable)
-	files, err := filepath.Glob(filepath.Join(directory, name+".old.*"))
+	if directory == "" {
+		directory = "."
+	}
+	entries, err := os.ReadDir(directory)
 	if err != nil {
 		return err
 	}
-	hidden, err := filepath.Glob(filepath.Join(directory, "."+name+".old"))
-	if err != nil {
-		return err
-	}
+	prefix := name + ".old."
+	hidden := "." + name + ".old"
 	var errs []error
-	for _, file := range append(files, hidden...) {
-		if err := os.Remove(file); err != nil && !errors.Is(err, fs.ErrNotExist) {
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		entryName := entry.Name()
+		if entryName != hidden && !strings.HasPrefix(entryName, prefix) {
+			continue
+		}
+		if err := os.Remove(filepath.Join(directory, entryName)); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			errs = append(errs, err)
 		}
 	}

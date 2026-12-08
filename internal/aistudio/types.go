@@ -468,6 +468,8 @@ type GenerateRequest struct {
 	turnToken string
 	// turnChain 为恢复历史后的对话与其末尾一组轮次的累积摘要
 	turnChain turnChain
+	// assistantSystemResolved 表示已用追加内部约束前的原始 System 完成 -build 首轮系统提示续接判定
+	assistantSystemResolved bool
 }
 
 // TokenCountRequest 表示计数请求
@@ -531,7 +533,7 @@ type Model struct {
 	CapabilityOptions map[string][]string `json:"capability_options,omitempty"`
 	// VoiceDetails 是 TTS 与 Live 模型的音色介绍，顺序与官网音色列表一致
 	VoiceDetails []VoiceDetail `json:"voice_details,omitempty"`
-	// DefaultVoice 是 Live 模型官网默认选中的音色，目录没有给出时对话模型为 Live 音色列表第一个，翻译模型为空
+	// DefaultVoice 是 Live 或 TTS 模型官网默认选中的音色：Live 取目录 field 89 第一项（未给出时对话模型为 Live 音色列表第一个，翻译模型为空），TTS 取 field 89 第二项
 	DefaultVoice string `json:"default_voice,omitempty"`
 	// Languages 是实时翻译与转录模型可选的语言，顺序与官网语言列表一致
 	Languages   []Language `json:"languages,omitempty"`

@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -26,6 +27,7 @@ import (
 	"github.com/Mag1cFall/AIStudio2API/internal/statedb"
 	"github.com/Mag1cFall/AIStudio2API/internal/webui"
 	"github.com/klauspost/compress/gzhttp"
+	kpgzip "github.com/klauspost/compress/gzip"
 )
 
 // commandOptions 保存只影响本次启动的命令行选项
@@ -142,22 +144,51 @@ func runService(ctx context.Context, cancel func(), cfg config.Config, options c
 	logService := func(level, message string, attrs ...any) {
 		manager.requests.log("service", level, message, attrs...)
 	}
-	ledger, err := requestdb.Open(filepath.Join("runtime", "requests.db"), logService)
-	if err != nil {
-		return false, errors.Join(fmt.Errorf("打开请求账本: %w", err), manager.Close())
+	var (
+		ledger    *requestdb.Store
+		prompts   *promptdb.Store
+		states    *statedb.Store
+		ledgerErr error
+		promptErr error
+		stateErr  error
+		dbGroup   sync.WaitGroup
+	)
+	dbGroup.Go(func() {
+		ledger, ledgerErr = requestdb.Open(filepath.Join("runtime", "requests.db"), logService)
+	})
+	dbGroup.Go(func() {
+		prompts, promptErr = promptdb.Open(filepath.Join("runtime", "prompts.db"))
+	})
+	dbGroup.Go(func() {
+		states, stateErr = statedb.Open(filepath.Join("runtime", "states.db"), logService)
+	})
+	dbGroup.Wait()
+	closeDBs := func() error {
+		var errs []error
+		if ledger != nil {
+			errs = append(errs, ledger.Close())
+		}
+		if prompts != nil {
+			errs = append(errs, prompts.Close())
+		}
+		if states != nil {
+			errs = append(errs, states.Close())
+		}
+		return errors.Join(errs...)
+	}
+	if ledgerErr != nil {
+		return false, errors.Join(fmt.Errorf("打开请求账本: %w", ledgerErr), manager.Close(), closeDBs())
+	}
+	if promptErr != nil {
+		return false, errors.Join(fmt.Errorf("打开对话库: %w", promptErr), manager.Close(), closeDBs())
+	}
+	if stateErr != nil {
+		return false, errors.Join(fmt.Errorf("打开续接状态库: %w", stateErr), manager.Close(), closeDBs())
 	}
 	ledger.SetBodyCapture(cfg.RequestBodyLog)
 	manager.ledger = ledger
 	manager.seedAccountUsage(ctx, manager.current)
-	prompts, err := promptdb.Open(filepath.Join("runtime", "prompts.db"))
-	if err != nil {
-		return false, errors.Join(fmt.Errorf("打开对话库: %w", err), manager.Close(), ledger.Close())
-	}
 	manager.prompts = prompts
-	states, err := statedb.Open(filepath.Join("runtime", "states.db"), logService)
-	if err != nil {
-		return false, errors.Join(fmt.Errorf("打开续接状态库: %w", err), manager.Close(), ledger.Close(), prompts.Close())
-	}
 	manager.states = states
 	manager.logs = logs
 	updater := newSelfUpdater(buildVersion(), executable, manager.egressProxy, manager.requests, updateRestart(cancel, restarting, logService))
@@ -192,7 +223,12 @@ func reclaimFreePages(ctx context.Context, log func(level, message string, attrs
 // parseFlags 使用命令行参数覆盖本次启动配置
 func parseFlags(args []string, cfg *config.Config) (commandOptions, error) {
 	flags := flag.NewFlagSet("aistudio2api", flag.ContinueOnError)
+	var usageTranslated bool
 	flags.Usage = func() {
+		if !usageTranslated {
+			usageTranslated = true
+			flags.VisitAll(func(item *flag.Flag) { item.Usage = i18n.Translate(i18n.Console, item.Usage) })
+		}
 		fmt.Fprintln(flags.Output(), "首次配置: aistudio2api setup")
 		fmt.Fprintln(flags.Output(), "日常启动: aistudio2api [参数]")
 		flags.PrintDefaults()
@@ -202,7 +238,6 @@ func parseFlags(args []string, cfg *config.Config) (commandOptions, error) {
 	proxy := flags.String("proxy", cfg.Proxy, "本次启动使用的 HTTP、HTTPS 或 SOCKS5 代理")
 	openUI := flags.Bool("open-ui", len(args) == 0, "启动后打开管理界面")
 	flags.SetOutput(i18n.Stderr)
-	flags.VisitAll(func(item *flag.Flag) { item.Usage = i18n.Translate(i18n.Console, item.Usage) })
 	if err := flags.Parse(args); err != nil {
 		return commandOptions{}, err
 	}
@@ -265,7 +300,7 @@ func runServer(ctx context.Context, cfg config.Config, manager *runtimeManager, 
 	manager.previewAddress = previewListener.Addr().String()
 	manager.settings.Store(requestSettingsOf(manager.currentConfig()))
 	apiHandler := api.NewHandler(manager, api.Config{
-		APIKeys: manager.currentAPIKey, Admin: manager, Ledger: manager.ledger, Prompts: manager.prompts, Updates: updater,
+		APIKeys: manager.currentAPIKey, APIKeyState: manager.currentAPIKeyState, Admin: manager, Ledger: manager.ledger, Prompts: manager.prompts, Updates: updater,
 		AdminAuthEnabled: cfg.AdminAuthEnabled, AdminUsername: cfg.AdminUsername, AdminPassword: cfg.AdminPassword,
 		AdminSessionPath: filepath.Join("runtime", "admin-sessions.json"),
 		MediaDir:         filepath.Join("runtime", "media"), MediaLimit: mediaLimit, MediaLinks: manager.mediaLinks,
@@ -393,9 +428,13 @@ func cleanLivePath(next http.Handler) http.Handler {
 	})
 }
 
-// compressAdmin 以 gzip 压缩管理接口发给接受 gzip 的客户端的 JSON、CSV 与事件流响应，媒体流原样输出以支持 Range
+// compressAdmin 以无状态 gzip 压缩管理接口发给接受 gzip 的客户端的 JSON、CSV 与事件流响应，媒体流原样输出以支持 Range
 func compressAdmin(next http.Handler) http.Handler {
-	wrap, err := gzhttp.NewWrapper(gzhttp.ContentTypes([]string{"application/json", "text/csv", "text/event-stream"}))
+	wrap, err := gzhttp.NewWrapper(
+		gzhttp.ContentTypes([]string{"application/json", "text/csv", "text/event-stream"}),
+		gzhttp.CompressionLevel(kpgzip.StatelessCompression),
+		gzhttp.EnableZstd(false),
+	)
 	if err != nil {
 		panic(err)
 	}

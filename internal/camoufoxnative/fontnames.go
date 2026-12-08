@@ -34,7 +34,7 @@ func addWindowsSubstituteNames(directory string) error {
 		return nil
 	}
 	aliases := map[string][]string{}
-	for alias, target := range windowsFontData.Substitutes {
+	for alias, target := range windowsFontData().Substitutes {
 		aliases[target] = append(aliases[target], alias)
 	}
 	entries, err := os.ReadDir(directory)

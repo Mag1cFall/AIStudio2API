@@ -132,6 +132,8 @@ type goWAARuntime struct {
 	pageLang string
 	// storage 是页面写入、随账户保存的 localStorage 项
 	storage *pageStorage
+	// loggingExtension 保存本页 GetLoggingContext 返回后立即在内存中发布的 X-Goog-Ext-519733851-Bin（对齐官网全局拦截器读取的 loggingContext 信号，不等待 ais_glcr 写盘）
+	loggingExtension atomic.Pointer[string]
 	// startupDone 在页面启动请求全部返回后关闭；preferencesReady 在其中 GetUserPreferences 返回、preferences 记下响应正文后关闭；tokenReady 在 GenerateAccessToken 返回、accessToken 记下 Drive access token 与取得时刻 tokenAt 后关闭；cookieBarDone 在本次启动的 2a.json 请求结束后关闭
 	startupDone      chan struct{}
 	preferencesReady chan struct{}
@@ -156,7 +158,9 @@ type goWAARuntime struct {
 	bgClosed       bool
 	bgGroup        sync.WaitGroup
 	telemetryGroup sync.WaitGroup
-	unloading      atomic.Bool
+	unloading atomic.Bool
+	// clientHandedOff 表示 HTTP 客户端已通过 Reload 移交给新页面，Close 时不关闭其空闲连接
+	clientHandedOff atomic.Bool
 }
 
 // startBackground 在页面生命周期内启动后台任务，继承 parent 中的值但不随 parent 取消，页面已关闭时不启动并返回 false，Close 时取消并等待结束
@@ -465,6 +469,7 @@ func NewSpiderMonkeyWorker(ctx context.Context, accountID string, options camouf
 	}
 	if err := runtime.open(ctx, fingerprint); err != nil {
 		pageWorkers.CompareAndDelete(accountID, worker)
+		_ = runtime.Close()
 		return nil, err
 	}
 	worker.stateMu.Lock()
@@ -486,8 +491,10 @@ func (runtime *goWAARuntime) Reload(ctx context.Context) (workerRuntime, error) 
 	next.storage = runtime.storage
 	next.previous = runtime
 	if err := next.open(ctx, fingerprint); err != nil {
+		next.clientHandedOff.Store(true)
 		return nil, err
 	}
+	runtime.clientHandedOff.Store(true)
 	return next, nil
 }
 
@@ -591,22 +598,10 @@ func (runtime *goWAARuntime) open(ctx context.Context, fingerprint map[string]an
 		err       error
 	}
 	loggingDone := make(chan loggingContext, 1)
-	loggingReady := make(chan struct{})
-	var logged loggingContext
 	go func() {
 		extension, body, err := runtime.loggingContextHeader(ctx, apiKey, visitID)
-		logged = loggingContext{extension, body, err}
-		close(loggingReady)
-		loggingDone <- logged
+		loggingDone <- loggingContext{extension, body, err}
 	}()
-	loggedExtension := func() string {
-		select {
-		case <-loggingReady:
-			return logged.extension
-		default:
-			return ""
-		}
-	}
 	catalogDone := make(chan [][]byte, 1)
 	pageStarted := time.Now()
 	offsets := pageStartupOffsets()
@@ -615,13 +610,13 @@ func (runtime *goWAARuntime) open(ctx context.Context, fingerprint map[string]an
 		pauseContext(ctx, time.Until(pageStarted.Add(offsets[4])))
 		tierDone := make(chan []byte, 1)
 		go func() {
-			tier := runtime.sendPageRPCs(ctx, apiKey, visitID, "", pageCatalogStartupRPCs[:1])[0]
+			tier := runtime.sendPageRPCs(ctx, apiKey, visitID, runtime.currentLoggingExtension(), pageCatalogStartupRPCs[:1])[0]
 			runtime.startBackground(ctx, func(bg context.Context) {
-				runtime.requestGDPProfile(bg, apiKey, visitID, tier, loggedExtension)
+				runtime.requestGDPProfile(bg, apiKey, visitID, tier, runtime.currentLoggingExtension)
 			})
 			tierDone <- tier
 		}()
-		models := runtime.sendPageRPCs(ctx, apiKey, visitID, "", pageCatalogStartupRPCs[1:])[0]
+		models := runtime.sendPageRPCs(ctx, apiKey, visitID, runtime.currentLoggingExtension(), pageCatalogStartupRPCs[1:])[0]
 		bodies := [][]byte{<-tierDone, models}
 		catalogAt = time.Now()
 		catalogDone <- bodies
@@ -631,7 +626,7 @@ func (runtime *goWAARuntime) open(ctx context.Context, fingerprint map[string]an
 		if !closedBefore(bg, runtime.tokenReady) {
 			return
 		}
-		runtime.sendFollowupRPCs(bg, apiKey, visitID, loggedExtension())
+		runtime.sendFollowupRPCs(bg, apiKey, visitID, runtime.currentLoggingExtension())
 	})
 	type startedVM struct {
 		vm  *waa.Runtime
@@ -759,6 +754,15 @@ func profileFromFingerprint(config map[string]any) (waa.Profile, string, string)
 	}
 	profile.Navigator["doNotTrack"] = "unspecified"
 	profile.Navigator["globalPrivacyControl"] = false
+	if _, ok := profile.Navigator["languages"]; !ok {
+		if language, _ := config["navigator.language"].(string); language != "" {
+			if base, _, found := strings.Cut(language, "-"); found {
+				profile.Navigator["languages"] = []string{language, strings.ToLower(base)}
+			} else {
+				profile.Navigator["languages"] = []string{language}
+			}
+		}
+	}
 	if _, ok := profile.Window["innerWidth"]; !ok {
 		if width, ok := numberValue(profile.Window["outerWidth"]); ok {
 			profile.Window["innerWidth"] = width
@@ -775,7 +779,15 @@ func profileFromFingerprint(config map[string]any) (waa.Profile, string, string)
 	}
 	acceptLanguage, _ := config["headers.Accept-Language"].(string)
 	if acceptLanguage == "" {
-		acceptLanguage = "en-US,en;q=0.9"
+		if language, _ := config["navigator.language"].(string); language != "" {
+			if base, _, found := strings.Cut(language, "-"); found {
+				acceptLanguage = language + "," + strings.ToLower(base) + ";q=0.9"
+			} else {
+				acceptLanguage = language
+			}
+		} else {
+			acceptLanguage = "en-US,en;q=0.9"
+		}
 	}
 	return profile, userAgent, acceptLanguage
 }
@@ -1010,6 +1022,7 @@ func (runtime *goWAARuntime) loadPage(ctx context.Context) (string, pageDocument
 		})
 		runtime.profile.TrustedTypes = requiresTrustedScripts(response.Header.Values("Content-Security-Policy"))
 		document := parsePageDocument(body, target)
+		runtime.profile.BaseURI = document.baseURI
 		if telemetry, err := parsePageTelemetry(body, document.frontendBundle()); err != nil {
 			slog.Warn("AI Studio 页面遥测数据解析失败，降级继续启动", "error", err)
 			runtime.telemetry = pageTelemetry{}
@@ -1062,7 +1075,15 @@ func (runtime *goWAARuntime) rpcHeaders(apiKey string) (http.Header, error) {
 	return headers, nil
 }
 
-// loggingContextHeader 以官网页面的 visit ID 调用 GetLoggingContext，像官网页面一样把结果记入 localStorage 的 ais_glcr，返回编码为官网 X-Goog-Ext-519733851-Bin 的值与响应正文
+// currentLoggingExtension 返回本页 GetLoggingContext 响应后已发布的 X-Goog-Ext-519733851-Bin，尚未返回时为空
+func (runtime *goWAARuntime) currentLoggingExtension() string {
+	if value := runtime.loggingExtension.Load(); value != nil {
+		return *value
+	}
+	return ""
+}
+
+// loggingContextHeader 以官网页面的 visit ID 调用 GetLoggingContext，响应到达后立即在内存中发布 X-Goog-Ext-519733851-Bin（对齐官网全局拦截器），再把结果记入 localStorage 的 ais_glcr，返回编码值与响应正文
 func (runtime *goWAARuntime) loggingContextHeader(ctx context.Context, apiKey string, visitID string) (string, []byte, error) {
 	headers, err := runtime.rpcHeaders(apiKey)
 	if err != nil {
@@ -1081,14 +1102,16 @@ func (runtime *goWAARuntime) loggingContextHeader(ctx context.Context, apiKey st
 	if response.StatusCode != http.StatusOK {
 		return "", nil, DecodeRPCError("GetLoggingContext", response.StatusCode, body)
 	}
-	if err := runtime.storage.set(loggingContextStorageKey, loggingContextRecord(body, time.Now())); err != nil {
-		return "", nil, err
-	}
 	encoded, err := encodeJSPBFields(body)
 	if err != nil {
 		return "", nil, fmt.Errorf("编码官网日志上下文: %w", err)
 	}
-	return base64.StdEncoding.EncodeToString(encoded), body, nil
+	extension := base64.StdEncoding.EncodeToString(encoded)
+	runtime.loggingExtension.Store(&extension)
+	if err := runtime.storage.set(loggingContextStorageKey, loggingContextRecord(body, time.Now())); err != nil {
+		return "", nil, err
+	}
+	return extension, body, nil
 }
 
 // sendPageRPCs 以官网页面的请求头并发发出页面自身的 MakerSuite 请求，extension 非空时带 X-Goog-Ext-519733851-Bin，按 rpcs 顺序返回各 HTTP 200 响应的正文
@@ -1365,18 +1388,19 @@ func (runtime *goWAARuntime) flushVMStreamz(ctx context.Context, vm *waa.Runtime
 	}
 }
 
-// closeVM 停止 VM 的 1828 定时上报并关闭 VM
+// closeVM 停止 VM 的 1828 定时上报、发出最后一批记录并关闭 VM
 func (runtime *goWAARuntime) closeVM(vm *waa.Runtime) {
 	runtime.streamzMu.Lock()
-	if reporter := runtime.vmStreamz[vm]; reporter != nil {
-		reporter.close()
-		delete(runtime.vmStreamz, vm)
-	}
+	reporter := runtime.vmStreamz[vm]
+	delete(runtime.vmStreamz, vm)
 	runtime.streamzMu.Unlock()
+	if reporter != nil {
+		reporter.close()
+	}
 	vm.Close()
 }
 
-// closeTelemetry 像官网页面卸载一样发出尚未发出的界面元素事件、2584 计数与 GA4 事件，停止页面全部 1828 定时上报与尚未发出的 1957 上报
+// closeTelemetry 像官网页面卸载一样发出尚未发出的界面元素事件、2584 计数、1828 计数与 GA4 事件，停止页面全部 1828 定时上报与尚未发出的 1957 上报
 func (runtime *goWAARuntime) closeTelemetry() {
 	runtime.unloading.Store(true)
 	defer runtime.unloading.Store(false)
@@ -1388,13 +1412,18 @@ func (runtime *goWAARuntime) closeTelemetry() {
 	}
 	runtime.analytics.close()
 	runtime.streamzMu.Lock()
-	defer runtime.streamzMu.Unlock()
-	if runtime.serviceStreamz != nil {
-		runtime.serviceStreamz.close()
-	}
+	service := runtime.serviceStreamz
+	reporters := make([]*streamzReporter, 0, len(runtime.vmStreamz))
 	for vm, reporter := range runtime.vmStreamz {
-		reporter.close()
+		reporters = append(reporters, reporter)
 		delete(runtime.vmStreamz, vm)
+	}
+	runtime.streamzMu.Unlock()
+	if service != nil {
+		service.close()
+	}
+	for _, reporter := range reporters {
+		reporter.close()
 	}
 }
 
@@ -1729,7 +1758,11 @@ func (runtime *goWAARuntime) SendProtected(ctx context.Context, rawURL string, h
 			}
 		})
 	}
-	response, err := runtime.send(ctx, http.MethodPost, rawURL, &protected, request)
+	sendCtx := ctx
+	if onSent := camoufoxnative.ProtectedSent(ctx); onSent != nil {
+		sendCtx = withRequestWroteHeaders(sendCtx, onSent)
+	}
+	response, err := runtime.send(sendCtx, http.MethodPost, rawURL, &protected, request)
 	if running != nil && (err != nil || response.StatusCode != http.StatusOK) {
 		runtime.vmMu.Lock()
 		runtime.chat = nil
@@ -1929,6 +1962,9 @@ func (runtime *goWAARuntime) Close() error {
 	runtime.closeBackground()
 	if vm != nil {
 		runtime.closeVM(vm)
+	}
+	if runtime.client != nil && !runtime.clientHandedOff.Load() {
+		runtime.client.CloseIdleConnections()
 	}
 	return nil
 }

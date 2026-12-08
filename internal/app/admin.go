@@ -285,6 +285,9 @@ func (admin *runtimeAdmin) CreateAccount(ctx context.Context, input api.AccountC
 	if result.Saved {
 		if result.VerificationError != "" {
 			admin.requests.logStage(savedLabel, "WARN", api.LogStage{Name: "账户添加"}, "账户验证核对失败", "error", result.VerificationError)
+		} else if result.VerificationPending && savedID != "" && ctx.Err() == nil {
+			reportAccountVerifyStep(ctx, "verifying")
+			_, _ = admin.checkAccountVerification(ctx, api.LogStage{Name: "账户添加", Step: 3, Steps: 3}, savedLabel, savedID, aistudio.StorageState{})
 		}
 		target, done := admin.accountCommit()
 		created, err = target.account(savedID)
@@ -1172,6 +1175,9 @@ func (admin *runtimeAdmin) LoginAccount(ctx context.Context, accountID string, v
 	if result.Saved {
 		if result.VerificationError != "" {
 			admin.requests.logStage(label, "WARN", api.LogStage{Name: "账户登录"}, "账户验证核对失败", "error", result.VerificationError)
+		} else if result.VerificationPending && ctx.Err() == nil {
+			reportAccountVerifyStep(ctx, "verifying")
+			_, _ = admin.checkAccountVerification(ctx, api.LogStage{Name: "账户登录", Step: 3, Steps: 3}, label, accountID, aistudio.StorageState{})
 		}
 		target, done := admin.accountCommit()
 		saved, err = target.account(accountID)
@@ -1190,7 +1196,7 @@ func (admin *runtimeAdmin) LoginAccount(ctx context.Context, accountID string, v
 	return saved, nil
 }
 
-// VerifyAccount 打开停在官网验证页的 Camoufox 窗口供用户完成验证，并在页面变化或定时自动再核对，验证通过后自动关闭窗口恢复就绪
+// VerifyAccount 打开停在官网验证页的 Camoufox 窗口供用户完成验证，并在页面变化、定时或用户关闭窗口时再核对，验证通过后恢复就绪
 func (admin *runtimeAdmin) VerifyAccount(ctx context.Context, accountID string, view *camoufoxnative.LiveView) (_ api.AdminAccount, err error) {
 	account, err := admin.pool.Account(accountID)
 	if err != nil {
@@ -1239,6 +1245,12 @@ func (admin *runtimeAdmin) VerifyAccount(ctx context.Context, accountID string, 
 	})
 	if err != nil {
 		return api.AdminAccount{}, err
+	}
+	if pending && ctx.Err() == nil {
+		reportAccountVerifyStep(ctx, "verifying")
+		if needVerify, checkErr := admin.checkAccountVerification(ctx, api.LogStage{Name: "账户验证", Step: 2, Steps: 2}, label, accountID, aistudio.StorageState{}); checkErr == nil {
+			pending = needVerify
+		}
 	}
 	target, done := admin.accountCommit()
 	current, err := target.account(accountID)

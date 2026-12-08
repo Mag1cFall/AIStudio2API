@@ -529,14 +529,16 @@ func openAITextContent(raw json.RawMessage) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	var text strings.Builder
+	texts := make([]string, 0, len(parts))
 	for _, part := range parts {
 		if part.Text == "" && (part.InlineData != nil || part.File != nil) {
 			return "", fmt.Errorf("system content must be text")
 		}
-		text.WriteString(part.Text)
+		if part.Text != "" {
+			texts = append(texts, part.Text)
+		}
 	}
-	return text.String(), nil
+	return strings.Join(texts, "\n"), nil
 }
 
 // openAIContentParts 转换文本与媒体并省略空文本占位

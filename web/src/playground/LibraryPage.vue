@@ -39,6 +39,9 @@ const playground = usePlayground()
 const handset = useMediaQuery('(max-width: 768px)')
 const { prompts, nextPageToken, loaded, page } = library
 const loadingMore = ref(false)
+// loadFailed 与 loadError 记录列表为空时读取历史会话失败的状态与原因
+const loadFailed = ref(false)
+const loadError = ref('')
 const scroller = ref<HTMLElement>()
 const query = ref('')
 const pending = ref<PromptSummary | null>(null)
@@ -268,17 +271,35 @@ watch(
   },
 )
 
+// load 读取历史会话列表，列表为空且失败时记录错误供页内重试，不落入空态
+async function load(): Promise<void> {
+  loadFailed.value = false
+  loadError.value = ''
+  try {
+    await refresh()
+    loaded.value = true
+    if (filtering.value) await readAll()
+  } catch (error) {
+    const message = errorText(error)
+    if (prompts.value.length === 0) {
+      loadFailed.value = true
+      loadError.value = message
+    }
+    store.showNotice(message || t('pg.historyLoadFailed'), 'error')
+  }
+}
+
+// retry 清除读取错误并重新读取历史会话
+async function retry(): Promise<void> {
+  loaded.value = false
+  await load()
+}
+
 onMounted(async () => {
   // 回到历史页时在下一帧绘制前恢复上次的滚动位置，滚动所需的布局随这一帧完成，不并入挂载页面的任务
   if (library.scrollTop > 0)
     requestAnimationFrame(() => (scroller.value!.scrollTop = library.scrollTop))
-  try {
-    await refresh()
-  } catch (error) {
-    store.showNotice(errorText(error), 'error')
-  }
-  loaded.value = true
-  if (filtering.value) await readAll()
+  await load()
 })
 
 onBeforeUnmount(() => {
@@ -317,7 +338,14 @@ onBeforeUnmount(() => {
           </label>
         </div>
       </div>
-      <div v-if="!loaded" class="loading-state">
+      <div v-if="loadFailed" class="empty load-error" role="alert">
+        <div class="empty-text">{{ t('pg.historyLoadFailed') }}</div>
+        <div v-if="loadError" class="error-detail">{{ loadError }}</div>
+        <button type="button" ms-button class="ms-button-primary" @click="retry">
+          {{ t('pg.retry') }}
+        </button>
+      </div>
+      <div v-else-if="!loaded" class="loading-state">
         <UiGradientSpinner />
         <div class="loading-text">{{ t('pg.historyLoading') }}</div>
       </div>
@@ -349,6 +377,7 @@ onBeforeUnmount(() => {
               <UiIcon name="chatBubble" :size="20" />
               <div class="card-name-column">
                 <RouterLink
+                  v-tooltip.overflow="title(item)"
                   :to="`/prompts/${encodeURIComponent(item.id)}`"
                   class="name-link"
                   @click.stop
@@ -372,7 +401,9 @@ onBeforeUnmount(() => {
                   </template>
                   <template v-if="item.description">
                     <span class="subtitle-separator">•</span>
-                    <span class="subtitle-description">{{ item.description }}</span>
+                    <span v-tooltip.overflow="item.description" class="subtitle-description">{{
+                      item.description
+                    }}</span>
                   </template>
                 </div>
               </div>
@@ -473,6 +504,7 @@ onBeforeUnmount(() => {
               </td>
               <td class="table-body-cell name-cell" @click="openPrompt(item)">
                 <RouterLink
+                  v-tooltip.overflow="title(item)"
                   :to="`/prompts/${encodeURIComponent(item.id)}`"
                   class="name-link"
                   @click.stop
@@ -496,7 +528,9 @@ onBeforeUnmount(() => {
                   </template>
                   <template v-if="item.description">
                     <span class="subtitle-separator">•</span>
-                    <span class="subtitle-description">{{ item.description }}</span>
+                    <span v-tooltip.overflow="item.description" class="subtitle-description">{{
+                      item.description
+                    }}</span>
                   </template>
                 </div>
               </td>
@@ -827,6 +861,19 @@ onBeforeUnmount(() => {
 .empty-text {
   font-size: 14px;
   line-height: 21px;
+}
+
+.load-error {
+  gap: 8px;
+  text-align: center;
+}
+
+.error-detail {
+  max-width: 480px;
+  color: var(--color-v3-text-var);
+  font-size: 13px;
+  line-height: 20px;
+  overflow-wrap: anywhere;
 }
 
 .loading-state {

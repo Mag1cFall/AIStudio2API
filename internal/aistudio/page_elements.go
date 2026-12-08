@@ -19,7 +19,6 @@ import (
 
 	"github.com/Mag1cFall/AIStudio2API/internal/camoufoxnative"
 	"github.com/Mag1cFall/AIStudio2API/internal/waa/mozjs"
-	"github.com/google/uuid"
 )
 
 const (
@@ -388,13 +387,13 @@ func (log *pageElements) rendered(part pageRenderPart, images []string) {
 func newPageElements(send func(clearcutShape, []byte), locale string, zone *time.Location, experiments []int64, window string, language string, model string) *pageElements {
 	return &pageElements{
 		send: send, locale: locale, zone: zone, model: model, exposed: map[int]int{}, rows: map[string]int{}, width: chatColumn + chatSides,
-		context: []any{nil, nil, nil, nil, experiments, pageElementsPath, window, nil, language, nil, pageElementsHost, uuid.NewString()},
+		context: []any{nil, nil, nil, nil, experiments, pageElementsPath, window, nil, language, nil, pageElementsHost, newUUIDv4()},
 	}
 }
 
 // pageWindowID 返回官网页面存入 sessionStorage 的浏览器窗口 ID
 func pageWindowID() string {
-	return strings.ToUpper(uuid.NewString())
+	return strings.ToUpper(newUUIDv4())
 }
 
 // ref 返回事件引用

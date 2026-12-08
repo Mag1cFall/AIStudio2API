@@ -128,12 +128,16 @@ function addFunction(): void {
   functions.value.push({ name: '', description: '' })
 }
 
-watch(open, (value) => {
-  if (!value) return
-  draft.value = text.value
-  saveError.value = ''
-  enterVisual()
-})
+watch(
+  open,
+  (value) => {
+    if (!value) return
+    draft.value = text.value
+    saveError.value = ''
+    enterVisual()
+  },
+  { immediate: true },
+)
 </script>
 
 <template>

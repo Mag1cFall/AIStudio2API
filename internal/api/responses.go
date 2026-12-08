@@ -1282,23 +1282,25 @@ func responsesContentsWithHistory(input splitInput, hasHistory bool) ([]aistudio
 				if err != nil {
 					return nil, nil, fmt.Errorf("%s message: %w", item.Role, err)
 				}
-				var text strings.Builder
+				var texts []string
 				var media []aistudio.Part
 				for _, part := range parts {
 					if part.Text == "" {
 						media = append(media, part)
+					} else {
+						texts = append(texts, part.Text)
 					}
-					text.WriteString(part.Text)
 				}
+				text := strings.Join(texts, "\n")
 				if !hasHistory && len(contents) == 0 {
 					systemMedia = append(systemMedia, media...)
-					if text.Len() > 0 {
-						instructions = append(instructions, text.String())
+					if text != "" {
+						instructions = append(instructions, text)
 					}
 				} else {
 					var mid []aistudio.Part
-					if text.Len() > 0 {
-						mid = append(mid, aistudio.Part{Text: "<system-reminder>\n" + text.String() + "\n</system-reminder>"})
+					if text != "" {
+						mid = append(mid, aistudio.Part{Text: "<system-reminder>\n" + text + "\n</system-reminder>"})
 					}
 					mid = append(mid, media...)
 					reminders = addSystemReminderParts(contents, reminders, mid)

@@ -84,7 +84,7 @@ async function browse(index: number): Promise<void> {
       <div v-for="(row, index) in rows" :key="index" class="flex items-center gap-1.5">
         <input
           :id="index === 0 ? inputId : undefined"
-          v-model.trim="rows[index]"
+          v-model="rows[index]"
           v-tooltip.overflow="row"
           :class="inputClass"
           :aria-label="
@@ -94,7 +94,7 @@ async function browse(index: number): Promise<void> {
           "
           autocomplete="off"
           spellcheck="false"
-          @change="commit"
+          @input="commit"
         />
         <button
           v-tooltip="t('settings.authPathBrowse')"

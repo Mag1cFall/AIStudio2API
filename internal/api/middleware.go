@@ -61,6 +61,7 @@ type accessLogMetadata struct {
 	queueWait              time.Duration
 	proof                  ProofTiming
 	attempts               []RequestAttempt
+	upstreamCalls          []UpstreamCall
 	authorized             bool
 	apiKey                 string
 }
@@ -136,6 +137,19 @@ func (metadata *accessLogMetadata) finished(status int, disconnected bool) Acces
 	} else if status < http.StatusBadRequest && metadata.failureStatus >= http.StatusBadRequest {
 		status = metadata.failureStatus
 	}
+	calls := slices.Clone(metadata.upstreamCalls)
+	for i := range calls {
+		if calls[i].State != "" {
+			continue
+		}
+		if status == 499 || len(calls) > 1 {
+			calls[i].State = "cancelled"
+		} else if status >= http.StatusBadRequest || metadata.err != "" {
+			calls[i].State = "failed"
+		} else {
+			calls[i].State = "completed"
+		}
+	}
 	return AccessLog{
 		Status: status, FirstEvent: metadata.firstEvent, FirstOutput: metadata.firstOutput, TrailingError: metadata.trailingError, QueueWait: metadata.queueWait, Proof: metadata.proof,
 		UpstreamBytes: metadata.upstreamBytes, Usage: metadata.usage, ToolCalls: metadata.toolCalls,
@@ -145,7 +159,7 @@ func (metadata *accessLogMetadata) finished(status int, disconnected bool) Acces
 		Temperature: metadata.temperature, TopP: metadata.topP, Thinking: metadata.thinking, MaxOutputTokens: metadata.maxOutputTokens,
 		RequestID: metadata.requestID, Model: metadata.model, Account: metadata.account, Channel: metadata.channel,
 		FinishReason: metadata.finishReason, Error: metadata.err, Canceled: metadata.canceled, Generation: metadata.generation,
-		Attempts: slices.Clone(metadata.attempts), Authorized: metadata.authorized, APIKey: metadata.apiKey,
+		Attempts: slices.Clone(metadata.attempts), UpstreamCalls: calls, Authorized: metadata.authorized, APIKey: metadata.apiKey,
 	}
 }
 
@@ -452,12 +466,33 @@ func AddAccessLogReplyToolContinuation(ctx context.Context) {
 	}
 }
 
+// upstreamCallObserver 返回记录本次请求实际发往上游生成调用的观察函数
+func (metadata *accessLogMetadata) upstreamCallObserver() func(account, channel string) func(state string, rateLimited bool) {
+	return func(account, channel string) func(state string, rateLimited bool) {
+		metadata.mu.Lock()
+		index := len(metadata.upstreamCalls)
+		metadata.upstreamCalls = append(metadata.upstreamCalls, UpstreamCall{Account: account, Channel: channel})
+		metadata.mu.Unlock()
+		var once sync.Once
+		return func(state string, rateLimited bool) {
+			once.Do(func() {
+				metadata.mu.Lock()
+				metadata.upstreamCalls[index].State = state
+				metadata.upstreamCalls[index].RateLimited = rateLimited
+				metadata.mu.Unlock()
+			})
+		}
+	}
+}
+
 func requestLoggingMiddleware(admin AdminService, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		started := time.Now()
 		metadata := &accessLogMetadata{admin: admin, method: r.Method, path: r.URL.Path, requestID: newID("req"), startedAt: started}
 		writer := &accessLogResponseWriter{ResponseWriter: w, metadata: metadata}
-		request := r.WithContext(context.WithValue(r.Context(), accessLogContextKey{}, metadata))
+		ctx := context.WithValue(r.Context(), accessLogContextKey{}, metadata)
+		ctx = aistudio.ContextWithUpstreamCallObserver(ctx, metadata.upstreamCallObserver())
+		request := r.WithContext(ctx)
 		next.ServeHTTP(writer, request)
 		if admin == nil {
 			return
@@ -615,10 +650,11 @@ func sameOriginMiddleware(next http.Handler) http.Handler {
 	})
 }
 
-// authMiddleware 校验公开请求的 API key，成功后记下脱敏标识并把匹配的 key 放进请求上下文供账户池选号
-func authMiddleware(configuredKeys func() string, next http.Handler) http.Handler {
+// authMiddleware 校验公开请求的 API key，成功后记下脱敏标识并把匹配的 key 与准入时的账户范围快照放进请求上下文
+func authMiddleware(keyState func() (string, map[string][]string), next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		keys := apiKeys(configuredKeys())
+		configured, accounts := keyState()
+		keys := apiKeys(configured)
 		label := ""
 		if len(keys) > 0 {
 			key, ok := matchedAPIKey(r, keys)
@@ -627,7 +663,11 @@ func authMiddleware(configuredKeys func() string, next http.Handler) http.Handle
 				return
 			}
 			label = apiKeyLabel(key)
-			r = r.WithContext(aistudio.ContextWithAPIKey(r.Context(), key))
+			ctx := aistudio.ContextWithAPIKey(r.Context(), key)
+			if scope, bound := accounts[key]; bound {
+				ctx = aistudio.ContextWithAccountScope(ctx, scope)
+			}
+			r = r.WithContext(ctx)
 		}
 		markAccessLogAuthorized(r.Context(), label)
 		next.ServeHTTP(w, r)

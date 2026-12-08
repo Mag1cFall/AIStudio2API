@@ -46,8 +46,9 @@ func EncodeGenerateContentRequest(request GenerateRequest, defaults GenerationDe
 	if err != nil {
 		return nil, 0, err
 	}
-	if config[8] != nil && responseSchemaBeyondPlayground(request.Config, config[8].([]any)) {
+	if len(config) > 8 && config[8] != nil && responseSchemaBeyondPlayground(request.Config, config[8].([]any)) {
 		config[7], config[8] = "application/json", nil
+		config = trimWireNil(config)
 		request.System = append(slices.Clone(request.System), describedSchema("", request.Config.responseSchema()))
 	}
 	if defaults.ContinuedOutputTokens > 0 {
@@ -90,7 +91,7 @@ func EncodeGenerateContentRequest(request GenerateRequest, defaults GenerationDe
 	if len(request.System) > 0 {
 		wire[5] = encodeSystemInstruction(request.System)
 	}
-	if explicitTools {
+	if len(tools) > 0 {
 		wire[6] = tools
 	}
 	if defaults.ContinuedOutputTokens == 0 {
@@ -109,6 +110,9 @@ func EncodeGenerateContentRequest(request GenerateRequest, defaults GenerationDe
 	}
 	if request.continuationToken != "" {
 		wire[16] = request.continuationToken
+	}
+	for len(wire) > 5 && wire[len(wire)-1] == nil {
+		wire = wire[:len(wire)-1]
 	}
 	return marshalWAAArray(wire, 5)
 }
@@ -351,7 +355,7 @@ func encodeGenerationConfig(config GenerationConfig, defaults GenerationDefaults
 	if settings.transcription != nil {
 		wire[31] = settings.transcription
 	}
-	return wire, nil
+	return trimWireNil(wire), nil
 }
 
 var thinkingLevelsByEffort = []int64{4, 1, 2, 3, 5}
@@ -576,11 +580,11 @@ func mixedMediaResolution(global string, contents []Content) bool {
 // defaultSpeechVoice 是官网单说话人的默认声音
 const defaultSpeechVoice = "Zephyr"
 
-// applyModelMediaDefaults 按 EffectiveResponseModalities 设置输出模态，TTS 模型未设置声音时使用默认声音
+// applyModelMediaDefaults 按 EffectiveResponseModalities 设置输出模态，TTS 模型未设置声音时使用模型目录默认声音，目录未给出时回退默认声音
 func applyModelMediaDefaults(config GenerationConfig, model Model) GenerationConfig {
 	config.ResponseModalities = EffectiveResponseModalities(config.ResponseModalities, model)
 	if speech := config.SpeechConfig; model.Capabilities["speech_route"] && (speech == nil || strings.TrimSpace(speech.VoiceName) == "" && strings.TrimSpace(speech.Voice) == "" && len(speech.Speakers) == 0) {
-		config.SpeechConfig = &SpeechConfig{VoiceName: defaultSpeechVoice}
+		config.SpeechConfig = &SpeechConfig{VoiceName: cmp.Or(strings.TrimSpace(model.DefaultVoice), defaultSpeechVoice)}
 		if speech != nil {
 			config.SpeechConfig.LanguageCode = speech.LanguageCode
 		}
@@ -800,6 +804,10 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 	}
 	apiKey, _ := ctx.Value(apiKeyContextKey{}).(string)
 	assistant := entry.model.Capabilities["assistant_route"]
+	if assistant && leased {
+		request.System, request.Contents = lease.resolveAssistantSystemTurn(apiKey, request.System, request.Contents)
+		request.assistantSystemResolved = true
+	}
 	if chineseRewriteEligible(request, entry) {
 		request, err = applyChineseRewrite(request)
 		if err != nil {
@@ -811,13 +819,12 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 	}
 	restoring := request.restoreModelTurns && !build && !assistant && !route.IsAgent()
 	if restoring && c.turns != nil {
-		if !route.IsInteraction() {
-			var tip turnLink
-			request.Contents, request.turnToken, tip = c.turns.restore(apiKey, request.Contents)
-			request.turnChain = turnChain{contents: request.Contents, tip: tip}
-		} else {
-			request.turnChain = turnChain{contents: request.Contents, tip: turnChain{}.tipOf(request.Contents)}
+		var tip turnLink
+		request.Contents, request.turnToken, tip = c.turns.restore(apiKey, request.Contents)
+		if route.IsInteraction() {
+			request.turnToken = ""
 		}
+		request.turnChain = turnChain{contents: request.Contents, tip: tip}
 	}
 	if err := validateVideoParts(request.Contents); err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrInvalidArgument, err)
@@ -1023,6 +1030,7 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 			}
 		}
 		err := decodeStream(observeStreamActivity(ctx, response.Body), roundEmit())
+		response.finish(err)
 		// 写代码助手的调用块错误已在 trajectory 内重答，这里只重新生成发送与读取失败
 		for regenerated := 0; regenerated < regenerations && regenerable(ctx, err, finish, committed) && (err != nil || !assistant); regenerated++ {
 			if err != nil {
@@ -1043,6 +1051,7 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 			stopClose = closeOnCancel(response)
 			matcher = newStopSequenceMatcher(request.Config.StopSequences)
 			err = decodeStream(observeStreamActivity(ctx, response.Body), roundEmit())
+			response.finish(err)
 		}
 		// 模型在回复工具开启时若发出 final(more=true) 后即结束回合（期待工具返回），自动回传 functionResponse 续接剩余段落
 		replyContinued := false
@@ -1089,6 +1098,7 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 			}
 			stopClose = closeOnCancel(response)
 			err = decodeStream(observeStreamActivity(ctx, response.Body), roundEmit())
+			response.finish(err)
 			if prevUsage != nil {
 				if current := cmp.Or(usage, roundUsage); current != nil {
 					merged := mergeContinuedUsage(*prevUsage, *current)
@@ -1377,7 +1387,7 @@ func (c *Client) sendPlayground(ctx context.Context, request GenerateRequest, en
 	}
 	request.continuationProof = response.Proof
 	return response, func(source io.Reader, emit func(Event) error) error {
-		return c.decodePlaygroundRounds(ctx, request, entry.defaults, runtime, source, restoreFunctionNames(request.Tools.Functions, emit), switched)
+		return c.decodePlaygroundRounds(ctx, request, entry.defaults, runtime, source, response.finish, restoreFunctionNames(request.Tools.Functions, emit), switched)
 	}, nil
 }
 
@@ -1393,14 +1403,16 @@ func ContextWithContinuationAccounts(ctx context.Context, accounts ContinuationA
 }
 
 // decodePlaygroundRounds 解码 GenerateContent 流，上游要求续写时携带续写 token 发送下一轮，续写轮以可换账户的错误失败时经上下文中的 ContinuationAccounts 换账户重发并调用 switched，没有其他账户时返回该轮的上游错误，各轮输出依次转发
-func (c *Client) decodePlaygroundRounds(ctx context.Context, request GenerateRequest, defaults GenerationDefaults, runtime RequestContext, source io.Reader, emit func(Event) error, switched func(context.Context, string)) error {
+func (c *Client) decodePlaygroundRounds(ctx context.Context, request GenerateRequest, defaults GenerationDefaults, runtime RequestContext, source io.Reader, finishRound func(error), emit func(Event) error, switched func(context.Context, string)) error {
 	total := int64(0)
 	if defaults.ContinuedOutputTokens > 0 {
 		config, err := encodeGenerationConfig(request.Config, defaults)
 		if err != nil {
 			return err
 		}
-		total, _ = config[3].(int64)
+		if len(config) > 3 {
+			total, _ = config[3].(int64)
+		}
 	}
 	var previous *Usage
 	closeRound := func() {}
@@ -1427,11 +1439,14 @@ func (c *Client) decodePlaygroundRounds(ctx context.Context, request GenerateReq
 			}
 		}
 		if err := DecodeGenerateStream(source, decoder, forward); err != nil {
+			finishRound(err)
 			return err
 		}
 		if err := decoder.End(); err != nil {
+			finishRound(err)
 			return err
 		}
+		finishRound(nil)
 		if decoder.continuation == "" {
 			return nil
 		}
@@ -1489,6 +1504,7 @@ func (c *Client) decodePlaygroundRounds(ctx context.Context, request GenerateReq
 			stopClose()
 			_ = response.Body.Close()
 		}
+		finishRound = response.finish
 		source = observeStreamActivity(ctx, response.Body)
 	}
 }

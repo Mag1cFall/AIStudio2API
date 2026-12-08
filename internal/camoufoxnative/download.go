@@ -1,7 +1,7 @@
 package camoufoxnative
 
 import (
-	"archive/zip"
+	"archive/tar"
 	"context"
 	"errors"
 	"fmt"
@@ -17,10 +17,10 @@ import (
 	"sync/atomic"
 	"time"
 
-	"golang.org/x/sync/errgroup"
+	"github.com/klauspost/compress/zstd"
 )
 
-const camoufoxRelease = "158.0.1-clock.2"
+const camoufoxRelease = "159.0-beta.43-stealth.1"
 
 // downloadStallTimeout 是下载连续收不到数据即判定中断的时长
 const downloadStallTimeout = 30 * time.Second
@@ -359,62 +359,134 @@ func camoufoxAssetName() (string, error) {
 	if platform == "" || architecture == "" || runtime.GOOS == "darwin" && runtime.GOARCH == "386" {
 		return "", fmt.Errorf("Camoufox 没有 %s/%s 发行包", runtime.GOOS, runtime.GOARCH)
 	}
-	return fmt.Sprintf("camoufox-%s-%s.%s.zip", camoufoxRelease, platform, architecture), nil
+	return fmt.Sprintf("camoufox-%s-%s.%s.tar.zst", camoufoxRelease, platform, architecture), nil
 }
 
-// extractCamoufoxArchive 把发行包解压到 destination：依次建出目录，文件以 CPU 数个协程并行写出，返回前等全部协程结束
+// extractCamoufoxArchive 把 .tar.zst 发行包流式解压到 destination
 func extractCamoufoxArchive(ctx context.Context, archivePath string, destination string) error {
-	archive, err := zip.OpenReader(archivePath)
+	file, err := os.Open(archivePath)
 	if err != nil {
 		return fmt.Errorf("打开 Camoufox 压缩包: %w", err)
 	}
-	defer archive.Close()
-	group, work := errgroup.WithContext(ctx)
-	group.SetLimit(runtime.NumCPU())
-	for _, entry := range archive.File {
-		if work.Err() != nil {
-			break
-		}
-		target := filepath.Join(destination, filepath.FromSlash(entry.Name))
-		relative, err := filepath.Rel(destination, target)
-		if err != nil || relative == ".." || strings.HasPrefix(relative, ".."+string(filepath.Separator)) {
-			group.Wait()
-			return fmt.Errorf("Camoufox 压缩包包含无效路径 %q", entry.Name)
-		}
-		directory, mode := filepath.Dir(target), os.FileMode(0o755)
-		if entry.FileInfo().IsDir() {
-			directory, mode = target, entry.Mode()
-		}
-		if err := os.MkdirAll(directory, mode); err != nil {
-			group.Wait()
+	defer file.Close()
+	decoder, err := zstd.NewReader(contextReader{ctx: ctx, reader: file})
+	if err != nil {
+		return fmt.Errorf("打开 Camoufox 压缩包: %w", err)
+	}
+	defer decoder.Close()
+	reader := tar.NewReader(decoder)
+	buffer := make([]byte, 256*1024)
+	for {
+		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if !entry.FileInfo().IsDir() {
-			group.Go(func() error { return extractCamoufoxFile(work, entry, target) })
+		header, err := reader.Next()
+		if errors.Is(err, io.EOF) {
+			return ctx.Err()
+		}
+		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return fmt.Errorf("打开 Camoufox 压缩包: %w", err)
+		}
+		target, isRoot, err := safeArchiveTarget(destination, header.Name)
+		if err != nil {
+			return err
+		}
+		switch header.Typeflag {
+		case tar.TypeDir:
+			mode := header.FileInfo().Mode().Perm()
+			if mode == 0 {
+				mode = 0o755
+			}
+			if err := os.MkdirAll(target, mode|0o700); err != nil {
+				return err
+			}
+		case tar.TypeReg:
+			if isRoot {
+				return fmt.Errorf("Camoufox 压缩包包含无效路径 %q", header.Name)
+			}
+			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+				return err
+			}
+			mode := header.FileInfo().Mode().Perm()
+			if mode == 0 {
+				mode = 0o644
+			}
+			if err := extractCamoufoxFile(ctx, reader, header.Name, target, mode, buffer); err != nil {
+				return err
+			}
+		case tar.TypeSymlink:
+			if isRoot || !safeSymlinkTarget(destination, target, header.Linkname) {
+				return fmt.Errorf("Camoufox 压缩包包含无效路径 %q", header.Name)
+			}
+			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+				return err
+			}
+			_ = os.Remove(target)
+			if err := os.Symlink(header.Linkname, target); err != nil {
+				return fmt.Errorf("解压 Camoufox %s: %w", header.Name, err)
+			}
+		case tar.TypeLink:
+			linkTarget, linkIsRoot, err := safeArchiveTarget(destination, header.Linkname)
+			if isRoot || err != nil || linkIsRoot {
+				return fmt.Errorf("Camoufox 压缩包包含无效路径 %q", header.Name)
+			}
+			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+				return err
+			}
+			_ = os.Remove(target)
+			if err := os.Link(linkTarget, target); err != nil {
+				return fmt.Errorf("解压 Camoufox %s: %w", header.Name, err)
+			}
+		default:
+			return fmt.Errorf("Camoufox 压缩包包含无效路径 %q", header.Name)
 		}
 	}
-	if err := group.Wait(); err != nil {
-		return err
-	}
-	return ctx.Err()
 }
 
-// extractCamoufoxFile 把压缩包中的一个文件写到 target
-func extractCamoufoxFile(ctx context.Context, entry *zip.File, target string) error {
-	source, err := entry.Open()
+// safeArchiveTarget 校验压缩包条目路径位于 destination 之内，拒绝绝对路径与越界父目录
+func safeArchiveTarget(destination string, name string) (string, bool, error) {
+	if name == "" || strings.HasPrefix(name, "/") || strings.HasPrefix(name, "\\") {
+		return "", false, fmt.Errorf("Camoufox 压缩包包含无效路径 %q", name)
+	}
+	local := filepath.FromSlash(name)
+	if filepath.IsAbs(local) || filepath.VolumeName(local) != "" {
+		return "", false, fmt.Errorf("Camoufox 压缩包包含无效路径 %q", name)
+	}
+	target := filepath.Join(destination, local)
+	relative, err := filepath.Rel(destination, target)
+	if err != nil || relative == ".." || strings.HasPrefix(relative, ".."+string(filepath.Separator)) {
+		return "", false, fmt.Errorf("Camoufox 压缩包包含无效路径 %q", name)
+	}
+	return target, relative == ".", nil
+}
+
+// safeSymlinkTarget 校验符号链接为相对路径且解析后不越出 destination
+func safeSymlinkTarget(destination string, linkPath string, linkName string) bool {
+	if linkName == "" || strings.HasPrefix(linkName, "/") || strings.HasPrefix(linkName, "\\") {
+		return false
+	}
+	local := filepath.FromSlash(linkName)
+	if filepath.IsAbs(local) || filepath.VolumeName(local) != "" {
+		return false
+	}
+	resolved := filepath.Join(filepath.Dir(linkPath), local)
+	relative, err := filepath.Rel(destination, resolved)
+	return err == nil && relative != ".." && !strings.HasPrefix(relative, ".."+string(filepath.Separator))
+}
+
+// extractCamoufoxFile 把压缩包中的一个普通文件写到 target
+func extractCamoufoxFile(ctx context.Context, source io.Reader, name string, target string, mode os.FileMode, buffer []byte) error {
+	targetFile, err := os.OpenFile(target, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, mode)
 	if err != nil {
 		return err
 	}
-	targetFile, err := os.OpenFile(target, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, entry.Mode())
-	if err != nil {
-		source.Close()
-		return err
-	}
-	_, copyErr := io.Copy(targetFile, contextReader{ctx: ctx, reader: source})
-	closeTargetErr := targetFile.Close()
-	closeSourceErr := source.Close()
-	if copyErr != nil || closeTargetErr != nil || closeSourceErr != nil {
-		return fmt.Errorf("解压 Camoufox %s: %w", entry.Name, firstError(copyErr, closeTargetErr, closeSourceErr))
+	_, copyErr := io.CopyBuffer(targetFile, contextReader{ctx: ctx, reader: source}, buffer)
+	closeErr := targetFile.Close()
+	if copyErr != nil || closeErr != nil {
+		return fmt.Errorf("解压 Camoufox %s: %w", name, firstError(copyErr, closeErr))
 	}
 	return nil
 }

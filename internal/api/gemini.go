@@ -757,7 +757,13 @@ func (request geminiRequest) toGenerateRequest(id string, model string) (aistudi
 			}
 			systemMedia = append(systemMedia, media...)
 			if len(contents) == 0 {
-				system = append(system, texts...)
+				if len(texts) > 0 {
+					joined := strings.Join(texts, "\n")
+					if len(system) > 0 {
+						joined = "\n" + joined
+					}
+					system = append(system, joined)
+				}
 			} else if len(texts) > 0 {
 				reminders = addSystemReminder(contents, reminders, strings.Join(texts, "\n"))
 			}
@@ -872,6 +878,9 @@ func (config geminiGenerationConfig) audioFormat() (*outputAudioFormat, error) {
 				if mimeType, ok = geminiAudioMIMETypes[name]; !ok {
 					return nil, fmt.Errorf("generationConfig.responseFormat.audio.mimeType %q is not supported", audio.MIMEType)
 				}
+			}
+			if err := validateAudioFormat(audio.SampleRate, audio.BitRate); err != nil {
+				return nil, fmt.Errorf("generationConfig.responseFormat.audio %w", err)
 			}
 			return &outputAudioFormat{MIME: mimeType, SampleRate: audio.SampleRate, BitRate: audio.BitRate}, nil
 		}
