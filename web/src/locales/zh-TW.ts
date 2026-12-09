@@ -2097,6 +2097,10 @@ export const messages: Record<TranslationKey, string> = {
   'settings.buildChatProtocolAuto': '自動（與官網一致）',
   'settings.buildChatProtocolAgency': '新協定',
   'settings.buildChatProtocolLegacy': '舊協定',
+  'settings.buildChatAccounts': 'Build 對話專用帳號',
+  'settings.buildChatAccountsHelp':
+    '選取的帳號只用來回覆 -build 模型，其餘模型不再使用這些帳號；使用 -build 模型的帳號有被 Google 限制的風險，這樣可以把它們與日常使用的帳號分開',
+  'settings.buildChatAccountsNone': '不區分，所有帳號共用',
   'settings.generateContentAccounts': '已遷移帳號沿用舊傳送方式',
   'settings.generateContentAccountsHelp':
     'Google 把部分帳號的 Gemini 4 等模型改成以背景任務的方式回覆，本服務照官網傳送。選取的帳號改用遷移前的方式傳送這些模型的請求；還沒被遷移的帳號也可以預先選取',

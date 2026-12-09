@@ -1,15 +1,16 @@
 <script lang="ts">
 import { api, type AdminSession } from '@/api'
-import { afterTask } from '@/lazy'
+import { studioLayoutLoader } from '@/playground/preload'
 import { router } from '@/router'
+import { pauseWarmup } from '@/warmup'
 
 // initialSession 是页面载入时与路由分块、界面文案同时发出的会话请求
 const initialSession = api.session()
-// loadStudioLayout 加载 API 试用页布局，首个页面属于 API 试用页时与路由分块同时开始加载
-const loadStudioLayout = () => import('./playground/StudioLayout.vue').then(afterTask)
-if (router.resolve(location.pathname).meta.studio) void loadStudioLayout()
-router.beforeEach((to) => {
-  if (to.meta.studio) void loadStudioLayout()
+// 首个页面属于 API 试用页时与路由分块同时开始加载布局
+if (router.resolve(location.pathname).meta.studio) void studioLayoutLoader.prefetch()
+router.beforeEach((to, from) => {
+  if (from.matched.length > 0) pauseWarmup(450)
+  if (to.meta.studio) void studioLayoutLoader.prefetch()
 })
 </script>
 
@@ -20,15 +21,17 @@ import { useI18n } from '@/i18n'
 import { useConsole } from '@/console'
 import App from './App.vue'
 import DesktopTitleBar from './components/DesktopTitleBar.vue'
-import DetailDialog from './components/DetailDialog.vue'
-import LoginPage from './components/LoginPage.vue'
 import { desktopPlatform, startDesktop } from './desktop'
 
-const StudioLayout = defineAsyncComponent(loadStudioLayout)
+const StudioLayout = defineAsyncComponent(studioLayoutLoader.load)
+const LoginPage = defineAsyncComponent(() => import('./components/LoginPage.vue'))
+const DetailDialog = defineAsyncComponent(() => import('./components/DetailDialog.vue'))
 const { t, errorText, locale } = useI18n()
 const route = useRoute()
 const session = ref<AdminSession | null>(null)
 const error = ref('')
+// leaveDialogShown 在首次触发未保存设置离开确认后保持为真，避免首屏挂载对话框分块
+const leaveDialogShown = ref(false)
 const {
   startConsole,
   stopConsole,
@@ -38,6 +41,9 @@ const {
   confirmUnsavedLeave,
   cancelUnsavedLeave,
 } = useConsole()
+watch(pendingLeave, (value) => {
+  if (value !== null) leaveDialogShown.value = true
+})
 
 // authenticated 在登录期间保持同一份管理数据与事件订阅
 watch(
@@ -147,6 +153,7 @@ onMounted(() => {
         {{ t('common.loading') }}
       </div>
       <DetailDialog
+        v-if="leaveDialogShown"
         :open="pendingLeave !== null"
         :title="t('settings.unsavedBar')"
         narrow

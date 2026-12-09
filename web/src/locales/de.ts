@@ -2249,6 +2249,10 @@ export const messages: Record<TranslationKey, string> = {
   'settings.buildChatProtocolAuto': 'Automatisch (wie die offizielle Website)',
   'settings.buildChatProtocolAgency': 'Neues Protokoll',
   'settings.buildChatProtocolLegacy': 'Altes Protokoll',
+  'settings.buildChatAccounts': 'Eigene Konten für Build-Chat',
+  'settings.buildChatAccountsHelp':
+    'Ausgewählte Konten beantworten nur -build-Modelle, andere Modelle verwenden sie nicht mehr. Konten, die -build-Modelle nutzen, können von Google eingeschränkt werden; so bleiben sie von den täglich genutzten Konten getrennt',
+  'settings.buildChatAccountsNone': 'Keine Trennung, alle Konten gemeinsam',
   'settings.generateContentAccounts': 'Alte Sendeweise für migrierte Konten',
   'settings.generateContentAccountsHelp':
     'Google lässt Gemini 4 und weitere Modelle mancher Konten als Hintergrundaufgabe antworten; dieser Dienst sendet wie AI Studio. Ausgewählte Konten senden Anfragen an diese Modelle wie vor der Migration; noch nicht migrierte Konten können vorab ausgewählt werden',

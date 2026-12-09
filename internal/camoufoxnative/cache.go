@@ -15,6 +15,9 @@ import (
 // accountCacheDirectoryName 为账户目录下保存 Camoufox HTTP 磁盘缓存的子目录
 const accountCacheDirectoryName = "camoufox-cache"
 
+// legacyCloakProfileDirectoryName 为旧版遗留的浏览器 profile 目录名，启动或清理缓存时删除
+const legacyCloakProfileDirectoryName = "cloak-profile"
+
 // accountCacheCapacityKB 为单个账户 HTTP 磁盘缓存的容量上限
 const accountCacheCapacityKB = 32768
 
@@ -37,6 +40,7 @@ func lockAccountCache(storageStatePath string) (string, *flock.Flock, bool, erro
 	}
 	if locked {
 		cleanStaleProfileStaging(directory)
+		removeLegacyCloakProfile(storageStatePath)
 		return directory, lock, false, nil
 	}
 	if _, retiring := retiringCaches.Load(directory); retiring {
@@ -45,8 +49,17 @@ func lockAccountCache(storageStatePath string) (string, *flock.Flock, bool, erro
 	return "", nil, false, nil
 }
 
-// RemoveAccountCache 删除账户目录下的 Camoufox HTTP 磁盘缓存与启动缓存，缓存正被另一个浏览器使用时保留
+// removeLegacyCloakProfile 删除账户目录下旧版遗留的 cloak-profile 目录，保留 .waa-interpreters 等其余文件
+func removeLegacyCloakProfile(storageStatePath string) {
+	if storageStatePath == "" {
+		return
+	}
+	_ = os.RemoveAll(filepath.Join(filepath.Dir(storageStatePath), legacyCloakProfileDirectoryName))
+}
+
+// RemoveAccountCache 删除账户目录下的 Camoufox HTTP 磁盘缓存、启动缓存与旧版 cloak-profile，缓存正被另一个浏览器使用时保留
 func RemoveAccountCache(storageStatePath string) error {
+	removeLegacyCloakProfile(storageStatePath)
 	directory := filepath.Join(filepath.Dir(storageStatePath), accountCacheDirectoryName)
 	entries, err := os.ReadDir(directory)
 	if errors.Is(err, fs.ErrNotExist) {

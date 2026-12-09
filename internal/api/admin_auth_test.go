@@ -90,6 +90,25 @@ func TestAdminLoginModes(t *testing.T) {
 	}
 }
 
+// TestAdminLoopbackExcludesForwardedRequests 验证管理登录关闭时，本机反向代理以回环 Host 转发并带转发头的请求不算本机访问，本机直接打开照常免登录
+func TestAdminLoopbackExcludesForwardedRequests(t *testing.T) {
+	auth := newAdminAuth(Config{})
+	handler := auth.handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(204) }))
+	for _, header := range []string{"X-Forwarded-For", "Forwarded", "X-Real-IP"} {
+		r := httptest.NewRequest("GET", "http://127.0.0.1:2048/api/status", nil)
+		r.RemoteAddr = "127.0.0.1:5000"
+		r.Header.Set(header, "203.0.113.7")
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, r)
+		if w.Code != http.StatusForbidden {
+			t.Fatalf("%s status=%d body=%s", header, w.Code, w.Body)
+		}
+	}
+	if got := authExchange(handler, "GET", "/api/status", ""); got.Code != 204 {
+		t.Fatalf("local=%d", got.Code)
+	}
+}
+
 // TestAdminLoginRateLimit 验证失败登录限流与到期后的恢复
 func TestAdminLoginRateLimit(t *testing.T) {
 	auth := newAdminAuth(Config{AdminAuthEnabled: true, AdminUsername: "operator", AdminPassword: "test-password"})

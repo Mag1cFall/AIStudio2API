@@ -23,6 +23,19 @@ func (s *server) handleInteraction(w http.ResponseWriter, r *http.Request) {
 		writeGeminiError(w, http.StatusBadRequest, "INVALID_ARGUMENT", err.Error())
 		return
 	}
+	var previous responseHistory
+	if request.PreviousID != "" {
+		var ok bool
+		previous, ok = s.responseStates.Load(request.PreviousID)
+		if !ok || !previous.Interaction {
+			writeGeminiError(w, http.StatusBadRequest, "INVALID_ARGUMENT", "previous_interaction_id was not found")
+			return
+		}
+	}
+	request.toolSteps = systemInputToolSteps(request.Input)
+	if steps := slices.Concat(previous.ToolSteps, request.toolSteps); len(steps) > 0 {
+		request.Tools = systemInputTools(request.Tools, steps)
+	}
 	generate, err := request.toGenerateRequest(newID("int"))
 	if err == nil && request.Background && request.Store != nil && !*request.Store {
 		err = errors.New("store=false is incompatible with background=true")
@@ -63,14 +76,7 @@ func (s *server) handleInteraction(w http.ResponseWriter, r *http.Request) {
 	if stores {
 		current = cloneResponseContents(generate.Contents)
 	}
-	var previous responseHistory
 	if request.PreviousID != "" {
-		var ok bool
-		previous, ok = s.responseStates.Load(request.PreviousID)
-		if !ok || !previous.Interaction {
-			writeGeminiError(w, http.StatusBadRequest, "INVALID_ARGUMENT", "previous_interaction_id was not found")
-			return
-		}
 		if previous.Upstream != "" && previous.Agent == generate.Model {
 			if requested := requestedAccount(r); requested != "" && requested != previous.AccountID {
 				writeGeminiError(w, http.StatusBadRequest, "INVALID_ARGUMENT", "previous_interaction_id was created by a different account than X-AIStudio-Account")
@@ -149,8 +155,8 @@ func (s *server) handleInteraction(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	if request.imageMIME() == "image/jpeg" {
-		events = jpegImageEvents(ctx, events)
+	if mimeType := request.imageMIME(); mimeType != "" {
+		events = convertedImageEvents(ctx, events, mimeType)
 	}
 	if request.Background {
 		if request.Stream {
@@ -232,14 +238,14 @@ func (w discardResponseWriter) Header() http.Header            { return w.header
 func (w discardResponseWriter) Write(data []byte) (int, error) { return w.body.Write(data) }
 func (w discardResponseWriter) WriteHeader(int)                {}
 
-// jpegImageEvents 将非 JPEG 的图片输出转码为 JPEG
-func jpegImageEvents(ctx context.Context, events <-chan aistudio.Event) <-chan aistudio.Event {
+// convertedImageEvents 将编码不是 mimeType 的图片输出转码为 mimeType
+func convertedImageEvents(ctx context.Context, events <-chan aistudio.Event, mimeType string) <-chan aistudio.Event {
 	converted := make(chan aistudio.Event)
 	go func() {
 		defer close(converted)
 		for event := range events {
 			if media := event.InlineData; event.Kind == aistudio.EventMedia && media != nil && strings.HasPrefix(media.MIME, "image/") {
-				converted, err := convertImage(*media)
+				converted, err := convertImage(*media, mimeType)
 				if err != nil {
 					event = aistudio.Event{Kind: aistudio.EventError, Err: err}
 				} else {

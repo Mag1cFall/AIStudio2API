@@ -282,16 +282,20 @@ watch(
     else if (selected.value < 0 || selected.value >= count) selected.value = 0
   },
 )
-watch(open, async (value) => {
-  if (!value) return
-  query.value = ''
-  selected.value = firstSelection()
-  void nextTick(() => input.value?.focus())
-  if (mode.value === 'root')
-    saved.value = (await api.prompts().catch(() => [] as PromptSummary[])).sort((a, b) =>
-      b.updated_at.localeCompare(a.updated_at),
-    )
-})
+watch(
+  open,
+  async (value) => {
+    if (!value) return
+    query.value = ''
+    selected.value = firstSelection()
+    void nextTick(() => input.value?.focus())
+    if (mode.value === 'root')
+      saved.value = (await api.prompts().catch(() => [] as PromptSummary[])).sort((a, b) =>
+        b.updated_at.localeCompare(a.updated_at),
+      )
+  },
+  { immediate: true },
+)
 </script>
 
 <template>

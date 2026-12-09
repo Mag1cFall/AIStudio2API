@@ -10,8 +10,13 @@ import (
 	"strings"
 )
 
-// FindExecutable 定位与 camoufoxRelease 同版本的 Camoufox，都没有时经 proxy 下载，proxy 为空时直连
+// FindExecutable 定位与 camoufoxRelease 同版本的 Camoufox，都没有时经 proxy 下载，proxy 为空时直连；Linux 与 macOS 定位到已有浏览器时按需补齐 Windows 字体分包
 func FindExecutable(ctx context.Context, proxy string) (string, error) {
+	return findExecutableForOS(ctx, proxy, runtime.GOOS)
+}
+
+// findExecutableForOS 按指定宿主系统定位或安装 Camoufox，并在 Linux 与 macOS 定位到已有浏览器时补齐缺失的 Windows 字体分包
+func findExecutableForOS(ctx context.Context, proxy string, hostOS string) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
@@ -20,9 +25,12 @@ func FindExecutable(ctx context.Context, proxy string) (string, error) {
 		if err != nil {
 			return "", fmt.Errorf("CAMOUFOX_PATH: %w", err)
 		}
+		if err := ensureExecutableWindowsFonts(ctx, path, proxy, hostOS); err != nil {
+			return "", fmt.Errorf("自动准备 Camoufox: %w", err)
+		}
 		return path, nil
 	}
-	name, err := camoufoxExecutablePath()
+	name, err := camoufoxExecutablePathForOS(hostOS)
 	if err != nil {
 		return "", err
 	}
@@ -31,6 +39,10 @@ func FindExecutable(ctx context.Context, proxy string) (string, error) {
 		if path, err = installCamoufox(ctx, name, proxy); err != nil {
 			return "", fmt.Errorf("自动准备 Camoufox: %w", err)
 		}
+		return path, nil
+	}
+	if err := ensureExecutableWindowsFonts(ctx, path, proxy, hostOS); err != nil {
+		return "", fmt.Errorf("自动准备 Camoufox: %w", err)
 	}
 	return path, nil
 }
@@ -38,27 +50,22 @@ func FindExecutable(ctx context.Context, proxy string) (string, error) {
 // Installed 表示本机已有与 camoufoxRelease 同版本的 Camoufox，不触发下载
 func Installed() bool {
 	if configured := strings.TrimSpace(os.Getenv("CAMOUFOX_PATH")); configured != "" {
-		_, err := validateCamoufoxExecutable(configured)
-		return err == nil
+		path, err := validateCamoufoxExecutable(configured)
+		return err == nil && hasWindowsFontsInDir(windowsFontsDirForExecutable(path, runtime.GOOS), runtime.GOOS)
 	}
 	name, err := camoufoxExecutablePath()
 	if err != nil {
 		return false
 	}
-	_, ok := installedExecutable(context.Background(), name)
-	return ok
+	path, ok := installedExecutable(context.Background(), name)
+	return ok && hasWindowsFontsInDir(windowsFontsDirForExecutable(path, runtime.GOOS), runtime.GOOS)
 }
 
-// installedExecutable 在运行目录、可执行文件旁与系统缓存中查找已安装的 Camoufox
+// installedExecutable 在运行目录与可执行文件旁查找已安装的 Camoufox
 func installedExecutable(ctx context.Context, name string) (string, bool) {
 	candidates := []string{filepath.Join("runtime", "camoufox", name)}
 	if executable, executableErr := os.Executable(); executableErr == nil {
 		candidates = append(candidates, filepath.Join(filepath.Dir(executable), "runtime", "camoufox", name))
-	}
-	if runtime.GOOS == "windows" {
-		if localAppData := strings.TrimSpace(os.Getenv("LOCALAPPDATA")); localAppData != "" {
-			candidates = append(candidates, filepath.Join(localAppData, "camoufox", "camoufox", "Cache", name))
-		}
 	}
 	for _, candidate := range candidates {
 		if ctx.Err() != nil {
@@ -72,7 +79,11 @@ func installedExecutable(ctx context.Context, name string) (string, bool) {
 }
 
 func camoufoxExecutablePath() (string, error) {
-	switch runtime.GOOS {
+	return camoufoxExecutablePathForOS(runtime.GOOS)
+}
+
+func camoufoxExecutablePathForOS(hostOS string) (string, error) {
+	switch hostOS {
 	case "windows":
 		return "camoufox.exe", nil
 	case "linux":
@@ -80,7 +91,7 @@ func camoufoxExecutablePath() (string, error) {
 	case "darwin":
 		return filepath.Join("Camoufox.app", "Contents", "MacOS", "camoufox"), nil
 	default:
-		return "", fmt.Errorf("Camoufox 不支持 %s", runtime.GOOS)
+		return "", fmt.Errorf("Camoufox 不支持 %s", hostOS)
 	}
 }
 

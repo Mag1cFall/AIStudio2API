@@ -761,9 +761,16 @@ const { percent: camoufoxPercent, sizeText: camoufoxSize } = useDownloadProgress
   () => props.camoufox,
 )
 
-// downloadText 是等待 Camoufox 下载的任务行文字，重新登录时带上账户
-function downloadText(task: AccountTask): string {
-  return [task.items[0]!.label, t('accounts.downloadingBrowser')].filter(Boolean).join(' · ')
+// taskStatus 返回任务第二行的状态文字：等待 Camoufox 下载时为下载进度，进行中为当前步骤与已用时间
+function taskStatus(task: AccountTask): string {
+  if (waitsForCamoufox(task, props.camoufox)) {
+    if (!camoufoxSize.value) return t('accounts.downloadingBrowser')
+    return camoufoxPercent.value === null
+      ? camoufoxSize.value
+      : `${camoufoxSize.value} · ${camoufoxPercent.value}%`
+  }
+  const step = task.items.length === 1 ? taskStep(task.items[0]!) : ''
+  return [step, taskElapsed(task)].filter(Boolean).join(' · ')
 }
 
 // listedTasks 是任务列表显示的账户任务，刷新任务的进度显示在刷新全部按钮与账户行
@@ -1623,50 +1630,33 @@ watch(
               :active="task.state === 'done' && task.items.every((item) => item.state === 'done')"
               @dismiss="dismissTask(task)"
             >
-              <div class="flex items-center gap-2.5">
-                <div class="flex min-w-0 flex-1 items-center gap-2">
-                  <UiIcon
-                    :name="
-                      task.state === 'running'
-                        ? 'spinner'
-                        : task.state === 'done'
-                          ? 'success'
-                          : 'warning'
-                    "
-                    :size="15"
-                    class="shrink-0"
-                    :class="task.state === 'failed' ? 'text-red-400' : 'text-gray-400'"
-                  />
-                  <span class="min-w-0 text-sm font-medium text-white">{{
-                    t(taskTitles[task.kind])
-                  }}</span>
-                  <span
-                    v-if="task.items.length > 1"
-                    class="grid shrink-0 text-xs text-gray-500 tabular-nums"
+              <div class="flex h-7 items-center gap-2">
+                <UiIcon
+                  :name="
+                    task.state === 'running'
+                      ? 'spinner'
+                      : task.state === 'done'
+                        ? 'success'
+                        : 'warning'
+                  "
+                  :size="15"
+                  class="shrink-0"
+                  :class="task.state === 'failed' ? 'text-red-400' : 'text-gray-400'"
+                />
+                <span class="shrink-0 text-sm font-medium whitespace-nowrap text-white">{{
+                  t(taskTitles[task.kind])
+                }}</span>
+                <span
+                  v-if="task.items.length > 1"
+                  class="grid shrink-0 text-xs text-gray-500 tabular-nums"
+                >
+                  <span class="invisible [grid-area:1/1]" aria-hidden="true"
+                    >{{ task.items.length }}/{{ task.items.length }}</span
                   >
-                    <span class="invisible [grid-area:1/1]" aria-hidden="true"
-                      >{{ task.items.length }}/{{ task.items.length }}</span
-                    >
-                    <span class="[grid-area:1/1]"
-                      >{{ taskFinished(task) }}/{{ task.items.length }}</span
-                    >
-                  </span>
-                  <template v-else-if="waitsForCamoufox(task, camoufox)">
-                    <span
-                      v-tooltip.overflow="downloadText(task)"
-                      class="min-w-0 truncate text-xs text-gray-400"
-                      >{{ downloadText(task) }}</span
-                    >
-                    <span
-                      v-if="camoufoxSize"
-                      class="shrink-0 font-mono text-xs text-gray-500 tabular-nums"
-                      >{{ camoufoxSize
-                      }}<template v-if="camoufoxPercent !== null">
-                        · {{ camoufoxPercent }}%</template
-                      ></span
-                    >
-                  </template>
-                </div>
+                  <span class="[grid-area:1/1]"
+                    >{{ taskFinished(task) }}/{{ task.items.length }}</span
+                  >
+                </span>
                 <div class="ml-auto grid shrink-0 place-items-center">
                   <span
                     class="invisible inline-flex h-7 items-center border border-transparent px-2.5 text-xs whitespace-nowrap [grid-area:1/1]"
@@ -1693,32 +1683,20 @@ watch(
                   </button>
                 </div>
               </div>
-              <div
-                v-if="task.items.length === 1 && !waitsForCamoufox(task, camoufox)"
-                class="mt-1 flex min-h-5 items-center gap-x-2 pl-[23px] text-xs"
-              >
+              <div class="mt-1 flex h-5 items-center gap-x-2 pl-[23px] text-xs">
                 <span
-                  v-if="task.items[0]!.label"
-                  v-tooltip.overflow="task.items[0]!.label"
-                  class="min-w-0 truncate text-gray-400"
-                  >{{ task.items[0]!.label }}</span
+                  v-tooltip.overflow="task.items.length === 1 ? task.items[0]!.label : ''"
+                  class="min-w-24 flex-1 basis-0 truncate text-gray-400"
+                  >{{ task.items.length === 1 ? task.items[0]!.label : '' }}</span
                 >
                 <span
-                  v-if="task.items[0]!.state === 'running'"
-                  class="flex min-w-0 items-center gap-x-1 text-gray-500"
+                  v-if="task.state === 'running'"
+                  v-tooltip.overflow="taskStatus(task)"
+                  class="min-w-0 truncate whitespace-nowrap text-gray-500 tabular-nums"
+                  >{{ taskStatus(task) }}</span
                 >
-                  <span
-                    v-if="task.items[0]!.step"
-                    v-tooltip.overflow="taskStep(task.items[0]!)"
-                    class="min-w-0 truncate"
-                    >{{ taskStep(task.items[0]!) }}</span
-                  >
-                  <span class="shrink-0 tabular-nums"
-                    ><template v-if="task.items[0]!.step">· </template>{{ taskElapsed(task) }}</span
-                  >
-                </span>
                 <button
-                  v-if="task.items[0]!.state === 'failed'"
+                  v-if="task.items.length === 1 && task.items[0]!.state === 'failed'"
                   type="button"
                   :class="reasonClass"
                   @click="showTaskError(task, task.items[0]!)"
@@ -1740,13 +1718,14 @@ watch(
                   }}
                 </button>
               </div>
-              <CamoufoxProgressBar
-                v-if="waitsForCamoufox(task, camoufox)"
-                class="mt-2"
-                :label="t('accounts.downloadingBrowser')"
-                :percent="camoufoxPercent"
-                :size-text="camoufoxSize"
-              />
+              <div class="mt-2 h-1">
+                <CamoufoxProgressBar
+                  v-if="waitsForCamoufox(task, camoufox)"
+                  :label="t('accounts.downloadingBrowser')"
+                  :percent="camoufoxPercent"
+                  :size-text="camoufoxSize"
+                />
+              </div>
               <ul
                 v-if="task.items.length > 1"
                 class="mt-2 max-h-40 space-y-1 overflow-y-auto border-t border-line/60 pt-2"

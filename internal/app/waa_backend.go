@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"sync"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
 	"github.com/Mag1cFall/AIStudio2API/internal/api"
@@ -9,12 +10,16 @@ import (
 	"github.com/Mag1cFall/AIStudio2API/internal/config"
 )
 
+// camoufoxHostCleanupOnce 保证每进程仅在启动时后台清理一次宿主机遗留 Camoufox 快捷方式、跳转列表与通知标识
+var camoufoxHostCleanupOnce sync.Once
+
 // camoufoxWorkerPath 是 Camoufox 后端 Worker 选项中的可执行文件路径，Worker 启动时换成已就绪的 Camoufox
 const camoufoxWorkerPath = "camoufox"
 
 // prepareWAABackend 按 WAA 后端返回 Worker 选项中的 Camoufox 路径与账户登录驱动，Camoufox 后端在后台准备 Camoufox
 func prepareWAABackend(cfg config.Config, requests *requestRegistry, accounts []*aistudio.Account, proxy func() string) (string, aistudio.IsolatedLoginDriver) {
 	removeStaleCamoufoxProfiles(requests)
+	removeStaleCamoufoxHostArtifactsAsync(requests)
 	login := camoufoxLoginDriver{proxy: proxy}
 	if cfg.WAABackend == config.WAABackendSpiderMonkey {
 		requests.logStage("service", "INFO", api.LogStage{Name: "运行时装配", Step: 2, Steps: 3}, "使用 SpiderMonkey WAA 后端", "accounts", len(accounts))
@@ -37,6 +42,22 @@ func removeStaleCamoufoxProfiles(requests *requestRegistry) {
 	} else if removed > 0 {
 		requests.log("service", "INFO", "遗留 Camoufox profile 已清理", "removed", removed)
 	}
+}
+
+// removeStaleCamoufoxHostArtifactsAsync 在后台清理宿主机遗留的 Camoufox 开始菜单快捷方式、跳转列表与通知标识，不阻塞启动
+func removeStaleCamoufoxHostArtifactsAsync(requests *requestRegistry) {
+	camoufoxHostCleanupOnce.Do(func() {
+		go func() {
+			result, err := camoufoxnative.RemoveStaleHostArtifacts()
+			if err != nil {
+				requests.log("service", "WARN", "遗留 Camoufox 系统快捷方式清理失败", "shortcuts", result.Shortcuts, "jumplists", result.JumpLists, "toasts", result.ToastAppIDs, "error", err)
+				return
+			}
+			if result.Total() > 0 {
+				requests.log("service", "INFO", "遗留 Camoufox 系统快捷方式已清理", "shortcuts", result.Shortcuts, "jumplists", result.JumpLists, "toasts", result.ToastAppIDs)
+			}
+		}()
+	})
 }
 
 // newWAAWorker 启动账户的 Camoufox 或 SpiderMonkey Worker，Camoufox 尚未就绪时返回正在准备的进度或准备失败的原因

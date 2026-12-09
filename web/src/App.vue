@@ -35,10 +35,12 @@ import ThemeToggle from '@/components/ThemeToggle.vue'
 import UiIcon from '@/components/UiIcon.vue'
 import { useNoticeClamp } from '@/clamp'
 import { editable } from '@/keyboard'
-import { afterTask } from '@/lazy'
+import { cachedLoader } from '@/lazy'
 import { useHorizontalNavFade } from '@/navScroll'
+import { periodicTableLoader, prefetchStudioEntry } from '@/playground/preload'
 import { readPreference, writePreference } from '@/preference'
 import { useTabParam } from '@/url'
+import { pauseWarmup, schedulePrefetchQueue } from '@/warmup'
 import { useRoute, useRouter } from 'vue-router'
 import type { IconName } from '@/icons'
 
@@ -46,7 +48,7 @@ const { availableLocales, locale, setLocale, t, logText } = useI18n()
 // lazyPanel 创建按需加载的页面组件
 function lazyPanel(loader: AsyncComponentLoader) {
   return defineAsyncComponent({
-    loader: () => loader().then(afterTask),
+    loader,
     delay: 150,
     loadingComponent: {
       render: () =>
@@ -58,41 +60,41 @@ function lazyPanel(loader: AsyncComponentLoader) {
     },
   })
 }
-// panelLoaders 是按需加载的各页面与试用页模块加载器，供组件挂载与侧栏悬停/聚焦预取共用
-const panelLoaders: Partial<Record<TabID, AsyncComponentLoader>> = {
-  accounts: () => import('@/components/AccountsPanel.vue'),
-  access: () => import('@/components/AccessPanel.vue'),
-  models: () => import('@/components/ModelsTable.vue'),
-  requests: () => import('@/components/RequestsPanel.vue'),
-  usage: () => import('@/components/UsagePanel.vue'),
-  settings: () => import('@/components/SettingsPanel.vue'),
-  version: () => import('@/components/VersionPanel.vue'),
-  playground: () =>
-    Promise.all([
-      import('@/playground/StudioLayout.vue'),
-      import('@/playground/PlaygroundPage.vue'),
-    ]).then(([, page]) => page),
+// panelModules 是按需加载的各页面模块加载器，预取完成后切换页面不再追加宏任务延迟
+const panelModules = {
+  accounts: cachedLoader(() => import('@/components/AccountsPanel.vue')),
+  access: cachedLoader(() => import('@/components/AccessPanel.vue')),
+  models: cachedLoader(() => import('@/components/ModelsTable.vue')),
+  requests: cachedLoader(() => import('@/components/RequestsPanel.vue')),
+  usage: cachedLoader(() => import('@/components/UsagePanel.vue')),
+  settings: cachedLoader(() => import('@/components/SettingsPanel.vue')),
+  version: cachedLoader(() => import('@/components/VersionPanel.vue')),
 }
 const prefetchedTabs = new Set<TabID>()
 
-// prefetchTab 在悬停或键盘聚焦侧栏项时预取对应页面代码，失败时允许下次重试
+// prefetchTab 在悬停、键盘聚焦或空闲预热时预取对应页面代码，失败时允许下次重试
 function prefetchTab(tab: TabID): void {
   if (prefetchedTabs.has(tab)) return
-  const loader = panelLoaders[tab]
-  if (loader === undefined) return
+  const task =
+    tab === 'playground'
+      ? prefetchStudioEntry
+      : tab in panelModules
+        ? panelModules[tab as keyof typeof panelModules].prefetch
+        : undefined
+  if (task === undefined) return
   prefetchedTabs.add(tab)
-  void loader().catch(() => {
+  void task().catch(() => {
     prefetchedTabs.delete(tab)
   })
 }
 
-const UsagePanel = lazyPanel(panelLoaders.usage!)
-const VersionPanel = lazyPanel(panelLoaders.version!)
-const AccessPanel = lazyPanel(panelLoaders.access!)
-const AccountsPanel = lazyPanel(panelLoaders.accounts!)
-const ModelsTable = lazyPanel(panelLoaders.models!)
-const RequestsPanel = lazyPanel(panelLoaders.requests!)
-const SettingsPanel = lazyPanel(panelLoaders.settings!)
+const UsagePanel = lazyPanel(panelModules.usage.load)
+const VersionPanel = lazyPanel(panelModules.version.load)
+const AccessPanel = lazyPanel(panelModules.access.load)
+const AccountsPanel = lazyPanel(panelModules.accounts.load)
+const ModelsTable = lazyPanel(panelModules.models.load)
+const RequestsPanel = lazyPanel(panelModules.requests.load)
+const SettingsPanel = lazyPanel(panelModules.settings.load)
 const validTabs: TabID[] = [
   'logs',
   'accounts',
@@ -132,6 +134,7 @@ const cachedPanels = Object.values(panelNames).join(',')
 
 // openTab 切换页面，API 试用进入独立的试用页
 function openTab(tab: TabID): void {
+  pauseWarmup(450)
   if (tab === 'playground') void router.push('/prompts/new_chat')
   else selectTab(tab)
 }
@@ -356,9 +359,16 @@ function onGlobalKeydown(event: KeyboardEvent): void {
   input.select()
 }
 
+let cancelStudioWarmup: (() => void) | undefined
+
 onMounted(() => {
   revealCurrentTab()
   window.addEventListener('keydown', onGlobalKeydown)
+  // 首屏可交互后的空闲时段并行预热 API 试用页入口、字体与周期表分块，不抢占首屏请求也不产生主线程长任务
+  cancelStudioWarmup = schedulePrefetchQueue([prefetchStudioEntry, periodicTableLoader.prefetch], {
+    initialDelay: 40,
+    stepDelay: 40,
+  })
 })
 onActivated(() => {
   updateTitle()
@@ -369,6 +379,7 @@ onDeactivated(() => {
   void commitDelete()
 })
 onUnmounted(() => {
+  cancelStudioWarmup?.()
   window.removeEventListener('keydown', onGlobalKeydown)
 })
 </script>

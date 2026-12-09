@@ -58,7 +58,6 @@
     "Nirmala UI Semilight",
     "PMingLiU-ExtB",
     "Palatino Linotype",
-    "Segoe Fluent Icons",
     "Segoe MDL2 Assets",
     "Segoe Print",
     "Segoe Script",
@@ -70,7 +69,6 @@
     "Segoe UI Semibold",
     "Segoe UI Semilight",
     "Segoe UI Symbol",
-    "Segoe UI Variable",
     "SimSun",
     "SimSun-ExtB",
     "Sitka",
@@ -109,5 +107,79 @@
     "ＭＳ Ｐゴシック",
     "맑은 고딕",
     "맑은 고딕 Semilight"
+  ],
+  "optional_font_packs": [
+    {
+      "name": "win11",
+      "share": 0.58,
+      "fonts": [
+        "Segoe UI Variable",
+        "Segoe Fluent Icons",
+        "Sans Serif Collection"
+      ]
+    },
+    {
+      "name": "win_terminal",
+      "share": 0.52,
+      "fonts": [
+        "Cascadia Code",
+        "Cascadia Mono"
+      ]
+    },
+    {
+      "name": "sitka_optical",
+      "share": 0.6,
+      "fonts": [
+        "Sitka Banner",
+        "Sitka Display",
+        "Sitka Heading",
+        "Sitka Small",
+        "Sitka Subheading"
+      ]
+    },
+    {
+      "name": "simsun_extg",
+      "share": 0.55,
+      "fonts": [
+        "SimSun-ExtG"
+      ]
+    },
+    {
+      "name": "office",
+      "share": 0.5,
+      "fonts": [
+        "Aptos",
+        "Aptos Display",
+        "Aptos Mono",
+        "Aptos Narrow",
+        "Aptos Serif",
+        "Arial Narrow",
+        "Book Antiqua",
+        "Bookman Old Style",
+        "Century",
+        "Century Gothic",
+        "Garamond",
+        "MS Reference Sans Serif"
+      ]
+    },
+    {
+      "name": "developer",
+      "share": 0.28,
+      "fonts": [
+        "JetBrains Mono",
+        "Fira Code",
+        "Source Code Pro",
+        "Ubuntu Mono"
+      ]
+    },
+    {
+      "name": "noto_latin",
+      "share": 0.25,
+      "fonts": [
+        "Roboto",
+        "Inter",
+        "Noto Sans"
+      ]
+    }
   ]
 }

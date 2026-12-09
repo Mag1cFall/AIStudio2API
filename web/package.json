@@ -19,7 +19,7 @@
     "@fontsource-variable/inter": "5.3.1",
     "@fontsource-variable/inter-tight": "5.3.1",
     "@lobehub/icons-static-svg": "1.107.0",
-    "@lucide/vue": "1.88.0",
+    "@lucide/vue": "1.89.0",
     "@material-symbols/svg-300": "0.50.0",
     "@vscode/markdown-it-katex": "1.1.2",
     "@wailsio/runtime": "3.1.0",
@@ -37,21 +37,21 @@
   "devDependencies": {
     "@tailwindcss/vite": "4.3.5",
     "@types/node": "24.19.4",
-    "@typescript-eslint/parser": "8.74.0",
+    "@typescript-eslint/parser": "8.75.0",
     "@vitejs/plugin-vue": "6.1.1",
     "eslint": "10.16.0",
-    "eslint-config-prettier": "10.1.9",
+    "eslint-config-prettier": "10.2.0",
     "eslint-plugin-oxlint": "1.97.0",
     "eslint-plugin-vue": "10.13.0",
-    "sass-embedded": "1.108.2",
+    "sass-embedded": "1.109.0",
     "tailwindcss": "4.3.5",
     "typescript": "6.0.3",
-    "vite": "npm:@voidzero-dev/vite-plus-core@8.4.0",
+    "vite": "npm:@voidzero-dev/vite-plus-core@8.4.2000",
     "vite-plugin-compression2": "2.5.4",
-    "vite-plus": "1.9.0",
-    "vue-tsc": "3.3.14"
+    "vite-plus": "1.10.0",
+    "vue-tsc": "3.4.1"
   },
   "overrides": {
-    "vite": "npm:@voidzero-dev/vite-plus-core@8.4.0"
+    "vite": "npm:@voidzero-dev/vite-plus-core@8.4.2000"
   }
 }

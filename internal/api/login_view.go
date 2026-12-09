@@ -73,7 +73,7 @@ func liveLogin(r *http.Request, display bool) bool {
 
 // remoteRequest 判断管理请求是否来自其他电脑：对端不是回环地址，或经反向代理转发
 func remoteRequest(r *http.Request) bool {
-	if r.Header.Get("Forwarded") != "" || r.Header.Get("X-Forwarded-For") != "" {
+	if r.Header.Get("Forwarded") != "" || r.Header.Get("X-Forwarded-For") != "" || r.Header.Get("X-Real-IP") != "" {
 		return true
 	}
 	host, _, err := net.SplitHostPort(r.RemoteAddr)

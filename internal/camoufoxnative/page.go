@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
-	"math/rand/v2"
 	"regexp"
 	"strconv"
 	"strings"
@@ -220,7 +219,7 @@ func pasteText(ctx context.Context, client *bidiClient, contextID, text string, 
 	if err := writeClipboard(ctx, client, contextID, text); err != nil {
 		return fmt.Errorf("写入剪贴板: %w", err)
 	}
-	return pressKeys(ctx, client, contextID, pasteKeyActions(client.rhythm.Sample(), shift))
+	return pressKeys(ctx, client, contextID, pasteKeyActionsWithLead(client.rhythm.Sample(), shift))
 }
 
 // pressKeys 以可信键盘依次执行 actions
@@ -358,7 +357,7 @@ const (
 	// lastTurnSelector 是最后一个对话轮次，指针悬停其上时显示 Rerun 按钮
 	lastTurnSelector = "ms-chat-turn:last-of-type"
 	// rerunButtonSelector 是最后一个对话轮次的 Rerun 按钮
-	rerunButtonSelector = `ms-chat-turn:last-of-type button[name="rerun-button"], ms-chat-turn:last-of-type button.rerun-button`
+	rerunButtonSelector = `ms-chat-turn:last-of-type button[name="rerun-button"], ms-chat-turn:last-of-type button.rerun-button, ms-chat-turn:last-of-type button[aria-label^="Rerun" i], ms-chat-turn:last-of-type button[aria-label="Run the prompt" i]`
 )
 
 // pointerTargetFunction 把 selector 匹配且文字或 aria-label 匹配 pattern 的第一个可见元素滚动到视口内，返回其在视口内可见边界框与视口尺寸的 JSON；传入 checkX/checkY 时一并检查该点是否仍落在该元素可见矩形内且命中该元素，没有时返回空字符串
@@ -388,64 +387,6 @@ const pointerTargetFunction = `(selector, pattern, checkX, checkY) => {
 // pointerMoveDuration 是可信指针从别处移到目标元素所用的基准毫秒数
 const pointerMoveDuration = 120
 
-// pointerStepDuration 为 60 Hz 下单帧对齐的指针步进毫秒数，确保 6–7 步总实测耗时不高于单步 pointerMoveDuration
-const pointerStepDuration = 10
-
-// randomPointInRect 在可见矩形内部 [25%, 75%] 区间随机取整数落点，避免每次击中同一像素中心
-func randomPointInRect(left, top, width, height float64) (int, int) {
-	rx := 0.25 + rand.Float64()*0.5
-	ry := 0.25 + rand.Float64()*0.5
-	return int(math.Round(left + width*rx)), int(math.Round(top + height*ry))
-}
-
-// curvedMoveActions 生成从 (x0, y0) 到 (x1, y1) 的缓入缓出二次贝塞尔微弧轨迹；每步以单帧对齐的 pointerStepDuration 派发，总耗时与原单步 move 一致，且中间点钳制在视口 [0, maxX] x [0, maxY] 内
-func curvedMoveActions(x0, y0, x1, y1, move, maxX, maxY int) []map[string]any {
-	if move <= 0 {
-		return []map[string]any{{"type": "pointerMove", "x": x1, "y": y1, "duration": 0}}
-	}
-	dx, dy := float64(x1-x0), float64(y1-y0)
-	dist := math.Hypot(dx, dy)
-	if dist < 8 {
-		return []map[string]any{{"type": "pointerMove", "x": x1, "y": y1, "duration": min(move, 20)}}
-	}
-	steps := min(7, max(4, move/20+rand.IntN(2)))
-	stepMs := min(pointerStepDuration, max(1, move/steps))
-	sign := 1.0
-	if rand.IntN(2) == 0 {
-		sign = -1.0
-	}
-	offset := min(36.0, max(6.0, dist*(0.05+rand.Float64()*0.08))) * sign
-	nx, ny := -dy/dist, dx/dist
-	along := 0.35 + rand.Float64()*0.3
-	cx := float64(x0) + dx*along + nx*offset
-	cy := float64(y0) + dy*along + ny*offset
-	actions := make([]map[string]any, 0, steps)
-	for i := 1; i <= steps; i++ {
-		var px, py int
-		if i == steps {
-			px, py = x1, y1
-		} else {
-			u := float64(i) / float64(steps)
-			t := u * u * (3 - 2*u)
-			omt := 1 - t
-			px = int(math.Round(omt*omt*float64(x0) + 2*omt*t*cx + t*t*float64(x1)))
-			py = int(math.Round(omt*omt*float64(y0) + 2*omt*t*cy + t*t*float64(y1)))
-			if maxX > 0 {
-				px = min(max(px, 0), maxX)
-			} else if px < 0 {
-				px = 0
-			}
-			if maxY > 0 {
-				py = min(max(py, 0), maxY)
-			} else if py < 0 {
-				py = 0
-			}
-		}
-		actions = append(actions, map[string]any{"type": "pointerMove", "x": px, "y": py, "duration": stepMs})
-	}
-	return actions
-}
-
 // pointer 以可信指针沿自然微弧移到 selector 与 pattern 匹配的可见元素内部随机落点，click 为真时再按账户节奏停顿、按下、停顿并抬起，返回是否找到该元素
 func (client *bidiClient) pointer(ctx context.Context, contextID, selector, pattern string, click bool, move int) (bool, error) {
 	return client.pointerAction(ctx, contextID, selector, pattern, click, false, move)
@@ -454,6 +395,17 @@ func (client *bidiClient) pointer(ctx context.Context, contextID, selector, patt
 // clickHovered 在指针当前位置仍命中目标元素可见矩形时直接原地按下抬起，不重抽落点也不发送 pointerMove；若目标移位或指针已不在元素内，则按 fallbackMove 毫秒沿自然微弧移动后再点击
 func (client *bidiClient) clickHovered(ctx context.Context, contextID, selector, pattern string, fallbackMove int) (bool, error) {
 	return client.pointerAction(ctx, contextID, selector, pattern, true, true, fallbackMove)
+}
+
+// pointerRect 是目标元素在视口内的可见边界框、视口尺寸与上次指针命中标记
+type pointerRect struct {
+	Left   float64 `json:"left"`
+	Top    float64 `json:"top"`
+	Width  float64 `json:"width"`
+	Height float64 `json:"height"`
+	VW     int     `json:"vw"`
+	VH     int     `json:"vh"`
+	Hit    bool    `json:"hit"`
 }
 
 // pointerAction 查找目标可见元素并执行指针移动与点击；inPlaceIfHovered 为真且上次落点仍命中该元素时跳过移动原地点击
@@ -469,38 +421,40 @@ func (client *bidiClient) pointerAction(ctx context.Context, contextID, selector
 	if err != nil || located == "" {
 		return false, err
 	}
-	var target struct {
-		Left   float64 `json:"left"`
-		Top    float64 `json:"top"`
-		Width  float64 `json:"width"`
-		Height float64 `json:"height"`
-		VW     int     `json:"vw"`
-		VH     int     `json:"vh"`
-		Hit    bool    `json:"hit"`
-	}
+	var target pointerRect
 	if err := json.Unmarshal([]byte(located), &target); err != nil {
 		return false, err
 	}
+	return true, client.pointerToRect(ctx, contextID, target, click, inPlaceIfHovered, move)
+}
+
+// pointerToRect 按已知可见矩形执行指针移动与可选点击，不向页面 DOM 写入临时标记属性
+func (client *bidiClient) pointerToRect(ctx context.Context, contextID string, target pointerRect, click, inPlaceIfHovered bool, move int) error {
+	prev, hasPrev := client.lastPointer(contextID)
 	var actions []map[string]any
 	x, y := prev.X, prev.Y
 	moved := false
 	if !(inPlaceIfHovered && hasPrev && target.Hit) {
-		x, y = randomPointInRect(target.Left, target.Top, target.Width, target.Height)
-		actions = curvedMoveActions(prev.X, prev.Y, x, y, move, target.VW-1, target.VH-1)
+		startX, startY := prev.X, prev.Y
+		if !hasPrev {
+			startX, startY = initialPointerPosition(target.VW, target.VH)
+		}
+		x, y = sampledLandingPoint(target.Left, target.Top, target.Width, target.Height, client.pointerStyle)
+		actions = curvedMoveActionsWithStyle(startX, startY, x, y, move, target.VW-1, target.VH-1, client.pointerStyle)
 		moved = true
 	}
 	if click {
 		step := client.rhythm.Sample()
 		actions = append(actions, pause(step.Press), map[string]any{"type": "pointerDown", "button": 0}, pause(step.Hold), map[string]any{"type": "pointerUp", "button": 0})
 	}
-	_, err = client.command(ctx, "input.performActions", map[string]any{
+	_, err := client.command(ctx, "input.performActions", map[string]any{
 		"context": contextID,
 		"actions": []map[string]any{{"type": "pointer", "id": "mouse", "parameters": map[string]any{"pointerType": "mouse"}, "actions": actions}},
 	})
 	if err == nil && moved {
 		client.setPointer(contextID, x, y)
 	}
-	return true, err
+	return err
 }
 
 // dismissOverlaysExpression 返回当前可见且可交互的官网已知启动弹层按钮选择器列表：G1 欢迎对话框、引导浏览浮层与 Cookie 提示条，提示条有拒绝按钮时拒绝，只有确认按钮时确认
@@ -521,15 +475,24 @@ const dismissOverlaysExpression = `(() => {` + pageDOMHelpers + `
   return JSON.stringify(targets);
 })()`
 
-// dismissKnownOverlays 以可信指针点击关闭官网已知启动弹层，返回点击的按钮数
-func dismissKnownOverlays(ctx context.Context, client *bidiClient, contextID string) (int, error) {
+// findKnownOverlays 查找官网已知启动弹层中当前可见且可点的按钮选择器
+func findKnownOverlays(ctx context.Context, client *bidiClient, contextID string) ([]string, error) {
 	raw, err := client.evaluateString(ctx, contextID, dismissOverlaysExpression)
 	if err != nil {
-		return 0, fmt.Errorf("处理 AI Studio 启动覆盖层: %w", err)
+		return nil, fmt.Errorf("处理 AI Studio 启动覆盖层: %w", err)
 	}
 	var selectors []string
 	if err := json.Unmarshal([]byte(raw), &selectors); err != nil {
-		return 0, fmt.Errorf("解析 AI Studio 启动覆盖层: %w", err)
+		return nil, fmt.Errorf("解析 AI Studio 启动覆盖层: %w", err)
+	}
+	return selectors, nil
+}
+
+// dismissKnownOverlays 以可信指针点击关闭官网已知启动弹层，返回点击的按钮数
+func dismissKnownOverlays(ctx context.Context, client *bidiClient, contextID string) (int, error) {
+	selectors, err := findKnownOverlays(ctx, client, contextID)
+	if err != nil {
+		return 0, err
 	}
 	clicked := 0
 	for _, selector := range selectors {

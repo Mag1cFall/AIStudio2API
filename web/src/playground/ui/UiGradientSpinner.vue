@@ -8,21 +8,15 @@ const gradient = `spinner-gradient-${useId()}`
   <span class="ui-gradient-spinner" aria-hidden="true">
     <svg viewBox="0 0 20 20" fill="none" class="gradient-spinner" overflow="visible">
       <defs>
-        <linearGradient
-          :id="gradient"
-          x1="10"
-          y1="1"
-          x2="10"
-          y2="19"
-          gradientUnits="userSpaceOnUse"
-        >
-          <stop offset="0" stop-color="#EA4335" />
-          <stop offset="0.3333" stop-color="#EA4335" />
-          <stop offset="0.3333" stop-color="#34A853" />
-          <stop offset="0.6666" stop-color="#34A853" />
-          <stop offset="0.6666" stop-color="#4285F4" />
-          <stop offset="1" stop-color="#4285F4" />
-        </linearGradient>
+        <clipPath :id="`${gradient}-0`">
+          <rect x="-2" y="-2" width="24" height="9" />
+        </clipPath>
+        <clipPath :id="`${gradient}-1`">
+          <rect x="-2" y="7" width="24" height="6" />
+        </clipPath>
+        <clipPath :id="`${gradient}-2`">
+          <rect x="-2" y="13" width="24" height="9" />
+        </clipPath>
       </defs>
       <circle
         cx="10"
@@ -30,7 +24,26 @@ const gradient = `spinner-gradient-${useId()}`
         r="9"
         fill="none"
         stroke-linecap="round"
-        :stroke="`url(#${gradient})`"
+        stroke="#EA4335"
+        :clip-path="`url(#${gradient}-0)`"
+      />
+      <circle
+        cx="10"
+        cy="10"
+        r="9"
+        fill="none"
+        stroke-linecap="round"
+        stroke="#34A853"
+        :clip-path="`url(#${gradient}-1)`"
+      />
+      <circle
+        cx="10"
+        cy="10"
+        r="9"
+        fill="none"
+        stroke-linecap="round"
+        stroke="#4285F4"
+        :clip-path="`url(#${gradient}-2)`"
       />
     </svg>
   </span>

@@ -49,6 +49,9 @@ func ParseCookieText(input string) (StorageState, error) {
 			return StorageState{}, fmt.Errorf("%w %s，请在已登录 AI Studio 的浏览器中导出", ErrLoginCookieMissing, name)
 		}
 	}
+	if state.HasBoundSessionCookie() {
+		state.MarkDeviceBound()
+	}
 	return state, state.Validate()
 }
 
@@ -70,6 +73,21 @@ type exportedCookie struct {
 	HTTPOnly       bool     `json:"httpOnly"`
 	Secure         bool     `json:"secure"`
 	SameSite       string   `json:"sameSite"`
+	PartitionKey   any      `json:"partitionKey"`
+}
+
+// hasPartitionKey 报告导出的 Cookie 是否带有非空分区键，带分区键的 Cookie 不覆盖未分区登录 Cookie
+func hasPartitionKey(raw any) bool {
+	switch value := raw.(type) {
+	case nil:
+		return false
+	case string:
+		return strings.TrimSpace(value) != ""
+	case map[string]any:
+		return len(value) > 0
+	default:
+		return true
+	}
 }
 
 // parseCookieJSON 解析 Cookie 数组或带 cookies 与 origins 字段的 storage state
@@ -90,15 +108,15 @@ func parseCookieJSON(text string) (StorageState, error) {
 	}
 	cookies := make([]StateCookie, 0, len(exported))
 	for _, item := range exported {
-		if item.Name == "" || item.Value == "" || !googleCookieDomain(item.Domain) {
+		if item.Name == "" || item.Value == "" || !googleCookieDomain(item.Domain) || hasPartitionKey(item.PartitionKey) {
 			continue
 		}
 		expires := float64(-1)
 		switch {
 		case item.Session:
-		case item.Expires != nil:
+		case item.Expires != nil && *item.Expires != 0:
 			expires = *item.Expires
-		case item.ExpirationDate != nil:
+		case item.ExpirationDate != nil && *item.ExpirationDate != 0:
 			expires = *item.ExpirationDate
 		}
 		path := item.Path
@@ -163,7 +181,16 @@ func parseNetscapeCookies(text string) ([]StateCookie, error) {
 	return cookies, nil
 }
 
-// parseCookieHeader 解析一行 Cookie 请求头，__Host- 前缀的 Cookie 归属 aistudio.google.com，其余归属 .google.com
+// accountsHostCookies 是归属 accounts.google.com 的会话 Cookie 名称
+var accountsHostCookies = map[string]bool{
+	"LSID":            true,
+	"__Host-1PLSID":   true,
+	"__Host-3PLSID":   true,
+	"__Host-GAPS":     true,
+	"ACCOUNT_CHOOSER": true,
+}
+
+// parseCookieHeader 解析一行 Cookie 请求头，accounts.google.com 会话 Cookie 归属 accounts.google.com，其余 __Host- 前缀归属 aistudio.google.com，其余归属 .google.com
 func parseCookieHeader(header string) ([]StateCookie, error) {
 	if len(header) >= len("Cookie:") && strings.EqualFold(header[:len("Cookie:")], "Cookie:") {
 		header = strings.TrimSpace(header[len("Cookie:"):])
@@ -182,7 +209,9 @@ func parseCookieHeader(header string) ([]StateCookie, error) {
 			return nil, fmt.Errorf("Cookie 请求头项 %q 格式无效", strings.TrimSpace(item))
 		}
 		domain := ".google.com"
-		if strings.HasPrefix(name, "__Host-") {
+		if accountsHostCookies[name] {
+			domain = "accounts.google.com"
+		} else if strings.HasPrefix(name, "__Host-") {
 			domain = "aistudio.google.com"
 		}
 		cookies = append(cookies, StateCookie{

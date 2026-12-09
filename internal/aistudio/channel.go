@@ -141,6 +141,18 @@ func (p *AccountPool) SetGenerateContentAccounts(accountIDs []string) {
 	p.generateContentAccounts = accounts
 }
 
+// SetBuildChatAccounts 设置专用于 -build 对话模型的账户：-build 模型只在这些账户上自动选号，其余模型不在这些账户上自动选号；号池中没有其中任何账户时不区分
+func (p *AccountPool) SetBuildChatAccounts(accountIDs []string) {
+	accounts := make(map[string]bool, len(accountIDs))
+	for _, accountID := range accountIDs {
+		accounts[accountID] = true
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.buildChatAccounts = accounts
+	p.notifyLocked()
+}
+
 // routeFor 返回模型选路 route 在租约账户上的实际选路：账户设为改走 GenerateContent 时，被迁移到任务接口的模型（后台任务的模型目标）改走 GenerateContent
 func (l *AccountLease) routeFor(route InteractionRouting) InteractionRouting {
 	if !route.IsModel() || !route.IsTask() {
@@ -215,10 +227,21 @@ func (p *AccountPool) ScopedSelection(ctx context.Context, selection AccountSele
 	return selection
 }
 
-// modelScopeLocked 返回模型绑定的账户 ID，没有绑定时 bound 为 false，调用方持有 p.mu
+// modelScopeLocked 返回模型自动选号可用的账户 ID：MODEL_ACCOUNTS 的绑定再按号池中现有的 -build 专用账户取舍，两者都没有时 bound 为 false，调用方持有 p.mu
 func (p *AccountPool) modelScopeLocked(modelID string) (scope []string, bound bool) {
-	scope, bound = p.modelAccounts[strings.TrimPrefix(strings.TrimSpace(modelID), "models/")]
-	return scope, bound
+	modelID = strings.TrimPrefix(strings.TrimSpace(modelID), "models/")
+	scope, bound = p.modelAccounts[modelID]
+	if modelID == "" || !slices.ContainsFunc(p.accounts, func(account *Account) bool { return p.buildChatAccounts[account.ID] }) {
+		return scope, bound
+	}
+	if !bound {
+		scope = make([]string, 0, len(p.accounts))
+		for _, account := range p.accounts {
+			scope = append(scope, account.ID)
+		}
+	}
+	build := IsAssistantModelID(modelID)
+	return slices.DeleteFunc(slices.Clone(scope), func(accountID string) bool { return p.buildChatAccounts[accountID] != build }), true
 }
 
 // narrowedAccounts 返回 allowed 中属于 scope 的账户，allowed 为 nil 时返回 scope 的非 nil 副本

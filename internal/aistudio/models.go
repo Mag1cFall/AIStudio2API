@@ -60,7 +60,7 @@ var aspectRatios = map[int64]string{
 	11: "9:21", 12: "1:4", 13: "4:1", 14: "1:8", 15: "8:1",
 }
 
-var imageResolutions = map[int64]string{1: "1K", 2: "2K", 3: "4K", 4: "512"}
+var imageResolutions = map[int64]string{1: "1K", 2: "2K", 3: "4K", 4: "512", 5: "8K"}
 var videoDurations = map[int64]string{1: "5", 2: "6", 3: "7", 4: "8", 5: "4"}
 var videoResolutions = map[int64]string{1: "720p", 2: "1080p", 3: "4k", 4: "368p", 5: "360p"}
 var videoFrameRates = map[int64]string{1: "24fps"}
@@ -209,6 +209,10 @@ type GenerationDefaults struct {
 	ImageRoute bool
 	// OutputResolution 表示支持输出分辨率（官网会带 imageConfig 与扩展槽位）
 	OutputResolution bool
+	// DefaultImageSize 是官网未改动分辨率时为该模型发送的分辨率（ListModels field 91），目录没有给出时为空
+	DefaultImageSize string
+	// ImageBackground 表示支持指定图片背景（能力码 102）
+	ImageBackground bool
 	// EnhancedCivicAnswers 表示 ListModels 能力码含 18（官网 GenerateContent 在非音频模态下写 config[13]=1）
 	EnhancedCivicAnswers bool
 	// InteractionStream 表示官网经 CreateInteractionStream 生成的模型
@@ -640,7 +644,7 @@ func decodeGenerationDefaults(row []json.RawMessage, path string, evidence json.
 	defaults := GenerationDefaults{
 		Thinking: capabilities["thinking"], ThinkingBudget: capabilities["thinking_budget"],
 		ThinkingLevel: capabilities["thinking_level"], DefaultThinkingLevel: 2,
-		ImageRoute: capabilities["image_route"], OutputResolution: capabilities["output_resolution"],
+		ImageRoute: capabilities["image_route"], OutputResolution: capabilities["output_resolution"], ImageBackground: capabilities["capability_code_102"],
 		EnhancedCivicAnswers: capabilities["capability_code_18"], MaxOutputTokensSupported: capabilities["capability_code_64"],
 		InteractionStream: routing.IsStream(), InteractionTask: routing.IsTask(),
 		InteractionAgent: routing.IsAgent(), InteractionModel: routing.IsModel(),
@@ -651,6 +655,11 @@ func decodeGenerationDefaults(row []json.RawMessage, path string, evidence json.
 		return GenerationDefaults{}, err
 	}
 	defaults.MaxOutputTokens = maxOutput
+	imageSize, err := optionalIntField(row, 90, path, evidence)
+	if err != nil {
+		return GenerationDefaults{}, err
+	}
+	defaults.DefaultImageSize = imageResolutions[imageSize]
 	if raw := rawAt(row, 8); !isJSONNull(raw) {
 		value, err := rawFloat64(raw, path+"[8]", evidence)
 		if err != nil {

@@ -499,9 +499,10 @@ function move(event: KeyboardEvent): void {
   outline-offset: 1px;
 }
 
-/* faded 为第 6 周期未发布的元素格，向下渐隐 */
+/* faded 为第 6 周期未发布的元素格，以 1×64 位图遮罩向下渐隐（0→0.56、68%→0.18、100%→0），避免首次展开触发 4 段线性渐变着色器编译 */
 .tile.faded {
-  mask-image: linear-gradient(180deg, rgb(0 0 0 / 0.56) 0, rgb(0 0 0 / 0.18) 68%, transparent);
+  mask-image: url('data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAABACAYAAADbER1AAAAAW0lEQVR4ATXBwQnDABAEMTHun1R8i/2J5PMLCxcWFi4sLCxcWFhYuLCwsHBhYWHhwsLCwoWFhQsLCwsXFhYWLiwsLFxYWFi4sLBwYWFh4cLCwoWFhYULCwt7/L0IvT2D7L/GxwAAAABJRU5ErkJggg==');
+  mask-size: 100% 100%;
   pointer-events: none;
 }
 

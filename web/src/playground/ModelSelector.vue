@@ -1,16 +1,9 @@
 <script setup lang="ts">
-import {
-  computed,
-  defineAsyncComponent,
-  nextTick,
-  onBeforeUnmount,
-  ref,
-  useTemplateRef,
-  watch,
-} from 'vue'
+import { computed, defineAsyncComponent, onBeforeUnmount, ref, useTemplateRef, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { useConsole } from '@/console'
 import { useI18n } from '@/i18n'
+import { scheduleIdle, warmStudioFonts } from '@/warmup'
 import type { Model } from '@/types'
 import UiDialog from '@/playground/ui/UiDialog.vue'
 import UiIcon from '@/playground/ui/UiIcon.vue'
@@ -19,6 +12,7 @@ import ModelRow from './ModelRow.vue'
 import { categoryLabels, categoryOrder, hasCategory, hasCode, type ModelCategory } from './catalog'
 import { pageKindOf, pageRoutes, unsavedKinds } from './media/kinds'
 import { hasReleasedElements } from './periodic'
+import { periodicTableLoader } from './preload'
 import {
   agentModelID,
   modelChoice,
@@ -27,15 +21,14 @@ import {
   starredModels as starred,
 } from './model-selector'
 
-// loadPeriodicTable 按需加载元素周期表组件，打开面板后空闲预取
-const loadPeriodicTable = () => import('./PeriodicTable.vue')
-const PeriodicTable = defineAsyncComponent(loadPeriodicTable)
+// PeriodicTable 按需加载元素周期表组件，使用共用缓存避免已预取时重复等待
+const PeriodicTable = defineAsyncComponent(periodicTableLoader.load)
 let periodicPrefetched = false
 function prefetchPeriodic(): void {
   if (periodicPrefetched) return
   periodicPrefetched = true
-  void document.fonts.load('700 1em "Inter Tight Variable"').catch(() => [])
-  void loadPeriodicTable().catch(() => {
+  warmStudioFonts()
+  void periodicTableLoader.prefetch().catch(() => {
     periodicPrefetched = false
   })
 }
@@ -59,20 +52,25 @@ const hasPeriodic = computed(() => hasReleasedElements(models.value))
 // showPeriodic 表示面板正在显示周期表
 const showPeriodic = computed(() => periodic.value && hasPeriodic.value)
 
-let prefetchTimer = 0
-let unmountTimer = 0
+let premountTimer = 0
+let cancelPremountIdle: (() => void) | undefined
 watch(open, (value) => {
-  window.clearTimeout(prefetchTimer)
-  window.clearTimeout(unmountTimer)
+  window.clearTimeout(premountTimer)
+  cancelPremountIdle?.()
+  cancelPremountIdle = undefined
   if (value) {
     periodic.value = false
-    if (hasPeriodic.value && !periodicPrefetched)
-      prefetchTimer = window.setTimeout(prefetchPeriodic, 240)
-  } else {
-    // 面板滑出结束后再卸载周期表
-    unmountTimer = window.setTimeout(() => {
-      if (!open.value) periodicMounted.value = false
-    }, 320)
+    if (hasPeriodic.value) {
+      // 抽屉滑入动画结束后在空闲时间预取并预先挂载隐藏的周期表，避免打开抽屉的点击任务内做额外工作
+      premountTimer = window.setTimeout(() => {
+        prefetchPeriodic()
+        if (!periodicMounted.value) {
+          cancelPremountIdle = scheduleIdle(() => {
+            if (open.value && hasPeriodic.value) periodicMounted.value = true
+          }, 350)
+        }
+      }, 360)
+    }
   }
 })
 
@@ -116,13 +114,16 @@ const rowBatch = 10
 const shownRows = ref(rowBatch)
 const listContainer = useTemplateRef<HTMLElement>('listContainer')
 let listResize: ResizeObserver | undefined
+let fillFrame = 0
 // shownModels 是已渲染的模型行
 const shownModels = computed(() => visibleModels.value.slice(0, shownRows.value))
 
-// fillList 在高视口或缩放导致首屏内容不足一屏时继续按批追加，直到可滚动或全部挂完
+// fillList 在下一动画帧检查列表是否不足一屏并按批追加，避免切分类或离开周期表时同步强制回流
 function fillList(): void {
+  if (fillFrame !== 0) return
   if (!open.value || showPeriodic.value || shownRows.value >= visibleModels.value.length) return
-  void nextTick(() => {
+  fillFrame = requestAnimationFrame(() => {
+    fillFrame = 0
     const el = listContainer.value
     if (!el || !open.value || showPeriodic.value || shownRows.value >= visibleModels.value.length)
       return
@@ -168,8 +169,9 @@ watch(hasPeriodic, (available) => {
 })
 
 onBeforeUnmount(() => {
-  window.clearTimeout(prefetchTimer)
-  window.clearTimeout(unmountTimer)
+  window.clearTimeout(premountTimer)
+  cancelPremountIdle?.()
+  cancelAnimationFrame(fillFrame)
   listResize?.disconnect()
 })
 

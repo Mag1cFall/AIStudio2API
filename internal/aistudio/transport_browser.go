@@ -224,6 +224,26 @@ var noStoreFetchHeaderOrder = []string{
 	"te",
 }
 
+// rotateCookiesHeaderOrder 是 Firefox 159 在 RotateCookiesPage iframe 中以 XMLHttpRequest 发出 POST /RotateCookies（带 Pragma 与 Cache-Control）的请求头顺序，referer 在 content-type 之前
+var rotateCookiesHeaderOrder = []string{
+	"user-agent",
+	"accept",
+	"accept-language",
+	"accept-encoding",
+	"referer",
+	"content-type",
+	"content-length",
+	"origin",
+	"cookie",
+	"sec-fetch-dest",
+	"sec-fetch-mode",
+	"sec-fetch-site",
+	"priority",
+	"pragma",
+	"cache-control",
+	"te",
+}
+
 // gapiHosts 是官网页面 gapi 请求的主机
 var gapiHosts = map[string]bool{"clients6.google.com": true, "content.googleapis.com": true}
 
@@ -994,10 +1014,14 @@ func orderedHeaderNames(headers fhttp.Header, host string) []string {
 		order = uploadFinalizeHeaderOrder
 	}
 	if headers.Get("Pragma") != "" {
-		order = noStoreFetchHeaderOrder
-		if headers.Get("Content-Type") == "" {
-			order = slices.DeleteFunc(slices.Clone(order), func(name string) bool { return name == "content-length" })
-			order = slices.Insert(order, slices.Index(order, "te"), "content-length")
+		if host == "accounts.google.com" {
+			order = rotateCookiesHeaderOrder
+		} else {
+			order = noStoreFetchHeaderOrder
+			if headers.Get("Content-Type") == "" {
+				order = slices.DeleteFunc(slices.Clone(order), func(name string) bool { return name == "content-length" })
+				order = slices.Insert(order, slices.Index(order, "te"), "content-length")
+			}
 		}
 	}
 	if headers.Get("Sec-Fetch-Dest") == "font" && !strings.HasPrefix(headers.Get("Referer"), headers.Get("Origin")+"/") {

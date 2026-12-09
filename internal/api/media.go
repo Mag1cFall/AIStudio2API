@@ -37,6 +37,7 @@ type openAIImageRequest struct {
 	N              int    `json:"n"`
 	Size           string `json:"size"`
 	Quality        string `json:"quality"`
+	Background     string `json:"background"`
 	ResponseFormat string `json:"response_format"`
 	Stream         bool   `json:"stream"`
 	// OutputFormat 与 OutputCompression 是输出图片的编码与 JPEG、WebP 压缩级别
@@ -103,7 +104,7 @@ func (s *server) writeOpenAIImages(w http.ResponseWriter, r *http.Request, reque
 	}
 	search := s.prepareSearch(aistudio.GenerateRequest{Model: request.Model})
 	model, _ := LookupPublicModel(models, search.Model)
-	imageConfig, err := openAIImageConfig(request.Size, request.Quality, model.CapabilityOptions)
+	imageConfig, err := openAIImageConfig(request.Size, request.Quality, request.Background, model.CapabilityOptions)
 	if err != nil {
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", err.Error())
 		return
@@ -146,15 +147,17 @@ func (s *server) writeOpenAIImages(w http.ResponseWriter, r *http.Request, reque
 		return
 	}
 	created := time.Now().Unix()
-	quality := openAIImageQuality(request.Quality, imageConfig)
+	quality := openAIImageQuality(request.Quality, imageConfig, image.Point{})
 	data := make([]map[string]any, 0, len(results))
 	var size image.Point
+	background := "opaque"
 	for _, result := range results {
 		images := 0
 		for _, media := range result.media {
 			if !strings.HasPrefix(media.MIME, "image/") {
 				continue
 			}
+			background = openAIImageBackground(media.MIME, format)
 			media, size, err = fitImage(media, target, format, compression)
 			if err != nil {
 				if !streamed(err) {
@@ -162,6 +165,7 @@ func (s *server) writeOpenAIImages(w http.ResponseWriter, r *http.Request, reque
 				}
 				return
 			}
+			quality = openAIImageQuality(request.Quality, imageConfig, size)
 			encoded := base64.StdEncoding.EncodeToString(media.Data)
 			item := map[string]any{}
 			if request.Stream {
@@ -169,7 +173,7 @@ func (s *server) writeOpenAIImages(w http.ResponseWriter, r *http.Request, reque
 				item["b64_json"] = encoded
 				item["created_at"] = created
 				item["output_format"] = strings.TrimPrefix(format, "image/")
-				item["size"], item["quality"], item["background"] = fmt.Sprintf("%dx%d", size.X, size.Y), quality, "opaque"
+				item["size"], item["quality"], item["background"] = fmt.Sprintf("%dx%d", size.X, size.Y), quality, background
 				item["usage"] = openAIImageUsage(result.usage)
 				if identifier := cmp.Or(request.SafetyIdentifier, request.User); identifier != "" {
 					item["safety_identifier"] = identifier
@@ -202,7 +206,7 @@ func (s *server) writeOpenAIImages(w http.ResponseWriter, r *http.Request, reque
 			usages = append(usages, result.usage)
 		}
 		body := map[string]any{
-			"created": created, "data": data, "background": "opaque", "output_format": strings.TrimPrefix(format, "image/"),
+			"created": created, "data": data, "background": background, "output_format": strings.TrimPrefix(format, "image/"),
 			"quality": quality, "size": fmt.Sprintf("%dx%d", size.X, size.Y), "usage": openAIImageUsage(usages...),
 		}
 		if identifier := cmp.Or(request.SafetyIdentifier, request.User); identifier != "" {
@@ -254,11 +258,31 @@ func defaultCatalogModel(models []aistudio.Model, match func(aistudio.Model) boo
 // openAIImageAspectRatios 为模型目录未列出宽高比时的候选宽高比
 var openAIImageAspectRatios = []string{"1:1", "2:3", "3:2", "3:4", "4:3", "4:5", "5:4", "9:16", "16:9", "21:9"}
 
-// openAIImageConfig 将 OpenAI size 与 quality 换成上游宽高比与分辨率：size 取最接近的宽高比与能覆盖该尺寸的最小分辨率，quality 对应的分辨率更高时取 quality 的分辨率
-func openAIImageConfig(size string, quality string, options map[string][]string) (*aistudio.ImageConfig, error) {
+// imageBackground 校验图片背景取值并转为小写的 auto、opaque 或 transparent，接受 Gemini 的 BACKGROUND_ 前缀，空值原样返回
+func imageBackground(value string) (string, error) {
+	switch value = strings.TrimPrefix(strings.ToLower(strings.TrimSpace(value)), "background_"); value {
+	case "", "auto", "opaque", "transparent":
+		return value, nil
+	}
+	return "", fmt.Errorf("background must be auto, opaque or transparent")
+}
+
+// openAIImageBackground 返回响应中的 background：上游以 PNG 返回的图片带透明通道，输出编码保留它时为 transparent，其余为 opaque
+func openAIImageBackground(upstreamMIME, outputMIME string) string {
+	if strings.HasPrefix(upstreamMIME, "image/png") && outputMIME != "image/jpeg" {
+		return "transparent"
+	}
+	return "opaque"
+}
+
+// openAIImageConfig 将 OpenAI size、quality 与 background 换成上游宽高比、分辨率与背景：size 取最接近的宽高比与能覆盖该尺寸的最小分辨率，quality 对应的分辨率更高时取 quality 的分辨率
+func openAIImageConfig(size string, quality string, background string, options map[string][]string) (*aistudio.ImageConfig, error) {
 	config := &aistudio.ImageConfig{}
 	target, err := openAIImageSize(size)
 	if err != nil {
+		return nil, err
+	}
+	if config.Background, err = imageBackground(background); err != nil {
 		return nil, err
 	}
 	resolutions := options["image_output_resolutions"]
@@ -290,7 +314,7 @@ func openAIImageConfig(size string, quality string, options map[string][]string)
 	if pixels, _ := imageResolutionPixels(requested); pixels > current {
 		config.ImageSize = requested
 	}
-	if config.AspectRatio == "" && config.ImageSize == "" {
+	if *config == (aistudio.ImageConfig{}) {
 		return nil, nil
 	}
 	return config, nil
@@ -328,19 +352,29 @@ func imageResolutionCovering(edge float64, resolutions []string) string {
 	return cmp.Or(covering, largest)
 }
 
-// openAIImageQuality 返回响应中的 quality：请求的 low、medium、high、xhigh、max 原样返回，其余按生成分辨率换为 low、medium 或 high
-func openAIImageQuality(quality string, config *aistudio.ImageConfig) string {
+// openAIImageQuality 返回响应中的 quality：请求的 low、medium、high、xhigh、max 原样返回，其余按生成分辨率换为 low、medium 或 high，请求没有指定分辨率时按输出图片 size 的像素数判断
+func openAIImageQuality(quality string, config *aistudio.ImageConfig, size image.Point) string {
 	switch quality = strings.ToLower(strings.TrimSpace(quality)); quality {
 	case "low", "medium", "high", "xhigh", "max":
 		return quality
 	}
+	resolution := ""
 	if config != nil {
-		switch config.ImageSize {
-		case "4K":
-			return "high"
-		case "2K":
-			return "medium"
+		resolution = config.ImageSize
+	}
+	if pixels := size.X * size.Y; resolution == "" || strings.EqualFold(resolution, "auto") {
+		switch {
+		case pixels > 8<<20:
+			resolution = "4K"
+		case pixels > 2<<20:
+			resolution = "2K"
 		}
+	}
+	switch resolution {
+	case "4K", "8K":
+		return "high"
+	case "2K":
+		return "medium"
 	}
 	return "low"
 }
@@ -605,12 +639,12 @@ func speechFormatError(format string) error {
 	return fmt.Errorf("response_format must be mp3, opus, aac, flac, wav or pcm")
 }
 
-// convertImage 把图片转码为 image/jpeg，已是 JPEG 时原样返回
-func convertImage(media aistudio.Blob) (aistudio.Blob, error) {
-	if strings.HasPrefix(media.MIME, "image/jpeg") {
+// convertImage 把图片转码为 mimeType，已是该编码时原样返回
+func convertImage(media aistudio.Blob, mimeType string) (aistudio.Blob, error) {
+	if strings.HasPrefix(media.MIME, mimeType) {
 		return media, nil
 	}
-	converted, _, err := fitImage(media, image.Point{}, "image/jpeg", jpeg.DefaultQuality)
+	converted, _, err := fitImage(media, image.Point{}, mimeType, jpeg.DefaultQuality)
 	return converted, err
 }
 

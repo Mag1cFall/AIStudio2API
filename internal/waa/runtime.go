@@ -94,125 +94,265 @@ const idleGCDelay = 5 * time.Minute
 // longIdleGCDelay 为 VM 长时间无请求后执行收缩 GC 回收 JIT 代码与空闲内存的空闲时长
 var longIdleGCDelay = 30 * time.Minute
 
-// promptElements 在页面还没有提示词输入框时建出输入框与 Run 按钮
-const promptElements = `
-  if (!document.querySelector('ms-prompt-box')) {
-    document.body.appendChild(document.createElement('ms-prompt-box')).appendChild(document.createElement('textarea'));
-    document.body.appendChild(document.createElement('ms-run-button')).appendChild(document.createElement('button')).appendChild(document.createElement('span'));
-  }`
-
-// promptScript 按官网 Worker 的方式向提示词输入框写值并派发 input 与 change，返回输入框的值是否与 prompt 相同
-const promptScript = `(prompt => {` + promptElements + `
-  const textarea = document.querySelector('ms-prompt-box').querySelector('textarea');
-  const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set;
-  setter.call(textarea, prompt);
-  textarea.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: prompt }));
-  textarea.dispatchEvent(new Event('change', { bubbles: true }));
-  return textarea.value === prompt;
-})`
-
-// functionElements 在页面还没有函数调用块时建出函数响应输入框与提交按钮
-const functionElements = `
-  if (!document.querySelector('ms-function-call-chunk')) {
-    const form = document.body.appendChild(document.createElement('ms-function-call-chunk')).appendChild(document.createElement('form'));
-    form.appendChild(document.createElement('ms-input-field')).appendChild(document.createElement('div')).appendChild(document.createElement('div')).appendChild(document.createElement('input'));
-    form.appendChild(document.createElement('button'));
-  }`
-
-// settingsElements 在页面还没有运行设置控件时建出模型选择卡片、模型面板中的一行与 All 页签、思考档位下拉框与选项、系统指令卡片与输入框、关闭面板按钮、工具中的开关与编辑按钮、函数声明输入框与保存按钮，settings 为各位置的元素
-const settingsElements = `
+// pageControlsScript 一次编译返回顶层页面模拟输入框、鼠标、键盘与清空的四个操作函数，按需建出并缓存各组 DOM 节点，避免每次事件重复遍历 DOM 与重建全部 21 处布局
+const pageControlsScript = `(() => {
+  let promptBox = null, textarea = null, runBox = null, run = null, runLabel = null;
+  let funcChunk = null, form = null, fieldHost = null, fieldWrap1 = null, fieldWrap2 = null, field = null, send = null;
+  let settingsRoot = null, settingsNodes = null, settingsTargets = null;
+  let toolbarBox = null, toolbar = null, toolbarSpan = null, backdrop = null, dialog = null, discard = null, discardSpan = null, category = null;
+  let turnWrap = null, turn = null, turnP = null, turnDiv = null, rerun = null, rerunSvg = null, rerunG = null, rerunPath = null;
+  let textareaSetter = null;
+  const typesCache = Object.create(null);
+  const typesList = t => typeof t === 'string' ? (typesCache[t] || (typesCache[t] = t.split(','))) : t;
+  const valueSetter = () => textareaSetter || (textareaSetter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set);
   const settingsSpots = [['selector', 'button', 'span'], ['row', 'li', 'h3'], ['level', 'mat-select', 'span'], ['option', 'mat-option', 'span'], ['system', 'button', 'span'], ['instructions', 'textarea', ''], ['close', 'button', 'span'], ['grounding', 'button', 'span'], ['functions', 'button', 'span'], ['edit', 'button', 'span'], ['declarations', 'textarea', ''], ['save', 'button', 'span'], ['all', 'button', 'span']];
-  let settingsRoot = document.querySelector('ms-run-settings');
-  if (!settingsRoot) {
-    settingsRoot = document.body.appendChild(document.createElement('ms-run-settings'));
-    for (const [, tag, inner] of settingsSpots) {
-      const node = settingsRoot.appendChild(document.createElement(tag));
-      if (inner) node.appendChild(document.createElement(inner));
+  const ensurePrompt = () => {
+    if (promptBox) return;
+    promptBox = document.querySelector('ms-prompt-box');
+    if (!promptBox) {
+      promptBox = document.body.appendChild(document.createElement('ms-prompt-box'));
+      textarea = promptBox.appendChild(document.createElement('textarea'));
+      runBox = document.body.appendChild(document.createElement('ms-run-button'));
+      run = runBox.appendChild(document.createElement('button'));
+      runLabel = run.appendChild(document.createElement('span'));
+    } else {
+      textarea = promptBox.querySelector('textarea');
+      runBox = document.querySelector('ms-run-button');
+      run = runBox.querySelector('button');
+      runLabel = run.firstElementChild;
     }
-  }
-  const settings = name => settingsRoot.children[settingsSpots.findIndex(([spot]) => spot === name)];`
-
-// newChatElements 在页面还没有顶栏 New chat 按钮时建出按钮与图标、确认框的遮罩、对话框与其中的 Discard and continue 按钮，以及新对话页内容区中的分类卡片
-const newChatElements = `
-  if (!document.querySelector('ms-playground-toolbar')) {
-    document.body.appendChild(document.createElement('ms-playground-toolbar')).appendChild(document.createElement('button')).appendChild(document.createElement('span'));
-    const overlay = document.body.appendChild(document.createElement('ms-dialog-overlay'));
-    overlay.appendChild(document.createElement('div'));
-    overlay.appendChild(document.createElement('mat-dialog-container')).appendChild(document.createElement('button')).appendChild(document.createElement('span'));
-    document.body.appendChild(document.createElement('ms-zero-state')).appendChild(document.createElement('button'));
-  }
-  const toolbar = document.querySelector('ms-playground-toolbar').querySelector('button');
-  const backdrop = document.querySelector('ms-dialog-overlay').firstElementChild;
-  const dialog = document.querySelector('mat-dialog-container');
-  const discard = dialog.querySelector('button');
-  const category = document.querySelector('ms-zero-state').querySelector('button');`
-
-// pointerScript 以宿主的 mouseInput 派发一组可信鼠标与焦点事件
-// from 与 to 为指针移动前后的位置，blurred 与 focused 为焦点移出与移入的位置，空串表示不在页面元素上，rounds 为对话轮数
-// 位置 prompt 为空提示词输入框的中心，run 为 Run 按钮中心处的文字，turn 为最后一轮中心处的正文，rerun 为 Rerun 按钮中心处的图标路径
-// content 为 Rerun 后最后一轮被移除时指针下的对话区，answer 为流式回答的段落移到 content 处的指针下
-// result 与 submit 为最后一轮函数调用块中的函数响应输入框与提交按钮
-// 焦点位置 prompt 为提示词输入框，result 为函数响应输入框，run、rerun 与 submit 为对应按钮
-// 元素矩形按官网新对话页的布局，取值按 Firefox 以单精度浮点返回
-const pointerScript = `((input, from, to, blurred, focused, rounds, types) => {` + promptElements + functionElements + settingsElements + newChatElements + `
-  const section = Math.max(innerWidth - 520, 220);
-  const box = Math.min(section, 1000);
-  const left = 220 + (section - box) / 2;
-  let turn = document.querySelector('ms-chat-turn');
-  if (!turn) {
-    turn = document.body.appendChild(document.createElement('div')).appendChild(document.createElement('ms-chat-turn'));
-    turn.appendChild(document.createElement('p'));
-    const svg = 'http://www.w3.org/2000/svg';
-    turn.appendChild(document.createElement('div')).appendChild(document.createElement('button')).appendChild(document.createElementNS(svg, 'svg')).appendChild(document.createElementNS(svg, 'g')).appendChild(document.createElementNS(svg, 'path'));
-  }
-  const run = document.querySelector('ms-run-button').querySelector('button');
-  const rerun = turn.querySelector('button');
-  const textarea = document.querySelector('ms-prompt-box').querySelector('textarea');
-  const x = Math.fround(left + box - 126.2);
-  const y = innerHeight - 59;
-  const button = [x, y, Math.fround(101.2), 32];
-  const top = Math.min(197.5 + 212 * (rounds - 1), innerHeight - 307.5);
-  const icon = [Math.fround(left + box - 81 + 25 / 60), Math.fround(top - 10.5 - 5 / 60), Math.fround(15 + 11 / 60), Math.fround(15 + 11 / 60)];
-  const rerunPoint = [Math.round(left + box - 73), Math.round(top - 3)];
-  const form = document.querySelector('ms-function-call-chunk').querySelector('form');
-  const field = form.querySelector('input');
-  const send = form.querySelector('button');
-  const fieldRect = [left + 26, top + 231.5, Math.fround(box - 120 - 1 / 3), 32];
-  const formRect = [left + 14, top + 193.5, box - 28, 82];
-  const spots = {
-    prompt: { target: textarea, point: [Math.round(left + box / 2), Math.round(innerHeight - 94.5)], nodes: [textarea, textarea.parentElement], rects: [[left + 25, innerHeight - 105, box - 50, 21], [left + 25, innerHeight - 105, box - 50, 36]] },
-    run: { target: run.firstElementChild, point: [Math.round(x + Math.fround(101.2) / 2), y + 16], nodes: [run.firstElementChild, run, run.parentElement], rects: [[Math.fround(x + 45), y + 6, Math.fround(24.2), 20], button, button] },
-    turn: { target: turn.firstElementChild, point: [Math.round(left + box / 2), Math.round(top + 62.75)], nodes: [turn], rects: [[left, top, box, 125.5]] },
-    rerun: { target: rerun.querySelector('path'), point: rerunPoint, nodes: [rerun.querySelector('path'), rerun.querySelector('g'), rerun.querySelector('svg'), rerun, rerun.parentElement], rects: [icon, icon, [left + box - 83, top - 13, 20, 20], [left + box - 89, top - 19, 32, 32], [left + box - 133, top - 23, 120, 40]] },
-    content: { target: turn.parentElement, point: rerunPoint, nodes: [turn.parentElement], rects: [[left, 88, box, top + 81.5]] },
-    answer: { target: turn.firstElementChild, point: rerunPoint, nodes: [turn.firstElementChild, turn.parentElement], rects: [[left, 88, box, top + 81.5], [left, 88, box, top + 81.5]] },
-    result: { target: field, point: [Math.round(left + 26 + (box - 120 - 1 / 3) / 2), Math.round(top + 247.5)], nodes: [field, field.parentElement, field.parentElement.parentElement, field.parentElement.parentElement.parentElement, form], rects: [fieldRect, fieldRect, fieldRect, [left + 26, top + 205.5, Math.fround(box - 120 - 1 / 3), 58], formRect] },
-    submit: { target: send, point: [Math.round(left + box - 86 - 1 / 3 + (60 + 1 / 3) / 2), Math.round(top + 247.5)], nodes: [send, form], rects: [[Math.fround(left + box - 86 - 1 / 3), top + 231.5, Math.fround(60 + 1 / 3), 32], formRect] },
   };
-  const column = innerWidth - 300;
-  for (const [name, rect] of [['selector', [column + 16.8, 60, 268, 99]], ['row', [innerWidth - 553, 256, 540, 50]], ['level', [column + 24.8, 290, 252, 24]], ['option', [column + 16, 330, 268, 48]], ['system', [column + 16.8, 167, 268, 63]], ['instructions', [innerWidth - 525, 356, 500, 300]], ['close', [innerWidth - 47, 13, 40, 40]], ['grounding', [innerWidth - 50, 549, 36, 20]], ['functions', [innerWidth - 50, 502, 36, 20]], ['edit', [innerWidth - 104.2, 476, 51, 32]], ['declarations', [innerWidth / 2 - 300, 110, 600, 320]], ['save', [innerWidth / 2 + 303, 618, 104, 36]], ['all', [innerWidth - 550, 117, 80, 36]]]) {
-    const node = settings(name);
-    const target = node.firstElementChild ?? node;
-    spots[name] = { target, point: [Math.round(rect[0] + rect[2] / 2), Math.round(rect[1] + rect[3] / 2)], nodes: target === node ? [node, settingsRoot] : [target, node, settingsRoot], rects: target === node ? [rect, [column, 0, 300, innerHeight]] : [rect, rect, [column, 0, 300, innerHeight]] };
-  }
-  const chatPoint = [innerWidth - 372, 32];
-  const discardPoint = [Math.round(innerWidth / 2 + 137), Math.round(innerHeight / 2 + 33.5)];
-  spots.newchat = { target: toolbar.firstElementChild, point: chatPoint, nodes: [toolbar.firstElementChild, toolbar], rects: [[innerWidth - 384, 20, 24, 24], [innerWidth - 392, 12, 40, 40]] };
-  spots.backdrop = { target: backdrop, point: chatPoint, nodes: [backdrop], rects: [[0, 0, innerWidth, innerHeight]] };
-  spots.discard = { target: discard.firstElementChild, point: discardPoint, nodes: [discard.firstElementChild, discard, dialog], rects: [[discardPoint[0] - 63, discardPoint[1] - 10, 126, 20], [discardPoint[0] - 75, discardPoint[1] - 18, 150, 36], [innerWidth / 2 - 280, innerHeight / 2 - 110, 560, 220]] };
-  spots.category = { target: category, point: discardPoint, nodes: [category], rects: [[discardPoint[0] - 120, discardPoint[1] - 40, 240, 80]] };
-  const focusable = { prompt: textarea, run, rerun, result: field, submit: send, newchat: toolbar, dialog, selector: settings('selector'), row: settings('row'), level: settings('level'), option: settings('option'), system: settings('system'), instructions: settings('instructions'), close: settings('close'), grounding: settings('grounding'), functions: settings('functions'), edit: settings('edit'), declarations: settings('declarations'), save: settings('save'), all: settings('all') };
-  const spot = spots[to];
-  const movement = from ? [spot.point[0] - spots[from].point[0], spot.point[1] - spots[from].point[1]] : [0, 0];
-  input(spot.nodes, spot.rects, spot.target, from ? spots[from].target : null, spot.point, movement, focusable[blurred] ?? null, focusable[focused] ?? null, types);
-})`
+  const ensureFunc = () => {
+    if (funcChunk) return;
+    funcChunk = document.querySelector('ms-function-call-chunk');
+    if (!funcChunk) {
+      funcChunk = document.body.appendChild(document.createElement('ms-function-call-chunk'));
+      form = funcChunk.appendChild(document.createElement('form'));
+      fieldHost = form.appendChild(document.createElement('ms-input-field'));
+      fieldWrap1 = fieldHost.appendChild(document.createElement('div'));
+      fieldWrap2 = fieldWrap1.appendChild(document.createElement('div'));
+      field = fieldWrap2.appendChild(document.createElement('input'));
+      send = form.appendChild(document.createElement('button'));
+    } else {
+      form = funcChunk.querySelector('form');
+      field = form.querySelector('input');
+      fieldWrap2 = field.parentElement;
+      fieldWrap1 = fieldWrap2.parentElement;
+      fieldHost = fieldWrap1.parentElement;
+      send = form.querySelector('button');
+    }
+  };
+  const ensureSettings = () => {
+    if (settingsRoot) return;
+    settingsRoot = document.querySelector('ms-run-settings');
+    settingsNodes = Object.create(null);
+    settingsTargets = Object.create(null);
+    if (!settingsRoot) {
+      settingsRoot = document.body.appendChild(document.createElement('ms-run-settings'));
+      for (let i = 0; i < settingsSpots.length; i++) {
+        const [spot, tag, inner] = settingsSpots[i];
+        const node = settingsRoot.appendChild(document.createElement(tag));
+        const target = inner ? node.appendChild(document.createElement(inner)) : node;
+        settingsNodes[spot] = node;
+        settingsTargets[spot] = target;
+      }
+    } else {
+      const kids = settingsRoot.children;
+      for (let i = 0; i < settingsSpots.length; i++) {
+        const spot = settingsSpots[i][0];
+        const node = kids[i];
+        settingsNodes[spot] = node;
+        settingsTargets[spot] = node.firstElementChild ?? node;
+      }
+    }
+  };
+  const ensureNewChat = () => {
+    if (toolbarBox) return;
+    toolbarBox = document.querySelector('ms-playground-toolbar');
+    if (!toolbarBox) {
+      toolbarBox = document.body.appendChild(document.createElement('ms-playground-toolbar'));
+      toolbar = toolbarBox.appendChild(document.createElement('button'));
+      toolbarSpan = toolbar.appendChild(document.createElement('span'));
+      const overlay = document.body.appendChild(document.createElement('ms-dialog-overlay'));
+      backdrop = overlay.appendChild(document.createElement('div'));
+      dialog = overlay.appendChild(document.createElement('mat-dialog-container'));
+      discard = dialog.appendChild(document.createElement('button'));
+      discardSpan = discard.appendChild(document.createElement('span'));
+      category = document.body.appendChild(document.createElement('ms-zero-state')).appendChild(document.createElement('button'));
+    } else {
+      toolbar = toolbarBox.querySelector('button');
+      toolbarSpan = toolbar.firstElementChild;
+      backdrop = document.querySelector('ms-dialog-overlay').firstElementChild;
+      dialog = document.querySelector('mat-dialog-container');
+      discard = dialog.querySelector('button');
+      discardSpan = discard.firstElementChild;
+      category = document.querySelector('ms-zero-state').querySelector('button');
+    }
+  };
+  const ensureTurn = () => {
+    if (turn) return;
+    turn = document.querySelector('ms-chat-turn');
+    if (!turn) {
+      turnWrap = document.body.appendChild(document.createElement('div'));
+      turn = turnWrap.appendChild(document.createElement('ms-chat-turn'));
+      turnP = turn.appendChild(document.createElement('p'));
+      const svg = 'http://www.w3.org/2000/svg';
+      turnDiv = turn.appendChild(document.createElement('div'));
+      rerun = turnDiv.appendChild(document.createElement('button'));
+      rerunSvg = rerun.appendChild(document.createElementNS(svg, 'svg'));
+      rerunG = rerunSvg.appendChild(document.createElementNS(svg, 'g'));
+      rerunPath = rerunG.appendChild(document.createElementNS(svg, 'path'));
+    } else {
+      turnWrap = turn.parentElement;
+      turnP = turn.firstElementChild;
+      rerun = turn.querySelector('button');
+      turnDiv = rerun.parentElement;
+      rerunSvg = rerun.querySelector('svg');
+      rerunG = rerun.querySelector('g');
+      rerunPath = rerun.querySelector('path');
+    }
+  };
+  const settingRect = (name, iw, col) => {
+    switch (name) {
+      case 'selector': return [col + 16.8, 60, 268, 99];
+      case 'row': return [iw - 553, 256, 540, 50];
+      case 'level': return [col + 24.8, 290, 252, 24];
+      case 'option': return [col + 16, 330, 268, 48];
+      case 'system': return [col + 16.8, 167, 268, 63];
+      case 'instructions': return [iw - 525, 356, 500, 300];
+      case 'close': return [iw - 47, 13, 40, 40];
+      case 'grounding': return [iw - 50, 549, 36, 20];
+      case 'functions': return [iw - 50, 502, 36, 20];
+      case 'edit': return [iw - 104.2, 476, 51, 32];
+      case 'declarations': return [iw / 2 - 300, 110, 600, 320];
+      case 'save': return [iw / 2 + 303, 618, 104, 36];
+      case 'all': return [iw - 550, 117, 80, 36];
+      default: return null;
+    }
+  };
+  const spotOf = (name, iw, ih, rounds) => {
+    const section = Math.max(iw - 520, 220);
+    const box = Math.min(section, 1000);
+    const left = 220 + (section - box) / 2;
+    switch (name) {
+      case 'prompt':
+        return { target: textarea, point: [Math.round(left + box / 2), Math.round(ih - 94.5)], nodes: [textarea, promptBox], rects: [[left + 25, ih - 105, box - 50, 21], [left + 25, ih - 105, box - 50, 36]] };
+      case 'run': {
+        const x = Math.fround(left + box - 126.2);
+        const y = ih - 59;
+        const button = [x, y, Math.fround(101.2), 32];
+        return { target: runLabel, point: [Math.round(x + Math.fround(101.2) / 2), y + 16], nodes: [runLabel, run, runBox], rects: [[Math.fround(x + 45), y + 6, Math.fround(24.2), 20], button, button] };
+      }
+      case 'turn': {
+        const top = Math.min(197.5 + 212 * (rounds - 1), ih - 307.5);
+        return { target: turnP, point: [Math.round(left + box / 2), Math.round(top + 62.75)], nodes: [turn], rects: [[left, top, box, 125.5]] };
+      }
+      case 'rerun': {
+        const top = Math.min(197.5 + 212 * (rounds - 1), ih - 307.5);
+        const icon = [Math.fround(left + box - 81 + 25 / 60), Math.fround(top - 10.5 - 5 / 60), Math.fround(15 + 11 / 60), Math.fround(15 + 11 / 60)];
+        return { target: rerunPath, point: [Math.round(left + box - 73), Math.round(top - 3)], nodes: [rerunPath, rerunG, rerunSvg, rerun, turnDiv], rects: [icon, icon, [left + box - 83, top - 13, 20, 20], [left + box - 89, top - 19, 32, 32], [left + box - 133, top - 23, 120, 40]] };
+      }
+      case 'content': {
+        const top = Math.min(197.5 + 212 * (rounds - 1), ih - 307.5);
+        return { target: turnWrap, point: [Math.round(left + box - 73), Math.round(top - 3)], nodes: [turnWrap], rects: [[left, 88, box, top + 81.5]] };
+      }
+      case 'answer': {
+        const top = Math.min(197.5 + 212 * (rounds - 1), ih - 307.5);
+        return { target: turnP, point: [Math.round(left + box - 73), Math.round(top - 3)], nodes: [turnP, turnWrap], rects: [[left, 88, box, top + 81.5], [left, 88, box, top + 81.5]] };
+      }
+      case 'result': {
+        const top = Math.min(197.5 + 212 * (rounds - 1), ih - 307.5);
+        const fieldRect = [left + 26, top + 231.5, Math.fround(box - 120 - 1 / 3), 32];
+        const formRect = [left + 14, top + 193.5, box - 28, 82];
+        return { target: field, point: [Math.round(left + 26 + (box - 120 - 1 / 3) / 2), Math.round(top + 247.5)], nodes: [field, fieldWrap2, fieldWrap1, fieldHost, form], rects: [fieldRect, fieldRect, fieldRect, [left + 26, top + 205.5, Math.fround(box - 120 - 1 / 3), 58], formRect] };
+      }
+      case 'submit': {
+        const top = Math.min(197.5 + 212 * (rounds - 1), ih - 307.5);
+        const formRect = [left + 14, top + 193.5, box - 28, 82];
+        return { target: send, point: [Math.round(left + box - 86 - 1 / 3 + (60 + 1 / 3) / 2), Math.round(top + 247.5)], nodes: [send, form], rects: [[Math.fround(left + box - 86 - 1 / 3), top + 231.5, Math.fround(60 + 1 / 3), 32], formRect] };
+      }
+      case 'newchat':
+        return { target: toolbarSpan, point: [iw - 372, 32], nodes: [toolbarSpan, toolbar], rects: [[iw - 384, 20, 24, 24], [iw - 392, 12, 40, 40]] };
+      case 'backdrop':
+        return { target: backdrop, point: [iw - 372, 32], nodes: [backdrop], rects: [[0, 0, iw, ih]] };
+      case 'discard': {
+        const dp = [Math.round(iw / 2 + 137), Math.round(ih / 2 + 33.5)];
+        return { target: discardSpan, point: dp, nodes: [discardSpan, discard, dialog], rects: [[dp[0] - 63, dp[1] - 10, 126, 20], [dp[0] - 75, dp[1] - 18, 150, 36], [iw / 2 - 280, ih / 2 - 110, 560, 220]] };
+      }
+      case 'category': {
+        const dp = [Math.round(iw / 2 + 137), Math.round(ih / 2 + 33.5)];
+        return { target: category, point: dp, nodes: [category], rects: [[dp[0] - 120, dp[1] - 40, 240, 80]] };
+      }
+      default: {
+        const col = iw - 300;
+        const rect = settingRect(name, iw, col);
+        const node = settingsNodes[name];
+        const target = settingsTargets[name];
+        return { target, point: [Math.round(rect[0] + rect[2] / 2), Math.round(rect[1] + rect[3] / 2)], nodes: target === node ? [node, settingsRoot] : [target, node, settingsRoot], rects: target === node ? [rect, [col, 0, 300, ih]] : [rect, rect, [col, 0, 300, ih]] };
+      }
+    }
+  };
+  const focusableOf = name => {
+    switch (name) {
+      case '': return null;
+      case 'prompt': return textarea;
+      case 'run': return run;
+      case 'rerun': return rerun;
+      case 'result': return field;
+      case 'submit': return send;
+      case 'newchat': return toolbar;
+      case 'dialog': return dialog;
+      default: return settingsNodes[name] ?? null;
+    }
+  };
+  return {
+    prompt(text) {
+      ensurePrompt();
+      valueSetter().call(textarea, text);
+      textarea.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: text }));
+      textarea.dispatchEvent(new Event('change', { bubbles: true }));
+      return textarea.value === text;
+    },
+    mouse(input, from, to, blurred, focused, rounds, types) {
+      ensurePrompt();
+      ensureFunc();
+      ensureSettings();
+      ensureNewChat();
+      ensureTurn();
+      const iw = innerWidth, ih = innerHeight;
+      const spot = spotOf(to, iw, ih, rounds);
+      let leftTarget = null;
+      let movement;
+      if (from) {
+        const fromSpot = from === to ? spot : spotOf(from, iw, ih, rounds);
+        leftTarget = fromSpot.target;
+        movement = from === to ? [0, 0] : [spot.point[0] - fromSpot.point[0], spot.point[1] - fromSpot.point[1]];
+      } else {
+        movement = [0, 0];
+      }
+      input(spot.nodes, spot.rects, spot.target, leftTarget, spot.point, movement, focusableOf(blurred), focusableOf(focused), typesList(types));
+    },
+    key(input, text, types, target) {
+      ensurePrompt();
+      ensureFunc();
+      ensureSettings();
+      const element = target === 'result' ? field : target === 'prompt' ? textarea : settingsNodes[target];
+      input(element, text, typesList(types));
+      return element.value === text;
+    },
+    clear() {
+      if (!promptBox) {
+        promptBox = document.querySelector('ms-prompt-box');
+        if (!promptBox) return;
+        textarea = promptBox.querySelector('textarea');
+      }
+      valueSetter().call(textarea, '');
+    },
+  };
+})()`
 
-// keyScript 以宿主的 keyInput 向提示词输入框（target 为 result 时向函数响应输入框）派发一组可信键盘与输入事件，读取输入框的值并返回它是否与 text 相同
-const keyScript = `((input, text, types, target) => {` + promptElements + functionElements + settingsElements + `
-  const element = target === 'result' ? document.querySelector('ms-function-call-chunk').querySelector('input') : target === 'prompt' ? document.querySelector('ms-prompt-box').querySelector('textarea') : settings(target);
-  input(element, text, types);
-  return element.value === text;
-})`
+// pointerScript 供测试直接调用页面鼠标布局计算函数
+const pointerScript = `(` + pageControlsScript + `).mouse`
 
 // pointerStep 是一次可信指针操作与它之前的间隔
 // move 把指针移到 to，press 按下并把焦点移到指针下的按钮，release 抬起并点击
@@ -343,12 +483,6 @@ func (pointer *Pointer) events(step pointerStep, at time.Time) (from, to, blurre
 	return
 }
 
-// clearPromptScript 以原生 setter 清空提示词输入框，与 Camoufox 页面 proof 调用结束时相同，不派发事件
-const clearPromptScript = `(() => {
-  const box = document.querySelector('ms-prompt-box');
-  if (box) Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(box.querySelector('textarea'), '');
-})`
-
 // helperScript 返回宿主在顶层 Realm 中新建数组、snapshot 选项与按序号回传结果的函数
 const helperScript = `({
   array: (...items) => items,
@@ -452,7 +586,7 @@ func newRuntime(ctx context.Context, options Options, prelude string) (*Runtime,
 			<-loop.exited
 			return nil, err
 		}
-		// 启动就绪后在宿主空闲中先预热请求路径热接口，再执行保留 JIT 代码的普通 GC，不推进 VM 时钟也不占用空闲区间
+		// 启动就绪后在宿主空闲中先预热请求路径热接口，再执行收缩 GC 回收一次性初始化 JIT 代码与空块，不推进 VM 时钟也不占用空闲区间
 		loop.postHost(func() {
 			if runtime.agent.warm != 0 {
 				warm := runtime.agent.warm
@@ -464,7 +598,7 @@ func newRuntime(ctx context.Context, options Options, prelude string) (*Runtime,
 				}
 				runtime.agent.cx.Release(warm)
 			}
-			runtime.agent.cx.GC()
+			runtime.agent.cx.ShrinkGC()
 		})
 		runtime.idle = time.AfterFunc(idleGCDelay, func() { loop.postHost(runtime.agent.cx.GC) })
 		runtime.longIdle = time.AfterFunc(longIdleGCDelay, func() { loop.postHost(runtime.agent.cx.ShrinkGC) })
@@ -499,16 +633,21 @@ func (runtime *Runtime) start(options Options, sourceName, prelude string, compl
 	if runtime.bind, err = handleOf(cx.Get(helpers, "bind")); err != nil {
 		return err
 	}
-	if runtime.prompt, err = handleOf(state.evaluate(top.global, promptScript, hostScriptName)); err != nil {
+	controls, err := handleOf(state.evaluate(top.global, pageControlsScript, hostScriptName))
+	if err != nil {
+		return fmt.Errorf("编译 WAA 页面操作脚本: %w", err)
+	}
+	defer cx.Release(controls)
+	if runtime.prompt, err = handleOf(cx.Get(controls, "prompt")); err != nil {
 		return err
 	}
-	if runtime.mouse, err = handleOf(state.evaluate(top.global, pointerScript, hostScriptName)); err != nil {
+	if runtime.mouse, err = handleOf(cx.Get(controls, "mouse")); err != nil {
 		return err
 	}
-	if runtime.key, err = handleOf(state.evaluate(top.global, keyScript, hostScriptName)); err != nil {
+	if runtime.key, err = handleOf(cx.Get(controls, "key")); err != nil {
 		return err
 	}
-	if runtime.clear, err = handleOf(state.evaluate(top.global, clearPromptScript, hostScriptName)); err != nil {
+	if runtime.clear, err = handleOf(cx.Get(controls, "clear")); err != nil {
 		return err
 	}
 	if prelude != "" {
@@ -1027,16 +1166,7 @@ func (runtime *Runtime) pasteInto(target string, text string) []action {
 // keyInput 在事件循环中以可信键盘向 target 输入框（prompt 或 result）派发 types 中的事件，text 为粘贴与输入事件的正文，返回输入框的值是否与 text 相同
 func (runtime *Runtime) keyInput(target string, text string, types []string) (bool, error) {
 	state := runtime.agent
-	names := make([]mozjs.Value, len(types))
-	for index, name := range types {
-		names[index] = mozjs.String(name)
-	}
-	list, err := state.newArray(names...)
-	if err != nil {
-		return false, err
-	}
-	defer state.cx.ReleaseValue(list)
-	returned, err := state.invoke(runtime.key, 0, mozjs.Object(state.keyInput), mozjs.String(text), list, mozjs.String(target))
+	returned, err := state.invoke(runtime.key, 0, mozjs.Object(state.keyInput), mozjs.String(text), mozjs.String(strings.Join(types, ",")), mozjs.String(target))
 	if err != nil {
 		state.release(err)
 		return false, fmt.Errorf("派发键盘事件: %w", err)
@@ -1142,16 +1272,7 @@ func (runtime *Runtime) pointerInput(step pointerStep) error {
 		return nil
 	}
 	state := runtime.agent
-	names := make([]mozjs.Value, len(types))
-	for index, name := range types {
-		names[index] = mozjs.String(name)
-	}
-	list, err := state.newArray(names...)
-	if err != nil {
-		return err
-	}
-	defer state.cx.ReleaseValue(list)
-	value, err := state.invoke(runtime.mouse, 0, mozjs.Object(state.mouseInput), mozjs.String(from), mozjs.String(to), mozjs.String(blurred), mozjs.String(focused), mozjs.Number(float64(rounds)), list)
+	value, err := state.invoke(runtime.mouse, 0, mozjs.Object(state.mouseInput), mozjs.String(from), mozjs.String(to), mozjs.String(blurred), mozjs.String(focused), mozjs.Number(float64(rounds)), mozjs.String(strings.Join(types, ",")))
 	if err != nil {
 		state.release(err)
 		return fmt.Errorf("派发鼠标事件: %w", err)

@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"cmp"
 	"encoding/json"
 	"fmt"
@@ -52,6 +53,8 @@ type interactionRequest struct {
 		Image             *struct {
 			AspectRatio string `json:"aspect_ratio"`
 			ImageSize   string `json:"image_size"`
+			Background  string `json:"background"`
+			Task        string `json:"task"`
 		} `json:"image_config"`
 		Video *struct {
 			Task string `json:"task"`
@@ -64,6 +67,8 @@ type interactionRequest struct {
 	cache *geminiCache
 	// inputSteps 是提前整理好的输入步骤，避免生成期间整份持有原始 Input JSON
 	inputSteps []json.RawMessage
+	// toolSteps 是本次输入中带工具增删的 system_input 步骤
+	toolSteps []json.RawMessage
 }
 
 // interactionAgentConfig 是公开请求的 agent_config，max_total_tokens 按官方 REST 为字符串，也接受数字
@@ -233,6 +238,7 @@ type interactionFormat struct {
 	BitRate     int             `json:"bit_rate"`
 	AspectRatio string          `json:"aspect_ratio"`
 	ImageSize   string          `json:"image_size"`
+	Background  string          `json:"background"`
 	Duration    string          `json:"duration"`
 	Resolution  string          `json:"resolution"`
 }
@@ -263,6 +269,9 @@ type interactionInput struct {
 		Speaker string `json:"speaker"`
 		Style   string `json:"style"`
 	} `json:"annotations"`
+	// RemovedTools 与 AddedTools 是 system_input 步骤撤下与加入的工具
+	RemovedTools []interactionTool `json:"removed_tools"`
+	AddedTools   []interactionTool `json:"added_tools"`
 }
 
 // interactionContentParts 把 Interactions 内容块数组转成 part
@@ -379,11 +388,15 @@ func (request interactionRequest) toGenerateRequest(id string) (aistudio.Generat
 			}
 			generate.Config.ResponseModalities = append(generate.Config.ResponseModalities, aistudio.ResponseModalityAudio)
 		case "image":
-			if format.MIME != "" && format.MIME != "image/jpeg" {
-				return generate, fmt.Errorf("image mime_type must be image/jpeg")
+			if format.MIME != "" && format.MIME != "image/jpeg" && format.MIME != "image/png" {
+				return generate, fmt.Errorf("image mime_type must be image/jpeg or image/png")
+			}
+			background, err := imageBackground(format.Background)
+			if err != nil {
+				return generate, fmt.Errorf("response_format: %w", err)
 			}
 			generate.Config.ResponseModalities = append(generate.Config.ResponseModalities, aistudio.ResponseModalityImage)
-			generate.Config.ImageConfig = &aistudio.ImageConfig{AspectRatio: format.AspectRatio, ImageSize: format.ImageSize}
+			generate.Config.ImageConfig = &aistudio.ImageConfig{AspectRatio: format.AspectRatio, ImageSize: format.ImageSize, Background: background}
 		case "video":
 			seconds, err := videoDurationSeconds(format.Duration)
 			if err != nil {
@@ -508,10 +521,18 @@ func (request interactionRequest) applyLegacyOutput(generate *aistudio.GenerateR
 		generate.Config.ResponseMIMEType = request.MIME
 	}
 	if image := request.Generation.Image; image != nil {
-		config := aistudio.ImageConfig{AspectRatio: image.AspectRatio, ImageSize: image.ImageSize}
+		background, err := imageBackground(image.Background)
+		if err != nil {
+			return fmt.Errorf("generation_config.image_config: %w", err)
+		}
+		if image.Task != "" && image.Task != "upscale" {
+			return fmt.Errorf("generation_config.image_config: task must be upscale")
+		}
+		config := aistudio.ImageConfig{AspectRatio: image.AspectRatio, ImageSize: image.ImageSize, Background: background, Task: image.Task}
 		if format := generate.Config.ImageConfig; format != nil {
 			config.AspectRatio = cmp.Or(format.AspectRatio, config.AspectRatio)
 			config.ImageSize = cmp.Or(format.ImageSize, config.ImageSize)
+			config.Background = cmp.Or(format.Background, config.Background)
 		}
 		generate.Config.ImageConfig = &config
 	}
@@ -555,7 +576,43 @@ func interactionToolChoice(raw json.RawMessage) (aistudio.ToolConfig, error) {
 	return aistudio.ToolConfig{Mode: mode, AllowedFunctionNames: names}, nil
 }
 
-// interactionContents 保留输入步骤顺序并合并同一角色的内容块
+// systemInputToolSteps 返回输入中带 removed_tools 或 added_tools 的 system_input 步骤
+func systemInputToolSteps(raw json.RawMessage) []json.RawMessage {
+	if !bytes.Contains(raw, []byte("system_input")) {
+		return nil
+	}
+	items, _ := interactionList[json.RawMessage](raw)
+	var steps []json.RawMessage
+	for _, item := range items {
+		var step struct {
+			Type    string            `json:"type"`
+			Removed []json.RawMessage `json:"removed_tools"`
+			Added   []json.RawMessage `json:"added_tools"`
+		}
+		if json.Unmarshal(item, &step) == nil && step.Type == "system_input" && len(step.Removed)+len(step.Added) > 0 {
+			steps = append(steps, item)
+		}
+	}
+	return steps
+}
+
+// systemInputTools 返回依次应用各 system_input 步骤后的工具：同一步骤先撤下 removed_tools 再加入 added_tools，按类型与名称匹配（函数与 mcp_server 以名称区分，没有名称的工具每类一个），加入已有的工具时替换原声明
+func systemInputTools(tools []interactionTool, steps []json.RawMessage) []interactionTool {
+	tools = slices.Clone(tools)
+	for _, raw := range steps {
+		var step interactionInput
+		_ = json.Unmarshal(raw, &step)
+		for _, removed := range slices.Concat(step.RemovedTools, step.AddedTools) {
+			tools = slices.DeleteFunc(tools, func(tool interactionTool) bool {
+				return tool.Type == removed.Type && tool.Name == removed.Name
+			})
+		}
+		tools = append(tools, step.AddedTools...)
+	}
+	return tools
+}
+
+// interactionContents 保留输入步骤顺序并合并同一角色的内容块；system_input 的 content 按对话中途的系统消息写成 system-reminder
 func interactionContents(raw json.RawMessage) ([]aistudio.Content, error) {
 	var text string
 	if json.Unmarshal(raw, &text) == nil {
@@ -569,6 +626,7 @@ func interactionContents(raw json.RawMessage) ([]aistudio.Content, error) {
 		return nil, fmt.Errorf("input: %w", err)
 	}
 	var contents []aistudio.Content
+	var reminders []aistudio.Part
 	pendingSignature := ""
 	// mcpFunctions 记录按函数调用发送的 MCP 调用 ID 与函数名
 	mcpFunctions := map[string]string{}
@@ -578,6 +636,18 @@ func interactionContents(raw json.RawMessage) ([]aistudio.Content, error) {
 		role := aistudio.RoleUser
 		var parts []aistudio.Part
 		switch item.Type {
+		case "system_input":
+			texts := make([]string, 0, len(item.Content))
+			for _, content := range item.Content {
+				if content.Type != "text" || content.Text == nil {
+					return nil, fmt.Errorf("system_input content must be text")
+				}
+				texts = append(texts, *content.Text)
+			}
+			if text := strings.Join(texts, "\n"); strings.TrimSpace(text) != "" {
+				reminders = addSystemReminder(contents, reminders, text)
+			}
+			continue
 		case "user_input", "model_output":
 			if item.Type == "model_output" {
 				role = aistudio.RoleAssistant
@@ -652,6 +722,10 @@ func interactionContents(raw json.RawMessage) ([]aistudio.Content, error) {
 			}
 			pendingSignature = ""
 		}
+		if len(reminders) > 0 && role != aistudio.RoleTool {
+			contents, reminders = appendWithReminders(contents, aistudio.Content{Role: role, Parts: parts}, reminders)
+			continue
+		}
 		if len(contents) > 0 && contents[len(contents)-1].Role == role {
 			contents[len(contents)-1].Parts = append(contents[len(contents)-1].Parts, parts...)
 		} else {
@@ -660,6 +734,9 @@ func interactionContents(raw json.RawMessage) ([]aistudio.Content, error) {
 	}
 	if pendingSignature != "" && len(contents) > 0 && contents[len(contents)-1].Role == aistudio.RoleAssistant {
 		contents[len(contents)-1].Parts = append(contents[len(contents)-1].Parts, aistudio.Part{ThoughtSignature: pendingSignature})
+	}
+	if len(reminders) > 0 {
+		contents = append(contents, aistudio.Content{Role: aistudio.RoleUser, Parts: reminders})
 	}
 	return contents, nil
 }

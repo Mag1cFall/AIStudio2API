@@ -212,6 +212,12 @@ type Profile struct {
 	DOMLoading int
 	// MediaInputs 是页面未授权时 enumerateDevices 列出的输入设备种类，按 audioinput、videoinput 顺序
 	MediaInputs []string
+	// ColorScheme 是账户持久化的 prefers-color-scheme 配色偏好（"dark" 或 "light"），为空时沿用形状表默认
+	ColorScheme string
+	// FrameRate 是账户持久化的显示器刷新率（Hz），不大于 0 时按 60 Hz
+	FrameRate int
+	// HistoryLength 是顶层页面初始 history.length，不大于 0 时沿用形状表默认 1
+	HistoryLength int
 }
 
 // closureListenerMapPattern 匹配 Closure 事件库在页面载入时以随机数命名的监听表全局名
@@ -354,6 +360,7 @@ const hostJavaScript = `
   domAPI = input.installDOM(input.shape, input.profile, {
     markNative,
     brands: input.brands,
+    listenerCounts: input.listenerCounts,
     isA: input.isA,
     brandCheck: input.brandCheck,
     storage: input.storage,
@@ -380,8 +387,6 @@ const hostJavaScript = `
     updateURL: input.updateURL,
     randomUUID: input.randomUUID,
     randomBytes: input.randomBytes,
-    templatedObject: input.templatedObject,
-    setTemplateResolver: input.setTemplateResolver,
     performanceNow: input.performanceNow,
     inputNow: input.inputNow,
     timeOrigin: input.timeOrigin,
@@ -861,6 +866,9 @@ func (state *agent) realmProfile(realm string) map[string]any {
 		if len(profile.Navigation) > 0 {
 			values["performance.navigationEntry"] = profile.Navigation
 		}
+		if profile.HistoryLength > 0 {
+			values["history"] = map[string]any{"length": profile.HistoryLength}
+		}
 	} else {
 		for _, name := range frameWindowNames {
 			if value, ok := profile.Window[name]; ok {
@@ -897,6 +905,12 @@ func (state *agent) realmProfile(realm string) map[string]any {
 		}
 	}
 	result := map[string]any{"hasFocus": profile.HasFocus, "window": window, "values": values, "mediaInputs": append([]string{}, profile.MediaInputs...)}
+	if profile.ColorScheme != "" {
+		result["colorScheme"] = profile.ColorScheme
+	}
+	if profile.FrameRate > 0 {
+		result["frameRate"] = profile.FrameRate
+	}
 	if realm == "top" && len(profile.Navigation) > 0 {
 		result["domLoading"] = profile.DOMLoading
 	}

@@ -73,6 +73,8 @@ const (
 	turnInputTimeout = time.Minute
 	// pageSendTimeout 是页面进入运行后发出 GenerateContent 的上限，与载入页面时等官网 WAA service 与 WAA 程序图片请求的上限相同
 	pageSendTimeout = 30 * time.Second
+	// functionTabReserveDuration 是函数调用完成后为回传函数结果保留标签页不被其他对话抢占的时长
+	functionTabReserveDuration = 2 * time.Minute
 )
 
 // report 报告界面运行进入 step
@@ -95,6 +97,8 @@ type chatTab struct {
 	busy bool
 	// contents 是标签页上一轮成功完成的 GenerateContent 的 contents，页面没有对话或上一轮未成功完成时为空
 	contents []json.RawMessage
+	// rerunContents 是上一轮收到 200 响应头但在流完成前中止时的 contents，若页面最后一轮渲染了 Rerun 按钮则同对话重试时直接 Rerun 而不重新粘贴
+	rerunContents []json.RawMessage
 	// model 是标签页当前选中的官网模型（models/<id> 形式），用于减少重复切模型操作
 	model string
 	// desiredModel 是本标签页最近请求期望使用的官网模型，在页面空闲时间内异步切换
@@ -107,17 +111,83 @@ type chatTab struct {
 	idlePrepTimer *time.Timer
 	// idlePrepCancel 在前台请求需要标签页时取消正在进行的后台空闲准备，由 worker.mu 保护
 	idlePrepCancel context.CancelFunc
+	// idleCloseTimer 与 idleCloseGen 在并发多出的非主标签页持续空闲 extraTabIdleDelay 后关闭并回收该标签页，由 worker.mu 保护
+	idleCloseTimer *time.Timer
+	idleCloseGen   uint64
 	// runHovered 表示空闲准备或后台新开对话后指针已沿微弧悬停在 Run 按钮上，由 worker.mu 保护
 	runHovered bool
 	// unsent 表示输入框或函数响应输入框中留有已粘贴、页面没有发出的输入，下一轮全选后粘贴，原本要 Rerun 时先开新对话
 	unsent bool
-	// activeGen 是本标签页当前正在进行的 Generate 会话，供常驻 BiDi 拦截器并发安全读取
+	// awaitingFunctionUntil 为函数调用回答完成后保留本标签页等待客户端回传函数结果的截止时刻，由 worker.mu 保护
+	awaitingFunctionUntil time.Time
+	// activeGen 是本标签页当前正在进行的 Generate 会话
 	activeGen atomic.Pointer[generateSession]
-	// genIntercept 保存本标签页预挂的常驻 GenerateContent BiDi 拦截器清理函数，由 worker.mu 保护
-	genIntercept func()
-	// countIntercept 与 countInterceptTimer 保存未切 UI 模型时延迟清理的伴随 CountTokens 拦截器，由 worker.mu 保护
-	countIntercept      func()
-	countInterceptTimer *time.Timer
+}
+
+// extraTabIdleDelay 为并发多出的非主标签页空闲后关闭回收的等待时长
+var extraTabIdleDelay = 60 * time.Second
+
+// stopExtraTabTimer 停止非主标签页尚未触发的空闲回收定时器；调用方持有 worker.mu
+func stopExtraTabTimer(tab *chatTab) {
+	tab.idleCloseGen++
+	if tab.idleCloseTimer != nil {
+		tab.idleCloseTimer.Stop()
+		tab.idleCloseTimer = nil
+	}
+}
+
+// scheduleExtraTabReclaim 在非主标签页变为空闲时安排关闭回收：若仍在函数结果预留期内，则在预留到期后再等待 extraTabIdleDelay 回收；调用方持有 worker.mu
+func (worker *Worker) scheduleExtraTabReclaim(tab *chatTab) {
+	if worker.closed || worker.client == nil || tab == nil || tab.contextID == worker.contextID || len(worker.chats) <= 1 ||
+		tab.busy || tab.resetting {
+		return
+	}
+	stopExtraTabTimer(tab)
+	delay := extraTabIdleDelay
+	if remaining := time.Until(tab.awaitingFunctionUntil); remaining > 0 {
+		delay += remaining
+	}
+	gen := tab.idleCloseGen
+	tab.idleCloseTimer = time.AfterFunc(delay, func() {
+		worker.reclaimExtraTab(tab, gen)
+	})
+}
+
+// reclaimExtraTab 在定时器到期且该非主标签页仍空闲无在途请求时将其移出 chats、关闭标签页并触发一次内存回收
+func (worker *Worker) reclaimExtraTab(tab *chatTab, gen uint64) {
+	worker.mu.Lock()
+	if worker.closed || worker.client == nil || tab.idleCloseGen != gen || tab.busy || tab.resetting ||
+		tab.contextID == worker.contextID || len(worker.chats) <= 1 {
+		worker.mu.Unlock()
+		return
+	}
+	if use := worker.tabs[tab.contextID]; use != nil && use.requests > 0 {
+		tab.idleCloseTimer = nil
+		worker.mu.Unlock()
+		return
+	}
+	idx := slices.Index(worker.chats, tab)
+	if idx < 0 {
+		tab.idleCloseTimer = nil
+		worker.mu.Unlock()
+		return
+	}
+	stopIdlePrepare(tab)
+	tab.idleCloseTimer = nil
+	worker.chats = slices.Delete(worker.chats, idx, idx+1)
+	if worker.selected == tab.contextID {
+		worker.selected = ""
+	}
+	worker.syncReadyPages()
+	worker.notifyChats()
+	worker.mu.Unlock()
+	if err := worker.closeTab(tab.contextID); err != nil {
+		slog.Warn("关闭空闲多余 Camoufox 标签页失败", "context", tab.contextID, "error", err)
+		return
+	}
+	if worker.options.Headless && !worker.options.liveView {
+		go worker.minimizeMemory()
+	}
 }
 
 // stopIdlePrepare 停止标签页上尚未触发或进行中的后台空闲准备；调用方持有 worker.mu
@@ -129,53 +199,6 @@ func stopIdlePrepare(tab *chatTab) {
 	if tab.idlePrepCancel != nil {
 		tab.idlePrepCancel()
 		tab.idlePrepCancel = nil
-	}
-}
-
-// takeTabGenIntercept 取出并清空标签页上预挂的常驻 GenerateContent 拦截器清理函数；调用方持有 worker.mu
-func takeTabGenIntercept(tab *chatTab) func() {
-	cleanup := tab.genIntercept
-	tab.genIntercept = nil
-	return cleanup
-}
-
-// takeTabCountIntercept 取出并清空标签页上挂起的 CountTokens 拦截器清理函数；调用方持有 worker.mu
-func takeTabCountIntercept(tab *chatTab) func() {
-	if tab.countInterceptTimer != nil {
-		tab.countInterceptTimer.Stop()
-		tab.countInterceptTimer = nil
-	}
-	cleanup := tab.countIntercept
-	tab.countIntercept = nil
-	return cleanup
-}
-
-// setTabCountIntercept 在标签页上挂起伴随 CountTokens 拦截器的延迟清理，替换并立即返回此前残留的清理函数
-func (worker *Worker) setTabCountIntercept(tab *chatTab, cleanup func(), delay time.Duration) {
-	worker.mu.Lock()
-	previous := takeTabCountIntercept(tab)
-	if cleanup != nil && !worker.closed {
-		tab.countIntercept = cleanup
-		var timer *time.Timer
-		timer = time.AfterFunc(delay, func() {
-			worker.mu.Lock()
-			if tab.countInterceptTimer != timer {
-				worker.mu.Unlock()
-				return
-			}
-			tab.countInterceptTimer = nil
-			fn := tab.countIntercept
-			tab.countIntercept = nil
-			worker.mu.Unlock()
-			if fn != nil {
-				fn()
-			}
-		})
-		tab.countInterceptTimer = timer
-	}
-	worker.mu.Unlock()
-	if previous != nil {
-		previous()
 	}
 }
 
@@ -391,24 +414,54 @@ const generateArmFunction = `(page, id, digest, emit) => {
   };
 }`
 
-// chromeStreamBridgeFunction 在浏览器主窗口界面层一次性预装常驻流式响应桥，按标签页 contextID 与 GenerateContent 路径自动捕获响应头、经 nsIStreamListenerTee 与 nsIStreamConverterService 实时解压并按 "streamId|payload" 推回，全程不接触页面主世界与 XMLHttpRequest，且 beforeRequestSent 回调零主窗口往返
+// chromeStreamBridgeFunction 在浏览器主窗口界面层一次性安装纯 XPCOM 桥：在页面载入期间采集目录 RPC、GenerateAccessToken、首个 MakerSuite 公共头、WAA 图片与前端主程序地址，在 http-on-modify-request 内替换 GenerateContent 正文与伴随 CountTokens 模型名，未登记或已取消的 GenerateContent 一律以 NS_BINDING_ABORTED 中止而不发往上游；在响应阶段经 nsIStreamListenerTee 与 nsIStreamConverterService 实时解压并推回，全程不导入 DevTools NetworkUtils 或 BiDi network 收集器，且不接触页面主世界与 XMLHttpRequest
 const chromeStreamBridgeFunction = `emit => {
   if (window.__aistudioBridge) return;
   const { NetUtil } = ChromeUtils.importESModule("resource://gre/modules/NetUtil.sys.mjs");
-  const { NetworkUtils } = ChromeUtils.importESModule("resource://devtools/shared/network-observer/NetworkUtils.sys.mjs");
   const { NavigableManager } = ChromeUtils.importESModule("chrome://remote/content/shared/NavigableManager.sys.mjs");
   const armedByContext = new Map();
   const boundByChannelId = new Map();
   const activeByStream = new Map();
+  const pendingChannels = new Map();
+  const readyBodies = new Map();
+  const directAllowed = new Map();
+  const countRewriteByContext = new Map();
+  const loadWatch = new Map();
+  const loadRespChannels = new Map();
+  const loadRPCNames = new Set(["GetLoggingContext", "GetAiStudioBenefitTier", "ListModels"]);
   const statusErrorMessage = code => code === Cr.NS_BINDING_ABORTED
     ? "AbortError: The operation was aborted."
     : "NetworkError when attempting to fetch resource.";
+  const bytesToBase64 = bytes => {
+    if (typeof bytes.toBase64 === "function") return bytes.toBase64();
+    let binary = "";
+    for (let start = 0; start < bytes.length; start += 32768) {
+      binary += String.fromCharCode(...bytes.subarray(start, start + 32768));
+    }
+    return btoa(binary);
+  };
   const matchContextId = httpChannel => {
     try {
-      const bcId = NetworkUtils.getChannelBrowsingContextID(httpChannel);
+      const li = httpChannel.loadInfo;
+      if (!li) return "";
+      const bcId = li.browsingContextID || li.frameBrowsingContextID || li.topBrowsingContextID;
+      if (!bcId) return "";
       const bc = BrowsingContext.get(bcId);
       if (!bc) return "";
       return NavigableManager.getIdForBrowsingContext(bc) || NavigableManager.getIdForBrowsingContext(bc.top) || "";
+    } catch (_) {
+      return "";
+    }
+  };
+  const matchTopContextId = httpChannel => {
+    try {
+      const li = httpChannel.loadInfo;
+      if (!li) return "";
+      const bcId = li.topBrowsingContextID || li.browsingContextID || li.frameBrowsingContextID;
+      if (!bcId) return "";
+      const bc = BrowsingContext.get(bcId);
+      if (!bc) return "";
+      return NavigableManager.getIdForBrowsingContext(bc.top || bc) || NavigableManager.getIdForBrowsingContext(bc) || "";
     } catch (_) {
       return "";
     }
@@ -420,48 +473,357 @@ const chromeStreamBridgeFunction = `emit => {
       try { return String(ChannelWrapper.get(httpChannel).id); } catch (_) { return ""; }
     }
   };
+  const teeResponse = (httpChannel, encodingHeader, onChunk, onDone, onError) => {
+    const state = {finished: false, pipe: null};
+    const finishError = msg => {
+      if (state.finished) return;
+      state.finished = true;
+      try { state.pipe?.outputStream?.close(); } catch (_) {}
+      try { state.pipe?.inputStream?.close(); } catch (_) {}
+      onError(msg);
+    };
+    const cancel = () => {
+      state.finished = true;
+      try { state.pipe?.outputStream?.close(); } catch (_) {}
+      try { state.pipe?.inputStream?.close(); } catch (_) {}
+    };
+    try {
+      const pipe = Cc["@mozilla.org/pipe;1"].createInstance(Ci.nsIPipe);
+      pipe.init(true, true, 8192, 0xffffffff, null);
+      state.pipe = pipe;
+      let converter = null, activeReq = null, offset = 0, stopReceived = false, stopStatus = Cr.NS_OK, streamClosed = false;
+      const emitSink = {
+        QueryInterface: ChromeUtils.generateQI(["nsIStreamListener", "nsIRequestObserver"]),
+        onStartRequest() {},
+        onDataAvailable(request, inputStream, off, count) {
+          if (count <= 0) return;
+          const buf = NetUtil.readInputStream(inputStream, count);
+          if (state.finished) return;
+          onChunk(new Uint8Array(buf));
+        },
+        onStopRequest() {},
+      };
+      const maybeFinish = () => {
+        if (state.finished || !stopReceived || !streamClosed) return;
+        if (!Components.isSuccessCode(stopStatus)) {
+          finishError(statusErrorMessage(stopStatus));
+          return;
+        }
+        try { converter?.onStopRequest(activeReq, stopStatus); } catch (err) { finishError(String(err)); return; }
+        state.finished = true;
+        try { pipe.inputStream.close(); } catch (_) {}
+        onDone();
+      };
+      const reader = {
+        QueryInterface: ChromeUtils.generateQI(["nsIInputStreamCallback"]),
+        onInputStreamReady() { drain(); },
+      };
+      const drain = () => {
+        if (state.finished) return;
+        const sink = converter || emitSink;
+        for (;;) {
+          let avail = -1;
+          try { avail = pipe.inputStream.available(); } catch (_) { avail = -1; }
+          if (avail > 0) {
+            try { sink.onDataAvailable(activeReq, pipe.inputStream, offset, avail); } catch (err) { finishError(String(err)); return; }
+            offset += avail;
+            continue;
+          }
+          if (avail === 0) {
+            pipe.inputStream.asyncWait(reader, 0, 0, Services.tm.mainThread);
+            return;
+          }
+          streamClosed = true;
+          maybeFinish();
+          return;
+        }
+      };
+      const tee = Cc["@mozilla.org/network/stream-listener-tee;1"].createInstance(Ci.nsIStreamListenerTee);
+      const requestObserver = {
+        QueryInterface: ChromeUtils.generateQI(["nsIRequestObserver"]),
+        onStartRequest(request) {
+          activeReq = request;
+          const encodings = encodingHeader.split(",").map(s => s.trim().toLowerCase()).filter(s => s && s !== "identity");
+          if (encodings.length > 0) {
+            const scs = Cc["@mozilla.org/streamConverters;1"].getService(Ci.nsIStreamConverterService);
+            let nextListener = emitSink;
+            for (const rawEnc of encodings) {
+              const enc = rawEnc === "x-gzip" ? "gzip" : rawEnc;
+              converter = scs.asyncConvertData(enc, "uncompressed", nextListener, null);
+              nextListener = converter;
+            }
+            converter?.onStartRequest(request, null);
+          }
+          drain();
+        },
+        onStopRequest(request, statusCode) {
+          activeReq = request;
+          stopReceived = true;
+          stopStatus = statusCode;
+          try { pipe.outputStream.close(); } catch (_) {}
+          drain();
+          if (!state.finished && !Components.isSuccessCode(statusCode)) {
+            finishError(statusErrorMessage(statusCode));
+          }
+        },
+      };
+      const originalListener = httpChannel.QueryInterface(Ci.nsITraceableChannel).setNewListener(tee);
+      tee.init(originalListener, pipe.outputStream, requestObserver);
+    } catch (err) {
+      finishError(String(err));
+    }
+    return {cancel};
+  };
+  const applyBodyBytes = (httpChannel, bin) => {
+    const hi = httpChannel.QueryInterface(Ci.nsIHttpChannelInternal);
+    const prevObservers = hi.requestObserversCalled;
+    hi.requestObserversCalled = false;
+    try {
+      const up = httpChannel.QueryInterface(Ci.nsIUploadChannel2);
+      const stream = Cc["@mozilla.org/io/string-input-stream;1"].createInstance(Ci.nsIStringInputStream);
+      stream.setByteStringData(bin);
+      up.explicitSetUploadStream(stream, null, -1, httpChannel.requestMethod, false);
+      httpChannel.setRequestHeader("Content-Length", String(bin.length), false);
+    } finally {
+      hi.requestObserversCalled = prevObservers;
+    }
+  };
+  const readUploadBody = httpChannel => {
+    let stream;
+    try { stream = httpChannel.QueryInterface(Ci.nsIUploadChannel).uploadStream; } catch (_) { return null; }
+    if (!stream) return null;
+    let seekable = null;
+    try { seekable = stream.QueryInterface(Ci.nsISeekableStream); } catch (_) {}
+    let pos = 0;
+    if (seekable) {
+      try { pos = seekable.tell(); seekable.seek(Ci.nsISeekableStream.NS_SEEK_SET, 0); } catch (_) {}
+    }
+    let raw = "";
+    try {
+      const avail = stream.available();
+      if (avail > 0) {
+        const bis = Cc["@mozilla.org/binaryinputstream;1"].createInstance(Ci.nsIBinaryInputStream);
+        bis.setInputStream(stream);
+        raw = bis.readBytes(avail);
+      }
+    } finally {
+      if (seekable) {
+        try { seekable.seek(Ci.nsISeekableStream.NS_SEEK_SET, pos); } catch (_) {}
+      }
+    }
+    const sep = raw.indexOf("\r\n\r\n");
+    if (sep >= 0 && !raw.startsWith("[") && raw.slice(0, sep).toLowerCase().includes("content-type:")) {
+      return raw.slice(sep + 4);
+    }
+    return raw;
+  };
+  const rewriteCountModel = (bin, targetModel) => {
+    if (!bin || !targetModel) return null;
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    let fields;
+    try { fields = JSON.parse(new TextDecoder().decode(bytes)); } catch (_) { return null; }
+    if (!Array.isArray(fields) || fields.length === 0 || typeof fields[0] !== "string" || !fields[0].startsWith("models/")) {
+      return null;
+    }
+    let changed = false;
+    if (fields[0] !== targetModel) {
+      fields[0] = targetModel;
+      changed = true;
+    }
+    if (fields.length > 2 && Array.isArray(fields[2]) && fields[2].length > 0 && typeof fields[2][0] === "string" && fields[2][0].startsWith("models/") && fields[2][0] !== targetModel) {
+      fields[2][0] = targetModel;
+      changed = true;
+    }
+    if (!changed) return null;
+    const encoded = new TextEncoder().encode(JSON.stringify(fields));
+    let out = "";
+    for (let start = 0; start < encoded.length; start += 32768) {
+      out += String.fromCharCode(...encoded.subarray(start, start + 32768));
+    }
+    return out;
+  };
   const observer = {
     observe(subject, topic) {
       if (topic === "http-on-modify-request") {
-        if (armedByContext.size === 0) return;
         let httpChannel;
         try { httpChannel = subject.QueryInterface(Ci.nsIHttpChannel); } catch (_) { return; }
-        if (httpChannel.requestMethod !== "POST") return;
         let filePath = "";
         try { filePath = httpChannel.URI.filePath; } catch (_) { return; }
-        if (!filePath.endsWith("` + generateContentPath + `")) return;
-        const ctxId = matchContextId(httpChannel);
-        if (!ctxId) return;
-        const streamId = armedByContext.get(ctxId);
-        if (!streamId) return;
-        const key = channelKey(httpChannel);
-        if (!key) return;
-        armedByContext.delete(ctxId);
-        boundByChannelId.set(key, streamId);
+        if (loadWatch.size > 0) {
+          let host = "";
+          try { host = httpChannel.URI.asciiHost.toLowerCase(); } catch (_) {}
+          if (httpChannel.requestMethod === "POST" && host === "alkalimakersuite-pa.clients6.google.com") {
+            const ctxId = matchTopContextId(httpChannel);
+            const watch = ctxId ? loadWatch.get(ctxId) : null;
+            if (watch) {
+              if (!watch.headersSent) {
+                let visitId = "";
+                try { visitId = httpChannel.getRequestHeader("x-aistudio-visit-id"); } catch (_) {}
+                if (visitId) {
+                  const hdrs = {};
+                  try {
+                    httpChannel.visitRequestHeaders({
+                      visitHeader(name, value) {
+                        if (name) hdrs[name.toLowerCase()] = value;
+                      },
+                    });
+                  } catch (_) {}
+                  watch.headersSent = true;
+                  emit("load|" + ctxId + "|" + JSON.stringify({headers: hdrs}));
+                }
+              }
+              if (filePath === "` + accessTokenPath + `") {
+                const key = channelKey(httpChannel);
+                if (key) loadRespChannels.set(key, {ctxId, kind: "accessToken"});
+              } else {
+                const base = filePath.slice(filePath.lastIndexOf("/") + 1);
+                if (loadRPCNames.has(base)) {
+                  const key = channelKey(httpChannel);
+                  if (key) loadRespChannels.set(key, {ctxId, kind: "rpc", name: base});
+                }
+              }
+            }
+          } else if (host === "aistudio.google.com" && (filePath === "/generate_204" || filePath.endsWith("/generate_204"))) {
+            const ctxId = matchTopContextId(httpChannel);
+            const watch = ctxId ? loadWatch.get(ctxId) : null;
+            if (watch && !watch.imageSent) {
+              const key = channelKey(httpChannel);
+              if (key) loadRespChannels.set(key, {ctxId, kind: "image"});
+            }
+          } else if (host === "www.gstatic.com" && filePath.includes("/boq-makersuite/_/js/") && filePath.endsWith("/m=_b")) {
+            const ctxId = matchTopContextId(httpChannel);
+            const watch = ctxId ? loadWatch.get(ctxId) : null;
+            if (watch && !watch.bundleSent) {
+              const key = channelKey(httpChannel);
+              if (key) loadRespChannels.set(key, {ctxId, kind: "bundle", url: httpChannel.URI.spec});
+            }
+          }
+        }
+        if (httpChannel.requestMethod !== "POST") return;
+        if (filePath.endsWith("` + generateContentPath + `")) {
+          const ctxId = matchContextId(httpChannel);
+          if (!ctxId) return;
+          const streamId = armedByContext.get(ctxId);
+          if (!streamId) {
+            if ((directAllowed.get(ctxId) || 0) > 0) return;
+            try { httpChannel.cancel(Cr.NS_BINDING_ABORTED); } catch (_) {}
+            return;
+          }
+          armedByContext.delete(ctxId);
+          const key = channelKey(httpChannel);
+          if (!key) {
+            readyBodies.delete(streamId);
+            try { httpChannel.cancel(Cr.NS_BINDING_ABORTED); } catch (_) {}
+            emit(streamId + "|" + JSON.stringify({error: "缺少网络请求标识"}));
+            return;
+          }
+          const ready = readyBodies.get(streamId);
+          if (ready !== undefined) {
+            readyBodies.delete(streamId);
+            try {
+              applyBodyBytes(httpChannel, atob(ready));
+            } catch (err) {
+              try { httpChannel.cancel(Cr.NS_BINDING_ABORTED); } catch (_) {}
+              emit(streamId + "|" + JSON.stringify({error: "替换请求正文失败: " + String(err)}));
+              return;
+            }
+            boundByChannelId.set(key, {streamId, channel: httpChannel});
+            emit(streamId + "|" + JSON.stringify({sent: true}));
+          } else {
+            boundByChannelId.set(key, {streamId, channel: httpChannel});
+            httpChannel.suspend();
+            pendingChannels.set(streamId, {channel: httpChannel, key});
+          }
+          return;
+        }
+        if (countRewriteByContext.size > 0 && filePath.endsWith("` + countTokensPath + `")) {
+          const ctxId = matchContextId(httpChannel);
+          if (!ctxId) return;
+          const rule = countRewriteByContext.get(ctxId);
+          if (!rule) return;
+          countRewriteByContext.delete(ctxId);
+          if (Date.now() > rule.until) return;
+          try {
+            const raw = readUploadBody(httpChannel);
+            const rewritten = rewriteCountModel(raw, rule.model);
+            if (rewritten !== null) {
+              applyBodyBytes(httpChannel, rewritten);
+            }
+          } catch (_) {}
+        }
         return;
       }
-      if (boundByChannelId.size === 0) return;
+      if (boundByChannelId.size === 0 && loadRespChannels.size === 0) return;
       let httpChannel;
       try { httpChannel = subject.QueryInterface(Ci.nsIHttpChannel); } catch (_) { return; }
       const key = channelKey(httpChannel);
       if (!key) return;
-      const streamId = boundByChannelId.get(key);
-      if (!streamId) return;
+      const loadEntry = loadRespChannels.get(key);
+      if (loadEntry) {
+        loadRespChannels.delete(key);
+        const watch = loadWatch.get(loadEntry.ctxId);
+        if (!watch) return;
+        if (loadEntry.kind === "image") {
+          watch.imageSent = true;
+          emit("load|" + loadEntry.ctxId + "|" + JSON.stringify({image: true}));
+          return;
+        }
+        if (loadEntry.kind === "bundle") {
+          if (topic !== "http-on-stop-request") {
+            watch.bundleSent = true;
+            emit("load|" + loadEntry.ctxId + "|" + JSON.stringify({bundle: loadEntry.url}));
+          }
+          return;
+        }
+        if (topic === "http-on-stop-request") return;
+        let status = 0;
+        try { status = httpChannel.responseStatus; } catch (_) {}
+        if (loadEntry.kind === "accessToken" && status !== 200) {
+          emit("load|" + loadEntry.ctxId + "|" + JSON.stringify({accessTokenStatus: status}));
+          return;
+        }
+        let encodingHeader = "";
+        try {
+          httpChannel.visitResponseHeaders({
+            visitHeader(name, value) {
+              if (name.toLowerCase() === "content-encoding") {
+                encodingHeader = encodingHeader ? encodingHeader + "," + value : value;
+              }
+            },
+          });
+        } catch (_) {}
+        const chunks = [];
+        teeResponse(
+          httpChannel,
+          encodingHeader,
+          bytes => chunks.push(bytes),
+          () => {
+            if (!loadWatch.has(loadEntry.ctxId)) return;
+            let total = 0;
+            for (const c of chunks) total += c.length;
+            const merged = new Uint8Array(total);
+            let pos = 0;
+            for (const c of chunks) { merged.set(c, pos); pos += c.length; }
+            const b64 = bytesToBase64(merged);
+            if (loadEntry.kind === "rpc") {
+              emit("load|" + loadEntry.ctxId + "|" + JSON.stringify({rpc: loadEntry.name, bodyB64: b64}));
+            } else {
+              emit("load|" + loadEntry.ctxId + "|" + JSON.stringify({accessTokenStatus: 200, accessTokenBodyB64: b64}));
+            }
+          },
+          () => {},
+        );
+        return;
+      }
+      const bound = boundByChannelId.get(key);
+      if (!bound) return;
+      const streamId = bound.streamId;
       boundByChannelId.delete(key);
       const send = payload => emit(streamId + "|" + payload);
-      const state = {finished: false, pipe: null};
-      activeByStream.set(streamId, state);
-      const finishError = msg => {
-        if (state.finished) return;
-        state.finished = true;
-        activeByStream.delete(streamId);
-        try { state.pipe?.outputStream?.close(); } catch (_) {}
-        try { state.pipe?.inputStream?.close(); } catch (_) {}
-        send(JSON.stringify({error: msg}));
-      };
       if (topic === "http-on-stop-request") {
         const code = httpChannel.status || 0;
-        finishError(Components.isSuccessCode(code) ? "NetworkError: response ended without headers." : statusErrorMessage(code));
+        send(JSON.stringify({error: Components.isSuccessCode(code) ? "NetworkError: response ended without headers." : statusErrorMessage(code)}));
         return;
       }
       const headers = [];
@@ -482,123 +844,125 @@ const chromeStreamBridgeFunction = `emit => {
       let status = 0;
       try { status = httpChannel.responseStatus; } catch (_) {}
       send(JSON.stringify({status, headers}));
-      try {
-        const pipe = Cc["@mozilla.org/pipe;1"].createInstance(Ci.nsIPipe);
-        pipe.init(true, true, 8192, 0xffffffff, null);
-        state.pipe = pipe;
-        let converter = null, activeReq = null, offset = 0, stopReceived = false, stopStatus = Cr.NS_OK, streamClosed = false;
-        const emitSink = {
-          QueryInterface: ChromeUtils.generateQI(["nsIStreamListener", "nsIRequestObserver"]),
-          onStartRequest() {},
-          onDataAvailable(request, inputStream, off, count) {
-            if (count <= 0) return;
-            const buf = NetUtil.readInputStream(inputStream, count);
-            if (state.finished) return;
-            const bytes = new Uint8Array(buf);
-            let binary = "";
-            for (let start = 0; start < bytes.length; start += 32768) {
-              binary += String.fromCharCode(...bytes.subarray(start, start + 32768));
-            }
-            send(btoa(binary));
-          },
-          onStopRequest() {},
-        };
-        const maybeFinish = () => {
-          if (state.finished || !stopReceived || !streamClosed) return;
-          if (!Components.isSuccessCode(stopStatus)) {
-            finishError(statusErrorMessage(stopStatus));
-            return;
-          }
-          try { converter?.onStopRequest(activeReq, stopStatus); } catch (err) { finishError(String(err)); return; }
-          state.finished = true;
+      const handle = teeResponse(
+        httpChannel,
+        encodingHeader,
+        bytes => send(bytesToBase64(bytes)),
+        () => {
           activeByStream.delete(streamId);
-          try { pipe.inputStream.close(); } catch (_) {}
           send(JSON.stringify({done: true}));
-        };
-        const reader = {
-          QueryInterface: ChromeUtils.generateQI(["nsIInputStreamCallback"]),
-          onInputStreamReady() { drain(); },
-        };
-        const drain = () => {
-          if (state.finished) return;
-          const sink = converter || emitSink;
-          for (;;) {
-            let avail = -1;
-            try { avail = pipe.inputStream.available(); } catch (_) { avail = -1; }
-            if (avail > 0) {
-              try { sink.onDataAvailable(activeReq, pipe.inputStream, offset, avail); } catch (err) { finishError(String(err)); return; }
-              offset += avail;
-              continue;
-            }
-            if (avail === 0) {
-              pipe.inputStream.asyncWait(reader, 0, 0, Services.tm.mainThread);
-              return;
-            }
-            streamClosed = true;
-            maybeFinish();
-            return;
-          }
-        };
-        const tee = Cc["@mozilla.org/network/stream-listener-tee;1"].createInstance(Ci.nsIStreamListenerTee);
-        const requestObserver = {
-          QueryInterface: ChromeUtils.generateQI(["nsIRequestObserver"]),
-          onStartRequest(request) {
-            activeReq = request;
-            const encodings = encodingHeader.split(",").map(s => s.trim().toLowerCase()).filter(s => s && s !== "identity");
-            if (encodings.length > 0) {
-              const scs = Cc["@mozilla.org/streamConverters;1"].getService(Ci.nsIStreamConverterService);
-              let nextListener = emitSink;
-              for (const rawEnc of encodings) {
-                const enc = rawEnc === "x-gzip" ? "gzip" : rawEnc;
-                converter = scs.asyncConvertData(enc, "uncompressed", nextListener, null);
-                nextListener = converter;
-              }
-              converter?.onStartRequest(request, null);
-            }
-            drain();
-          },
-          onStopRequest(request, statusCode) {
-            activeReq = request;
-            stopReceived = true;
-            stopStatus = statusCode;
-            try { pipe.outputStream.close(); } catch (_) {}
-            drain();
-            if (!state.finished && !Components.isSuccessCode(statusCode)) {
-              finishError(statusErrorMessage(statusCode));
-            }
-          },
-        };
-        const originalListener = httpChannel.QueryInterface(Ci.nsITraceableChannel).setNewListener(tee);
-        tee.init(originalListener, pipe.outputStream, requestObserver);
-      } catch (err) {
-        finishError(String(err));
-      }
+        },
+        msg => {
+          activeByStream.delete(streamId);
+          send(JSON.stringify({error: msg}));
+        },
+      );
+      activeByStream.set(streamId, handle);
     },
   };
   Services.obs.addObserver(observer, "http-on-modify-request");
   Services.obs.addObserver(observer, "http-on-examine-response");
   Services.obs.addObserver(observer, "http-on-examine-cached-response");
+  Services.obs.addObserver(observer, "http-on-examine-merged-response");
   Services.obs.addObserver(observer, "http-on-stop-request");
   window.__aistudioBridge = {
-    armContext(contextId, streamId) {
-      armedByContext.set(String(contextId), String(streamId));
+    startLoad(contextId) {
+      loadWatch.set(String(contextId), {headersSent: false, bundleSent: false, imageSent: false});
+    },
+    endLoad(contextId) {
+      const ctx = String(contextId);
+      loadWatch.delete(ctx);
+      for (const [k, v] of loadRespChannels) {
+        if (v.ctxId === ctx) loadRespChannels.delete(k);
+      }
+    },
+    armContext(contextId, streamId, countModel, countTtlMs) {
+      const ctx = String(contextId), sid = String(streamId);
+      readyBodies.delete(sid);
+      armedByContext.set(ctx, sid);
+      const model = String(countModel || "");
+      if (model) {
+        countRewriteByContext.set(ctx, {model, until: Date.now() + Number(countTtlMs || 0)});
+      } else {
+        countRewriteByContext.delete(ctx);
+      }
+    },
+    deliverBody(streamId, b64) {
+      const sid = String(streamId);
+      const pending = pendingChannels.get(sid);
+      if (pending) {
+        pendingChannels.delete(sid);
+        try {
+          applyBodyBytes(pending.channel, atob(String(b64)));
+        } catch (err) {
+          boundByChannelId.delete(pending.key);
+          try { pending.channel.cancel(Cr.NS_BINDING_ABORTED); } catch (_) {}
+          try { pending.channel.resume(); } catch (_) {}
+          throw err;
+        }
+        emit(sid + "|" + JSON.stringify({sent: true}));
+        pending.channel.resume();
+        return "resumed";
+      }
+      for (const value of armedByContext.values()) {
+        if (value === sid) {
+          readyBodies.set(sid, String(b64));
+          return "queued";
+        }
+      }
+      return "canceled";
     },
     unarm(contextId, streamId) {
       const ctx = String(contextId), sid = String(streamId);
       if (armedByContext.get(ctx) === sid) armedByContext.delete(ctx);
+      countRewriteByContext.delete(ctx);
+      readyBodies.delete(sid);
+      const pending = pendingChannels.get(sid);
+      if (pending) {
+        pendingChannels.delete(sid);
+        boundByChannelId.delete(pending.key);
+        try { pending.channel.cancel(Cr.NS_BINDING_ABORTED); } catch (_) {}
+        try { pending.channel.resume(); } catch (_) {}
+      }
       for (const [k, v] of boundByChannelId) {
-        if (v === sid) boundByChannelId.delete(k);
+        if (v.streamId === sid) {
+          boundByChannelId.delete(k);
+        }
       }
       const st = activeByStream.get(sid);
       if (st) {
-        st.finished = true;
         activeByStream.delete(sid);
-        try { st.pipe?.outputStream?.close(); } catch (_) {}
-        try { st.pipe?.inputStream?.close(); } catch (_) {}
+        st.cancel();
       }
+    },
+    allowDirect(contextId) {
+      const ctx = String(contextId);
+      directAllowed.set(ctx, (directAllowed.get(ctx) || 0) + 1);
+    },
+    revokeDirect(contextId) {
+      const ctx = String(contextId);
+      const next = (directAllowed.get(ctx) || 0) - 1;
+      if (next <= 0) directAllowed.delete(ctx);
+      else directAllowed.set(ctx, next);
     },
   };
 }`
+
+const (
+	chromeBridgeStartLoadFunction    = `contextId => window.__aistudioBridge?.startLoad(contextId)`
+	chromeBridgeEndLoadFunction      = `contextId => window.__aistudioBridge?.endLoad(contextId)`
+	chromeBridgeArmFunction          = `(contextId, streamId, countModel, countTtlMs) => window.__aistudioBridge?.armContext(contextId, streamId, countModel, countTtlMs)`
+	chromeBridgeDeliverBodyFunction  = `(streamId, b64) => window.__aistudioBridge ? window.__aistudioBridge.deliverBody(streamId, b64) : "missing"`
+	chromeBridgeUnarmFunction        = `(contextId, streamId) => window.__aistudioBridge?.unarm(contextId, streamId)`
+	chromeBridgeAllowDirectFunction  = `contextId => window.__aistudioBridge?.allowDirect(contextId)`
+	chromeBridgeRevokeDirectFunction = `contextId => window.__aistudioBridge?.revokeDirect(contextId)`
+)
+
+// bridgeStream 聚合主窗口流式桥为单次 Generate 转发的响应通道与发出确认通道
+type bridgeStream struct {
+	channel *bidiChannel
+	sentAck chan string
+}
 
 // ensureChromeStreamBridge 一次性在浏览器主窗口界面层安装常驻流式响应桥并启动单通道分发协程
 func (worker *Worker) ensureChromeStreamBridge(ctx context.Context) error {
@@ -631,21 +995,38 @@ func (worker *Worker) ensureChromeStreamBridge(ctx context.Context) error {
 	bridgeCtx, cancel := context.WithCancel(context.Background())
 	worker.bridgeMu.Lock()
 	if worker.bridgeStreams == nil {
-		worker.bridgeStreams = make(map[string]*bidiChannel)
+		worker.bridgeStreams = make(map[string]*bridgeStream)
 	}
 	worker.bridgeCancel = cancel
 	worker.bridgeMu.Unlock()
+	worker.bridgeDirectMu.Lock()
+	worker.genRouteMu.Lock()
+	var activeDirect []string
+	for cid, count := range worker.directGen {
+		for range count {
+			activeDirect = append(activeDirect, cid)
+		}
+	}
+	worker.genRouteMu.Unlock()
+	for _, cid := range activeDirect {
+		_, _ = worker.chromeCallFunction(ctx, chromeBridgeAllowDirectFunction, cid)
+	}
 	worker.mu.Lock()
 	worker.chromeBridgeReady = true
 	worker.chromeBridgeChID = bridgeChID
 	worker.mu.Unlock()
+	worker.bridgeDirectMu.Unlock()
 	go func() {
 		for {
 			raw, err := bridgeCh.next(bridgeCtx)
 			if err != nil {
 				worker.bridgeMu.Lock()
-				for _, ch := range worker.bridgeStreams {
-					ch.finish(err)
+				for _, entry := range worker.bridgeStreams {
+					select {
+					case entry.sentAck <- err.Error():
+					default:
+					}
+					entry.channel.finish(err)
 				}
 				worker.bridgeMu.Unlock()
 				return
@@ -654,12 +1035,35 @@ func (worker *Worker) ensureChromeStreamBridge(ctx context.Context) error {
 			if !ok {
 				continue
 			}
-			worker.bridgeMu.Lock()
-			ch := worker.bridgeStreams[sid]
-			worker.bridgeMu.Unlock()
-			if ch != nil {
-				ch.push(payload)
+			if sid == "load" {
+				if ctxID, body, ok := strings.Cut(payload, "|"); ok {
+					worker.client.applyBridgeLoadEvent(ctxID, body)
+				}
+				continue
 			}
+			worker.bridgeMu.Lock()
+			entry := worker.bridgeStreams[sid]
+			worker.bridgeMu.Unlock()
+			if entry == nil {
+				continue
+			}
+			if payload == `{"sent":true}` {
+				select {
+				case entry.sentAck <- "":
+				default:
+				}
+				continue
+			}
+			if strings.HasPrefix(payload, `{"error":`) {
+				var msg protectedMessage
+				if json.Unmarshal([]byte(payload), &msg) == nil && msg.Error != "" {
+					select {
+					case entry.sentAck <- msg.Error:
+					default:
+					}
+				}
+			}
+			entry.channel.push(payload)
 		}
 	}()
 	return nil
@@ -685,16 +1089,19 @@ func (worker *Worker) stopChromeStreamBridge() {
 	}
 }
 
-// openBridgeStream 为单次 Generate 请求登记一个本地流接收通道
-func (worker *Worker) openBridgeStream(streamID string) *bidiChannel {
-	ch := &bidiChannel{notify: make(chan struct{}, 1)}
+// openBridgeStream 为单次 Generate 请求登记一个本地流接收通道与发出确认通道
+func (worker *Worker) openBridgeStream(streamID string) *bridgeStream {
+	entry := &bridgeStream{
+		channel: &bidiChannel{notify: make(chan struct{}, 1)},
+		sentAck: make(chan string, 1),
+	}
 	worker.bridgeMu.Lock()
 	if worker.bridgeStreams == nil {
-		worker.bridgeStreams = make(map[string]*bidiChannel)
+		worker.bridgeStreams = make(map[string]*bridgeStream)
 	}
-	worker.bridgeStreams[streamID] = ch
+	worker.bridgeStreams[streamID] = entry
 	worker.bridgeMu.Unlock()
-	return ch
+	return entry
 }
 
 // closeBridgeStream 注销单次 Generate 请求的本地流接收通道
@@ -704,128 +1111,123 @@ func (worker *Worker) closeBridgeStream(streamID string) {
 	worker.bridgeMu.Unlock()
 }
 
-// ensureTabGenerateIntercept 在标签页上预挂一条常驻 GenerateContent BiDi 请求拦截器，仅在 tab.activeGen 非空时替换正文，平时原样放行，消除每轮热路径装卸拦截器的 BiDi 往返
-func (worker *Worker) ensureTabGenerateIntercept(ctx context.Context, tab *chatTab) error {
-	worker.mu.Lock()
-	installed := tab.genIntercept != nil
-	worker.mu.Unlock()
-	if installed {
-		return nil
+// notifyGenRoute 唤醒等待同一标签页 GenerateContent 路由槽释放的协程；调用方持有 genRouteMu
+func (worker *Worker) notifyGenRoute() {
+	if worker.genRouteChanged != nil {
+		close(worker.genRouteChanged)
+		worker.genRouteChanged = nil
 	}
-	remove, err := worker.client.addRequestIntercept(ctx, []string{tab.contextID}, []interceptPattern{{Pathname: generateContentPath}}, func(hCtx context.Context, req interceptedRequest) requestContinue {
-		if req.Method != http.MethodPost || !strings.HasSuffix(req.URL, generateContentPath) {
-			return requestContinue{}
+}
+
+// acquireArmedGenerate 等待标签页上正在进行的 SendProtected(GenerateContent) 结束后登记界面 Generate 占用
+func (worker *Worker) acquireArmedGenerate(ctx context.Context, contextID string) error {
+	for {
+		worker.genRouteMu.Lock()
+		if worker.directGen[contextID] == 0 {
+			if worker.armedGen == nil {
+				worker.armedGen = make(map[string]bool)
+			}
+			worker.armedGen[contextID] = true
+			worker.genRouteMu.Unlock()
+			return nil
 		}
-		session := tab.activeGen.Load()
-		if session == nil || !session.genHandled.CompareAndSwap(false, true) {
-			return requestContinue{}
+		if worker.genRouteChanged == nil {
+			worker.genRouteChanged = make(chan struct{})
 		}
-		var proofMsg protectedMessage
+		changed := worker.genRouteChanged
+		worker.genRouteMu.Unlock()
 		select {
-		case proofMsg = <-session.proofCh:
-		case <-hCtx.Done():
-			select {
-			case session.sentCh <- protectedMessage{Error: fmt.Sprintf("等待页面 proof 超时: %v", hCtx.Err())}:
-			default:
-			}
-			return requestContinue{}
+		case <-changed:
+		case <-ctx.Done():
+			return ctx.Err()
 		}
-		if proofMsg.Error != "" {
-			select {
-			case session.sentCh <- proofMsg:
-			default:
+	}
+}
+
+// releaseArmedGenerate 释放标签页上的界面 Generate 路由占用
+func (worker *Worker) releaseArmedGenerate(contextID string) {
+	worker.genRouteMu.Lock()
+	if worker.armedGen[contextID] {
+		delete(worker.armedGen, contextID)
+		worker.notifyGenRoute()
+	}
+	worker.genRouteMu.Unlock()
+}
+
+// enterDirectGenerate 等待标签页上正在等待发出的界面 Generate 结束后登记 SendProtected(GenerateContent)，与主窗口桥的 directAllowed 同步计数
+func (worker *Worker) enterDirectGenerate(ctx context.Context, contextID string) (func(), error) {
+	for {
+		worker.genRouteMu.Lock()
+		if !worker.armedGen[contextID] {
+			if worker.directGen == nil {
+				worker.directGen = make(map[string]int)
 			}
-			return requestContinue{}
+			worker.directGen[contextID]++
+			worker.genRouteMu.Unlock()
+			break
 		}
-		encodedProof, err := json.Marshal(proofMsg.Proof)
+		if worker.genRouteChanged == nil {
+			worker.genRouteChanged = make(chan struct{})
+		}
+		changed := worker.genRouteChanged
+		worker.genRouteMu.Unlock()
+		select {
+		case <-changed:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	worker.bridgeDirectMu.Lock()
+	worker.mu.Lock()
+	ready := worker.chromeBridgeReady
+	worker.mu.Unlock()
+	if ready {
+		allowCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		_, err := worker.chromeCallFunction(allowCtx, chromeBridgeAllowDirectFunction, contextID)
+		cancel()
 		if err != nil {
-			select {
-			case session.sentCh <- protectedMessage{Error: fmt.Sprintf("编码 proof 失败: %v", err)}:
-			default:
+			worker.bridgeDirectMu.Unlock()
+			worker.genRouteMu.Lock()
+			if worker.directGen[contextID] <= 1 {
+				delete(worker.directGen, contextID)
+			} else {
+				worker.directGen[contextID]--
 			}
-			return requestContinue{}
+			worker.notifyGenRoute()
+			worker.genRouteMu.Unlock()
+			return nil, err
 		}
-		head := session.turn.Body[:session.turn.ProofStart]
-		tail := session.turn.Body[session.turn.ProofEnd:]
-		replaced := make([]byte, 0, len(head)+len(encodedProof)+len(tail))
-		replaced = append(replaced, head...)
-		replaced = append(replaced, encodedProof...)
-		replaced = append(replaced, tail...)
-		proofMsg.Sent = true
-		select {
-		case session.sentCh <- proofMsg:
-		default:
-		}
-		return requestContinue{Body: replaced}
-	})
-	if err != nil {
-		return fmt.Errorf("预挂 GenerateContent 常驻网络拦截: %w", err)
 	}
-	cleanup := func() {
-		removeCtx, cancel := context.WithTimeout(context.Background(), pageReleaseTimeout)
-		defer cancel()
-		_ = remove(removeCtx)
-	}
-	worker.mu.Lock()
-	if worker.closed || tab.genIntercept != nil {
-		worker.mu.Unlock()
-		cleanup()
-		return nil
-	}
-	tab.genIntercept = cleanup
-	worker.mu.Unlock()
-	return nil
+	worker.bridgeDirectMu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			worker.bridgeDirectMu.Lock()
+			worker.mu.Lock()
+			ready := worker.chromeBridgeReady
+			worker.mu.Unlock()
+			if ready {
+				revokeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				_, _ = worker.chromeCallFunction(revokeCtx, chromeBridgeRevokeDirectFunction, contextID)
+				cancel()
+			}
+			worker.genRouteMu.Lock()
+			if worker.directGen[contextID] <= 1 {
+				delete(worker.directGen, contextID)
+			} else {
+				worker.directGen[contextID]--
+			}
+			worker.notifyGenRoute()
+			worker.genRouteMu.Unlock()
+			worker.bridgeDirectMu.Unlock()
+		})
+	}, nil
 }
 
-// rewriteCountTokensBody 将伴随 CountTokens 请求体中的模型名对齐为 targetModel，未变化时返回 false
-func rewriteCountTokensBody(raw []byte, targetModel string) ([]byte, bool) {
-	if targetModel == "" || len(raw) == 0 {
-		return nil, false
-	}
-	var fields []json.RawMessage
-	if json.Unmarshal(raw, &fields) != nil || len(fields) == 0 {
-		return nil, false
-	}
-	var first string
-	if json.Unmarshal(fields[0], &first) != nil || !strings.HasPrefix(first, "models/") {
-		return nil, false
-	}
-	changed := false
-	encodedTarget, err := json.Marshal(targetModel)
-	if err != nil {
-		return nil, false
-	}
-	if first != targetModel {
-		fields[0] = encodedTarget
-		changed = true
-	}
-	if len(fields) > 2 {
-		var nested []json.RawMessage
-		if json.Unmarshal(fields[2], &nested) == nil && len(nested) > 0 {
-			var nestedModel string
-			if json.Unmarshal(nested[0], &nestedModel) == nil && strings.HasPrefix(nestedModel, "models/") && nestedModel != targetModel {
-				nested[0] = encodedTarget
-				if updated, err := json.Marshal(nested); err == nil {
-					fields[2] = updated
-					changed = true
-				}
-			}
-		}
-	}
-	if !changed {
-		return nil, false
-	}
-	rewritten, err := json.Marshal(fields)
-	if err != nil {
-		return nil, false
-	}
-	return rewritten, true
-}
+// countTokensRewriteWindow 是未切 UI 模型时在浏览器桥内保留伴随 CountTokens 模型改写的有效期
+const countTokensRewriteWindow = 2 * time.Minute
 
-// countTokensRewriteWindow 是未切 UI 模型时在 GenerateContent 收到响应头后继续拦截伴随 CountTokens 的保留窗口
-const countTokensRewriteWindow = 4 * time.Second
-
-// generateSession 管理单轮界面 Generate 的 proof 通道、流接收通道与可选伴随 CountTokens 拦截器
+// generateSession 管理单轮界面 Generate 的 proof 通道、正文替换交付与流接收通道
 type generateSession struct {
 	worker          *Worker
 	tab             *chatTab
@@ -834,20 +1236,16 @@ type generateSession struct {
 	streamChannelID string
 	proofChannel    *bidiChannel
 	streamChannel   *bidiChannel
+	sentAck         chan string
 	targetModel     string
 	turn            GenerateTurn
 
 	proofCancel context.CancelFunc
-	proofCh     chan protectedMessage
 	sentCh      chan protectedMessage
-	genHandled  atomic.Bool
+	delivering  atomic.Bool
 
-	mu               sync.Mutex
-	needCountRewrite bool
-	bridgeArmed      bool
-	removeCount      func(context.Context) error
-	countCollectorID string
-	countCleaned     bool
+	mu          sync.Mutex
+	bridgeArmed bool
 }
 
 func newGenerateSession(worker *Worker, tab *chatTab, requestID string, turn GenerateTurn) (*generateSession, error) {
@@ -856,7 +1254,7 @@ func newGenerateSession(worker *Worker, tab *chatTab, requestID string, turn Gen
 	if err != nil {
 		return nil, err
 	}
-	streamChannel := worker.openBridgeStream(requestID)
+	bridge := worker.openBridgeStream(requestID)
 	proofCtx, proofCancel := context.WithCancel(context.Background())
 	session := &generateSession{
 		worker:          worker,
@@ -865,70 +1263,87 @@ func newGenerateSession(worker *Worker, tab *chatTab, requestID string, turn Gen
 		proofChannelID:  proofChannelID,
 		streamChannelID: requestID,
 		proofChannel:    proofChannel,
-		streamChannel:   streamChannel,
+		streamChannel:   bridge.channel,
+		sentAck:         bridge.sentAck,
 		targetModel:     generateModel(turn.Body),
 		turn:            turn,
 		proofCancel:     proofCancel,
-		proofCh:         make(chan protectedMessage, 1),
 		sentCh:          make(chan protectedMessage, 1),
 	}
 	go func() {
-		msg, err := readProtectedMessage(proofCtx, proofChannel)
-		if err != nil {
-			if proofCtx.Err() == nil {
-				errMsg := protectedMessage{Error: err.Error()}
-				select {
-				case session.proofCh <- errMsg:
-				default:
-				}
-				select {
-				case session.sentCh <- errMsg:
-				default:
-				}
-			}
-			return
-		}
-		select {
-		case session.proofCh <- msg:
-		default:
-		}
-		if msg.Error != "" {
+		failSent := func(msg protectedMessage) {
+			session.unwatchResponse()
 			select {
 			case session.sentCh <- msg:
 			default:
 			}
 		}
+		msg, err := readProtectedMessage(proofCtx, proofChannel)
+		if err != nil {
+			if proofCtx.Err() == nil {
+				failSent(protectedMessage{Error: err.Error()})
+			}
+			return
+		}
+		if msg.Error != "" {
+			failSent(msg)
+			return
+		}
+		encodedProof, marshalErr := json.Marshal(msg.Proof)
+		if marshalErr != nil {
+			failSent(protectedMessage{Error: fmt.Sprintf("编码 proof 失败: %v", marshalErr)})
+			return
+		}
+		head := session.turn.Body[:session.turn.ProofStart]
+		tail := session.turn.Body[session.turn.ProofEnd:]
+		replaced := make([]byte, 0, len(head)+len(encodedProof)+len(tail))
+		replaced = append(replaced, head...)
+		replaced = append(replaced, encodedProof...)
+		replaced = append(replaced, tail...)
+		b64 := base64.StdEncoding.EncodeToString(replaced)
+		session.delivering.Store(true)
+		deliverCtx, cancelDeliver := context.WithTimeout(proofCtx, 10*time.Second)
+		res, deliverErr := worker.chromeCallFunction(deliverCtx, chromeBridgeDeliverBodyFunction, session.streamChannelID, b64)
+		cancelDeliver()
+		if deliverErr != nil {
+			if proofCtx.Err() == nil {
+				failSent(protectedMessage{Error: fmt.Sprintf("交付替换正文失败: %v", deliverErr)})
+			}
+			return
+		}
+		status, _ := res["value"].(string)
+		switch status {
+		case "canceled":
+			return
+		case "missing":
+			failSent(protectedMessage{Error: "浏览器流式响应桥未安装"})
+			return
+		case "resumed":
+			msg.Sent = true
+			select {
+			case session.sentCh <- msg:
+			default:
+			}
+			return
+		}
+		select {
+		case ackErr := <-session.sentAck:
+			if ackErr != "" {
+				failSent(protectedMessage{Error: ackErr})
+				return
+			}
+			msg.Sent = true
+			select {
+			case session.sentCh <- msg:
+			default:
+			}
+		case <-proofCtx.Done():
+		}
 	}()
 	return session, nil
 }
 
-// cleanupCountIntercept 移除按需安装的伴随 CountTokens 拦截器与请求正文收集器，幂等可重复调用
-func (session *generateSession) cleanupCountIntercept() {
-	session.mu.Lock()
-	if session.countCleaned {
-		session.mu.Unlock()
-		return
-	}
-	session.countCleaned = true
-	remove := session.removeCount
-	collector := session.countCollectorID
-	session.removeCount = nil
-	session.countCollectorID = ""
-	session.mu.Unlock()
-	if remove == nil && collector == "" {
-		return
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), pageReleaseTimeout)
-	defer cancel()
-	if remove != nil {
-		_ = remove(ctx)
-	}
-	if collector != "" {
-		_, _ = session.worker.client.command(ctx, "network.removeDataCollector", map[string]any{"collector": collector})
-	}
-}
-
-// unwatchResponse 清理浏览器主窗口流式桥中本轮登记的上下文监听与活动流
+// unwatchResponse 清理浏览器主窗口流式桥中本轮登记的上下文监听、挂起请求与活动流
 func (session *generateSession) unwatchResponse() {
 	session.mu.Lock()
 	armed := session.bridgeArmed
@@ -939,7 +1354,8 @@ func (session *generateSession) unwatchResponse() {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	_, _ = session.worker.chromeEvaluate(ctx, fmt.Sprintf(`window.__aistudioBridge?.unarm(%q,%q)`, session.tab.contextID, session.streamChannelID))
+	_, _ = session.worker.chromeCallFunction(ctx, chromeBridgeUnarmFunction, session.tab.contextID, session.streamChannelID)
+	session.worker.releaseArmedGenerate(session.tab.contextID)
 }
 
 // abort 彻底清理未进入响应体阶段的本轮会话资源
@@ -948,7 +1364,6 @@ func (session *generateSession) abort() {
 	session.worker.client.closeChannel(session.proofChannelID)
 	session.worker.closeBridgeStream(session.streamChannelID)
 	session.unwatchResponse()
-	session.cleanupCountIntercept()
 }
 
 // closeProof 停止 proof 读取协程并关闭 proof 通道
@@ -1022,6 +1437,9 @@ func (body *generateResponseBody) Read(target []byte) (int, error) {
 	}
 	n := copy(target, body.buffer)
 	body.buffer = body.buffer[n:]
+	if len(body.buffer) == 0 {
+		body.buffer = nil
+	}
 	return n, nil
 }
 
@@ -1110,11 +1528,18 @@ func (worker *Worker) generate(ctx context.Context, tab *chatTab, unboost func()
 	}
 	tab.activeGen.Store(session)
 	inputStarted := time.Now()
+	if err := worker.acquireArmedGenerate(ctx, tab.contextID); err != nil {
+		tab.activeGen.CompareAndSwap(session, nil)
+		unboost()
+		session.abort()
+		return nil, fmt.Errorf("界面运行 GenerateContent: %w", err)
+	}
 	turn.report(StepLockInput)
 	if err := worker.lockInputWithin(ctx, inputLockTimeout); err != nil {
 		tab.activeGen.CompareAndSwap(session, nil)
 		unboost()
 		session.abort()
+		worker.releaseArmedGenerate(tab.contextID)
 		if ctx.Err() == nil {
 			err = stepTimeout(StepLockInput, inputLockTimeout)
 		}
@@ -1147,25 +1572,30 @@ func (worker *Worker) generate(ctx context.Context, tab *chatTab, unboost func()
 		tab.activeGen.CompareAndSwap(session, nil)
 		unboost()
 		session.abort()
+		worker.releaseArmedGenerate(tab.contextID)
 		prooftime.Observe(ctx, prooftime.Interaction, time.Since(locked))
-		return nil, worker.abandonProtectedRequest(ctx, tab.contextID, tab.page, requestID, err)
+		abandonErr := worker.abandonProtectedRequest(ctx, tab.contextID, tab.page, requestID, err)
+		if session.delivering.Load() {
+			return nil, errors.Join(abandonErr, worker.stopTurn(tab))
+		}
+		return nil, abandonErr
 	}
 	tab.activeGen.CompareAndSwap(session, nil)
+	worker.releaseArmedGenerate(tab.contextID)
 	session.closeProof()
 	turn.report(StepSent)
 	sent.observe(ctx, locked)
 	worker.mu.Lock()
 	tab.contents = nil
+	tab.rerunContents = nil
 	tab.unsent = false
+	tab.awaitingFunctionUntil = time.Time{}
 	worker.mu.Unlock()
 	status, header, err := readResponseHead(ctx, session.streamChannel)
 	if err != nil {
 		unboost()
 		session.abort()
 		return nil, errors.Join(err, worker.stopTurn(tab))
-	}
-	if session.needCountRewrite {
-		worker.setTabCountIntercept(tab, session.cleanupCountIntercept, countTokensRewriteWindow)
 	}
 	bodyCtx, cancelBody := context.WithCancel(ctx)
 	return &ProtectedResponse{
@@ -1177,11 +1607,24 @@ func (worker *Worker) generate(ctx context.Context, tab *chatTab, unboost func()
 			stop: func() error { return worker.stopTurn(tab) },
 			release: func(completed, call bool) {
 				ok := completed && status == http.StatusOK
+				worker.mu.Lock()
 				if ok {
-					worker.mu.Lock()
 					tab.contents = contents
-					worker.mu.Unlock()
+					tab.rerunContents = nil
+					if call {
+						tab.awaitingFunctionUntil = time.Now().Add(functionTabReserveDuration)
+					} else {
+						tab.awaitingFunctionUntil = time.Time{}
+					}
+				} else {
+					if status == http.StatusOK && !completed {
+						tab.rerunContents = contents
+					} else {
+						tab.rerunContents = nil
+					}
+					tab.awaitingFunctionUntil = time.Time{}
 				}
+				worker.mu.Unlock()
 				worker.releaseChat(tab, ok && !call)
 				worker.unboostAfter(unboost, responseUnboostDelay)
 			},
@@ -1208,15 +1651,23 @@ func (worker *Worker) startTurn(ctx, input context.Context, tab *chatTab, turn G
 		return err
 	}
 	worker.mu.Lock()
-	action := nextChatAction(tab.contents, contents)
+	previous := tab.contents
+	rerunPrevious := tab.rerunContents
+	unsent := tab.unsent
+	action := nextChatAction(previous, contents)
 	hovered := tab.runHovered && dismissed == 0
 	tab.runHovered = false
-	if tab.unsent && action == chatRerun {
+	if unsent && action == chatRerun {
 		action = chatNew
 	}
 	worker.mu.Unlock()
 	if turn.Result != "" {
 		return worker.submitResult(ctx, input, tab, turn, requestID, step)
+	}
+	if action == chatContinue && previous == nil && !unsent && rerunPrevious != nil && nextChatAction(rerunPrevious, contents) == chatRerun {
+		if hasRerun, err := client.evaluateBool(ctx, tab.contextID, `Boolean(document.querySelector('`+rerunButtonSelector+`'))`); err == nil && hasRerun {
+			action = chatRerun
+		}
 	}
 	if action == chatNew {
 		hovered = false
@@ -1279,7 +1730,7 @@ func (worker *Worker) startTurn(ctx, input context.Context, tab *chatTab, turn G
 		if err := client.waitFor(ctx, tab.contextID, `Boolean(document.querySelector('`+rerunButtonSelector+`'))`, 5*time.Second); err != nil {
 			return fmt.Errorf("等待官网 Rerun 按钮: %w", err)
 		}
-		return worker.clickArmed(ctx, tab, requestID, rerunButtonSelector, "官网 Rerun 按钮", pointerMoveDuration)
+		return worker.clickArmed(ctx, tab, requestID, rerunButtonSelector, "官网 Rerun 按钮", rerunMoveDuration(client.rhythm.Sample()))
 	}
 	step(StepClickRun)
 	return worker.clickArmedAt(ctx, tab, requestID, runButtonSelector, "官网 Run 按钮", hovered, pointerMoveDuration)
@@ -1319,31 +1770,32 @@ func (worker *Worker) clickArmedAt(ctx context.Context, tab *chatTab, requestID,
 	return err
 }
 
-// arm 在标签页上复用预挂的常驻 GenerateContent 拦截器与主窗口流式桥，并行安装 generateArmFunction 一次性钩子与主窗口上下文监听，仅在页面模型未对齐时按需安装伴随 CountTokens 拦截器
+// arm 在已占有本标签页 GenerateContent 路由槽的前提下复用预装的浏览器主窗口流式桥，并行安装 generateArmFunction 一次性钩子与主窗口上下文监听；页面模型未对齐时在同一纯 XPCOM 桥中登记伴随 CountTokens 改写
 func (worker *Worker) arm(ctx context.Context, tab *chatTab, turn GenerateTurn, requestID string) error {
 	session := tab.activeGen.Load()
 	if session == nil {
 		return errors.New("安装界面运行钩子: 缺少活动会话")
 	}
-	worker.setTabCountIntercept(tab, nil, 0)
-	// 首次运行若空闲预挂尚未完成则就地预装常驻桥与常驻 GenerateContent 拦截器，之后每轮零装卸开销
-	if err := parallel(
-		func() error { return worker.ensureChromeStreamBridge(ctx) },
-		func() error { return worker.ensureTabGenerateIntercept(ctx, tab) },
-	); err != nil {
+	if err := worker.ensureChromeStreamBridge(ctx); err != nil {
 		return err
 	}
 	worker.mu.Lock()
 	needCountRewrite := session.targetModel != "" && tab.model != session.targetModel
 	worker.mu.Unlock()
+	countModel := ""
+	countTTL := 0
+	if needCountRewrite {
+		countModel = session.targetModel
+		countTTL = int(countTokensRewriteWindow.Milliseconds())
+	}
+	session.mu.Lock()
+	session.bridgeArmed = true
+	session.mu.Unlock()
 	tasks := []func() error{
 		func() error {
-			if _, err := worker.chromeEvaluate(ctx, fmt.Sprintf(`window.__aistudioBridge.armContext(%q,%q)`, tab.contextID, session.streamChannelID)); err != nil {
+			if _, err := worker.chromeCallFunction(ctx, chromeBridgeArmFunction, tab.contextID, session.streamChannelID, countModel, countTTL); err != nil {
 				return fmt.Errorf("登记浏览器流式响应监听: %w", err)
 			}
-			session.mu.Lock()
-			session.bridgeArmed = true
-			session.mu.Unlock()
 			return nil
 		},
 		func() error {
@@ -1353,52 +1805,8 @@ func (worker *Worker) arm(ctx context.Context, tab *chatTab, turn GenerateTurn, 
 			return nil
 		},
 	}
-	if needCountRewrite {
-		tasks = append(tasks, func() error {
-			collectorResp, err := worker.client.command(ctx, "network.addDataCollector", map[string]any{
-				"dataTypes":          []string{"request"},
-				"maxEncodedDataSize": 1_000_000,
-				"contexts":           []string{tab.contextID},
-			})
-			if err != nil {
-				slog.Warn("安装 CountTokens 请求正文收集器失败，跳过伴随 CountTokens 改写", "error", err)
-				return nil
-			}
-			countCollector, _ := collectorResp["collector"].(string)
-			var countHandled atomic.Bool
-			remove, err := worker.client.addRequestIntercept(ctx, []string{tab.contextID}, []interceptPattern{{Pathname: countTokensPath}}, func(hCtx context.Context, req interceptedRequest) requestContinue {
-				if req.Method != http.MethodPost || !strings.HasSuffix(req.URL, countTokensPath) {
-					return requestContinue{}
-				}
-				if !countHandled.CompareAndSwap(false, true) {
-					return requestContinue{}
-				}
-				raw, err := worker.client.requestData(hCtx, req.RequestID, countCollector)
-				go worker.setTabCountIntercept(tab, nil, 0)
-				if err != nil {
-					return requestContinue{}
-				}
-				if rewritten, ok := rewriteCountTokensBody(raw, session.targetModel); ok {
-					return requestContinue{Body: rewritten}
-				}
-				return requestContinue{}
-			})
-			if err != nil {
-				_, _ = worker.client.command(context.WithoutCancel(ctx), "network.removeDataCollector", map[string]any{"collector": countCollector})
-				slog.Warn("安装 CountTokens 网络拦截失败，跳过伴随 CountTokens 改写", "error", err)
-				return nil
-			}
-			session.mu.Lock()
-			session.needCountRewrite = true
-			session.removeCount = remove
-			session.countCollectorID = countCollector
-			session.mu.Unlock()
-			return nil
-		})
-	}
 	if err := parallel(tasks...); err != nil {
 		session.unwatchResponse()
-		session.cleanupCountIntercept()
 		return err
 	}
 	return nil
@@ -1411,10 +1819,6 @@ const (
 	modelSelectorAllTabSelector = `button[jslog*="274388"]`
 	// modelSelectorSearchInputSelector 是模型选择抽屉顶部的搜索输入框
 	modelSelectorSearchInputSelector = `.cdk-overlay-pane input, [role="dialog"] input, ms-model-selector-v3 input, ms-model-selector input, input[aria-label="Search"]`
-	// modelOptionButtonSelector 是模型选择面板中的一行模型按钮
-	modelOptionButtonSelector = "button.content-button"
-	// targetModelAttrSelector 是 markModelRowFunction 为目标模型行打上的临时属性选择器
-	targetModelAttrSelector = `button.content-button[data-aistudio-target-model="1"]`
 	// runSettingsToggleSelector 是窄屏下展开运行设置抽屉的按钮
 	runSettingsToggleSelector = `button[aria-label="Toggle run settings panel"]`
 	// runSettingsCloseSelector 是窄屏下关闭运行设置抽屉的按钮
@@ -1446,9 +1850,8 @@ const modelPanelClosedExpression = `![
   ...document.querySelectorAll('.cdk-overlay-pane input, [role="dialog"] input, ms-model-selector-v3 input, ms-model-selector input'),
 ].some(node => node.checkVisibility({visibilityProperty: true}))`
 
-// markModelRowFunction 在模型选择面板的可见行中精确匹配模型 ID，命中时滚入视口中央并确认可点击后打上 data-aistudio-target-model="1" 返回 "found"，若滚后仍不在视口则返回 "offscreen"，未命中返回当前可见行数
-const markModelRowFunction = `(modelID) => {
-  for (const el of document.querySelectorAll('[data-aistudio-target-model]')) el.removeAttribute('data-aistudio-target-model');
+// locateModelRowFunction 在模型选择面板的可见行中精确匹配模型 ID，命中时滚入视口中央并确认可点击后返回视口可见矩形 JSON，不向页面 DOM 写入临时属性
+const locateModelRowFunction = `(modelID) => {
   const visible = el => el.checkVisibility({visibilityProperty: true});
   const rows = [...document.querySelectorAll('button.content-button')].filter(visible);
   const match = rows.find(row => {
@@ -1457,7 +1860,7 @@ const markModelRowFunction = `(modelID) => {
     if (row.getAttribute('data-model-id') === modelID) return true;
     return row.textContent.trim().split(/\s+/).includes(modelID);
   });
-  if (!match) return String(rows.length);
+  if (!match) return JSON.stringify({status: 'missing', rows: rows.length});
   const clickable = el => {
     const r = el.getBoundingClientRect();
     if (r.width <= 0 || r.height <= 0) return false;
@@ -1467,10 +1870,33 @@ const markModelRowFunction = `(modelID) => {
   };
   match.scrollIntoView({block: 'center', inline: 'nearest'});
   if (!clickable(match)) match.scrollIntoView({block: 'end', inline: 'nearest'});
-  if (!clickable(match)) return 'offscreen';
-  match.setAttribute('data-aistudio-target-model', '1');
-  return 'found';
+  if (!clickable(match)) return JSON.stringify({status: 'offscreen'});
+  const box = match.getBoundingClientRect();
+  const vw = window.innerWidth || Math.ceil(box.right);
+  const vh = window.innerHeight || Math.ceil(box.bottom);
+  const left = Math.max(0, box.left);
+  const top = Math.max(0, box.top);
+  const right = Math.min(vw, box.right);
+  const bottom = Math.min(vh, box.bottom);
+  return JSON.stringify({status: 'found', left, top, width: Math.max(0, right - left), height: Math.max(0, bottom - top), vw, vh});
 }`
+
+type modelRowLocation struct {
+	Status string `json:"status"`
+	pointerRect
+}
+
+func locateModelRow(ctx context.Context, client *bidiClient, contextID, modelID string) (modelRowLocation, error) {
+	raw, err := client.callFunctionString(ctx, contextID, locateModelRowFunction, modelID)
+	if err != nil {
+		return modelRowLocation{}, err
+	}
+	var loc modelRowLocation
+	if err := json.Unmarshal([]byte(raw), &loc); err != nil {
+		return modelRowLocation{}, err
+	}
+	return loc, nil
+}
 
 // modelAllTabLabelPattern 返回匹配模型选择面板中 All/全部 分类按钮文字的正则（官网首位按钮可能是 "4" 等专题分类）
 func modelAllTabLabelPattern() string {
@@ -1535,11 +1961,11 @@ func (worker *Worker) switchModel(ctx context.Context, tab *chatTab, model strin
 		if usedSearch && !canceled {
 			_ = pressKeys(closeCtx, client, tab.contextID, selectAllKeyActions(client.rhythm.Sample()))
 			_ = pressKeys(closeCtx, client, tab.contextID, []map[string]any{
-				{"type": "keyDown", "value": "\uE003"}, pause(25), {"type": "keyUp", "value": "\uE003"},
+				{"type": "keyDown", "value": "\uE003"}, pause(client.rhythm.Sample().Release), {"type": "keyUp", "value": "\uE003"},
 			})
 		}
 		_ = pressKeys(closeCtx, client, tab.contextID, []map[string]any{
-			{"type": "keyDown", "value": "\uE00C"}, pause(25), {"type": "keyUp", "value": "\uE00C"},
+			{"type": "keyDown", "value": "\uE00C"}, pause(client.rhythm.Sample().Release), {"type": "keyUp", "value": "\uE00C"},
 		})
 		_ = client.waitFor(closeCtx, tab.contextID, modelPanelClosedExpression, waitLimit)
 	}
@@ -1565,11 +1991,11 @@ func (worker *Worker) switchModel(ctx context.Context, tab *chatTab, model strin
 	if err := client.waitFor(ctx, tab.contextID, modelPanelSlidInExpression, 2*time.Second); err != nil {
 		return fmt.Errorf("等待官网模型选择面板滑入视口: %w", err)
 	}
-	mark, err := client.callFunctionString(ctx, tab.contextID, markModelRowFunction, wantID)
+	loc, err := locateModelRow(ctx, client, tab.contextID, wantID)
 	if err != nil {
 		return err
 	}
-	if mark != "found" && mark != "offscreen" {
+	if loc.Status != "found" && loc.Status != "offscreen" {
 		searched := false
 		hasSearch, _ := client.evaluateBool(ctx, tab.contextID, `[...document.querySelectorAll('`+modelSelectorSearchInputSelector+`')].some(node => { const r = node.getBoundingClientRect(); return node.checkVisibility({visibilityProperty: true}) && r.width > 0 && r.left >= 0 && r.right <= window.innerWidth + 1; })`)
 		if hasSearch {
@@ -1597,8 +2023,8 @@ func (worker *Worker) switchModel(ctx context.Context, tab *chatTab, model strin
 		if searched {
 			deadline := time.Now().Add(800 * time.Millisecond)
 			for time.Now().Before(deadline) {
-				mark, err = client.callFunctionString(ctx, tab.contextID, markModelRowFunction, wantID)
-				if err != nil || mark == "found" || mark == "offscreen" {
+				loc, err = locateModelRow(ctx, client, tab.contextID, wantID)
+				if err != nil || loc.Status == "found" || loc.Status == "offscreen" {
 					break
 				}
 				if err := waitContext(ctx, pagePollInterval); err != nil {
@@ -1610,7 +2036,7 @@ func (worker *Worker) switchModel(ctx context.Context, tab *chatTab, model strin
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if mark != "found" {
+	if loc.Status != "found" {
 		closePanel()
 		worker.mu.Lock()
 		if tab.unselectable == nil {
@@ -1620,8 +2046,8 @@ func (worker *Worker) switchModel(ctx context.Context, tab *chatTab, model strin
 		worker.mu.Unlock()
 		return nil
 	}
-	if err := worker.click(ctx, tab.contextID, targetModelAttrSelector, "", "官网模型行 "+wantID, pointerMoveDuration); err != nil {
-		return err
+	if err := client.pointerToRect(ctx, tab.contextID, loc.pointerRect, true, false, pointerMoveDuration); err != nil {
+		return fmt.Errorf("点击官网模型行 %s: %w", wantID, err)
 	}
 	if err := client.waitFor(ctx, tab.contextID, modelPanelClosedExpression, 2*time.Second); err != nil {
 		return fmt.Errorf("点击官网模型行 %s 后选择面板未关闭: %w", wantID, err)
@@ -1793,7 +2219,9 @@ func (worker *Worker) newChat(ctx context.Context, tab *chatTab) error {
 	}
 	worker.mu.Lock()
 	tab.contents = nil
+	tab.rerunContents = nil
 	tab.unsent = false
+	tab.awaitingFunctionUntil = time.Time{}
 	worker.mu.Unlock()
 	return nil
 }
@@ -1852,10 +2280,14 @@ func (worker *Worker) acquireChat(ctx context.Context, model string) (*chatTab, 
 		if worker.closed {
 			return nil, errors.New("Camoufox runtime 已关闭")
 		}
+		now := time.Now()
 		resetting := false
 		var cleanSame, clean, fallbackSame, fallback *chatTab
 		for _, tab := range worker.chats {
 			if !tab.busy {
+				if now.Before(tab.awaitingFunctionUntil) {
+					continue
+				}
 				sameModel := model != "" && tab.model == model
 				if tab.contents == nil && !tab.unsent {
 					if sameModel && cleanSame == nil {
@@ -1887,7 +2319,9 @@ func (worker *Worker) acquireChat(ctx context.Context, model string) (*chatTab, 
 		}
 		if chosen != nil {
 			stopIdlePrepare(chosen)
+			stopExtraTabTimer(chosen)
 			chosen.busy = true
+			chosen.awaitingFunctionUntil = time.Time{}
 			worker.useTab(chosen.contextID)
 			return chosen, nil
 		}
@@ -1947,6 +2381,7 @@ func (worker *Worker) openChat() {
 		worker.chatOpening = false
 		if err == nil && !closed && !stale {
 			worker.chats = append(worker.chats, tab)
+			worker.scheduleExtraTabReclaim(tab)
 			worker.syncReadyPages()
 		} else if err == nil && worker.selected == tab.contextID {
 			worker.selected = ""
@@ -1978,7 +2413,7 @@ func (worker *Worker) loadChat(ctx context.Context, options Options) (*chatTab, 
 	if err != nil {
 		return nil, errors.Join(err, worker.closeTab(contextID))
 	}
-	loaded, err := worker.openPage(ctx, options, contextID)
+	loaded, err := worker.openPage(ctx, options, contextID, false)
 	if err != nil {
 		return nil, errors.Join(err, worker.closeTab(contextID))
 	}
@@ -1999,6 +2434,7 @@ func (worker *Worker) releaseChat(tab *chatTab, completed bool) {
 		return
 	}
 	tab.busy = false
+	worker.scheduleExtraTabReclaim(tab)
 	worker.notifyChats()
 	worker.mu.Unlock()
 	worker.finishRequest(tab.contextID)
@@ -2037,6 +2473,7 @@ func (worker *Worker) triggerIdlePrepare(tab *chatTab, timer *time.Timer) {
 	closed := worker.closed
 	tab.idlePrepCancel = nil
 	tab.busy, tab.resetting = false, false
+	worker.scheduleExtraTabReclaim(tab)
 	worker.syncReadyPages()
 	worker.notifyChats()
 	worker.mu.Unlock()
@@ -2070,11 +2507,8 @@ func (worker *Worker) runIdlePrepare(ctx context.Context, tab *chatTab, targetMo
 	if err := worker.client.waitFor(ctx, tab.contextID, `!`+generationRunningExpression, 5*time.Second); err != nil {
 		return err
 	}
-	// 空闲时预装常驻流式响应桥与常驻 GenerateContent 拦截器，使请求到来时热路径零装卸开销
+	// 空闲时预装常驻流式响应桥，使请求到来时热路径零装卸开销
 	if err := worker.ensureChromeStreamBridge(ctx); err != nil {
-		return err
-	}
-	if err := worker.ensureTabGenerateIntercept(ctx, tab); err != nil {
 		return err
 	}
 	if err := ctx.Err(); err != nil {
@@ -2155,6 +2589,7 @@ func (worker *Worker) resetChat(tab *chatTab) {
 		})
 		tab.idlePrepTimer = prepTimer
 	}
+	worker.scheduleExtraTabReclaim(tab)
 	worker.syncReadyPages()
 	worker.notifyChats()
 	worker.mu.Unlock()
@@ -2197,9 +2632,6 @@ func (worker *Worker) clearChat(ctx context.Context, tab *chatTab) error {
 	if err := worker.ensureChromeStreamBridge(ctx); err != nil {
 		return err
 	}
-	if err := worker.ensureTabGenerateIntercept(ctx, tab); err != nil {
-		return err
-	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -2228,7 +2660,7 @@ func (worker *Worker) clearChat(ctx context.Context, tab *chatTab) error {
 	return nil
 }
 
-// selectChat 选中标签页；调用方持有 inputMu 并已提高帧率，界面操作结束时停止选中标签页的绘制
+// selectChat 选中标签页并确保其图层绘制处于开启状态；调用方持有 inputMu 并已提高帧率，界面操作结束时停止全部标签页的绘制
 func (worker *Worker) selectChat(ctx context.Context, tab *chatTab) error {
 	worker.mu.Lock()
 	selected := worker.selected
@@ -2236,7 +2668,11 @@ func (worker *Worker) selectChat(ctx context.Context, tab *chatTab) error {
 	if selected == tab.contextID {
 		return nil
 	}
-	if _, err := worker.chromeEvaluate(ctx, fmt.Sprintf(selectTabExpression, tab.contextID)); err != nil {
+	expr := fmt.Sprintf(selectTabExpression, tab.contextID)
+	if worker.options.Headless && !worker.options.liveView {
+		expr += "; gBrowser.selectedBrowser.renderLayers = true"
+	}
+	if _, err := worker.chromeEvaluate(ctx, expr); err != nil {
 		return fmt.Errorf("选中标签页: %w", err)
 	}
 	if err := worker.client.waitFor(ctx, tab.contextID, `document.visibilityState === 'visible'`, 10*time.Second); err != nil {

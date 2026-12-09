@@ -2,6 +2,8 @@ package aistudio
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -95,9 +97,10 @@ type BoundSession struct {
 
 // AuthExtension 保存 aistudio2api 认证扩展
 type AuthExtension struct {
-	Source AuthSource           `json:"source"`
-	OAuth  *ChromeOAuthMaterial `json:"oauth,omitempty"`
-	Bound  *BoundSession        `json:"bound_session,omitempty"`
+	Source      AuthSource           `json:"source"`
+	OAuth       *ChromeOAuthMaterial `json:"oauth,omitempty"`
+	Bound       *BoundSession        `json:"bound_session,omitempty"`
+	DeviceBound bool                 `json:"device_bound,omitempty"`
 }
 
 const authExtensionKey = "aistudio2api"
@@ -105,10 +108,12 @@ const authExtensionKey = "aistudio2api"
 // SetAuthExtension 写入 aistudio2api 认证扩展
 func (s *StorageState) SetAuthExtension(extension AuthExtension) {
 	raw, _ := json.Marshal(extension)
-	if s.extra == nil {
-		s.extra = make(map[string]json.RawMessage)
+	copied := make(map[string]json.RawMessage, len(s.extra)+1)
+	for key, value := range s.extra {
+		copied[key] = value
 	}
-	s.extra[authExtensionKey] = raw
+	copied[authExtensionKey] = raw
+	s.extra = copied
 }
 
 // AuthExtension 返回 aistudio2api 认证扩展
@@ -124,38 +129,124 @@ func (s StorageState) AuthExtension() (AuthExtension, bool, error) {
 	return extension, true, nil
 }
 
-// HasBoundCookie 表示认证状态包含设备绑定的 __Secure-1PSIDRTS Cookie
+// boundSIDTSMinFieldLength 是 DBSC 设备绑定会话 __Secure-1PSIDTS / __Secure-3PSIDTS 的 protobuf 字段 1 字节下限
+// 约束：DBSC 会话字段 1 为 53 至 55 字节，非绑定会话为 49 至 50 字节或无该 Cookie
+const boundSIDTSMinFieldLength = 52
+
+// HasBoundCookie 表示认证状态包含未分区的设备绑定 __Secure-1PSIDRTS Cookie
 func (s StorageState) HasBoundCookie() bool {
 	for _, cookie := range s.Cookies {
-		if cookie.Name == "__Secure-1PSIDRTS" {
+		if cookie.PartitionKey == "" && cookie.Name == "__Secure-1PSIDRTS" {
 			return true
 		}
 	}
 	return false
 }
 
-// DeviceBoundSession 表示会话带 __Secure-1PSIDRTS 且缺少本地 Chrome OAuth 续签材料，属于约 2 小时内失效的设备绑定副本
-func (s StorageState) DeviceBoundSession() bool {
-	if !s.HasBoundCookie() {
+// isBoundSIDTSValue 判断 sidts- Cookie 值是否具有 DBSC 设备绑定载荷长度
+func isBoundSIDTSValue(value string) bool {
+	encoded, ok := strings.CutPrefix(value, "sidts-")
+	if !ok || len(encoded) < 60 {
 		return false
 	}
+	raw, err := base64.RawURLEncoding.DecodeString(strings.TrimRight(encoded, "="))
+	if err != nil || len(raw) < 2 || raw[0] != 0x0a {
+		return false
+	}
+	length, n := binary.Uvarint(raw[1:])
+	if n <= 0 || int(length) > len(raw)-1-n {
+		return false
+	}
+	return length >= boundSIDTSMinFieldLength
+}
+
+// HasBoundSIDTSCookie 表示认证状态包含未分区的 DBSC 设备绑定 __Secure-1PSIDTS 或 __Secure-3PSIDTS Cookie
+func (s StorageState) HasBoundSIDTSCookie() bool {
+	for _, cookie := range s.Cookies {
+		if cookie.PartitionKey != "" {
+			continue
+		}
+		if (cookie.Name == "__Secure-1PSIDTS" || cookie.Name == "__Secure-3PSIDTS") &&
+			strings.EqualFold(strings.TrimPrefix(cookie.Domain, "."), "google.com") &&
+			isBoundSIDTSValue(cookie.Value) {
+			return true
+		}
+	}
+	return false
+}
+
+// HasUnboundSIDTSCookie 表示认证状态包含未分区的非设备绑定 __Secure-1PSIDTS 或 __Secure-3PSIDTS Cookie
+// 约束：不含 1PSIDTS 的非绑定会话不需要轮换，仅已有非绑定 1PSIDTS 的会话才需定时 RotateCookies 维持新鲜
+func (s StorageState) HasUnboundSIDTSCookie() bool {
+	for _, cookie := range s.Cookies {
+		if cookie.PartitionKey != "" || cookie.Value == "" {
+			continue
+		}
+		if (cookie.Name == "__Secure-1PSIDTS" || cookie.Name == "__Secure-3PSIDTS") &&
+			strings.EqualFold(strings.TrimPrefix(cookie.Domain, "."), "google.com") &&
+			!isBoundSIDTSValue(cookie.Value) {
+			return true
+		}
+	}
+	return false
+}
+
+// HasBoundSessionCookie 表示认证状态包含 __Secure-1PSIDRTS 或 DBSC 载荷长度的 __Secure-1PSIDTS / __Secure-3PSIDTS
+func (s StorageState) HasBoundSessionCookie() bool {
+	return s.HasBoundCookie() || s.HasBoundSIDTSCookie()
+}
+
+// MarkDeviceBound 在缺少 Chrome OAuth 续签材料时持久化设备绑定会话标记，状态发生变化时返回 true
+func (s *StorageState) MarkDeviceBound() bool {
+	extension, exists, err := s.AuthExtension()
+	if err != nil {
+		return false
+	}
+	if exists && extension.OAuth != nil && strings.TrimSpace(extension.OAuth.RefreshToken) != "" {
+		return false
+	}
+	if exists && extension.DeviceBound {
+		return false
+	}
+	extension.DeviceBound = true
+	s.SetAuthExtension(extension)
+	return true
+}
+
+// DeviceBoundSession 表示会话为设备绑定副本且缺少本地 Chrome OAuth 续签材料，约 2 小时内失效
+func (s StorageState) DeviceBoundSession() bool {
 	extension, exists, err := s.AuthExtension()
 	if err == nil && exists && extension.OAuth != nil && strings.TrimSpace(extension.OAuth.RefreshToken) != "" {
 		return false
 	}
-	return true
+	if err == nil && exists && extension.DeviceBound {
+		return true
+	}
+	return s.HasBoundSessionCookie()
+}
+
+// HasLSID 报告认证状态在 accounts.google.com 上是否包含未过期的登录会话 Cookie
+func (s StorageState) HasLSID(now time.Time) bool {
+	if _, ok := s.CookieValue("LSID", "https://accounts.google.com/", now); ok {
+		return true
+	}
+	_, ok := s.CookieValue("__Host-1PLSID", "https://accounts.google.com/", now)
+	return ok
 }
 
 // BoundCookieLifetime 按 Chromium MinimumBoundCookieLifetime 返回 DBSC 会话绑定 Cookie 中最早到期者的剩余时间，缺少或已到期时为 0
 func (s StorageState) BoundCookieLifetime(session BoundSession, now time.Time) time.Duration {
+	if len(session.Credentials) == 0 {
+		return 0
+	}
 	lifetime := time.Duration(1<<63 - 1)
 	for _, name := range session.Credentials {
 		remaining := time.Duration(0)
 		for _, cookie := range s.Cookies {
-			if cookie.Name != name || cookie.Domain != ".google.com" || cookie.Value == "" {
+			if cookie.PartitionKey != "" || cookie.Name != name || !strings.EqualFold(cookie.Domain, ".google.com") || cookie.Value == "" {
 				continue
 			}
-			if cookie.Expires < 0 {
+			if cookie.Expires < 0 || cookie.Expires > 9e9 {
 				remaining = lifetime
 			} else {
 				remaining = max(time.Unix(0, int64(cookie.Expires*1e9)).Sub(now), 0)
@@ -274,34 +365,62 @@ func (s StorageState) CookieHeader(targetURL string, now time.Time) (string, err
 	if err != nil {
 		return "", err
 	}
-	type candidate struct {
-		cookie StateCookie
-		index  int
-	}
-	candidates := make([]candidate, 0, len(s.Cookies))
-	for index, cookie := range s.Cookies {
-		if cookie.Value == "" || cookie.Expires >= 0 && cookie.Expires <= float64(now.UnixNano())/1e9 {
+	nowSec := float64(now.UnixNano()) / 1e9
+	isHTTPS := strings.EqualFold(target.Scheme, "https")
+	host := target.Hostname()
+	reqPath := target.EscapedPath()
+	var idxBuf [64]int
+	indices := idxBuf[:0]
+	samePathLen := true
+	firstPathLen := -1
+	totalLen := 0
+	for index := range s.Cookies {
+		cookie := &s.Cookies[index]
+		if cookie.PartitionKey != "" || cookie.Value == "" || (cookie.Expires >= 0 && cookie.Expires <= nowSec) {
 			continue
 		}
-		if cookie.Secure && !strings.EqualFold(target.Scheme, "https") {
+		if cookie.Secure && !isHTTPS {
 			continue
 		}
-		if !cookieDomainMatches(cookie.Domain, target.Hostname()) || !cookiePathMatches(cookie.Path, target.EscapedPath()) {
+		if !cookieDomainMatches(cookie.Domain, host) || !cookiePathMatches(cookie.Path, reqPath) {
 			continue
 		}
-		candidates = append(candidates, candidate{cookie: cookie, index: index})
-	}
-	sort.SliceStable(candidates, func(left, right int) bool {
-		if len(candidates[left].cookie.Path) == len(candidates[right].cookie.Path) {
-			return candidates[left].index < candidates[right].index
+		if firstPathLen < 0 {
+			firstPathLen = len(cookie.Path)
+		} else if len(cookie.Path) != firstPathLen {
+			samePathLen = false
 		}
-		return len(candidates[left].cookie.Path) > len(candidates[right].cookie.Path)
-	})
-	parts := make([]string, 0, len(candidates))
-	for _, item := range candidates {
-		parts = append(parts, item.cookie.Name+"="+item.cookie.Value)
+		if len(indices) > 0 {
+			totalLen += 2
+		}
+		totalLen += len(cookie.Name) + 1 + len(cookie.Value)
+		indices = append(indices, index)
 	}
-	return strings.Join(parts, "; "), nil
+	if len(indices) == 0 {
+		return "", nil
+	}
+	if !samePathLen {
+		sort.SliceStable(indices, func(left, right int) bool {
+			li, ri := indices[left], indices[right]
+			lp, rp := len(s.Cookies[li].Path), len(s.Cookies[ri].Path)
+			if lp == rp {
+				return li < ri
+			}
+			return lp > rp
+		})
+	}
+	var b strings.Builder
+	b.Grow(totalLen)
+	for i, index := range indices {
+		if i > 0 {
+			b.WriteString("; ")
+		}
+		cookie := &s.Cookies[index]
+		b.WriteString(cookie.Name)
+		b.WriteByte('=')
+		b.WriteString(cookie.Value)
+	}
+	return b.String(), nil
 }
 
 // CookieValue 返回目标 URL 下最具体的同名 Cookie
@@ -310,19 +429,24 @@ func (s StorageState) CookieValue(name string, targetURL string, now time.Time) 
 	if err != nil {
 		return "", false
 	}
+	return s.cookieValueFor(name, target.Hostname(), target.EscapedPath(), strings.EqualFold(target.Scheme, "https"), float64(now.UnixNano())/1e9)
+}
+
+func (s StorageState) cookieValueFor(name, host, reqPath string, isHTTPS bool, nowSec float64) (string, bool) {
 	selectedPath := -1
 	selected := ""
-	for _, cookie := range s.Cookies {
-		if cookie.Name != name || cookie.Value == "" {
+	for index := range s.Cookies {
+		cookie := &s.Cookies[index]
+		if cookie.PartitionKey != "" || cookie.Name != name || cookie.Value == "" {
 			continue
 		}
-		if cookie.Expires >= 0 && cookie.Expires <= float64(now.UnixNano())/1e9 {
+		if cookie.Expires >= 0 && cookie.Expires <= nowSec {
 			continue
 		}
-		if cookie.Secure && !strings.EqualFold(target.Scheme, "https") {
+		if cookie.Secure && !isHTTPS {
 			continue
 		}
-		if !cookieDomainMatches(cookie.Domain, target.Hostname()) || !cookiePathMatches(cookie.Path, target.EscapedPath()) {
+		if !cookieDomainMatches(cookie.Domain, host) || !cookiePathMatches(cookie.Path, reqPath) {
 			continue
 		}
 		if len(cookie.Path) > selectedPath {
@@ -339,16 +463,23 @@ func (s *StorageState) MergeSetCookieHeaders(headers []string, sourceURL string,
 	if err != nil {
 		return err
 	}
+	parsed := make([]*http.Cookie, 0, len(headers))
 	for _, header := range headers {
 		response := http.Response{Header: http.Header{"Set-Cookie": []string{header}}}
 		cookies := response.Cookies()
 		if len(cookies) != 1 {
 			return fmt.Errorf("Set-Cookie 格式无效")
 		}
-		incoming := cookies[0]
-		domain := strings.ToLower(incoming.Domain)
-		if domain == "" {
+		parsed = append(parsed, cookies[0])
+	}
+	for _, incoming := range parsed {
+		rawDomain := strings.ToLower(strings.TrimSpace(incoming.Domain))
+		domainCookie := rawDomain != ""
+		domain := rawDomain
+		if !domainCookie {
 			domain = strings.ToLower(source.Hostname())
+		} else if !strings.HasPrefix(domain, ".") {
+			domain = "." + domain
 		}
 		cookiePath := incoming.Path
 		if cookiePath == "" {
@@ -356,12 +487,16 @@ func (s *StorageState) MergeSetCookieHeaders(headers []string, sourceURL string,
 		}
 		index := -1
 		for existingIndex, existing := range s.Cookies {
-			if existing.Name == incoming.Name && strings.EqualFold(existing.Domain, domain) && existing.Path == cookiePath && existing.PartitionKey == "" {
+			if existing.Name != incoming.Name || existing.Path != cookiePath || existing.PartitionKey != "" {
+				continue
+			}
+			if sameCookieDomain(existing.Domain, domain, domainCookie) {
 				index = existingIndex
 				break
 			}
 		}
-		if incoming.MaxAge < 0 || !incoming.Expires.IsZero() && !incoming.Expires.After(now) {
+		expired := incoming.MaxAge < 0 || (incoming.MaxAge == 0 && !incoming.Expires.IsZero() && !incoming.Expires.After(now))
+		if expired {
 			if index >= 0 {
 				s.Cookies = append(s.Cookies[:index], s.Cookies[index+1:]...)
 			}
@@ -390,6 +525,17 @@ func (s *StorageState) MergeSetCookieHeaders(headers []string, sourceURL string,
 		}
 	}
 	return nil
+}
+
+// sameCookieDomain 比较既有 Cookie 与新 Cookie 的域是否一致；带 Domain 属性的 Cookie 忽略前导点差异
+func sameCookieDomain(existing string, incoming string, domainCookie bool) bool {
+	if strings.EqualFold(existing, incoming) {
+		return true
+	}
+	if !domainCookie {
+		return false
+	}
+	return strings.EqualFold(strings.TrimPrefix(existing, "."), strings.TrimPrefix(incoming, "."))
 }
 
 // MarshalJSON 保留 storage state 的扩展根字段
@@ -446,9 +592,14 @@ func (s *StorageState) UnmarshalJSON(data []byte) error {
 }
 
 func cookieDomainMatches(cookieDomain string, hostname string) bool {
-	domain := strings.TrimPrefix(strings.ToLower(cookieDomain), ".")
-	host := strings.ToLower(hostname)
-	return host == domain || strings.HasSuffix(host, "."+domain)
+	domain := strings.TrimPrefix(cookieDomain, ".")
+	if len(hostname) == len(domain) {
+		return strings.EqualFold(hostname, domain)
+	}
+	if len(hostname) > len(domain) && hostname[len(hostname)-len(domain)-1] == '.' {
+		return strings.EqualFold(hostname[len(hostname)-len(domain):], domain)
+	}
+	return false
 }
 
 func cookiePathMatches(cookiePath string, requestPath string) bool {

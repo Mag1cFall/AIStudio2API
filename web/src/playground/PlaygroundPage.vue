@@ -14,6 +14,7 @@ import { onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, shallowRef
 import { useRoute, useRouter } from 'vue-router'
 import { useConsole } from '@/console'
 import { useI18n } from '@/i18n'
+import { scheduleIdle } from '@/warmup'
 import PlaygroundToolbar from './PlaygroundToolbar.vue'
 import PromptBox from './PromptBox.vue'
 import RunSettings from './RunSettings.vue'
@@ -48,9 +49,12 @@ watch(
   },
   { immediate: true },
 )
+let panesTimer = 0
+let cancelPanesIdle: (() => void) | undefined
 onMounted(() => {
-  if ('requestIdleCallback' in window) requestIdleCallback(loadPanes)
-  else setTimeout(loadPanes)
+  panesTimer = window.setTimeout(() => {
+    cancelPanesIdle = scheduleIdle(loadPanes, 1500)
+  }, 1500)
 })
 
 const promptBox = ref<InstanceType<typeof PromptBox>>()
@@ -139,7 +143,11 @@ onDeactivated(() => {
   active = false
   flush()
 })
-onBeforeUnmount(flush)
+onBeforeUnmount(() => {
+  window.clearTimeout(panesTimer)
+  cancelPanesIdle?.()
+  flush()
+})
 
 // newChat 与官网一致打开保留当前系统指令的新对话
 function newChat(): void {

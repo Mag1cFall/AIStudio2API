@@ -69,7 +69,7 @@ func (s *server) storeInteraction(request interactionRequest, previous responseH
 		inputSteps = interactionInputSteps(request.Input)
 	}
 	interaction := &interactionRecord{object: encoded, input: inputSteps, upstream: result.interactionID, account: result.accountID, agent: result.providerModel, stream: request.stream}
-	s.responseStates.Store(id, previous, result, responseState{Contents: current, Interaction: interaction})
+	s.responseStates.Store(id, previous, result, responseState{Contents: current, ToolSteps: request.toolSteps, Interaction: interaction})
 }
 
 // interactionInputSteps 把请求输入整理为输入步骤，连续的内容项合并为一个 user_input 步骤
