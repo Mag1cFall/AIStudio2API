@@ -76,8 +76,9 @@ watch(
     window.clearTimeout(filling)
     detached = false
     renderBatch = 1
-    // 长对话的末尾一批也在下一帧之后渲染，不与打开对话时的页面更新挤在同一个任务里
-    firstShown.value = turns.length > renderBatch ? turns.length : 0
+    // 长对话的末尾一批也在下一帧之后渲染，不与打开对话时的页面更新挤在同一个任务里；正在生成的末尾轮次尚无内容，不计入已有轮次
+    const settled = session.running ? turns.length - 1 : turns.length
+    firstShown.value = settled > renderBatch ? turns.length : 0
     if (firstShown.value > 0) scheduleFill(true)
     else void nextTick(() => follow(true))
   },

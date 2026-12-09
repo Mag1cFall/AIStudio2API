@@ -3,9 +3,12 @@ package aistudio
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"slices"
+	"strings"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/camoufoxnative"
 )
@@ -40,11 +43,49 @@ func (c *Client) ApplyPageCatalog(ctx context.Context, accountID string, page ca
 	if err != nil {
 		return BenefitTierFree, nil, err
 	}
+	if source := withInteractionModels(catalog.source, page.InteractionModels, page.InteractionBackground); source != nil {
+		if catalog, err = parseModelCatalog(bytes.NewReader(source)); err != nil {
+			return BenefitTierFree, nil, err
+		}
+	}
 	catalog.bundle = page.Bundle
 	c.setBenefitTier(accountID, tier)
 	c.setModelCatalog(accountID, catalog)
 	c.assistants.setBuildAgencyFlag(accountID, page.BuildAgency)
 	return tier, cloneModels(catalog.models), nil
+}
+
+// withInteractionModels 按官网前端 _.oFb 的做法，为 ListModels 中没有 field 79、名称在 names 里的模型补上 kind 为 2 的 InteractionConfig，background 为其后台任务标志；没有模型被补上时返回 nil
+func withInteractionModels(listModels []byte, names []string, background bool) []byte {
+	var root, rows []json.RawMessage
+	if len(names) == 0 || json.Unmarshal(listModels, &root) != nil || len(root) == 0 || json.Unmarshal(root[0], &rows) != nil {
+		return nil
+	}
+	config := json.RawMessage(fmt.Sprintf("[null,null,%t,2]", background))
+	changed := false
+	for index, raw := range rows {
+		var row []json.RawMessage
+		var name string
+		if json.Unmarshal(raw, &row) != nil || len(row) == 0 || json.Unmarshal(row[0], &name) != nil ||
+			!slices.ContainsFunc(names, func(listed string) bool { return strings.TrimSpace(listed) == name }) {
+			continue
+		}
+		if len(row) > 78 && !isJSONNull(row[78]) {
+			continue
+		}
+		for len(row) <= 78 {
+			row = append(row, json.RawMessage("null"))
+		}
+		row[78] = config
+		rows[index], _ = json.Marshal(row)
+		changed = true
+	}
+	if !changed {
+		return nil
+	}
+	root[0], _ = json.Marshal(rows)
+	source, _ := json.Marshal(root)
+	return source
 }
 
 // acceptTerms 按页面载入时的 GetLoggingContext 响应在账户尚未同意条款时发送 AcceptTerms，并记下账户已同意

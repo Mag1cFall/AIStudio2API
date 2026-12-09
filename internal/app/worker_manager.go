@@ -414,6 +414,9 @@ const workerIdleTimeout = 5 * time.Minute
 // boundRenewInterval 为后台检查常驻 Worker DBSC 绑定会话剩余有效期的间隔
 var boundRenewInterval = 30 * time.Second
 
+// backgroundRenewTimeout 为后台巡检中单个账户执行一次会话刷新或轮换的超时上限，沿用 oauthClientTimeout
+var backgroundRenewTimeout = 30 * time.Second
+
 // renewBoundSessions 定期在常驻 Worker 的 DBSC 绑定 Cookie 到期前于后台刷新并推给页面
 func (manager *accountWorkerManager) renewBoundSessions(interval time.Duration) {
 	ticker := time.NewTicker(interval)
@@ -425,6 +428,46 @@ func (manager *accountWorkerManager) renewBoundSessions(interval time.Duration) 
 			return
 		case <-ticker.C:
 			manager.renewBoundOnce(rejected)
+			manager.renewUnboundOnce()
+		}
+	}
+}
+
+// renewUnboundOnce 仅对当前运行中的 SpiderMonkey 非设备绑定 Worker 在页面空闲期执行到期的 RotateCookies 轮换；Camoufox 后端与未运行的冷备账户不由 Go 侧后台轮换
+func (manager *accountWorkerManager) renewUnboundOnce() {
+	if manager.refresher == nil || manager.pool == nil {
+		return
+	}
+	warm := manager.WarmAccountIDs()
+	if len(warm) == 0 {
+		return
+	}
+	for _, accountID := range warm {
+		if manager.lifecycle.Err() != nil {
+			return
+		}
+		manager.mu.RLock()
+		account := manager.accounts[accountID]
+		manager.mu.RUnlock()
+		if account == nil {
+			continue
+		}
+		account.mu.Lock()
+		worker := account.worker
+		generation := account.generation.Load()
+		label := account.label
+		account.mu.Unlock()
+		if worker == nil || !worker.IsSpiderMonkey() {
+			continue
+		}
+		rotateCtx, cancel := context.WithTimeout(manager.lifecycle, backgroundRenewTimeout)
+		err := manager.refresher.renewUnboundWorker(rotateCtx, accountID, generation, worker.PageLoadedAt(), worker.RotateSessionCookies)
+		cancel()
+		if err != nil {
+			if manager.lifecycle.Err() != nil {
+				return
+			}
+			manager.requests.log(label, "WARN", "后台轮换非绑定会话 Cookie 失败", "error", err)
 		}
 	}
 }
@@ -449,7 +492,9 @@ func (manager *accountWorkerManager) renewBoundOnce(rejected map[string]uint64) 
 		if rejectedGen, ok := rejected[accountID]; ok && rejectedGen == generation {
 			continue
 		}
-		err := manager.refresher.ensureBoundAccount(manager.lifecycle, accountID)
+		renewCtx, cancel := context.WithTimeout(manager.lifecycle, backgroundRenewTimeout)
+		err := manager.refresher.ensureBoundAccount(renewCtx, accountID)
+		cancel()
 		if err == nil {
 			delete(rejected, accountID)
 			continue
@@ -639,6 +684,59 @@ func (manager *accountWorkerManager) WorkerGeneration(accountID string) uint64 {
 		return 0
 	}
 	return account.generation.Load()
+}
+
+// currentWorkerGeneration 返回账户当前运行中 Worker 的版本号，没有运行中 Worker 时 ok 为 false
+func (manager *accountWorkerManager) currentWorkerGeneration(accountID string) (uint64, bool) {
+	manager.mu.RLock()
+	account := manager.accounts[accountID]
+	manager.mu.RUnlock()
+	if account == nil {
+		return 0, false
+	}
+	account.mu.Lock()
+	running := account.worker != nil
+	generation := account.generation.Load()
+	account.mu.Unlock()
+	return generation, running
+}
+
+// WorkerBrowserStorageState 返回账户当前运行中 Worker 的浏览器 Cookie 状态与版本号，没有运行中 Worker 时 running 为 false
+func (manager *accountWorkerManager) WorkerBrowserStorageState(ctx context.Context, accountID string) (aistudio.StorageState, uint64, bool, error) {
+	manager.mu.RLock()
+	account := manager.accounts[accountID]
+	manager.mu.RUnlock()
+	if account == nil {
+		return aistudio.StorageState{}, 0, false, nil
+	}
+	account.mu.Lock()
+	worker := account.worker
+	generation := account.generation.Load()
+	account.mu.Unlock()
+	if worker == nil {
+		return aistudio.StorageState{}, generation, false, nil
+	}
+	state, err := worker.BrowserStorageState(ctx)
+	return state, generation, true, err
+}
+
+// ResetForGeneration 在调用方已持有认证刷新窗口时，仅关闭版本号仍为 generation 的运行中 Worker
+func (manager *accountWorkerManager) ResetForGeneration(accountID string, generation uint64) error {
+	manager.mu.RLock()
+	account := manager.accounts[accountID]
+	manager.mu.RUnlock()
+	if account == nil {
+		return nil
+	}
+	account.startupMu.Lock()
+	defer account.startupMu.Unlock()
+	account.mu.Lock()
+	defer account.mu.Unlock()
+	if account.worker == nil || account.generation.Load() != generation {
+		return nil
+	}
+	account.worker.Retire()
+	return manager.stopAccountWorker(account, "cookie_recovery")
 }
 
 // ResetIfGeneration 等待活动请求结束后仅关闭产生当前失败的 Worker
@@ -986,6 +1084,11 @@ func (manager *accountWorkerManager) PageCatalog(ctx context.Context, accountID 
 			return worker.PageCatalog(), nil
 		}
 		generation := authGeneration(ctx)
+		var workerGen uint64
+		var hadWorker bool
+		if manager.refresher != nil {
+			workerGen, hadWorker = manager.refresher.currentWorkerGeneration(ctx)
+		}
 		var err error
 		if manager.refresher != nil {
 			err = manager.refresher.ensureBoundAccount(ctx, accountID)
@@ -999,8 +1102,16 @@ func (manager *accountWorkerManager) PageCatalog(ctx context.Context, accountID 
 		if !aistudio.DefinitiveAuthenticationFailure(err) || manager.refresher == nil {
 			return camoufoxnative.PageCatalog{}, err
 		}
-		if err := manager.refresher.Recover(ctx, err, generation); err != nil {
-			return camoufoxnative.PageCatalog{}, &accountWorkerInitError{err: err, authHandled: true}
+		recovered, recoverErr := manager.refresher.recoverWorkerFromDisk(ctx, generation, workerGen, hadWorker)
+		if recoverErr != nil {
+			return camoufoxnative.PageCatalog{}, &accountWorkerInitError{
+				err: manager.refresher.markAuthenticationRequired(ctx, errors.Join(err, recoverErr)), authHandled: true,
+			}
+		}
+		if !recovered {
+			if err := manager.refresher.Recover(ctx, err, generation); err != nil {
+				return camoufoxnative.PageCatalog{}, &accountWorkerInitError{err: err, authHandled: true}
+			}
 		}
 	}
 	preparer, err := manager.ensureWorker(ctx, accountID, "", true, !aistudio.ResidentCatalog(ctx))

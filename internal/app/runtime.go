@@ -202,6 +202,8 @@ type trackedService struct {
 	catalogRoundDone chan struct{}
 	// catalogRoundWake 让巡检循环立即开始请求缺少模型时排定的一轮
 	catalogRoundWake chan struct{}
+	// missingModelProbes 是各模型名最近一次因目录缺少它而重新读取一个账户目录的时间，由 catalogRoundMu 保护
+	missingModelProbes map[string]time.Time
 	// firstEventPolicy 是保存设置后立即替换的首字超时与备用请求策略快照
 	firstEventPolicy atomic.Pointer[firstEventPolicy]
 	// hedges 是正在进行的备用请求数
@@ -268,7 +270,7 @@ func newTrackedService(
 	catalog := service.(modelCatalogService)
 	tracked := &trackedService{
 		lifecycle: lifecycle, service: service, catalog: catalog, pool: pool, requests: requests, workers: workers,
-		modelRetries: make(map[string]struct{}), catalogRoundWake: make(chan struct{}, 1),
+		modelRetries: make(map[string]struct{}), catalogRoundWake: make(chan struct{}, 1), missingModelProbes: make(map[string]time.Time),
 		publishStatus: func() {}, shortQuotaRefreshAt: make(map[string]time.Time),
 		shortQuotaRefreshInterval: defaultShortQuotaRefreshInterval,
 	}
@@ -369,6 +371,11 @@ func (service *trackedService) ApplyHotConfig(cfg config.Config) {
 	}
 	service.visibility.Store(modelVisibilityOf(cfg))
 	service.pool.SetGenerateContentAccounts(config.AccountList(cfg.GenerateContentAccounts))
+	if cfg.BuildChatModels {
+		service.pool.SetBuildChatAccounts(config.AccountList(cfg.BuildChatAccounts))
+	} else {
+		service.pool.SetBuildChatAccounts(nil)
+	}
 	if cfg.InitTimeout > 0 {
 		if service.workers != nil {
 			service.workers.SetInitTimeout(cfg.InitTimeout)
@@ -1400,19 +1407,31 @@ func (service *trackedService) catalogModelID(ctx context.Context, model string)
 	return service.pool.CanonicalModelID(model)
 }
 
-// awaitCatalogModel 在进行中的一轮目录读取期间等到账户目录出现 model、这一轮结束或等满 REQUEST_TIMEOUT；没有进行中的一轮且距上一轮开始已超过 10 分钟时让巡检循环立即开始一轮
+// awaitCatalogModel 在进行中的一轮目录读取期间等到账户目录出现 model、这一轮结束或等满 REQUEST_TIMEOUT；没有进行中的一轮时，距上一轮开始已超过 10 分钟就让巡检循环立即开始，否则在后台按 probeMissingModel 重新读取一个账户的目录并同样等待，同一模型名 10 分钟内只读取一次
+// 约束：后台读取不随发起请求取消，由 refreshAccountState 的 REQUEST_TIMEOUT 与服务生命周期结束
 func (service *trackedService) awaitCatalogModel(ctx context.Context, model string) {
 	service.catalogRoundMu.Lock()
 	done := service.catalogRoundDone
-	if done == nil && !service.catalogRoundAt.IsZero() && time.Since(service.catalogRoundAt) >= missingModelCatalogInterval {
-		done = make(chan struct{})
-		service.catalogRoundDone = done
-		select {
-		case service.catalogRoundWake <- struct{}{}:
-		default:
+	probe := false
+	if now := time.Now(); done == nil && !service.catalogRoundAt.IsZero() {
+		switch {
+		case now.Sub(service.catalogRoundAt) >= missingModelCatalogInterval:
+			done = make(chan struct{})
+			select {
+			case service.catalogRoundWake <- struct{}{}:
+			default:
+			}
+		case now.Sub(service.missingModelProbes[model]) >= missingModelCatalogInterval:
+			maps.DeleteFunc(service.missingModelProbes, func(_ string, at time.Time) bool { return now.Sub(at) >= missingModelCatalogInterval })
+			service.missingModelProbes[model] = now
+			done, probe = make(chan struct{}), true
 		}
+		service.catalogRoundDone = done
 	}
 	service.catalogRoundMu.Unlock()
+	if probe {
+		go service.probeMissingModel(context.WithoutCancel(ctx), model, done)
+	}
 	if done == nil {
 		return
 	}
@@ -1431,6 +1450,20 @@ func (service *trackedService) awaitCatalogModel(ctx context.Context, model stri
 		case <-changed:
 		}
 	}
+}
+
+// probeMissingModel 重新读取权益最高的一个可调度账户的目录：读到 model 时让巡检循环立即为其余账户读一轮并由它结束 done，否则结束 done
+func (service *trackedService) probeMissingModel(ctx context.Context, model string, done chan struct{}) {
+	if accountIDs := service.modelCatalogAccountIDs(); len(accountIDs) > 0 {
+		if _, err := service.refreshAccountState(ctx, accountIDs[0], true); err == nil && !service.pool.MissingModel(model) {
+			select {
+			case service.catalogRoundWake <- struct{}{}:
+			default:
+			}
+			return
+		}
+	}
+	service.endCatalogRound(done)
 }
 
 // awaitCatalogSync 在进行中的一轮目录读取还有启用账户没有目录时，等到账户池变化或这一轮结束并返回 true；没有这样的一轮或 ctx 结束时返回 false
@@ -3054,6 +3087,9 @@ func (service *trackedService) continuationAccount(ctx context.Context, requestI
 	if !cooling {
 		cooldown, cooling = aistudio.AccountRejectionCooldown(err)
 	}
+	if !cooling {
+		cooldown, cooling = aistudio.RegionRejectionCooldown(err)
+	}
 	if cooling {
 		if _, stateErr := service.markQuotaCooldown(requestID, modelID, current, cooldown); stateErr != nil {
 			return nil, stateErr
@@ -3266,6 +3302,12 @@ func (service *trackedService) settleAttempt(
 	denial := aistudio.RestrictionDenial(err)
 	if denial != nil {
 		if stateErr := service.pool.MarkRestricted(accountID, denial); stateErr != nil {
+			err = errors.Join(err, stateErr)
+			retryable = false
+		}
+	}
+	if region, unsupported := aistudio.RegionRejectionCooldown(err); unsupported {
+		if _, stateErr := service.markQuotaCooldown(requestID, modelID, lease, region); stateErr != nil {
 			err = errors.Join(err, stateErr)
 			retryable = false
 		}
@@ -3493,8 +3535,9 @@ func retryableGenerateAccountError(ctx context.Context, err error) bool {
 	if !errors.As(err, &rpcError) {
 		return false
 	}
-	return rpcError.StatusCode == http.StatusUnauthorized || rpcError.StatusCode == http.StatusForbidden || rpcError.StatusCode == http.StatusNotFound ||
-		rpcError.StatusCode == http.StatusTooManyRequests || rpcError.StatusCode >= http.StatusInternalServerError
+	status := rpcError.HTTPStatus()
+	return status == http.StatusUnauthorized || status == http.StatusForbidden || status == http.StatusNotFound ||
+		status == http.StatusTooManyRequests || status >= http.StatusInternalServerError
 }
 
 func (service *trackedService) lifecycleRequestContext(ctx context.Context) (context.Context, context.CancelFunc) {
@@ -3832,7 +3875,7 @@ func (service *trackedService) forwardEvents(
 	}
 }
 
-// settleStreamError 按首个事件之前的规则处理首个事件之后的上游错误：认证失败时确认账户会话，服务受限时标记账户，权限拒绝时冷却账户，403 协议错误码 7 与 401 改为账户暂时不可用的 503
+// settleStreamError 按首个事件之前的规则处理首个事件之后的上游错误：认证失败时确认账户会话，服务受限时标记账户，权限拒绝与地区不支持时冷却账户，403 协议错误码 7 与 401 改为账户暂时不可用的 503
 func (service *trackedService) settleStreamError(requestCtx context.Context, requestID string, modelID string, lease *aistudio.AccountLease, err error) error {
 	if aistudio.DefinitiveAuthenticationFailure(err) {
 		if stateErr := lease.ConfirmAuthenticationFailure(requestCtx, err); stateErr != nil {
@@ -3848,6 +3891,11 @@ func (service *trackedService) settleStreamError(requestCtx context.Context, req
 	if rejection, rejected := aistudio.AccountRejectionCooldown(err); rejected {
 		var stateErr error
 		if until, stateErr = service.markQuotaCooldown(requestID, modelID, lease, rejection); stateErr != nil {
+			return errors.Join(err, stateErr)
+		}
+	}
+	if region, unsupported := aistudio.RegionRejectionCooldown(err); unsupported {
+		if _, stateErr := service.markQuotaCooldown(requestID, modelID, lease, region); stateErr != nil {
 			return errors.Join(err, stateErr)
 		}
 	}

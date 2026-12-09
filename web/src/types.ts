@@ -515,6 +515,8 @@ export interface ServiceConfig {
   hide_models: string
   // generate_content_accounts 是逗号分隔、被迁移到任务接口的模型改走 GenerateContent 的账户 ID
   generate_content_accounts: string
+  // build_chat_accounts 是逗号分隔、专用于 -build 对话模型的账户 ID
+  build_chat_accounts: string
   // sillytavern_api_keys 是逗号分隔、For SillyTavern 各项生效的 API key，为空时对全部 key 生效
   sillytavern_api_keys: string
   environment: string[]

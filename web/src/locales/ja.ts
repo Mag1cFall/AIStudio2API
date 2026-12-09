@@ -2201,6 +2201,10 @@ export const messages: Record<TranslationKey, string> = {
   'settings.buildChatProtocolAuto': '自動（公式サイトに合わせる）',
   'settings.buildChatProtocolAgency': '新プロトコル',
   'settings.buildChatProtocolLegacy': '旧プロトコル',
+  'settings.buildChatAccounts': 'Build チャット専用のアカウント',
+  'settings.buildChatAccountsHelp':
+    '選択したアカウントは -build モデルの応答だけに使われ、ほかのモデルはこれらのアカウントを使わなくなります。-build モデルを使うアカウントは Google に制限されるおそれがあるため、普段使うアカウントと分けておけます',
+  'settings.buildChatAccountsNone': '分けない（すべてのアカウントで共用）',
   'settings.generateContentAccounts': '移行済みアカウントで従来の送信方法を使う',
   'settings.generateContentAccountsHelp':
     'Google は一部のアカウントで Gemini 4 などのモデルをバックグラウンドタスクで応答する方式に変えており、本サービスは公式サイトと同じ方法で送信します。選択したアカウントでは、これらのモデルのリクエストを移行前の方法で送信します。まだ移行されていないアカウントも事前に選択できます',

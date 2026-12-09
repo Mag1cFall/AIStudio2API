@@ -23,8 +23,9 @@
       storage: {},
       blobURLs: new Map(),
       topAPI: null,
-      notifiers: new Map(),
-      reporters: new Map(),
+      notifiers: new WeakMap(),
+      reporters: new WeakMap(),
+      listenerCounts: Object.create(null),
       rejections: { pending: [], handled: [], notified: new Map() },
     };
     // 各接口默认值在首次读取时由宿主的只读形状表解析
@@ -177,11 +178,6 @@
     }
     return set.has(target);
   };
-  let resolver = null;
-  // materialize 在接口原型首次被访问或枚举时一次性定义其成员
-  const materialize = (object, id) => {
-    resolver(object, id);
-  };
   // orderKeys 把自有字符串键从首个与 names 顺序不同的位置起按 names 顺序重新定义
   const orderKeys = (object, names) => {
     const wanted = new Set(names);
@@ -226,12 +222,16 @@
     installDOM,
     shape: shared.shape,
     brands,
-    isA: (iface, target) => isA(String(iface), String(target)),
+    listenerCounts: shared.listenerCounts,
+    isA: (iface, target) => isA(typeof iface === 'string' ? iface : String(iface), typeof target === 'string' ? target : String(target)),
     brandCheck(self, iface) {
       if (self === undefined || self === null) self = g;
       if (typeof self !== 'object' && typeof self !== 'function') return null;
       const brand = brands.get(self);
-      if (brand && brand.iface !== undefined && isA(String(brand.iface), String(iface))) return brand;
+      if (!brand) return null;
+      const bi = brand.iface;
+      if (bi === iface) return brand;
+      if (bi !== undefined && isA(typeof bi === 'string' ? bi : String(bi), typeof iface === 'string' ? iface : String(iface))) return brand;
       return null;
     },
     storage: shared.storage,
@@ -255,10 +255,6 @@
     callListener: natives.callListener,
     digest: (name, data) => natives.digest(String(name), data),
     encodingName: label => natives.encodingName(String(label)),
-    templatedObject(id, proto) {
-      return natives.templateObject(proto, object => materialize(object, id));
-    },
-    setTemplateResolver(resolve) { resolver = resolve; },
     parseURL: (text, base) => record(natives.parseURL(String(text), base === undefined ? undefined : String(base))),
     updateURL: (href, field, value) => record(natives.updateURL(String(href), String(field), String(value))),
     randomUUID: () => natives.randomUUID(),

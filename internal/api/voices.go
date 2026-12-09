@@ -364,6 +364,8 @@ func (s *server) handleVoiceCreate(w http.ResponseWriter, r *http.Request) {
 			voiceMetadata
 			Prompted   *promptedVoice  `json:"prompted"`
 			Replicated json.RawMessage `json:"replicated"`
+			// BaseVoice 与 prompted.base_voice 等价，两处都给出时取 prompted.base_voice
+			BaseVoice string `json:"base_voice"`
 		} `json:"voice"`
 	}
 	if err := decodeJSON(r, &request); err != nil {
@@ -383,10 +385,10 @@ func (s *server) handleVoiceCreate(w http.ResponseWriter, r *http.Request) {
 		writeGeminiError(w, http.StatusBadRequest, "INVALID_ARGUMENT", `voice.type must be "prompted" or "replicated".`)
 		return
 	}
-	input, remix := "", ""
+	input, remix := "", voiceID(request.Voice.BaseVoice)
 	if request.Voice.Prompted != nil {
 		input = strings.TrimSpace(request.Voice.Prompted.Input)
-		remix = voiceID(request.Voice.Prompted.BaseVoice)
+		remix = voiceID(cmp.Or(request.Voice.Prompted.BaseVoice, request.Voice.BaseVoice))
 	}
 	if input == "" {
 		writeGeminiError(w, http.StatusBadRequest, "INVALID_ARGUMENT", "voice.prompted.input is required.")

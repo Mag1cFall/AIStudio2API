@@ -421,11 +421,12 @@ func (t *MakerSuiteHTTPTransport) Do(ctx context.Context, rpc RPCRequest) (*RPCR
 		return response, nil
 	}
 	var headers http.Header
+	var flightGen uint64
 	var err error
 	if lease != nil {
 		_, headers, err = prepareProtocolHeaders(ctx, lease, rpc, t.signer, t.headers, t.now(), true)
 	} else {
-		_, headers, err = prepareProtocolHeadersForAccount(ctx, t.pool, account, rpc, t.signer, t.headers, t.now(), true)
+		_, flightGen, headers, err = prepareProtocolHeadersForAccount(ctx, t.pool, account, rpc, t.signer, t.headers, t.now(), true)
 	}
 	if err != nil {
 		return nil, releaseOnError(err)
@@ -448,7 +449,7 @@ func (t *MakerSuiteHTTPTransport) Do(ctx context.Context, rpc RPCRequest) (*RPCR
 		if lease != nil {
 			mergeErr = lease.MergeSetCookieHeaders(setCookies, rpc.URL, t.now())
 		} else {
-			mergeErr = t.pool.mergeSetCookieHeaders(account, setCookies, rpc.URL, t.now())
+			_, mergeErr = t.pool.mergeSetCookieHeadersFor(account, true, flightGen, setCookies, rpc.URL, t.now())
 		}
 		if mergeErr != nil {
 			_ = response.Body.Close()
@@ -611,12 +612,13 @@ func prepareProtocolHeadersForAccount(
 	provider ProtocolHeaderProvider,
 	now time.Time,
 	includeCookie bool,
-) (StorageState, http.Header, error) {
-	state, err := pool.reloadStorageState(account)
+) (StorageState, uint64, http.Header, error) {
+	state, generation, err := pool.reloadStorageStateWithGeneration(account)
 	if err != nil {
-		return StorageState{}, nil, fmt.Errorf("读取账户 storage state: %w", err)
+		return StorageState{}, 0, nil, fmt.Errorf("读取账户 storage state: %w", err)
 	}
-	return buildProtocolHeaders(ctx, account, state, rpc, signer, provider, now, includeCookie)
+	builtState, headers, err := buildProtocolHeaders(ctx, account, state, rpc, signer, provider, now, includeCookie)
+	return builtState, generation, headers, err
 }
 
 func buildProtocolHeaders(

@@ -226,8 +226,11 @@ func (e *RPCError) ContextOverflow() bool {
 	return e.StatusCode == http.StatusBadRequest && strings.Contains(e.Message, "input token count exceeds the maximum number of tokens allowed")
 }
 
-// accessDenial 返回官网对该 403、协议错误码 7 的消息跳转的拒绝原因，其他错误返回 nil
+// accessDenial 返回官网对该 403、协议错误码 7 的消息跳转的拒绝原因，生成请求以 400、协议错误码 9 报告出口地区不受支持时返回地区原因，其他错误返回 nil
 func (e *RPCError) accessDenial() *camoufoxnative.AccessDenial {
+	if e.StatusCode == http.StatusBadRequest && e.Code == 9 && e.Message == "User location is not supported for the API use." {
+		return &camoufoxnative.AccessDenial{Err: camoufoxnative.ErrRegionNotSupported, URL: camoufoxnative.AvailableRegionsURL}
+	}
 	if e.StatusCode != http.StatusForbidden || e.Code != 7 {
 		return nil
 	}
@@ -265,8 +268,11 @@ func (e *RPCError) Unwrap() error {
 	return nil
 }
 
-// HTTPStatus 返回上游 HTTP 状态
+// HTTPStatus 返回上游 HTTP 状态，上游以 400 报告出口地区不受支持时与页面载入阶段的地区拒绝同为 403
 func (e *RPCError) HTTPStatus() int {
+	if e.StatusCode == http.StatusBadRequest && e.accessDenial() != nil {
+		return http.StatusForbidden
+	}
 	return e.StatusCode
 }
 

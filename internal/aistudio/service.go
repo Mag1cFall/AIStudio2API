@@ -302,19 +302,21 @@ func (t *WorkerProtectedTransport) doPrepared(
 		}
 		break
 	}
-	saving := &cookieSavingBody{ReadCloser: response.Body, done: make(chan struct{}), ctx: ctx, finish: response.finishCall}
-	go func() {
-		defer close(saving.done)
-		browserState, err := worker.BrowserStorageState(ctx)
-		if err != nil {
-			saving.err = fmt.Errorf("导出浏览器 Cookie: %w", err)
-			return
-		}
-		if err := lease.ReplaceCookies(browserState.Cookies); err != nil {
-			saving.err = fmt.Errorf("保存浏览器 Cookie: %w", err)
-		}
-	}()
-	response.Body = saving
+	if response.StatusCode != http.StatusUnauthorized {
+		saving := &cookieSavingBody{ReadCloser: response.Body, done: make(chan struct{}), ctx: ctx, finish: response.finishCall}
+		go func() {
+			defer close(saving.done)
+			browserState, err := worker.BrowserStorageState(ctx)
+			if err != nil {
+				saving.err = fmt.Errorf("导出浏览器 Cookie: %w", err)
+				return
+			}
+			if err := lease.ReplaceCookies(browserState.Cookies); err != nil {
+				saving.err = fmt.Errorf("保存浏览器 Cookie: %w", err)
+			}
+		}()
+		response.Body = saving
+	}
 	reportRequestPhase(ctx, RequestPhaseStreaming)
 	return response, nil
 }

@@ -36,6 +36,8 @@ const fill = computed(
   --slider-primary: #777779;
   --slider-surface-variant: #e2e2e6;
   --slider-track: color-mix(in srgb, var(--slider-surface-variant) 24%, transparent);
+  /* 1×1 实色位图填充已选轨段，避免 WebKit 滑轨触发 4x MSAA 线性渐变着色器编译 */
+  --slider-fill-img: url('data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mMoL6/8DwAFNwJnCoBA9wAAAABJRU5ErkJggg==');
   display: block;
   width: 100%;
   height: 24px;
@@ -49,6 +51,7 @@ const fill = computed(
 :root[data-theme='dark'] .ms-slider-input {
   --slider-primary: #ababab;
   --slider-surface-variant: #444748;
+  --slider-fill-img: url('data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNYvXr1fwAHBwMB+0VHigAAAABJRU5ErkJggg==');
 }
 
 .ms-slider-input:disabled {
@@ -59,11 +62,10 @@ const fill = computed(
 .ms-slider-input::-webkit-slider-runnable-track {
   height: 4px;
   border-radius: 2px;
-  background: linear-gradient(
-    to right,
-    var(--slider-primary) var(--slider-fill),
-    var(--slider-track) var(--slider-fill)
-  );
+  background-color: var(--slider-track);
+  background-image: var(--slider-fill-img);
+  background-repeat: no-repeat;
+  background-size: var(--slider-fill) 100%;
 }
 
 .ms-slider-input::-moz-range-track {

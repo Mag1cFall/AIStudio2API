@@ -19,6 +19,7 @@ import (
 	"strings"
 	"sync"
 	"text/tabwriter"
+	"time"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
 	"github.com/Mag1cFall/AIStudio2API/internal/api"
@@ -269,6 +270,9 @@ func importStorageState(ctx context.Context, target accountTarget, options setup
 	if _, err := aistudio.NewSigner().Authorization(state); err != nil {
 		return fmt.Errorf("认证状态无法用于 AI Studio: %w", err)
 	}
+	if state.HasBoundSessionCookie() {
+		state.MarkDeviceBound()
+	}
 	label := ""
 	if extension, exists, err := state.AuthExtension(); err != nil {
 		return err
@@ -305,6 +309,9 @@ func importCookies(ctx context.Context, target accountTarget, options setupOptio
 	}
 	if _, err := aistudio.NewSigner().Authorization(state); err != nil {
 		return fmt.Errorf("认证状态无法用于 AI Studio: %w", err)
+	}
+	if state.HasBoundSessionCookie() {
+		state.MarkDeviceBound()
 	}
 	email := ""
 	if len(options.emails) == 1 {
@@ -515,10 +522,18 @@ func parseSetupFlags(args []string, cfg config.Config) (setupOptions, error) {
 		storageState: strings.TrimSpace(*storageState), login: *login,
 		chromeRoot: strings.TrimSpace(*chromeRoot), profiles: profiles, emails: emails,
 		proxy:  strings.TrimSpace(*proxy),
-		locale: strings.TrimSpace(*locale), timezone: strings.TrimSpace(*timezone),
+		locale: strings.TrimSpace(*locale), timezone: aistudio.NormalizeTimezone(*timezone),
 		authUser: *authUser,
 		token:    strings.TrimSpace(*token),
 		renew:    *renew,
+	}
+	if strings.TrimSpace(*timezone) != "" {
+		if options.timezone == "" || strings.EqualFold(options.timezone, "local") {
+			return setupOptions{}, fmt.Errorf("账户 timezone 无效: %q", *timezone)
+		}
+		if _, err := time.LoadLocation(options.timezone); err != nil {
+			return setupOptions{}, fmt.Errorf("账户 timezone 无效: %q", *timezone)
+		}
 	}
 	options.egress = options.proxy
 	if proxies := config.ProxyList(cfg.Proxy); options.egress == "" && len(proxies) > 0 {

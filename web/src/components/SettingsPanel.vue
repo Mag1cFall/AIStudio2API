@@ -118,6 +118,7 @@ const sections: {
       'build_native_nonstream',
       'build_chat_models',
       'build_chat_protocol',
+      'build_chat_accounts',
       'generate_content_accounts',
       'init_timeout',
       'request_timeout',
@@ -459,6 +460,14 @@ const sillyTavernKeysLabel = computed(() => {
 // migratedAccounts 是模型目录中有模型被 Google 迁移到任务接口的账户
 const migratedAccounts = computed(() =>
   props.accounts.filter((account) => (account.migrated_models?.length ?? 0) > 0),
+)
+
+// buildChatAccounts 是表单中专用于 -build 对话模型的账户 ID，只保留号池中现有的账户
+const buildChatAccounts = computed(() =>
+  (form.build_chat_accounts ?? '')
+    .split(',')
+    .map((id) => id.trim())
+    .filter((id) => props.accounts.some((account) => account.id === id)),
 )
 
 // generateContentAccounts 是表单中迁移模型改走 GenerateContent 的账户 ID
@@ -1278,6 +1287,28 @@ async function saveConfig(): Promise<void> {
                 <option value="agency">{{ t('settings.buildChatProtocolAgency') }}</option>
                 <option value="legacy">{{ t('settings.buildChatProtocolLegacy') }}</option>
               </UiSelect>
+            </SettingRow>
+            <SettingRow
+              v-if="form.build_chat_models && accounts.length > 0"
+              :label="t('settings.buildChatAccounts')"
+              group-id="setting-build-chat-accounts"
+              :description="t('settings.buildChatAccountsHelp')"
+              effect="immediate"
+              :changed="changedFields.has('build_chat_accounts')"
+              :env="environmentKey('build_chat_accounts')"
+            >
+              <div role="group" aria-labelledby="setting-build-chat-accounts-label">
+                <AccountFilterMenu
+                  field
+                  :class="inputClass"
+                  :accounts="accounts"
+                  :selected="buildChatAccounts"
+                  :none-label="t('settings.buildChatAccountsNone')"
+                  :clear-label="t('settings.selectionClear')"
+                  :aria-label="t('settings.buildChatAccounts')"
+                  @change="form.build_chat_accounts = $event.join(',')"
+                />
+              </div>
             </SettingRow>
             <SettingRow
               v-if="accounts.length > 0 || form.generate_content_accounts"

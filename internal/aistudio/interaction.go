@@ -256,18 +256,30 @@ func encodeModelInteraction(request GenerateRequest, model Model, defaults Gener
 	if maxOutput > 0 {
 		config[7] = maxOutput
 	}
-	if image := request.Config.ImageConfig; image != nil {
-		aspect := ""
-		if model.Capabilities["aspect_ratio"] && !isVideo {
-			aspect = strings.TrimSpace(image.AspectRatio)
+	var image ImageConfig
+	if request.Config.ImageConfig != nil {
+		image = *request.Config.ImageConfig
+	}
+	aspect := ""
+	if model.Capabilities["aspect_ratio"] && !isVideo {
+		aspect = strings.TrimSpace(image.AspectRatio)
+	}
+	resolution := ""
+	if model.Capabilities["output_resolution"] {
+		switch resolution = strings.TrimSpace(image.ImageSize); {
+		case strings.EqualFold(resolution, "auto"):
+			resolution = ""
+		case resolution == "" && !isVideo:
+			resolution = defaults.DefaultImageSize
 		}
-		resolution := ""
-		if model.Capabilities["output_resolution"] {
-			resolution = strings.TrimSpace(image.ImageSize)
-		}
-		if aspect != "" || resolution != "" {
-			config[12] = trimWireNil([]any{emptyNil(aspect), emptyNil(resolution)})
-		}
+	}
+	// ImageConfig：宽高比、分辨率与任务（放大为 1，官网 Tbi）
+	imageConfig := []any{emptyNil(aspect), emptyNil(resolution), nil, nil, nil}
+	if image.Task == "upscale" {
+		imageConfig[4] = int64(1)
+	}
+	if imageConfig = trimWireNil(imageConfig); len(imageConfig) > 0 {
+		config[12] = imageConfig
 	}
 	if isVideo && (!hasModelTurn || task != 0) {
 		config[24] = []any{}
@@ -324,7 +336,7 @@ func encodeModelInteraction(request GenerateRequest, model Model, defaults Gener
 		}
 	}
 
-	interaction := make([]any, 54)
+	interaction := make([]any, 55)
 	if text := strings.TrimSpace(SystemText(system)); text != "" {
 		interaction[6] = text
 	}
@@ -351,12 +363,19 @@ func encodeModelInteraction(request GenerateRequest, model Model, defaults Gener
 	if isVideo && task != interactionVideoTasks["edit"] && interactionVideoFormatNonEmpty(video) {
 		formats = append(formats, []any{nil, nil, nil, video})
 	}
+	// 图片背景按官网 fLa 写入 ImageResponseFormat field 6；只有这一种格式时为 field 55 的单个 ResponseFormat，另有其他格式时并入 field 54 的列表（官网 eLa）
+	if background, ok := imageBackgrounds[image.Background]; ok && defaults.ImageBackground && !isVideo {
+		format := []any{nil, nil, []any{nil, nil, nil, nil, nil, background}}
+		if len(formats) == 0 {
+			interaction[54] = format
+		} else {
+			formats = append(formats, format)
+		}
+	}
 	if len(formats) > 0 {
 		interaction[53] = []any{formats}
-	} else {
-		interaction = interaction[:27]
 	}
-	return interaction, binding, nil
+	return trimWireNil(interaction), binding, nil
 }
 
 // interactionTextMIMEType 把文本响应 MIME 映射为 TextResponseFormat.mimeType 枚举（1=APPLICATION_JSON、2=TEXT_PLAIN）
@@ -1847,7 +1866,7 @@ func interactionStrings(raw json.RawMessage) []string {
 	return values
 }
 
-// decodeInteractionUsage 解码 Usage：输入、输出、思考与总 token 位于索引 0、4、8、9
+// decodeInteractionUsage 解码 Usage：输入、输出、思考与总 token 位于索引 0、4、8、9，输入、缓存、输出与工具的按模态明细位于索引 1、3、5、7
 func decodeInteractionUsage(method string, raw json.RawMessage, evidence json.RawMessage) (*Usage, error) {
 	values, err := rawArray(raw, "$usage", evidence)
 	if err != nil {
@@ -1866,6 +1885,19 @@ func decodeInteractionUsage(method string, raw json.RawMessage, evidence json.Ra
 	}
 	if usage.TotalTokens == 0 {
 		return nil, errors.New(method + " usage 缺少 total tokens")
+	}
+	details := &UsageDetails{}
+	for _, field := range []struct {
+		index  int
+		target *[]ModalityTokenCount
+	}{{1, &details.PromptTokensDetails}, {3, &details.CacheTokensDetails}, {5, &details.CandidatesTokensDetails}, {7, &details.ToolUsePromptTokensDetails}} {
+		counts, err := decodeModalityTokenCounts(rawAt(values, field.index), fmt.Sprintf("$usage[%d]", field.index), evidence)
+		if err != nil {
+			return nil, withMethod(err, method)
+		}
+		if *field.target = counts; counts != nil {
+			usage.Details = details
+		}
 	}
 	return usage, nil
 }

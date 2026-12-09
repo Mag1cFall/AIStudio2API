@@ -416,6 +416,7 @@ type RuntimeConfig struct {
 	BuildChatProtocol         string               `json:"build_chat_protocol"`
 	HideModels                string               `json:"hide_models"`
 	GenerateContentAccounts   string               `json:"generate_content_accounts"`
+	BuildChatAccounts         string               `json:"build_chat_accounts"`
 	SillyTavernAPIKeys        string               `json:"sillytavern_api_keys"`
 	Environment               []string             `json:"environment"`
 	Invalid                   []InvalidConfigValue `json:"invalid"`

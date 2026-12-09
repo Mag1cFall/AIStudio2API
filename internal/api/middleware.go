@@ -527,9 +527,9 @@ func corsMiddleware(next http.Handler) http.Handler {
 	})
 }
 
+// isLoopbackRequest 判断请求来自本机且没有经反向代理转发：对端与 Host 都是回环地址，不带转发头
 func isLoopbackRequest(r *http.Request) bool {
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	return err == nil && net.ParseIP(host).IsLoopback() && loopbackHost(r.Host)
+	return !remoteRequest(r) && loopbackHost(r.Host)
 }
 
 func loopbackMiddleware(next http.Handler) http.Handler {

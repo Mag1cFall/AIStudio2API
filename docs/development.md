@@ -40,7 +40,7 @@ go run ./cmd/aistudio2api
 
 浏览器登录与重新登录的显示方式由服务端按请求决定：
 
-- Linux 上 `DISPLAY` 与 `WAYLAND_DISPLAY` 都为空，或管理请求来自非回环地址、带 `Forwarded` 或 `X-Forwarded-For` 头时，使用管理页面登录窗口
+- Linux 上 `DISPLAY` 与 `WAYLAND_DISPLAY` 都为空，或管理请求来自非回环地址、带 `Forwarded`、`X-Forwarded-For` 或 `X-Real-IP` 头时，使用管理页面登录窗口
 - 其余情况在本机打开可见 Camoufox 窗口
 
 管理页面为每次登录生成随机 ID，在 `POST /api/accounts` 或 `POST /api/accounts/{id}/login` 的 body 中以 `view` 带上该 ID，同时连接 `GET /api/login-view/{ID}` 的 WebSocket，两者在服务端取得同一个登录窗口。使用登录窗口时：
@@ -111,6 +111,7 @@ go run ./cmd/aistudio2api
 
 - `--proxy` 会同时固定到新账户的初始化、WAA 与业务请求，接受 HTTP、HTTPS 或 SOCKS5 URL，代理认证写在 URL 的 `user:password@` 部分；未指定时导入与登录使用 `PROXY` 中的第一个代理，新账户不设账户代理
 - `--locale` 和 `--timezone` 设置账户环境；未指定的项按 setup 出口（`--proxy`，未指定时为 `PROXY` 中的第一个代理或直连）的地理位置填写，命令输出出口 IP、国家与采用的语言和时区；`--remote` 上传的账户由远程实例按它的出口填写
+- `--timezone` 不是有效的 IANA 时区名时命令报错退出；`account.json` 中的时区无效或为 `Local` 时，服务记录告警并按 `UTC` 运行，不改写文件
 
 Camoufox 按以下顺序定位，只使用发行目录 `application.ini` 中 `Version` 与程序固定版本相同的 Camoufox：
 
@@ -122,12 +123,14 @@ Camoufox 按以下顺序定位，只使用发行目录 `application.ini` 中 `Ve
 版本不符的候选被跳过。都没有时自动下载当前平台的固定版本：
 
 - 连接中断、停滞（连续 30 秒没有收到数据）或服务端返回 5xx 时，依次等 1、2、4、8 秒后从断点续传，共尝试 5 次
-- 下载失败时，错误给出发行包地址与 `runtime/camoufox/` 的绝对路径；手动下载并解压到该目录后，之后的启动直接使用它
+- 下载完成后校验 SHA-256，流式解压期间并行将 `omni.ja` 与 `browser/omni.ja` 重压为 DEFLATE
+- 下载失败时，错误给出发行包地址与 `runtime/camoufox/` 的绝对路径（Linux 与 macOS 同时给出 Windows 字体分包地址与 `runtime/camoufox-win-fonts/fonts-win-v1/` 的绝对路径）；手动下载并解压到对应目录后，之后的启动直接使用它
+- Linux 与 macOS 经 `CAMOUFOX_PATH` 或 `runtime/camoufox/` 定位到已有浏览器时，如字体目录缺少 Windows 字体分组或 `TwemojiMozilla.ttf`，自动复用或下载 `runtime/camoufox-win-fonts/fonts-win-v1/` 硬链接补齐，已齐时只做存在性检查
 
 各平台发行包的字体：
 
 - Windows 发行包的 `fonts` 目录只带 Firefox 自带的 Twemoji，页面使用系统字体
-- Linux 与 macOS 发行包带 Windows 指纹读取的字体分组，Linux 上服务按其中的 `groups.json` 生成 fontconfig
+- Linux 与 macOS 首次安装时另下载独立的 Windows 指纹字体分包到 `runtime/camoufox-win-fonts/` 并跨版本复用，安装 Camoufox 时硬链接到 `runtime/camoufox/`（Linux 保留分组目录与 `groups.json` 供生成 fontconfig，macOS 扁平放入 `Contents/Resources/fonts/`）
 
 Camoufox 启动失败时的错误：
 
@@ -186,7 +189,8 @@ web/                     Vue 3、TypeScript、Vite+ 和 Tailwind CSS 源码
 docs/                    开发流程与私有协议说明
 build/                   应用图标、Windows 资源、macOS Info.plist 与 Linux 打包配置
 auth/                    每账户配置、认证状态和可恢复运行状态
-runtime/camoufox/        Release 使用的 Camoufox 运行时
+runtime/camoufox/           Release 使用的 Camoufox 运行时
+runtime/camoufox-win-fonts/ Linux 与 macOS 跨版本复用的 Windows 指纹字体分包
 runtime/requests.db      请求用量账本与可选正文
 runtime/states.db        Responses、Interactions 与 Chat 音频回复的续接节点
 runtime/prompts.db       Playground 对话
@@ -280,6 +284,8 @@ profile、缓存与进程：
 
 - 每个 runtime 使用关闭时删除的临时 profile；创建临时 profile 的进程在 profile 内持有锁文件，运行时装配时删除锁已释放的遗留 profile
 - HTTP 磁盘缓存写入账户目录的 `camoufox-cache/`，同一账户重启时复用官网静态资源；同一账户同时存在的第二个 runtime 使用临时 profile 内的缓存；账户缓存由后台关闭中的旧 Worker 占用时，新 runtime 在载入页面前等它释放
+- Firefox 启动缓存（`startupCache` 与 `compatibility.ini`）按 Camoufox 的版本、BuildID 与界面语言保存在 `auth/.camoufox-startup-cache/<版本>-<BuildID>-<语言>/`，新 profile 从中硬链接（跨卷时复制），浏览器干净退出后写回，Camoufox 升级后删除旧版本的目录；账户目录下旧版留下的 `cloak-profile/` 在启动时删除
+- Windows 上服务启动时在后台删除精确指向本产品 Camoufox（通过版本校验的 `CAMOUFOX_PATH` 与 `runtime/camoufox/` 中已安装的各版本）的跳转列表与通知中心注册项、目标为其中 `private_browsing.exe` 的开始菜单快捷方式，以及系统临时目录中无人占用的旧版 `aistudio2api-account-login-*` 登录目录；解析不到本产品的 Camoufox 时不清理
 - Windows 上每个 Camoufox 进程树加入服务进程持有的 Job，服务进程退出时由系统一并结束
 
 每个 runtime 以临时对话打开官网新对话页 `/prompts/new_chat?model=<模型>&temporary=true`：
@@ -375,6 +381,7 @@ Camoufox 运行中与服务的 WebDriver BiDi 连接断开时，服务最多等 
 | `BUILD_NATIVE_NONSTREAM` | Build 非流式优先原生单次调用 | `true` |
 | `BUILD_CHAT_MODELS` | 提供 `-build` 对话模型 | `true` |
 | `BUILD_CHAT_PROTOCOL` | `-build` 对话模型使用的上游协议 | `auto` |
+| `BUILD_CHAT_ACCOUNTS` | 专用于 `-build` 对话模型的账户 | 空 |
 | `NONSTREAM_KEEPALIVE` | 非流式请求保活 | `true` |
 | `FAKE_STREAM` | 假流式输出 | `false` |
 | `YOUTUBE_LINKS` | YouTube 链接作为视频发送 | `false` |
@@ -419,6 +426,7 @@ Camoufox 运行中与服务的 WebDriver BiDi 连接断开时，服务最多等 
 - `BUILD_NATIVE_NONSTREAM`：启用 Build 通道时，非流式请求优先选择 Build 原生单次调用
 - `BUILD_CHAT_MODELS`：为 `false` 时公开目录不列出 `-build` 条目，`-build` 模型的请求返回 404；管理端目录照常列出；保存后立即生效
 - `BUILD_CHAT_PROTOCOL`：`-build` 对话模型使用的上游协议，取值 `auto`（默认，按账户页面启动数据 `TSDtV` 标志 `45831005` 自适应选择，缺省走 `legacy` 并告警一次）、`agency`（固定走 `AppletGenerationService/StreamRunAgentTask`）或 `legacy`（固定走 `MakerSuiteService/CodeAssistantOffline`）；无效值提示并按 `auto` 运行，出错不回退到另一套协议；保存后下一次请求生效
+- `BUILD_CHAT_ACCOUNTS`：逗号分隔的账户 ID；其中有号池现有的账户且 `BUILD_CHAT_MODELS` 开启时，`-build` 模型的自动选号只在这些账户中进行，其余模型的自动选号排除这些账户，再与 `MODEL_ACCOUNTS`、`API_KEY_ACCOUNTS` 取交集；指定账户与绑定文件的请求、没有模型的操作（文件上传、目录读取）不受此限制；保存后立即生效
 - `NONSTREAM_KEEPALIVE`：非流式请求等待结果期间每 10 秒写出一个换行
 - `FAKE_STREAM`：流式请求按非流式取得完整结果后再以流式输出
 - `YOUTUBE_LINKS`：用户消息文本中的 YouTube 链接作为视频外部媒体发送
@@ -511,7 +519,7 @@ Camoufox 运行中与服务的 WebDriver BiDi 连接断开时，服务最多等 
 - 登录有效期为 12 小时；登录时勾选“30 天内保持登录”的会话有效期为 30 天，保存在 `runtime/admin-sessions.json`，管理进程重启后仍有效
 - 退出登录撤销会话并结束它的管理 SSE 订阅
 
-登录关闭时，管理 API 使用回环来源与回环 Host 校验。远程管理通过 HTTPS 反向代理，代理保留 `Host` 并设置 `X-Forwarded-Proto: https`。生成 API 的访问密钥独立配置。
+登录关闭时，管理 API 使用回环来源与回环 Host 校验，带 `Forwarded`、`X-Forwarded-For` 或 `X-Real-IP` 头的请求按远程访问拒绝。不加转发头并把 `Host` 改写为回环地址的反向代理（nginx `proxy_pass http://127.0.0.1:2048;` 的默认配置）与本机访问无法区分，这样部署时开启管理登录。远程管理通过 HTTPS 反向代理，代理保留 `Host` 并设置 `X-Forwarded-Proto: https`。生成 API 的访问密钥独立配置。
 
 生成服务启动顺序如下。源码中的 `generation` 表示一次 Stop/Start 创建的生成服务实例：
 
@@ -556,7 +564,7 @@ POST /api/control/start
 | `camoufox-fingerprint.json` | 账户固定的浏览器指纹、语言、时区与点击和粘贴的事件节奏 | 首次运行生成，空值、窗口几何与字体按 Camoufox 官方启动器规则规范化，语音、WebGL 与媒体设备按真实 Windows 用户的分布生成，事件节奏按官网页面上可信点击与粘贴的事件间隔分布生成；重新登录和 WAA runtime 继续复用 |
 | `runtime-state.json` | 权益等级、模型资格、冷却与资源账户绑定 | 权益同步、首次模型结果或资源变化后原子写回 |
 | `catalog.json` | 最近一次同步的 ListModels 响应、Build 模型目录、官网隐藏模型与同步时刻 | 每次目录刷新成功后原子写回 |
-| `camoufox-cache/` | 该账户 Camoufox 的 HTTP 磁盘缓存（上限 32 MB，JS 字节码以 zlib 压缩存放）与 Firefox 启动缓存 | WAA runtime 运行期间独占写入，随账户目录删除 |
+| `camoufox-cache/` | 该账户 Camoufox 的 HTTP 磁盘缓存（上限 32 MB，JS 字节码以 zlib 压缩存放） | WAA runtime 运行期间独占写入，随账户目录删除 |
 
 载入账户时，缺少 `account.json` 或 `storage-state.json`、或这两个文件与 `runtime-state.json` 无法读取解析的账户目录被跳过，其余账户照常载入；服务日志记下该目录与原因，管理端账户列表把它列为不可用、原因写明出错的文件，删除它即删除该目录。
 
@@ -742,6 +750,7 @@ Worker 容量由热池目标、活动上限和单账户并发共同约束。
 
 - 目录读取正在进行（启动期同步或巡检的一轮）时，请求等到该模型出现在某个账户的目录中或这一轮读完
 - 没有进行中的一轮且距上一轮开始已超过 10 分钟时，巡检立即开始一轮，请求同样等到该模型出现或这一轮读完再查找模型
+- 没有进行中的一轮且距上一轮开始不到 10 分钟时，重新载入权益最高的一个可调度账户的页面读取目录，读到该模型即继续请求并让巡检为其余账户读一轮；同一模型名 10 分钟内只这样读取一次
 - 等待最长为 `REQUEST_TIMEOUT`
 
 `modelRevision` 跟踪账户和配置变化，生成服务开始接收请求前会确认已应用当前 revision。

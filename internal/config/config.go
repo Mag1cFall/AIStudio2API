@@ -68,6 +68,7 @@ var configFields = []configField{
 	textField("MODEL_ACCOUNTS", func(c *Config) *string { return &c.ModelAccounts }, strings.TrimSpace),
 	textField("HIDE_MODELS", func(c *Config) *string { return &c.HideModels }, strings.TrimSpace),
 	textField("GENERATE_CONTENT_ACCOUNTS", func(c *Config) *string { return &c.GenerateContentAccounts }, strings.TrimSpace),
+	textField("BUILD_CHAT_ACCOUNTS", func(c *Config) *string { return &c.BuildChatAccounts }, strings.TrimSpace),
 	textField("WAA_BACKEND", func(c *Config) *string { return &c.WAABackend }, lowerTrim),
 	textField("MEDIA_OUTPUT", func(c *Config) *string { return &c.MediaOutput }, lowerTrim),
 	textField("MEDIA_BASE_URL", func(c *Config) *string { return &c.MediaBaseURL }, strings.TrimSpace),
@@ -234,6 +235,8 @@ type Config struct {
 	HideModels string
 	// GenerateContentAccounts 是被迁移到任务接口的模型改走 GenerateContent 的账户 ID，逗号分隔
 	GenerateContentAccounts string
+	// BuildChatAccounts 是专用于 -build 对话模型的账户 ID，逗号分隔；为空时 -build 与其余模型共用全部账户
+	BuildChatAccounts string
 	// SillyTavernAPIKeys 是 For SillyTavern 各项生效的 API key，逗号分隔，其中没有一个在 PROXY_API_KEY 中时对全部 key 生效
 	SillyTavernAPIKeys string
 }

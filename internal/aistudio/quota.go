@@ -9,6 +9,8 @@ import (
 	"strings"
 	"time"
 	_ "time/tzdata"
+
+	"github.com/Mag1cFall/AIStudio2API/internal/camoufoxnative"
 )
 
 const quotaResetTimezone = "America/Los_Angeles"
@@ -142,6 +144,18 @@ func BuildRejectionCooldown(err error) (QuotaCooldown, bool) {
 
 // AccountRejectionKind 是上游以 403、协议错误码 7 暂时拒绝账户时冷却的类型名，也是其冷却原因的前缀
 const AccountRejectionKind = "权限拒绝"
+
+// RegionRejectionKind 是上游在生成请求中以出口地区不受支持拒绝账户时冷却的类型名，也是其冷却原因的前缀
+const RegionRejectionKind = "地区不支持"
+
+// RegionRejectionCooldown 返回上游在生成请求中以出口地区不受支持拒绝账户时该账户全部模型的递增冷却
+func RegionRejectionCooldown(err error) (QuotaCooldown, bool) {
+	var rpcError *RPCError
+	if !errors.As(err, &rpcError) || !errors.Is(err, camoufoxnative.ErrRegionNotSupported) {
+		return QuotaCooldown{}, false
+	}
+	return QuotaCooldown{Global: true, Kind: RegionRejectionKind, Reason: RegionRejectionKind + ": " + rpcError.Error(), Escalate: true}, true
+}
 
 // AccountRejectionCooldown 返回上游以 403、协议错误码 7 拒绝账户且官网不跳转拒绝页时的冷却：账户在该模型上自上次成功后第一次被拒只记下不冷却，再被拒时以 planLimitBackoff 递增
 func AccountRejectionCooldown(err error) (QuotaCooldown, bool) {

@@ -129,8 +129,6 @@ type Options struct {
 	RefreshCookies func(context.Context) error
 	// liveView 表示无头画面实时显示在管理页登录窗口，页面保持 Firefox 默认刷新帧率
 	liveView bool
-	// deferProfileState 表示旧 Worker 正在后台释放缓存目录，本次启动不读取 profile-state 以避免与回写竞争
-	deferProfileState bool
 }
 
 func (options Options) reportStartup(stage StartupStage) {
@@ -199,4 +197,7 @@ type PageCatalog struct {
 	Bundle string
 	// BuildAgency 是页面启动数据 TSDtV 中标志 45831005 的取值，未出现或非布尔时为 nil
 	BuildAgency *bool
+	// InteractionModels 是页面启动数据 TSDtV 中标志 45898955 列出的模型名（models/<ID>），InteractionBackground 是标志 45898956 的取值
+	InteractionModels     []string
+	InteractionBackground bool
 }

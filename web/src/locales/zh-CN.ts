@@ -2091,6 +2091,10 @@ export const messages = {
   'settings.buildChatProtocolAuto': '自动（与官网一致）',
   'settings.buildChatProtocolAgency': '新协议',
   'settings.buildChatProtocolLegacy': '旧协议',
+  'settings.buildChatAccounts': 'Build 对话专用账户',
+  'settings.buildChatAccountsHelp':
+    '选中的账户只用来回复 -build 模型，其余模型不再使用这些账户；使用 -build 模型的账户有被 Google 限制的风险，这样可以把它们与日常使用的账户分开',
+  'settings.buildChatAccountsNone': '不区分，全部账户共用',
   'settings.generateContentAccounts': '已迁移账户沿用旧发送方式',
   'settings.generateContentAccountsHelp':
     'Google 把部分账户的 Gemini 4 等模型改成以后台任务的方式回复，本服务照官网发送。选中的账户改用迁移前的方式发送这些模型的请求；还没被迁移的账户也可以预先选中',

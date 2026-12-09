@@ -2,6 +2,7 @@
 package rhythm
 
 import (
+	"math"
 	"math/rand/v2"
 	"slices"
 	"time"
@@ -27,30 +28,36 @@ type Rhythm struct {
 	RerunHover float64 `json:"rerun_hover,omitempty"`
 }
 
-// official 是 Firefox 158 官网新对话页现场中各间隔的毫秒取值，click 到取 proof 只取页面在点击后 100 ms 内取 proof 的 10 次
+// official 是 Firefox 158 官网新对话页现场中各间隔的毫秒取值，click 到取 proof 只取页面在点击后 100 ms 内取 proof 的 10 次；键盘快捷键基线分布结合官网采样（control 28/31、key 101/108、release 27/29）与人类打字键时分布（Dhakal et al., CHI 2018），总均值不高于原 162 ms
 var official = struct {
-	press, hold, proof, control, key, release []float64
-	pasteLeadRange, rerunHoverRange           [2]float64
+	press, hold, proof              []float64
+	controlDist, keyDist, relDist   logNormalRange
+	pasteLeadRange, rerunHoverRange [2]float64
 }{
 	press:           []float64{9, 5, 66, 8, 1, 6, 3, 11, 4, 12, 10, 3, 10, 18},
 	hold:            []float64{69, 143, 86, 67, 63, 88, 83, 68, 65, 63, 68, 73, 64, 70},
 	proof:           []float64{79, 77, 57, 56, 49, 40, 87, 58, 74, 52},
-	control:         []float64{31, 28},
-	key:             []float64{108, 101},
-	release:         []float64{27, 29},
+	controlDist:     logNormalRange{median: 26.5, sigma: 0.28, low: 14, high: 52},
+	keyDist:         logNormalRange{median: 93.0, sigma: 0.20, low: 58, high: 145},
+	relDist:         logNormalRange{median: 25.5, sigma: 0.26, low: 14, high: 48},
 	pasteLeadRange:  [2]float64{7, 18},
 	rerunHoverRange: [2]float64{750, 1250},
 }
 
-// New 为一个账户生成一套节奏基线：每个间隔取官网现场的一个值加上 ±1.5 ms 的均匀抖动并限制在现场范围内，焦点到粘贴与悬停 Rerun 按账户在真实区间内取值
+// logNormalRange 描述有界对数正态分布的毫秒中位数、对数标准差与开区间边界
+type logNormalRange struct {
+	median, sigma, low, high float64
+}
+
+// New 为一个账户生成一套节奏基线：点击间隔按官网现场分布采样，键盘快捷键间隔按有界对数正态分布采样且总均值不增加，焦点到粘贴与悬停 Rerun 按账户在真实区间内取值
 func New() Rhythm {
 	return Rhythm{
 		Press:      sample(official.press),
 		Hold:       sample(official.hold),
 		Proof:      sample(official.proof),
-		Control:    sample(official.control),
-		Key:        sample(official.key),
-		Release:    sample(official.release),
+		Control:    sampleLogNormal(official.controlDist),
+		Key:        sampleLogNormal(official.keyDist),
+		Release:    sampleLogNormal(official.relDist),
 		PasteLead:  uniform(official.pasteLeadRange[0], official.pasteLeadRange[1]),
 		RerunHover: uniform(official.rerunHoverRange[0], official.rerunHoverRange[1]),
 	}
@@ -84,9 +91,9 @@ func (value Rhythm) Sample() Rhythm {
 		Press:      jitter(value.Press, min(2.0, max(0.5, value.Press*0.15)), slices.Min(official.press), slices.Max(official.press)),
 		Hold:       jitter(value.Hold, min(5.0, max(2.0, value.Hold*0.06)), 62, slices.Max(official.hold)),
 		Proof:      jitter(value.Proof, min(5.0, max(2.0, value.Proof*0.07)), slices.Min(official.proof), slices.Max(official.proof)),
-		Control:    jitter(value.Control, 1.5, slices.Min(official.control), slices.Max(official.control)),
-		Key:        jitter(value.Key, 2.5, slices.Min(official.key), slices.Max(official.key)),
-		Release:    jitter(value.Release, 1.0, slices.Min(official.release), slices.Max(official.release)),
+		Control:    jitter(value.Control, min(2.0, max(1.0, value.Control*0.07)), 12, 58),
+		Key:        jitter(value.Key, min(3.2, max(2.0, value.Key*0.032)), 52, 155),
+		Release:    jitter(value.Release, min(1.8, max(1.0, value.Release*0.065)), 12, 54),
 		PasteLead:  jitter(pasteLead, 2.0, 6, 20),
 		RerunHover: jitter(rerunHover, 80, 650, 1350),
 	}
@@ -97,6 +104,18 @@ func sample(values []float64) float64 {
 	base := values[rand.IntN(len(values))]
 	low, high := max(slices.Min(values), base-1.5), min(slices.Max(values), base+1.5)
 	return low + rand.Float64()*(high-low)
+}
+
+// sampleLogNormal 在开区间 (low, high) 内按对数正态分布拒绝采样，避免区间端点堆积
+func sampleLogNormal(spec logNormalRange) float64 {
+	mu := math.Log(spec.median)
+	for range 64 {
+		value := math.Exp(mu + rand.NormFloat64()*spec.sigma)
+		if value > spec.low && value < spec.high {
+			return value
+		}
+	}
+	return spec.median
 }
 
 // uniform 返回 [low, high) 内的均匀随机数

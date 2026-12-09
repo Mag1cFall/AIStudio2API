@@ -75,6 +75,7 @@ The three projects connect to AI Studio, the Gemini web app and Antigravity, and
   - Supports function calling, tool-result continuation, and Google Search; usage is billed to the Build chat quota (free requests or the Google AI subscription)
   - Each account uses one Build app, and the same conversation continues in that app, including after a service restart
   - ⚠️ Every request to these models carries the Build code assistant's own injected system prompt, which shapes the answer's style, format, and persona. Accounts that used `-build` models have been flagged in batches by Google's risk controls
+  - Pick a few accounts under “Dedicated Build chat accounts” in “Runtime & channels” and the `-build` models use only those accounts while other models stop using them, keeping your everyday accounts apart from `-build`
 - **High-Concurrency Multi-Account**: Detects Free, Pro, Ultra, and Plus benefits and routes across accounts by the live model catalog with round-robin or fill-first
 - **Two WAA Backends**: By default, SpiderMonkey (the Firefox JavaScript engine) generates the official proof inside the service process and no browser is downloaded or launched at runtime; with `WAA_BACKEND=camoufox`, Camoufox holds the official WAA lifecycle
 - **Four API Protocols**: OpenAI Chat Completions, OpenAI Responses, Anthropic Messages, and Gemini GenerateContent; Responses supports context compaction through `/v1/responses/compact` and `compaction` and `compaction_trigger` input items, and Anthropic Messages supports `context_management` tool-result and thinking clearing and threshold compaction
@@ -142,7 +143,7 @@ npm ci
 npm run build
 cd ..
 mkdir spidermonkey
-curl.exe -L -o spidermonkey\windows.tar.gz https://github.com/Mag1cFall/firefox/releases/download/v159.0-aistudio2api.3/spidermonkey-v159.0-aistudio2api.3-windows-amd64.tar.gz
+curl.exe -L -o spidermonkey\windows.tar.gz https://github.com/Mag1cFall/firefox/releases/download/v159.0-aistudio2api.4/spidermonkey-v159.0-aistudio2api.4-windows-amd64.tar.gz
 tar -xzf spidermonkey\windows.tar.gz -C spidermonkey
 mkdir libwebp
 curl.exe -L -o libwebp\libwebp.tar.gz https://github.com/Mag1cFall/libwebp/releases/download/v1.6.0-aistudio2api.1/libwebp-v1.6.0-aistudio2api.1-windows-amd64.tar.gz
@@ -161,7 +162,7 @@ With `WAA_BACKEND=camoufox`, the program downloads Camoufox for the current plat
 
 - The download goes through the first proxy in `PROXY`, or the system proxy when it is unset
 - When the download is interrupted or receives no data for 30 seconds, the console shows the reason and offers a retry, which resumes from the downloaded part
-- `CAMOUFOX_PATH` selects an existing executable of the same version; for a different version the console names the required version
+- `CAMOUFOX_PATH` selects an existing executable of the same version; for a different version the console names the required version. On Linux and macOS, if the directory lacks the Windows fingerprint fonts, startup automatically downloads or reuses `runtime/camoufox-win-fonts/` to populate them
 
 ### Method 2: macOS and Linux Desktop App
 
@@ -214,7 +215,7 @@ cd ..
 arch=$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')
 platform=$([ "$(uname -s)" = Darwin ] && echo darwin || echo linux)
 mkdir -p spidermonkey
-curl -L https://github.com/Mag1cFall/firefox/releases/download/v159.0-aistudio2api.3/spidermonkey-v159.0-aistudio2api.3-$platform-$arch.tar.gz | tar -xz -C spidermonkey
+curl -L https://github.com/Mag1cFall/firefox/releases/download/v159.0-aistudio2api.4/spidermonkey-v159.0-aistudio2api.4-$platform-$arch.tar.gz | tar -xz -C spidermonkey
 mkdir -p libwebp
 curl -L https://github.com/Mag1cFall/libwebp/releases/download/v1.6.0-aistudio2api.1/libwebp-v1.6.0-aistudio2api.1-$platform-$arch.tar.gz | tar -xz -C libwebp
 export CGO_CPPFLAGS="-I$PWD/spidermonkey/include -I$PWD/libwebp/include" CGO_LDFLAGS="-L$PWD/spidermonkey/lib -L$PWD/libwebp/lib"
@@ -309,7 +310,7 @@ On Windows, run these commands for the desktop app as `cmd /c start /wait aistud
 `aistudio2api setup`: Imports accounts.
 
 - Without options it scans local Chrome accounts; `--email` or `--profile` selects a Chrome account
-- `--locale` and `--timezone` set the account locale and time zone; when omitted they follow the location of the exit IP
+- `--locale` and `--timezone` set the account locale and time zone; when omitted they follow the location of the exit IP; the time zone is an IANA name such as `Asia/Shanghai`, and an invalid one is rejected
 - Isolated login: `aistudio2api setup --login`, which needs a graphical display; without one, start the service and sign in with "Sign in with browser" in the console
 - File import: `aistudio2api setup --storage-state <file>`
 - Cookie import: `aistudio2api setup --cookie-file <file>`, `aistudio2api setup --cookie "<Cookie request header>"`, or `aistudio2api setup --cdp <debugging address>`
@@ -530,9 +531,10 @@ curl http://127.0.0.1:2048/v1/images/generations \
 ```
 
 - `size` is the output width and height, such as `2560x1440`: the service generates at the closest aspect ratio and the smallest resolution that covers the size, then scales the image to it
-- When `size` is `auto` or omitted, `quality` `low`, `medium`, and `high` generate at 1K, 2K, and 4K
+- When `size` is `auto` or omitted, `quality` `low`, `medium`, and `high` generate at 1K, 2K, and 4K; when both are omitted, the model's default resolution is used (2K for Nano Banana 3)
+- `background` is `auto`, `opaque`, or `transparent`, for models that support choosing a background such as Nano Banana 3; use a transparent background with `png` or `webp` output
 - `output_format` is `png` (default), `jpeg`, or `webp`
-- `/v1/images/edits` and the Responses `image_generation` tool take the same fields, and the native Gemini API uses `imageConfig.aspectRatio` and `imageConfig.imageSize`
+- `/v1/images/edits` and the Responses `image_generation` tool take the same fields, and the native Gemini API uses `imageConfig.aspectRatio`, `imageConfig.imageSize` (`512` to `8K`, or `auto` to let the model decide), and `imageConfig.background`
 
 ### Video Generation
 
@@ -703,6 +705,7 @@ Process environment variables override the same keys in `.env`, and those settin
 | `BUILD_NATIVE_NONSTREAM` | `true` | With the Build channel enabled, prefer native Build unary calls for non-streaming requests; log any fallback to stream collection |
 | `BUILD_CHAT_MODELS` | `true` | Offer the `-build` chat models; when off they are left out of `/v1/models` and requests return an error saying they are turned off in settings |
 | `BUILD_CHAT_PROTOCOL` | `auto` | Upstream protocol for the `-build` chat models: `auto`, `agency`, or `legacy` |
+| `BUILD_CHAT_ACCOUNTS` | empty | Accounts dedicated to the `-build` chat models, as comma-separated account IDs; `-build` models use only these accounts and other models stop using them; leave empty to share all accounts |
 | `NONSTREAM_KEEPALIVE` | `true` | When a non-streaming request waits longer than 10 seconds, return 200 first and keep the connection open with periodic newlines |
 | `FAKE_STREAM` | `false` | Streaming requests get the full result as a non-streaming generation, retry on another account if it fails midway, then stream it in the protocol format; heartbeats continue while waiting |
 | `YOUTUBE_LINKS` | `false` | Send YouTube links in user message text to the model as video and remove them from the text |
@@ -769,7 +772,7 @@ The console allows passwordless loopback access by default. For remote managemen
 
 Public APIs use the separate `PROXY_API_KEY`.
 
-Use an HTTPS reverse proxy that preserves `Host` and sets `X-Forwarded-Proto: https`. Console login settings saved from the Settings page take effect immediately (disabling login is only allowed from loopback).
+Use an HTTPS reverse proxy that preserves `Host` and sets `X-Forwarded-Proto: https`. Console login settings saved from the Settings page take effect immediately (disabling login is only allowed from loopback). With console login disabled, the console accepts only direct access on the local machine, and forwarded requests carrying `X-Forwarded-For`, `X-Real-IP`, or `Forwarded` are rejected; a reverse proxy that adds none of these headers and rewrites `Host` to a local address (the default nginx `proxy_pass` configuration) cannot be told apart from local access, so enable console login for that setup.
 
 HTML previews in the API playground run on a separate origin served at `PREVIEW_LISTEN_ADDR`, and the page opens them at the current host name with that port:
 
@@ -838,6 +841,7 @@ Reading the benefit tier and model catalog:
 - Refresh all reads the benefit tier and model catalog of every enabled account immediately; it runs on the server and keeps going after the console is closed or reloaded, and reopening the console shows its progress and the queued accounts; the service also reads them every 24 hours, and when a request names a model missing from the catalog and the last read was more than 10 minutes ago, the service reads them first and then handles the request
 - An account whose catalog has never been read shows an unknown tier and the reason for the last failed read; an account with an existing catalog keeps working when a read fails, and its row shows "Model sync failed" with the reason
 - When a read reports that AI Studio does not support the current egress region, accounts with an existing catalog show that reason as well
+- When a generation request reports an unsupported egress region, the account enters the “Region not supported” cooldown and the request moves to another account
 
 Service restricted (`restricted`):
 
@@ -855,7 +859,8 @@ Authentication files are stored in `auth/` by default:
 | `auth/<Google email>/account.json` | Account email, proxy, locale, timezone, and enabled state |
 | `auth/<Google email>/storage-state.json` | Google cookies and authentication renewal material |
 | `auth/<Google email>/runtime-state.json` | Benefit tier, model eligibility, cooldowns, and resource ownership |
-| `auth/<Google email>/camoufox-cache/` | Web and startup cache of that account's browser; can be deleted while the service is stopped |
+| `auth/<Google email>/camoufox-cache/` | Web cache of that account's browser; can be deleted while the service is stopped |
+| `auth/.camoufox-startup-cache/` | Browser startup cache shared by accounts per Camoufox version and locale; can be deleted while the service is stopped |
 | `auth/.leases/<Google email>.lock` | Cross-process lease for the account directory |
 | `[user cache]/AIStudio2API/runtime-leases/<Google email>.lock` | WAA Worker lease for that email on the current computer |
 
@@ -885,7 +890,7 @@ With `WAA_BACKEND=spidermonkey`, WAA runs in SpiderMonkey inside the service pro
 - **Client-Managed History**: Clients submit complete conversation context for Chat, Anthropic, and Gemini requests
 - **AI Studio History**: API requests are not saved to website history
 - **Responses Sessions**: `previous_response_id` and `previous_interaction_id` share up to 256 response nodes stored in `runtime/states.db`, so conversations can continue after a restart
-- **Authentication Expiry**: Chrome imports retain OAuth renewal material and renew on Windows; when a Chrome import on Linux, macOS, or Docker expires, copy it from Windows again. When another account expires, log in again on the Accounts page
+- **Authentication Expiry**: Chrome imports retain OAuth renewal material and renew on Windows; when a Chrome import on Linux, macOS, or Docker expires, copy it from Windows again. Cookie-import accounts that carry `__Secure-1PSIDTS` without device binding rotate sessions automatically in the background on the SpiderMonkey backend, and browser-login and unbound cookie-import accounts attempt automatic recovery on expiry; device-bound cookie copies expire within about 2 hours. When recovery fails, sign in again on the Accounts page
 
 ## Contributing
 

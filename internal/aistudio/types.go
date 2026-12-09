@@ -301,7 +301,12 @@ const (
 // ImageConfig 表示图片生成参数
 type ImageConfig struct {
 	AspectRatio string `json:"aspect_ratio,omitempty"`
-	ImageSize   string `json:"image_size,omitempty"`
+	// ImageSize 为 512、1K 等分辨率，auto 表示由模型决定，空值使用模型目录的默认分辨率
+	ImageSize string `json:"image_size,omitempty"`
+	// Background 为 auto、opaque 或 transparent，空值不指定
+	Background string `json:"background,omitempty"`
+	// Task 为 upscale 时把输入图片放大到 ImageSize，空值为生成
+	Task string `json:"task,omitempty"`
 }
 
 // VideoConfig 是 Omni 视频输出设置：宽高比、时长秒数、分辨率与任务，未设置的项使用模型默认值

@@ -202,13 +202,19 @@ func fromC(value *C.mz_value) Value {
 	return result
 }
 
-// cValues 把参数转为 mz_value，返回释放字符串的函数
-func cValues(values []Value) ([]C.mz_value, func()) {
+// cValues 把参数写入 buf（容量足够时复用栈上数组），返回写入切片与 C 字符串释放函数
+func cValues(values []Value, buf []C.mz_value) ([]C.mz_value, func()) {
 	if len(values) == 0 {
 		return nil, func() {}
 	}
-	converted := make([]C.mz_value, len(values))
-	var strings []*C.char
+	var converted []C.mz_value
+	if len(values) <= len(buf) {
+		converted = buf[:len(values)]
+	} else {
+		converted = make([]C.mz_value, len(values))
+	}
+	var strBuf [8]*C.char
+	strings := strBuf[:0]
 	for index, value := range values {
 		item := &converted[index]
 		item.kind = C.int32_t(value.Kind)
@@ -220,6 +226,9 @@ func cValues(values []Value) ([]C.mz_value, func()) {
 			item.len = C.size_t(len(value.String))
 			strings = append(strings, item.str)
 		}
+	}
+	if len(strings) == 0 {
+		return converted, func() {}
 	}
 	return converted, func() {
 		for _, pointer := range strings {
@@ -268,7 +277,8 @@ func (cx *Context) Evaluate(global Handle, source, filename string, line int) (V
 
 // Call 以 this 调用函数 fn，this 为 0 时为 undefined
 func (cx *Context) Call(fn Handle, this Handle, args ...Value) (Value, error) {
-	converted, free := cValues(args)
+	var buf [8]C.mz_value
+	converted, free := cValues(args, buf[:])
 	defer free()
 	var pointer *C.mz_value
 	if len(converted) > 0 {
@@ -296,9 +306,17 @@ func (cx *Context) Get(object Handle, name string) (Value, error) {
 func (cx *Context) Set(object Handle, name string, value Value) error {
 	cName := C.CString(name)
 	defer C.free(unsafe.Pointer(cName))
-	converted, free := cValues([]Value{value})
-	defer free()
-	if !C.mz_set_property(cx.c, C.uint32_t(object), cName, &converted[0]) {
+	var item C.mz_value
+	item.kind = C.int32_t(value.Kind)
+	item.boolean = C.bool(value.Bool)
+	item.number = C.double(value.Number)
+	item.handle = C.uint32_t(value.Handle)
+	if value.Kind == KindString {
+		item.str = C.CString(value.String)
+		item.len = C.size_t(len(value.String))
+		defer C.free(unsafe.Pointer(item.str))
+	}
+	if !C.mz_set_property(cx.c, C.uint32_t(object), cName, &item) {
 		return cx.takeError()
 	}
 	return nil
@@ -438,9 +456,17 @@ func (call *Call) ArgBytes(index int) ([]byte, bool) {
 
 // Return 设置返回值
 func (call *Call) Return(value Value) {
-	converted, free := cValues([]Value{value})
-	defer free()
-	C.mz_call_return(call.c, &converted[0])
+	var item C.mz_value
+	item.kind = C.int32_t(value.Kind)
+	item.boolean = C.bool(value.Bool)
+	item.number = C.double(value.Number)
+	item.handle = C.uint32_t(value.Handle)
+	if value.Kind == KindString {
+		item.str = C.CString(value.String)
+		item.len = C.size_t(len(value.String))
+		defer C.free(unsafe.Pointer(item.str))
+	}
+	C.mz_call_return(call.c, &item)
 }
 
 // ReturnBytes 以字节新建 ArrayBuffer 作为返回值

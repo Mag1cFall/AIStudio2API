@@ -51,6 +51,14 @@ func writePairingRenewal(directory string, renewal pairingRenewal) error {
 	return os.WriteFile(filepath.Join(directory, pairingRenewalName), data, 0o600)
 }
 
+// removePairingRenewal 删除账户目录中的配对续签记录，非配对重新导入或浏览器登录后不再保留旧配对标记
+func removePairingRenewal(directory string) error {
+	if err := os.Remove(filepath.Join(directory, pairingRenewalName)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
 // hasPairingRenewal 表示账户目录保存了远程配对的续签凭据
 func hasPairingRenewal(directory string) bool {
 	renewal, err := readPairingRenewal(directory)
@@ -91,7 +99,10 @@ func (admin *runtimeAdmin) RenewAccountCookies(ctx context.Context, accountID st
 	if err != nil {
 		return api.AdminAccount{}, accountOperationError(err)
 	}
-	state := lease.Account().StorageState
+	state, err := lease.ReloadStorageState()
+	if err != nil {
+		return api.AdminAccount{}, errors.Join(err, lease.Release())
+	}
 	state.Cookies = cookies
 	if _, err := aistudio.NewSigner().Authorization(state); err != nil {
 		return api.AdminAccount{}, errors.Join(invalidAccount(fmt.Errorf("认证状态无法用于 AI Studio: %w", err)), lease.Release())

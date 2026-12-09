@@ -215,11 +215,11 @@ func (admin *runtimeAdmin) CreateAccount(ctx context.Context, input api.AccountC
 	}
 	environment := admin.accountEnvironment(ctx, admin.effectiveProxy(accountConfig.Proxy), input.Locale, timezone)()
 	accountConfig.Locale, accountConfig.Timezone = environment.Locale, environment.Timezone
-	directory, err := os.MkdirTemp("", "aistudio2api-account-login-*")
+	directory, cleanupLoginDir, err := camoufoxnative.CreateLoginTempDir()
 	if err != nil {
-		return api.AdminAccount{}, fmt.Errorf("创建隔离登录目录: %w", err)
+		return api.AdminAccount{}, err
 	}
-	defer os.RemoveAll(directory)
+	defer func() { _ = cleanupLoginDir() }()
 	startedAt := time.Now()
 	defer func() {
 		if err != nil {
@@ -443,7 +443,7 @@ func (admin *runtimeAdmin) readCookieBrowser(ctx context.Context, browser *api.C
 	if err != nil {
 		return nil, err
 	}
-	browser.DeviceBound = deviceBoundSession(state)
+	browser.DeviceBound = state.DeviceBoundSession()
 	return chromeauth.DiscoverCookieAccounts(ctx, &state, admin.effectiveProxy(proxy))
 }
 
@@ -453,7 +453,8 @@ func (admin *runtimeAdmin) DiscoverCookieAccounts(ctx context.Context, input api
 	if err != nil {
 		return nil, &adminOperationError{status: http.StatusBadRequest, code: "invalid_cookies", message: err.Error()}
 	}
-	accounts, err := chromeauth.DiscoverCookieAccounts(ctx, &state, admin.effectiveProxy(input.Proxy))
+	effectiveProxy := admin.effectiveProxy(input.Proxy)
+	accounts, err := chromeauth.DiscoverCookieAccounts(ctx, &state, effectiveProxy)
 	if errors.Is(err, chromeauth.ErrSignedOut) {
 		return nil, &adminOperationError{status: http.StatusBadRequest, code: "signed_out", message: err.Error()}
 	}
@@ -461,12 +462,7 @@ func (admin *runtimeAdmin) DiscoverCookieAccounts(ctx context.Context, input api
 		admin.requests.log("auth", "ERROR", "识别 Cookie 中的账户失败", "error", err)
 		return nil, invalidAccount(err)
 	}
-	return cookieAccountEntries(api.CookieBrowser{DeviceBound: deviceBoundSession(state)}, accounts, admin.pool.Status()), nil
-}
-
-// deviceBoundSession 表示 Cookie 带 __Secure-1PSIDRTS，会话绑定签发它的设备
-func deviceBoundSession(state aistudio.StorageState) bool {
-	return state.HasBoundCookie()
+	return cookieAccountEntries(api.CookieBrowser{DeviceBound: state.DeviceBoundSession()}, accounts, admin.pool.Status()), nil
 }
 
 // cookieAccountEntries 以 template 为模板为每个会话账户生成一项，按账户池状态 statuses 标记已导入、需要重新登录与服务受限的账户，没有账户时只返回 template
@@ -673,6 +669,9 @@ func (admin *runtimeAdmin) ImportAccountState(ctx context.Context, input api.Acc
 	if _, err := aistudio.NewSigner().Authorization(input.StorageState); err != nil {
 		return api.AdminAccount{}, invalidAccount(fmt.Errorf("认证状态无法用于 AI Studio: %w", err))
 	}
+	if input.RenewalToken == "" && input.StorageState.HasBoundSessionCookie() {
+		input.StorageState.MarkDeviceBound()
+	}
 	email := accountConfig.Label
 	if extension, exists, err := input.StorageState.AuthExtension(); err != nil {
 		return api.AdminAccount{}, invalidAccount(err)
@@ -709,8 +708,12 @@ func (admin *runtimeAdmin) ImportAccountState(ctx context.Context, input api.Acc
 		}
 	}
 	account, err := target.upsertAccount(ctx, email, accountConfig, input.StorageState, fingerprintDirectory)
-	if err == nil && input.RenewalToken != "" {
-		err = target.savePairingRenewal(account.ID, input.RenewalToken)
+	if err == nil {
+		if input.RenewalToken != "" {
+			err = target.savePairingRenewal(account.ID, input.RenewalToken)
+		} else {
+			_ = removePairingRenewal(account.Directory)
+		}
 	}
 	done()
 	if err != nil {
@@ -785,6 +788,7 @@ func (admin *runtimeAdmin) updateImportedAccount(
 	if err := replaceAccountState(lease, state, fingerprintDirectory); err != nil {
 		return nil, errors.Join(err, lease.Release())
 	}
+	_ = removePairingRenewal(account.Directory)
 	if err := setImportedAccountConfig(lease, authUser, defaultNote, admin.workers.prepareUpdate); err != nil {
 		return nil, errors.Join(err, lease.Release())
 	}
@@ -1113,11 +1117,11 @@ func (admin *runtimeAdmin) LoginAccount(ctx context.Context, accountID string, v
 	if err != nil {
 		return api.AdminAccount{}, accountOperationError(err)
 	}
-	directory, err := os.MkdirTemp("", "aistudio2api-account-login-*")
+	directory, cleanupLoginDir, err := camoufoxnative.CreateLoginTempDir()
 	if err != nil {
-		return api.AdminAccount{}, fmt.Errorf("创建隔离登录目录: %w", err)
+		return api.AdminAccount{}, err
 	}
-	defer os.RemoveAll(directory)
+	defer func() { _ = cleanupLoginDir() }()
 	if err := camoufoxnative.PersistAccountFingerprint(account.Directory, directory); err != nil {
 		return api.AdminAccount{}, err
 	}
@@ -1346,7 +1350,11 @@ func (admin *runtimeAdmin) syncVerifiedCookies(ctx context.Context, accountID st
 	if err != nil {
 		return err
 	}
-	previous := lease.Account().StorageState.Cookies
+	currentState, err := lease.CachedStorageState()
+	if err != nil {
+		return errors.Join(err, lease.Release())
+	}
+	previous := currentState.Cookies
 	if slices.Equal(previous, updated.Cookies) {
 		return lease.Release()
 	}
@@ -1394,6 +1402,7 @@ func (admin *runtimeAdmin) saveLogin(ctx context.Context, accountID string, stat
 	if err := replaceAccountState(lease, state, fingerprintDirectory); err != nil {
 		return nil, errors.Join(err, lease.Release())
 	}
+	_ = removePairingRenewal(account.Directory)
 	if err := setImportedAccountConfig(lease, 0, "", admin.workers.prepareUpdate); err != nil {
 		return nil, errors.Join(err, lease.Release())
 	}
@@ -1812,6 +1821,7 @@ func (admin *runtimeAdmin) UpdateRuntimeConfig(_ context.Context, value api.Runt
 		MediaBaseURL:           strings.TrimSpace(value.MediaBaseURL),
 		BuildChatModels:        value.BuildChatModels, BuildChatProtocol: buildChatProtocol, HideModels: strings.TrimSpace(value.HideModels),
 		GenerateContentAccounts: strings.TrimSpace(value.GenerateContentAccounts), SillyTavernAPIKeys: strings.TrimSpace(value.SillyTavernAPIKeys),
+		BuildChatAccounts: strings.TrimSpace(value.BuildChatAccounts),
 	}.KeepEnvironment(saved)
 	if err := cfg.Validate(); err != nil {
 		return api.RuntimeConfig{}, invalidConfigError(err)
@@ -2173,6 +2183,7 @@ func runtimeConfigDTO(cfg config.Config) api.RuntimeConfig {
 		Invalid:                invalidConfigDTO(cfg.Invalid),
 		BuildChatModels:        cfg.BuildChatModels, BuildChatProtocol: cfg.BuildChatProtocol, HideModels: cfg.HideModels,
 		GenerateContentAccounts: cfg.GenerateContentAccounts, SillyTavernAPIKeys: cfg.SillyTavernAPIKeys,
+		BuildChatAccounts: cfg.BuildChatAccounts,
 	}
 }
 

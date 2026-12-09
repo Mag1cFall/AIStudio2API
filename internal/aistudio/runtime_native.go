@@ -468,9 +468,18 @@ func countTokensBody(generate ProtectedRequest) ([]byte, time.Duration, bool) {
 	return body, pageSubmitCountDelay + rand.N(150*time.Millisecond), err == nil
 }
 
+// storageStateProvider 允许进程内 runtime 直接返回 Cookie 状态，跳过 JSON 往返编解码
+type storageStateProvider interface {
+	StorageState(ctx context.Context) (StorageState, error)
+}
+
 // BrowserStorageState 返回账户 WAA runtime 当前 Cookie 状态
 func (worker *NativeWorker) BrowserStorageState(ctx context.Context) (StorageState, error) {
-	encoded, err := worker.current().StorageCookies(ctx)
+	current := worker.current()
+	if provider, ok := current.(storageStateProvider); ok {
+		return provider.StorageState(ctx)
+	}
+	encoded, err := current.StorageCookies(ctx)
 	if err != nil {
 		return StorageState{}, err
 	}
@@ -517,6 +526,33 @@ func (worker *NativeWorker) SendPageRPC(ctx context.Context, signer *Signer, rpc
 // MergeSetCookieHeaders 把账户在页面之外取得的响应 Cookie 写入当前页面
 func (worker *NativeWorker) MergeSetCookieHeaders(ctx context.Context, headers []string, requestURL string) error {
 	return worker.current().MergeSetCookieHeaders(ctx, headers, requestURL)
+}
+
+// IsSpiderMonkey 报告当前 Worker 是否运行在进程内 SpiderMonkey 后端（非 Camoufox 浏览器后端）
+func (worker *NativeWorker) IsSpiderMonkey() bool {
+	return worker != nil && worker.camoufox == nil
+}
+
+// PageLoadedAt 返回 SpiderMonkey 后端当前页面载入完成的时刻，Camoufox 后端返回零值
+func (worker *NativeWorker) PageLoadedAt() time.Time {
+	if worker == nil || worker.camoufox != nil {
+		return time.Time{}
+	}
+	if rt, ok := worker.current().(*goWAARuntime); ok {
+		return rt.pageLoaded
+	}
+	return time.Time{}
+}
+
+// RotateSessionCookies 在 SpiderMonkey 后端以当前账户的页面身份与传输执行一次 RotateCookiesPage -> RotateCookies；Camoufox 后端由真实浏览器页面持有会话，直接返回空结果
+func (worker *NativeWorker) RotateSessionCookies(ctx context.Context) (RotateCookiesResult, error) {
+	if worker == nil || worker.camoufox != nil {
+		return RotateCookiesResult{}, nil
+	}
+	if rt, ok := worker.current().(*goWAARuntime); ok {
+		return rt.rotateSessionCookies(ctx)
+	}
+	return RotateCookiesResult{}, nil
 }
 
 // PageCatalog 返回账户当前页面载入时目录 RPC 的响应正文

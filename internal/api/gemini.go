@@ -162,6 +162,7 @@ type geminiTranscriptionConfig struct {
 type geminiImageConfig struct {
 	AspectRatio string `json:"aspectRatio"`
 	ImageSize   string `json:"imageSize"`
+	Background  string `json:"background"`
 	// Delivery 是 responseFormat.image 的交付方式，URI 时图片上传为文件
 	Delivery string `json:"delivery"`
 }
@@ -229,6 +230,7 @@ var geminiResponseFormatValues = map[string]string{
 	"IMAGE_SIZE_ONE_K":                "1K",
 	"IMAGE_SIZE_TWO_K":                "2K",
 	"IMAGE_SIZE_FOUR_K":               "4K",
+	"IMAGE_SIZE_EIGHT_K":              "8K",
 }
 
 // geminiResponseFormatValue 把 responseFormat 枚举名换成上游取值，其他值原样返回
@@ -805,6 +807,9 @@ func (request geminiRequest) toGenerateRequest(id string, model string) (aistudi
 	}
 	if image := request.GenerationConfig.ImageConfig; image != nil {
 		config.ImageConfig = &aistudio.ImageConfig{AspectRatio: image.AspectRatio, ImageSize: image.ImageSize}
+		if config.ImageConfig.Background, err = imageBackground(image.Background); err != nil {
+			return aistudio.GenerateRequest{}, fmt.Errorf("generationConfig.imageConfig: %w", err)
+		}
 	}
 	config.SpeechConfig, err = mapGeminiSpeechConfig(request.GenerationConfig.SpeechConfig)
 	if err != nil {
@@ -821,7 +826,22 @@ func (request geminiRequest) toGenerateRequest(id string, model string) (aistudi
 			}
 		}
 		if image := format.Image; image != nil {
-			config.ImageConfig = &aistudio.ImageConfig{AspectRatio: geminiResponseFormatValue(image.AspectRatio), ImageSize: geminiResponseFormatValue(image.ImageSize)}
+			if config.ImageConfig == nil {
+				config.ImageConfig = &aistudio.ImageConfig{}
+			}
+			if value := geminiResponseFormatValue(image.AspectRatio); value != "" {
+				config.ImageConfig.AspectRatio = value
+			}
+			if value := geminiResponseFormatValue(image.ImageSize); value != "" {
+				config.ImageConfig.ImageSize = value
+			}
+			background, err := imageBackground(image.Background)
+			if err != nil {
+				return aistudio.GenerateRequest{}, fmt.Errorf("generationConfig.responseFormat.image: %w", err)
+			}
+			if background != "" {
+				config.ImageConfig.Background = background
+			}
 		}
 		if video := format.Video; video != nil {
 			seconds, err := videoDurationSeconds(video.Duration)
