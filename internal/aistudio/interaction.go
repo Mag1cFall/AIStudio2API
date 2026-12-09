@@ -364,8 +364,18 @@ func encodeModelInteraction(request GenerateRequest, model Model, defaults Gener
 		formats = append(formats, []any{nil, nil, nil, video})
 	}
 	// 图片背景按官网 fLa 写入 ImageResponseFormat field 6；只有这一种格式时为 field 55 的单个 ResponseFormat，另有其他格式时并入 field 54 的列表（官网 eLa）
-	if background, ok := imageBackgrounds[image.Background]; ok && defaults.ImageBackground && !isVideo {
-		format := []any{nil, nil, []any{nil, nil, nil, nil, nil, background}}
+	imageFormat := make([]any, 6)
+	switch image.OutputMIME {
+	case "IMAGE_JPEG":
+		imageFormat[0] = int64(1)
+	case "IMAGE_PNG":
+		imageFormat[0] = int64(2)
+	}
+	if background, ok := imageBackgrounds[image.Background]; ok && defaults.ImageBackground {
+		imageFormat[5] = background
+	}
+	if imageFormat = trimWireNil(imageFormat); len(imageFormat) > 0 && !isVideo {
+		format := []any{nil, nil, imageFormat}
 		if len(formats) == 0 {
 			interaction[54] = format
 		} else {

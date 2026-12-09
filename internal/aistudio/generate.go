@@ -814,6 +814,9 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 		entry.defaults.InteractionStream, entry.defaults.InteractionTask = route.IsStream(), route.IsTask()
 		entry.defaults.InteractionAgent, entry.defaults.InteractionModel = route.IsAgent(), route.IsModel()
 	}
+	if image := request.Config.ImageConfig; image != nil && image.OutputMIME != "" && (!route.IsStream() || !route.IsModel()) {
+		return nil, fmt.Errorf("%w: this upstream route cannot request a native image MIME type", ErrInvalidArgument)
+	}
 	apiKey, _ := ctx.Value(apiKeyContextKey{}).(string)
 	assistant := entry.model.Capabilities["assistant_route"]
 	if assistant && leased {

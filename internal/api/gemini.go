@@ -8,6 +8,7 @@ import (
 	"encoding/json/jsontext"
 	"errors"
 	"fmt"
+	"image"
 	"io"
 	"net/http"
 	"net/url"
@@ -59,6 +60,9 @@ type geminiFilePart struct {
 }
 
 type geminiPart struct {
+	ImageMetadata *struct {
+		ReferenceType string `json:"referenceType"`
+	} `json:"imageMetadata"`
 	Text             *string         `json:"text"`
 	Thought          bool            `json:"thought"`
 	ThoughtSignature string          `json:"thoughtSignature"`
@@ -160,6 +164,8 @@ type geminiTranscriptionConfig struct {
 }
 
 type geminiImageConfig struct {
+	MIMEType    string `json:"mimeType"`
+	Task        string `json:"task"`
 	AspectRatio string `json:"aspectRatio"`
 	ImageSize   string `json:"imageSize"`
 	Background  string `json:"background"`
@@ -806,7 +812,10 @@ func (request geminiRequest) toGenerateRequest(id string, model string) (aistudi
 		return aistudio.GenerateRequest{}, err
 	}
 	if image := request.GenerationConfig.ImageConfig; image != nil {
-		config.ImageConfig = &aistudio.ImageConfig{AspectRatio: image.AspectRatio, ImageSize: image.ImageSize}
+		config.ImageConfig = &aistudio.ImageConfig{AspectRatio: image.AspectRatio, ImageSize: image.ImageSize, Task: strings.ToLower(image.Task)}
+		if config.ImageConfig.Task == "task_unspecified" {
+			config.ImageConfig.Task = ""
+		}
 		if config.ImageConfig.Background, err = imageBackground(image.Background); err != nil {
 			return aistudio.GenerateRequest{}, fmt.Errorf("generationConfig.imageConfig: %w", err)
 		}
@@ -828,6 +837,17 @@ func (request geminiRequest) toGenerateRequest(id string, model string) (aistudi
 		if image := format.Image; image != nil {
 			if config.ImageConfig == nil {
 				config.ImageConfig = &aistudio.ImageConfig{}
+			}
+			switch strings.ToUpper(image.MIMEType) {
+			case "", "MIME_TYPE_UNSPECIFIED":
+			case "IMAGE_PNG", "IMAGE_JPEG":
+				mime := strings.ToUpper(image.MIMEType)
+				if config.ImageConfig.OutputMIME != "" && config.ImageConfig.OutputMIME != mime {
+					return aistudio.GenerateRequest{}, fmt.Errorf("conflicting responseFormat.image.mimeType")
+				}
+				config.ImageConfig.OutputMIME = mime
+			default:
+				return aistudio.GenerateRequest{}, fmt.Errorf("invalid responseFormat.image.mimeType %q", image.MIMEType)
 			}
 			if value := geminiResponseFormatValue(image.AspectRatio); value != "" {
 				config.ImageConfig.AspectRatio = value
@@ -874,6 +894,9 @@ func (request geminiRequest) toGenerateRequest(id string, model string) (aistudi
 	safety := make([]aistudio.SafetySetting, 0, len(request.SafetySettings))
 	for _, setting := range request.SafetySettings {
 		safety = append(safety, aistudio.SafetySetting{Category: setting.Category, Threshold: setting.Threshold})
+	}
+	if err := validateGeminiImageRequest(model, config, contents); err != nil {
+		return aistudio.GenerateRequest{}, err
 	}
 	return aistudio.GenerateRequest{
 		ID: id, Model: model, System: system, Contents: contents, Config: config, Tools: tools,
@@ -1088,6 +1111,29 @@ func mapGeminiParts(input []geminiPart) ([]aistudio.Part, bool, error) {
 		if part.MediaResolution != nil {
 			resolution = part.MediaResolution.Level
 		}
+		reference := ""
+		if part.ImageMetadata != nil {
+			reference = strings.ToUpper(part.ImageMetadata.ReferenceType)
+			switch reference {
+			case "", "REFERENCE_TYPE_UNSPECIFIED":
+				reference = ""
+			case "BASE_IMAGE", "MASK":
+				mime := ""
+				if inline != nil {
+					mime = inline.MIMEType
+				} else if file != nil {
+					mime = file.MIMEType
+				}
+				if !strings.HasPrefix(mime, "image/") {
+					return nil, false, fmt.Errorf("imageMetadata requires an image input")
+				}
+				if reference == "MASK" && mime != "image/png" {
+					return nil, false, fmt.Errorf("MASK must use image/png")
+				}
+			default:
+				return nil, false, fmt.Errorf("invalid imageMetadata.referenceType")
+			}
+		}
 		if variants == 0 {
 			if part.ThoughtSignature != "" {
 				parts = append(parts, aistudio.Part{ThoughtSignature: part.ThoughtSignature})
@@ -1110,7 +1156,7 @@ func mapGeminiParts(input []geminiPart) ([]aistudio.Part, bool, error) {
 			inline.Data = ""
 			mimeType, data := normalizeImagePayload(attachmentMIME(mime, inline.DisplayName, data), data)
 			parts = append(parts, aistudio.Part{
-				InlineData:       aistudio.NewBlob(mimeType, data),
+				InlineData: aistudio.NewBlob(mimeType, data), ImageReferenceType: reference,
 				ThoughtSignature: part.ThoughtSignature,
 				VideoMetadata:    video, MediaProcessing: processing, DisplayName: inline.DisplayName, MediaResolution: resolution,
 			})
@@ -1124,14 +1170,14 @@ func mapGeminiParts(input []geminiPart) ([]aistudio.Part, bool, error) {
 			}
 			if media, ok := aistudio.ExternalMediaForURL(uri); ok {
 				parts = append(parts, aistudio.Part{
-					ExternalMedia: media, ThoughtSignature: part.ThoughtSignature, VideoMetadata: video, MediaProcessing: processing,
+					ExternalMedia: media, ImageReferenceType: reference, ThoughtSignature: part.ThoughtSignature, VideoMetadata: video, MediaProcessing: processing,
 					DisplayName: file.DisplayName, MediaResolution: resolution,
 				})
 			} else {
 				parts = append(parts, aistudio.Part{
 					File: &aistudio.FileRef{
 						ID: uri, Name: file.DisplayName, MIME: file.MIMEType,
-					},
+					}, ImageReferenceType: reference,
 					ThoughtSignature: part.ThoughtSignature,
 					VideoMetadata:    video, MediaProcessing: processing, MediaResolution: resolution,
 				})
@@ -1402,7 +1448,7 @@ func (s *server) handleGeminiCountTokens(w http.ResponseWriter, r *http.Request,
 func (s *server) handleGeminiGenerate(w http.ResponseWriter, r *http.Request, request aistudio.GenerateRequest, stream bool, count int, output geminiOutputOptions) {
 	request = s.prepareSearch(request)
 	request.Unary = !stream || s.responseModes().FakeStream
-	if !stream {
+	if !stream && (request.Config.ImageConfig == nil || request.Config.ImageConfig.OutputMIME == "") {
 		var stopKeepalive func()
 		w, stopKeepalive = s.nonstreamKeepalive(w, r)
 		defer stopKeepalive()
@@ -1423,8 +1469,15 @@ func (s *server) handleGeminiGenerate(w http.ResponseWriter, r *http.Request, re
 		if err == nil && output.audio != nil {
 			err = result.convertAudio(*output.audio)
 		}
+		check := geminiImageDelivery{config: request.Config.ImageConfig}
 		for index := 0; err == nil && index < len(result.events); index++ {
+			if err = check.observe(result.events[index]); err != nil {
+				break
+			}
 			result.events[index], err = s.deliverMedia(candidates.ctx, output.delivery, result.events[index])
+		}
+		if err == nil {
+			err = check.complete()
 		}
 		return result, err
 	})
@@ -1977,7 +2030,11 @@ func (s *server) streamGemini(w http.ResponseWriter, r *http.Request, request ai
 	write := stream.write
 	finalParts := make([][]any, len(candidates.streams))
 	results, err := candidates.run(func(index int, source eventStream) (generationResult, error) {
+		check := geminiImageDelivery{config: request.Config.ImageConfig}
 		send := func(event aistudio.Event) error {
+			if err := check.observe(event); err != nil {
+				return err
+			}
 			if !event.HasContent() {
 				return nil
 			}
@@ -2026,6 +2083,9 @@ func (s *server) streamGemini(w http.ResponseWriter, r *http.Request, request ai
 			}
 			return send(event)
 		}, output.audio == nil)
+		if err == nil {
+			err = check.complete()
+		}
 		if err != nil || !buffered {
 			return result, err
 		}
@@ -2098,5 +2158,90 @@ func (result *generationResult) convertAudio(audio outputAudioFormat) error {
 	}
 	events[position].InlineData = &joined
 	result.events = events
+	return nil
+}
+
+func validateGeminiImageRequest(model string, config aistudio.GenerationConfig, contents []aistudio.Content) error {
+	if model == "gemini-nano-banana-3" || model == "gemini-nano-banana-3-search" {
+		switch strings.ToUpper(config.ReasoningEffort) {
+		case "", "MINIMAL", "MEDIUM", "HIGH":
+		default:
+			return errors.New("thinkingLevel must be MINIMAL, MEDIUM or HIGH")
+		}
+	}
+	image := config.ImageConfig
+	if image != nil {
+		switch image.Task {
+		case "", "upscale":
+		case "svg_layering":
+			return errors.New("SVG_LAYERING is unsupported on this router")
+		default:
+			return fmt.Errorf("unsupported imageConfig.task %q", image.Task)
+		}
+		if image.Background == "transparent" && image.OutputMIME == "IMAGE_JPEG" {
+			return errors.New("TRANSPARENT background cannot use IMAGE_JPEG")
+		}
+	}
+	for _, turn := range contents {
+		bases, masks := 0, 0
+		for _, part := range turn.Parts {
+			if image != nil && image.Task == "upscale" && part.Text != "" {
+				return errors.New("UPSCALE accepts images only and cannot include a text prompt")
+			}
+			switch part.ImageReferenceType {
+			case "BASE_IMAGE":
+				bases++
+			case "MASK":
+				masks++
+			}
+		}
+		if bases > 1 || masks > 1 || (bases > 0 && masks != 1) {
+			return errors.New("masked editing requires exactly one MASK and at most one BASE_IMAGE per turn")
+		}
+		if bases != 0 || masks != 0 {
+			return errors.New("hard mask editing with imageMetadata is unsupported on this router")
+		}
+	}
+	return nil
+}
+
+// geminiImageDelivery verifies the original bytes before delivery or URI upload.
+type geminiImageDelivery struct {
+	config  *aistudio.ImageConfig
+	matched bool
+}
+
+func (d *geminiImageDelivery) observe(e aistudio.Event) error {
+	if d.config == nil || d.config.OutputMIME == "" || e.Kind != aistudio.EventMedia || e.Thought {
+		return nil
+	}
+	media := e.InlineData
+	if media == nil {
+		if e.ExternalMedia != nil && strings.HasPrefix(e.ExternalMedia.MIME, "image/") {
+			return errors.New("cannot verify native image bytes from upstream URI")
+		}
+		return nil
+	}
+	if !strings.HasPrefix(media.MIME, "image/") {
+		return nil
+	}
+	want := "image/png"
+	if d.config.OutputMIME == "IMAGE_JPEG" {
+		want = "image/jpeg"
+	}
+	_, actual, err := image.DecodeConfig(bytes.NewReader(media.Data))
+	if err != nil {
+		return fmt.Errorf("upstream image has an invalid header, requested %s", want)
+	}
+	if media.MIME != want || "image/"+actual != want {
+		return fmt.Errorf("upstream image format mismatch: requested %s, declared %s, bytes image/%s", want, media.MIME, actual)
+	}
+	d.matched = true
+	return nil
+}
+func (d geminiImageDelivery) complete() error {
+	if d.config != nil && d.config.OutputMIME != "" && !d.matched {
+		return errors.New("upstream returned no image matching the requested format")
+	}
 	return nil
 }

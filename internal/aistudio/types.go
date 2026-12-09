@@ -156,6 +156,7 @@ type URLMetadata struct {
 
 // Part 表示规范消息中的一个内容块
 type Part struct {
+	ImageReferenceType  string               `json:"image_reference_type,omitempty"`
 	Text                string               `json:"text,omitempty"`
 	InlineData          *Blob                `json:"inline_data,omitempty"`
 	ExternalMedia       *ExternalMedia       `json:"external_media,omitempty"`
@@ -300,6 +301,7 @@ const (
 
 // ImageConfig 表示图片生成参数
 type ImageConfig struct {
+	OutputMIME  string `json:"output_mime,omitempty"`
 	AspectRatio string `json:"aspect_ratio,omitempty"`
 	// ImageSize 为 512、1K 等分辨率，auto 表示由模型决定，空值使用模型目录的默认分辨率
 	ImageSize string `json:"image_size,omitempty"`
