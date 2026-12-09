@@ -217,16 +217,16 @@ func resolveGenerationSettings(config GenerationConfig, defaults GenerationDefau
 		}
 		thinkingBudget = nil
 	}
+	limit := max(defaults.MaxOutputTokens, defaults.ContinuedOutputTokens)
+	if config.MaxOutputTokens != nil && *config.MaxOutputTokens <= 0 {
+		return settings, fmt.Errorf("max output tokens %d 超出模型范围 1-%d", *config.MaxOutputTokens, limit)
+	}
 	if defaults.MaxOutputTokensSupported && (config.SpeechConfig == nil || config.MaxOutputTokens != nil) {
-		limit := max(defaults.MaxOutputTokens, defaults.ContinuedOutputTokens)
 		if limit <= 0 {
 			return settings, fmt.Errorf("模型目录缺少有效 output token limit")
 		}
 		maxOutput := limit
 		if config.MaxOutputTokens != nil {
-			if *config.MaxOutputTokens <= 0 {
-				return settings, fmt.Errorf("max output tokens %d 超出模型范围 1-%d", *config.MaxOutputTokens, limit)
-			}
 			maxOutput = min(*config.MaxOutputTokens, limit)
 		}
 		settings.maxOutput = &maxOutput

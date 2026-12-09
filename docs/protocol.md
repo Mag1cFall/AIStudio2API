@@ -1479,7 +1479,7 @@ Interaction 请求的内容转换：
 | 7 | 工具列表，见下文 |
 | 13 | `responseModalities`（模型目标且请求设置时） |
 | 16 | 续接的上一轮 interaction ID |
-| 17 | 模型目标（kind `2`）：`["models/<MODEL_ID>", <GENERATION_CONFIG>]`，保留 `models/` 前缀；配置按模型能力码发送 temperature（idx 0，码 `62`）、topP（idx 1，码 `23`）、seed（idx 2）、thinkingLevel（idx 5，MINIMAL=`1`、LOW=`2`、MEDIUM=`3`、HIGH=`4`、EXTRA_HIGH=`5`）、thinkingSummaries（idx 6=`1`）、maxOutputTokens（idx 7）、imageConfig（idx 12），仅视频输出聊天模型（`secondary_capability_code_14 && chat_model`）发送 videoTask（idx 24） |
+| 17 | 模型目标（kind `2`）：`["models/<MODEL_ID>", <GENERATION_CONFIG>]`，保留 `models/` 前缀；配置按模型能力码发送 temperature（idx 0，码 `62`）、topP（idx 1，码 `23`）、seed（idx 2）、thinkingLevel（idx 5，MINIMAL=`1`、LOW=`2`、MEDIUM=`3`、HIGH=`4`、EXTRA_HIGH=`5`）、thinkingSummaries（idx 6=`1`）、maxOutputTokens（idx 7，码 `64`）、imageConfig（idx 12），仅视频输出聊天模型（`secondary_capability_code_14 && chat_model`）发送 videoTask（idx 24） |
 | 18 | agent 目标（kind `1`），见下文 |
 | 22 | 远程环境（agent）：field 1 源 `[[<类型>,"<源>","<目标>","<内容>","<编码>"]...]`（类型 gcs `2`、inline `3`、repository `4`），field 2 出站白名单 `[[["<域名>",[["<头>","<值>"]...],"<凭据>"]...]]`（有凭据时只发凭据），field 3 禁止出站 `1`，field 4 要更新的已有环境 ID；Antigravity 未设置环境时为 `[null,null,1]` |
 | 23 | 只引用已有环境、不带源与网络设置时的环境 ID（agent） |
@@ -2411,6 +2411,7 @@ OpenAI Chat 与 Anthropic 省略转换后没有 parts 的空历史消息；纯�
 | OpenAI max tokens | `max_completion_tokens` 优先于 `max_tokens` |
 | Anthropic max tokens | `max_tokens` 映射 generation config field 4 |
 | Gemini max tokens | `maxOutputTokens` 映射 generation config field 4 |
+| max tokens 的发送条件 | Playground 的 GenerateContent 与 Interaction 请求在模型目录能力码含 `64`（官网运行设置的 Output length）时发送，语音请求未指定上限时省略；其余模型（如 `gemini-nano-banana-3`、TTS、Lyria）的请求不带这个字段，客户端传入的合法值不发往上游，非正数照常返回 400；Build 通道的规则见 [Build 通道](build.md) |
 | temperature / topP / topK / seed | 映射 generation config fields 5 / 6 / 7 / 19 |
 | stop sequence | 映射 generation config field 2 |
 | stop sequence 命中 | 本地匹配并返回实际命中的序列 |

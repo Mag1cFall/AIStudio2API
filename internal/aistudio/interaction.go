@@ -85,20 +85,20 @@ func modelGenerationDefaults(model Model) GenerationDefaults {
 		MaxOutputTokens:          model.OutputTokenLimit,
 		MaxOutputTokensSupported: model.Capabilities["capability_code_64"],
 		Temperature:              model.Temperature,
-		TopP:                 model.TopP,
-		TopK:                 model.TopK,
-		Thinking:             model.Capabilities["thinking"],
-		ThinkingBudget:       model.Capabilities["thinking_budget"],
-		ThinkingLevel:        model.Capabilities["thinking_level"],
-		DefaultThinkingLevel: 2,
-		ImageRoute:           model.Capabilities["image_route"],
-		OutputResolution:     model.Capabilities["output_resolution"],
-		EnhancedCivicAnswers: model.Capabilities["capability_code_18"],
-		InteractionStream:    model.Capabilities["interaction_stream"],
-		InteractionTask:      model.Capabilities["interaction_task"],
-		InteractionAgent:     model.Capabilities["interaction_agent"],
-		InteractionModel:     model.Capabilities["interaction_model"],
-		VideoOutput:          model.Capabilities["secondary_capability_code_14"] && model.Capabilities["chat_model"],
+		TopP:                     model.TopP,
+		TopK:                     model.TopK,
+		Thinking:                 model.Capabilities["thinking"],
+		ThinkingBudget:           model.Capabilities["thinking_budget"],
+		ThinkingLevel:            model.Capabilities["thinking_level"],
+		DefaultThinkingLevel:     2,
+		ImageRoute:               model.Capabilities["image_route"],
+		OutputResolution:         model.Capabilities["output_resolution"],
+		EnhancedCivicAnswers:     model.Capabilities["capability_code_18"],
+		InteractionStream:        model.Capabilities["interaction_stream"],
+		InteractionTask:          model.Capabilities["interaction_task"],
+		InteractionAgent:         model.Capabilities["interaction_agent"],
+		InteractionModel:         model.Capabilities["interaction_model"],
+		VideoOutput:              model.Capabilities["secondary_capability_code_14"] && model.Capabilities["chat_model"],
 	}
 	if code := thinkingLevelCode(model.DefaultThinkingLevel); code > 0 {
 		defaults.DefaultThinkingLevel = code
@@ -204,6 +204,9 @@ func encodeModelInteraction(request GenerateRequest, model Model, defaults Gener
 	if err != nil {
 		return nil, nil, err
 	}
+	if requested := request.Config.MaxOutputTokens; requested != nil && *requested <= 0 {
+		return nil, nil, fmt.Errorf("max output tokens %d 超出模型范围 1-%d", *requested, defaults.MaxOutputTokens)
+	}
 	var maxOutput int64
 	if defaults.MaxOutputTokensSupported && (defaults.MaxOutputTokens > 0 || request.Config.MaxOutputTokens != nil) {
 		maxOutput = defaults.MaxOutputTokens
@@ -212,9 +215,6 @@ func encodeModelInteraction(request GenerateRequest, model Model, defaults Gener
 		}
 		if defaults.MaxOutputTokens > 0 && maxOutput > defaults.MaxOutputTokens {
 			maxOutput = defaults.MaxOutputTokens
-		}
-		if maxOutput <= 0 {
-			return nil, nil, fmt.Errorf("max output tokens %d 超出模型范围 1-%d", maxOutput, defaults.MaxOutputTokens)
 		}
 	}
 	isVideo := defaults.VideoOutput || defaults.VideoResolution != "" || (model.Capabilities["secondary_capability_code_14"] && model.Capabilities["chat_model"])
