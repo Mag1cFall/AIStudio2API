@@ -217,7 +217,7 @@ func resolveGenerationSettings(config GenerationConfig, defaults GenerationDefau
 		}
 		thinkingBudget = nil
 	}
-	if config.SpeechConfig == nil || config.MaxOutputTokens != nil {
+	if defaults.MaxOutputTokensSupported && (config.SpeechConfig == nil || config.MaxOutputTokens != nil) {
 		limit := max(defaults.MaxOutputTokens, defaults.ContinuedOutputTokens)
 		if limit <= 0 {
 			return settings, fmt.Errorf("模型目录缺少有效 output token limit")

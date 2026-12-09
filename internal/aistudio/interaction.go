@@ -82,8 +82,9 @@ func thinkingLevelCode(name string) int64 {
 // modelGenerationDefaults 从 Model 还原 Interaction 编码所需的生成默认值
 func modelGenerationDefaults(model Model) GenerationDefaults {
 	defaults := GenerationDefaults{
-		MaxOutputTokens:      model.OutputTokenLimit,
-		Temperature:          model.Temperature,
+		MaxOutputTokens:          model.OutputTokenLimit,
+		MaxOutputTokensSupported: model.Capabilities["capability_code_64"],
+		Temperature:              model.Temperature,
 		TopP:                 model.TopP,
 		TopK:                 model.TopK,
 		Thinking:             model.Capabilities["thinking"],
@@ -204,7 +205,7 @@ func encodeModelInteraction(request GenerateRequest, model Model, defaults Gener
 		return nil, nil, err
 	}
 	var maxOutput int64
-	if defaults.MaxOutputTokens > 0 || request.Config.MaxOutputTokens != nil {
+	if defaults.MaxOutputTokensSupported && (defaults.MaxOutputTokens > 0 || request.Config.MaxOutputTokens != nil) {
 		maxOutput = defaults.MaxOutputTokens
 		if request.Config.MaxOutputTokens != nil {
 			maxOutput = *request.Config.MaxOutputTokens

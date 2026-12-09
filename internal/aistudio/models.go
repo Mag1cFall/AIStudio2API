@@ -194,8 +194,10 @@ func decodeInteractionField79(config json.RawMessage, path string, evidence json
 
 // GenerationDefaults 保存 ListModels 返回的生成默认值
 type GenerationDefaults struct {
-	MaxOutputTokens      int64
-	Temperature          *float64
+	MaxOutputTokens int64
+	// MaxOutputTokensSupported 表示 ListModels 能力码含 64（请求可发送 maxOutputTokens）
+	MaxOutputTokensSupported bool
+	Temperature              *float64
 	TopP                 *float64
 	TopK                 *int
 	Thinking             bool
@@ -636,6 +638,7 @@ func decodeCapabilityOptions(row []json.RawMessage, path string, evidence json.R
 
 func decodeGenerationDefaults(row []json.RawMessage, path string, evidence json.RawMessage, capabilities map[string]bool, routing InteractionRouting) (GenerationDefaults, error) {
 	defaults := GenerationDefaults{
+		MaxOutputTokensSupported: capabilities["capability_code_64"],
 		Thinking: capabilities["thinking"], ThinkingBudget: capabilities["thinking_budget"],
 		ThinkingLevel: capabilities["thinking_level"], DefaultThinkingLevel: 2,
 		ImageRoute: capabilities["image_route"], OutputResolution: capabilities["output_resolution"],
