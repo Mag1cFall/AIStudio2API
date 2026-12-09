@@ -30,7 +30,12 @@ var buildThinkingLevels = map[int64]string{1: "LOW", 2: "MEDIUM", 3: "HIGH", 4: 
 // buildModelDefaults 返回 Build 独有模型按目录推导的生成默认值
 func buildModelDefaults(model Model) GenerationDefaults {
 	thinking := model.Capabilities["thinking"]
-	return GenerationDefaults{MaxOutputTokens: model.OutputTokenLimit, Thinking: thinking, ThinkingLevel: thinking}
+	return GenerationDefaults{
+		MaxOutputTokens:          model.OutputTokenLimit,
+		MaxOutputTokensSupported: model.OutputTokenLimit > 0,
+		Thinking:                 thinking,
+		ThinkingLevel:            thinking,
+	}
 }
 
 // EncodeBuildGenerateRequest 编码 Build 代理转发的 Gemini API 路径与 JSON 请求体，unary 使用 generateContent

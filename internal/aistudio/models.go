@@ -194,15 +194,17 @@ func decodeInteractionField79(config json.RawMessage, path string, evidence json
 
 // GenerationDefaults 保存 ListModels 返回的生成默认值
 type GenerationDefaults struct {
-	MaxOutputTokens      int64
-	Temperature          *float64
-	TopP                 *float64
-	TopK                 *int
-	Thinking             bool
-	ThinkingBudget       bool
-	ThinkingLevel        bool
-	DefaultThinkingLevel int64
-	ThinkingLevels       []int64
+	MaxOutputTokens int64
+	// MaxOutputTokensSupported 表示 ListModels 能力码含 64（请求可发送 maxOutputTokens）
+	MaxOutputTokensSupported bool
+	Temperature              *float64
+	TopP                     *float64
+	TopK                     *int
+	Thinking                 bool
+	ThinkingBudget           bool
+	ThinkingLevel            bool
+	DefaultThinkingLevel     int64
+	ThinkingLevels           []int64
 	// ImageRoute 表示图像生成模型（官网 GenerateContent 走扩展约束）
 	ImageRoute bool
 	// OutputResolution 表示支持输出分辨率（官网会带 imageConfig 与扩展槽位）
@@ -639,7 +641,7 @@ func decodeGenerationDefaults(row []json.RawMessage, path string, evidence json.
 		Thinking: capabilities["thinking"], ThinkingBudget: capabilities["thinking_budget"],
 		ThinkingLevel: capabilities["thinking_level"], DefaultThinkingLevel: 2,
 		ImageRoute: capabilities["image_route"], OutputResolution: capabilities["output_resolution"],
-		EnhancedCivicAnswers: capabilities["capability_code_18"],
+		EnhancedCivicAnswers: capabilities["capability_code_18"], MaxOutputTokensSupported: capabilities["capability_code_64"],
 		InteractionStream: routing.IsStream(), InteractionTask: routing.IsTask(),
 		InteractionAgent: routing.IsAgent(), InteractionModel: routing.IsModel(),
 		VideoOutput: capabilities["secondary_capability_code_14"] && capabilities["chat_model"],

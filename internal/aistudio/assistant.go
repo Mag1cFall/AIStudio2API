@@ -173,7 +173,7 @@ func assistantModelEntry(base modelEntry) modelEntry {
 		model.DefaultThinkingLevel = buildThinkingLevels[closestSupportedThinkingLevel(assistantDefaultThinkingLevel, levels)]
 	}
 	return modelEntry{model: model, defaults: GenerationDefaults{
-		MaxOutputTokens: base.defaults.MaxOutputTokens, Thinking: true, ThinkingLevel: true,
+		MaxOutputTokens: base.defaults.MaxOutputTokens, MaxOutputTokensSupported: base.defaults.MaxOutputTokensSupported, Thinking: true, ThinkingLevel: true,
 		DefaultThinkingLevel: assistantDefaultThinkingLevel, ThinkingLevels: levels,
 	}}
 }
