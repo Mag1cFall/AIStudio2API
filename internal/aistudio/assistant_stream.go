@@ -414,12 +414,11 @@ func decodeAssistantFailure(method string, raw json.RawMessage, path string, evi
 	denied := camoufoxnative.DenialForMessage(message) != nil
 	if denied {
 		failure.StatusCode, failure.Code, failure.Message = http.StatusForbidden, 7, message
+	} else if assistantQuotaMessage(message) {
+		failure.StatusCode, failure.Code = http.StatusTooManyRequests, 8
 	}
 	detailRaw := rawAt(values, 1)
 	if isJSONNull(detailRaw) {
-		if !denied && assistantQuotaMessage(message) {
-			failure.StatusCode, failure.Code = http.StatusTooManyRequests, 8
-		}
 		return failure, false, nil
 	}
 	detail, err := rawArray(detailRaw, path+"[1]", evidence)
@@ -465,12 +464,7 @@ func decodeAssistantFailure(method string, raw json.RawMessage, path string, evi
 			} else {
 				failure.Message = "Your account must be verified before it can continue using the Gemini API."
 			}
-		} else if failure.StatusCode == http.StatusBadGateway && assistantQuotaReason(reason) {
-			failure.StatusCode, failure.Code = http.StatusTooManyRequests, 8
 		}
-	}
-	if failure.StatusCode == http.StatusBadGateway && assistantQuotaMessage(failure.Message) {
-		failure.StatusCode, failure.Code = http.StatusTooManyRequests, 8
 	}
 	if metaRaw := rawAt(detail, 6); !isJSONNull(metaRaw) {
 		if entries, err := rawArray(metaRaw, path+"[1][6]", evidence); err == nil {
@@ -493,22 +487,12 @@ func decodeAssistantFailure(method string, raw json.RawMessage, path string, evi
 	return failure, true, nil
 }
 
-// assistantQuotaMessage 判断写代码助手步骤失败文案是否表示额度或速率超限（上游部分限额错误不带详情中的布尔额度标记）
+// assistantQuotaMessage 判断写代码助手步骤失败消息是否包含额度超限提示文案
 func assistantQuotaMessage(message string) bool {
 	lower := strings.ToLower(message)
 	return strings.Contains(lower, "quota exceeded") ||
-		strings.Contains(lower, "exceeded your current quota") ||
-		strings.Contains(lower, "resource has been exhausted") ||
-		strings.Contains(lower, "resource_exhausted") ||
-		strings.Contains(lower, "reached your usage limit") ||
-		strings.Contains(lower, "rate limit exceeded") ||
-		strings.Contains(lower, "too many requests")
-}
-
-// assistantQuotaReason 判断写代码助手步骤失败原因码是否表示额度或速率超限
-func assistantQuotaReason(reason string) bool {
-	upper := strings.ToUpper(strings.TrimSpace(reason))
-	return upper == "RESOURCE_EXHAUSTED" || strings.Contains(upper, "QUOTA") || strings.Contains(upper, "RATE_LIMIT")
+		strings.Contains(lower, "generate_content_tokens_per_model_per_user") ||
+		strings.Contains(lower, "https://one.google.com/ai")
 }
 
 // decodePart 返回模型 part 文本相对上一次快照新增的部分
