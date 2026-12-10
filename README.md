@@ -534,7 +534,7 @@ curl http://127.0.0.1:2048/v1/images/generations \
 - `size` 为 `auto` 或省略时，`quality` 的 `low`、`medium`、`high` 分别按 1K、2K、4K 生成；两者都省略时按模型的默认分辨率生成（Nano Banana 3 为 2K）
 - `background` 取 `auto`、`opaque` 或 `transparent`，用于 Nano Banana 3 这类支持指定背景的模型；透明背景配合 `png` 或 `webp` 输出
 - `output_format` 取 `png`（默认）、`jpeg` 或 `webp`
-- `/v1/images/edits` 与 Responses 的 `image_generation` 工具使用同样的字段，Gemini 原生接口使用 `imageConfig.aspectRatio`、`imageConfig.imageSize`（`512` 至 `8K`，`auto` 由模型决定）与 `imageConfig.background`
+- `/v1/images/edits` 与 Responses 的 `image_generation` 工具使用同样的字段，Gemini 原生接口使用 `imageConfig.aspectRatio`、`imageConfig.imageSize`（`512` 至 `8K`，`auto` 由模型决定）、`imageConfig.background` 与 `responseFormat.image.mimeType`（`IMAGE_JPEG`、`IMAGE_PNG`）
 
 ### 视频生成
 

@@ -3,6 +3,7 @@ package api
 import (
 	"bytes"
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
@@ -86,5 +87,45 @@ func TestOpenAIVideoContentParts(t *testing.T) {
 	}
 	if parts[2].ExternalMedia == nil || parts[2].ExternalMedia.URL != "https://www.youtube.com/watch?v=rOVtjJkqtiA" {
 		t.Fatalf("youtube video=%#v", parts[2])
+	}
+}
+
+// TestGeminiResponseFormatImageMIME 核对 responseFormat.image.mimeType 与 imageConfig.task 按 Discovery 枚举解析为规范值，非法 mimeType 返回错误
+func TestGeminiResponseFormatImageMIME(t *testing.T) {
+	for _, tc := range []struct {
+		name, config, wantMIME, wantTask, wantErr string
+	}{
+		{"PNG", `"responseFormat":{"image":{"mimeType":"IMAGE_PNG"}}`, "image/png", "", ""},
+		{"JPEG", `"responseFormat":{"image":{"mimeType":"image_jpeg"}}`, "image/jpeg", "", ""},
+		{"unspecified", `"responseFormat":{"image":{"mimeType":"MIME_TYPE_UNSPECIFIED"}}`, "", "", ""},
+		{"last mime overrides", `"responseFormat":[{"image":{"mimeType":"IMAGE_PNG"}},{"image":{"mimeType":"IMAGE_JPEG"}}]`, "image/jpeg", "", ""},
+		{"PNG with transparent", `"imageConfig":{"background":"TRANSPARENT"},"responseFormat":{"image":{"mimeType":"IMAGE_PNG"}}`, "image/png", "", ""},
+		{"upscale task", `"imageConfig":{"task":"UPSCALE"}`, "", "upscale", ""},
+		{"task unspecified", `"imageConfig":{"task":"TASK_UNSPECIFIED"}`, "", "", ""},
+		{"invalid mime", `"responseFormat":{"image":{"mimeType":"IMAGE_WEBP"}}`, "", "", `generationConfig.responseFormat.image.mimeType "IMAGE_WEBP" is not supported`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var input geminiRequest
+			if err := json.Unmarshal([]byte(`{"contents":[{"role":"user","parts":[{"text":"draw"}]}],"generationConfig":{`+tc.config+`}}`), &input); err != nil {
+				t.Fatal(err)
+			}
+			req, err := input.toGenerateRequest("test", "gemini-nano-banana-3")
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("err=%v want containing %q", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected err: %v", err)
+			}
+			gotMIME, gotTask := "", ""
+			if req.Config.ImageConfig != nil {
+				gotMIME, gotTask = req.Config.ImageConfig.OutputMIME, req.Config.ImageConfig.Task
+			}
+			if gotMIME != tc.wantMIME || gotTask != tc.wantTask {
+				t.Fatalf("OutputMIME=%q Task=%q want %q %q", gotMIME, gotTask, tc.wantMIME, tc.wantTask)
+			}
+		})
 	}
 }
