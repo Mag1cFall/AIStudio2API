@@ -400,7 +400,7 @@ func (d *AssistantStreamDecoder) decodeStep(raw json.RawMessage, path string, ev
 }
 
 // decodeAssistantFailure 解码错误步骤 field 6：field 1 为错误文字，field 2 为详情（1 消息、2 调试信息、3 内部错误详情、4 通用额度、5 每用户额度、6 错误原因码、7 键值元数据）；
-// 账户验证门控（ACCOUNT_VERIFICATION_REQUIRED 或官网验证提示）映射为 HTTP 403、协议错误码 7，带额度标记时为 HTTP 429 与协议错误码 8，否则为 HTTP 502；第二个返回值表示是否带有详情
+// 账户验证门控（ACCOUNT_VERIFICATION_REQUIRED 或官网验证提示）映射为 HTTP 403、协议错误码 7，带额度标记或额度提示文案时为 HTTP 429 与协议错误码 8，否则为 HTTP 502；第二个返回值表示是否带有详情
 func decodeAssistantFailure(method string, raw json.RawMessage, path string, evidence json.RawMessage) (*RPCError, bool, error) {
 	values, err := rawArray(raw, path, evidence)
 	if err != nil {
@@ -414,6 +414,8 @@ func decodeAssistantFailure(method string, raw json.RawMessage, path string, evi
 	denied := camoufoxnative.DenialForMessage(message) != nil
 	if denied {
 		failure.StatusCode, failure.Code, failure.Message = http.StatusForbidden, 7, message
+	} else if assistantQuotaMessage(message) {
+		failure.StatusCode, failure.Code = http.StatusTooManyRequests, 8
 	}
 	detailRaw := rawAt(values, 1)
 	if isJSONNull(detailRaw) {
@@ -483,6 +485,14 @@ func decodeAssistantFailure(method string, raw json.RawMessage, path string, evi
 		}
 	}
 	return failure, true, nil
+}
+
+// assistantQuotaMessage 判断写代码助手步骤失败消息是否包含额度超限提示文案
+func assistantQuotaMessage(message string) bool {
+	lower := strings.ToLower(message)
+	return strings.Contains(lower, "quota exceeded") ||
+		strings.Contains(lower, "generate_content_tokens_per_model_per_user") ||
+		strings.Contains(lower, "https://one.google.com/ai")
 }
 
 // decodePart 返回模型 part 文本相对上一次快照新增的部分
