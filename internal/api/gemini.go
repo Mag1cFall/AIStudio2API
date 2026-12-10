@@ -160,6 +160,8 @@ type geminiTranscriptionConfig struct {
 }
 
 type geminiImageConfig struct {
+	MIMEType    string `json:"mimeType"`
+	Task        string `json:"task"`
 	AspectRatio string `json:"aspectRatio"`
 	ImageSize   string `json:"imageSize"`
 	Background  string `json:"background"`
@@ -806,7 +808,10 @@ func (request geminiRequest) toGenerateRequest(id string, model string) (aistudi
 		return aistudio.GenerateRequest{}, err
 	}
 	if image := request.GenerationConfig.ImageConfig; image != nil {
-		config.ImageConfig = &aistudio.ImageConfig{AspectRatio: image.AspectRatio, ImageSize: image.ImageSize}
+		config.ImageConfig = &aistudio.ImageConfig{AspectRatio: image.AspectRatio, ImageSize: image.ImageSize, Task: strings.ToLower(strings.TrimSpace(image.Task))}
+		if config.ImageConfig.Task == "task_unspecified" {
+			config.ImageConfig.Task = ""
+		}
 		if config.ImageConfig.Background, err = imageBackground(image.Background); err != nil {
 			return aistudio.GenerateRequest{}, fmt.Errorf("generationConfig.imageConfig: %w", err)
 		}
@@ -828,6 +833,15 @@ func (request geminiRequest) toGenerateRequest(id string, model string) (aistudi
 		if image := format.Image; image != nil {
 			if config.ImageConfig == nil {
 				config.ImageConfig = &aistudio.ImageConfig{}
+			}
+			switch strings.ToUpper(strings.TrimSpace(image.MIMEType)) {
+			case "", "MIME_TYPE_UNSPECIFIED":
+			case "IMAGE_PNG":
+				config.ImageConfig.OutputMIME = "image/png"
+			case "IMAGE_JPEG":
+				config.ImageConfig.OutputMIME = "image/jpeg"
+			default:
+				return aistudio.GenerateRequest{}, fmt.Errorf("generationConfig.responseFormat.image.mimeType %q is not supported", image.MIMEType)
 			}
 			if value := geminiResponseFormatValue(image.AspectRatio); value != "" {
 				config.ImageConfig.AspectRatio = value

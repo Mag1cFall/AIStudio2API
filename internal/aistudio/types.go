@@ -300,6 +300,8 @@ const (
 
 // ImageConfig 表示图片生成参数
 type ImageConfig struct {
+	// OutputMIME 为 image/jpeg 或 image/png，空值由上游决定
+	OutputMIME  string `json:"output_mime,omitempty"`
 	AspectRatio string `json:"aspect_ratio,omitempty"`
 	// ImageSize 为 512、1K 等分辨率，auto 表示由模型决定，空值使用模型目录的默认分辨率
 	ImageSize string `json:"image_size,omitempty"`

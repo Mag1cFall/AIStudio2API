@@ -3267,7 +3267,7 @@ Content 字段为 `role` 与 `parts`。Part oneof：
 | `image.aspectRatio` | `ASPECT_RATIO_SIXTEEN_BY_NINE` 这类枚举名或 `16:9` | 按 `imageConfig` 发送 |
 | `image.imageSize` | `IMAGE_SIZE_FIVE_TWELVE`、`IMAGE_SIZE_ONE_K`、`IMAGE_SIZE_TWO_K`、`IMAGE_SIZE_FOUR_K`、`IMAGE_SIZE_EIGHT_K` 或 `512`、`1K`、`2K`、`4K`、`8K` | 按 `imageConfig` 发送 |
 | `image.background` | `AUTO`、`OPAQUE`、`TRANSPARENT`，不分大小写，可带 `BACKGROUND_` 前缀 | 按 `imageConfig` 发送 |
-| `image.mimeType` | 只有 `IMAGE_JPEG` | 与上游图片输出相同 |
+| `image.mimeType` | `IMAGE_JPEG`、`IMAGE_PNG` | Interaction 路径写入 `ImageResponseFormat` field 1，其他取值返回 `400 INVALID_ARGUMENT` |
 | `audio` | 见下文 | 决定输出音频的编码 |
 
 `image.delivery` 或 `audio.delivery` 为 `URI` 时：

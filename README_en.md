@@ -534,7 +534,7 @@ curl http://127.0.0.1:2048/v1/images/generations \
 - When `size` is `auto` or omitted, `quality` `low`, `medium`, and `high` generate at 1K, 2K, and 4K; when both are omitted, the model's default resolution is used (2K for Nano Banana 3)
 - `background` is `auto`, `opaque`, or `transparent`, for models that support choosing a background such as Nano Banana 3; use a transparent background with `png` or `webp` output
 - `output_format` is `png` (default), `jpeg`, or `webp`
-- `/v1/images/edits` and the Responses `image_generation` tool take the same fields, and the native Gemini API uses `imageConfig.aspectRatio`, `imageConfig.imageSize` (`512` to `8K`, or `auto` to let the model decide), and `imageConfig.background`
+- `/v1/images/edits` and the Responses `image_generation` tool take the same fields, and the native Gemini API uses `imageConfig.aspectRatio`, `imageConfig.imageSize` (`512` to `8K`, or `auto` to let the model decide), `imageConfig.background`, and `responseFormat.image.mimeType` (`IMAGE_JPEG`, `IMAGE_PNG`)
 
 ### Video Generation
 
