@@ -400,7 +400,7 @@ func (d *AssistantStreamDecoder) decodeStep(raw json.RawMessage, path string, ev
 }
 
 // decodeAssistantFailure 解码错误步骤 field 6：field 1 为错误文字，field 2 为详情（1 消息、2 调试信息、3 内部错误详情、4 通用额度、5 每用户额度、6 错误原因码、7 键值元数据）；
-// 账户验证门控（ACCOUNT_VERIFICATION_REQUIRED 或官网验证提示）映射为 HTTP 403、协议错误码 7，带额度标记时为 HTTP 429 与协议错误码 8，否则为 HTTP 502；第二个返回值表示是否带有详情
+// 账户验证门控（ACCOUNT_VERIFICATION_REQUIRED 或官网验证提示）映射为 HTTP 403、协议错误码 7，带额度标记或额度提示文案时为 HTTP 429 与协议错误码 8，否则为 HTTP 502；第二个返回值表示是否带有详情
 func decodeAssistantFailure(method string, raw json.RawMessage, path string, evidence json.RawMessage) (*RPCError, bool, error) {
 	values, err := rawArray(raw, path, evidence)
 	if err != nil {
@@ -417,6 +417,9 @@ func decodeAssistantFailure(method string, raw json.RawMessage, path string, evi
 	}
 	detailRaw := rawAt(values, 1)
 	if isJSONNull(detailRaw) {
+		if !denied && assistantQuotaMessage(message) {
+			failure.StatusCode, failure.Code = http.StatusTooManyRequests, 8
+		}
 		return failure, false, nil
 	}
 	detail, err := rawArray(detailRaw, path+"[1]", evidence)
@@ -462,7 +465,12 @@ func decodeAssistantFailure(method string, raw json.RawMessage, path string, evi
 			} else {
 				failure.Message = "Your account must be verified before it can continue using the Gemini API."
 			}
+		} else if failure.StatusCode == http.StatusBadGateway && assistantQuotaReason(reason) {
+			failure.StatusCode, failure.Code = http.StatusTooManyRequests, 8
 		}
+	}
+	if failure.StatusCode == http.StatusBadGateway && assistantQuotaMessage(failure.Message) {
+		failure.StatusCode, failure.Code = http.StatusTooManyRequests, 8
 	}
 	if metaRaw := rawAt(detail, 6); !isJSONNull(metaRaw) {
 		if entries, err := rawArray(metaRaw, path+"[1][6]", evidence); err == nil {
@@ -483,6 +491,24 @@ func decodeAssistantFailure(method string, raw json.RawMessage, path string, evi
 		}
 	}
 	return failure, true, nil
+}
+
+// assistantQuotaMessage 判断写代码助手步骤失败文案是否表示额度或速率超限（上游部分限额错误不带详情中的布尔额度标记）
+func assistantQuotaMessage(message string) bool {
+	lower := strings.ToLower(message)
+	return strings.Contains(lower, "quota exceeded") ||
+		strings.Contains(lower, "exceeded your current quota") ||
+		strings.Contains(lower, "resource has been exhausted") ||
+		strings.Contains(lower, "resource_exhausted") ||
+		strings.Contains(lower, "reached your usage limit") ||
+		strings.Contains(lower, "rate limit exceeded") ||
+		strings.Contains(lower, "too many requests")
+}
+
+// assistantQuotaReason 判断写代码助手步骤失败原因码是否表示额度或速率超限
+func assistantQuotaReason(reason string) bool {
+	upper := strings.ToUpper(strings.TrimSpace(reason))
+	return upper == "RESOURCE_EXHAUSTED" || strings.Contains(upper, "QUOTA") || strings.Contains(upper, "RATE_LIMIT")
 }
 
 // decodePart 返回模型 part 文本相对上一次快照新增的部分
