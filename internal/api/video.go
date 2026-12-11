@@ -46,7 +46,6 @@ type geminiVideoImageInput struct {
 	FileDataSnake   *geminiVideoFileData   `json:"file_data"`
 }
 
-// geminiVideoReferenceImage 是视频参考图
 type geminiVideoReferenceImage struct {
 	Image *geminiVideoImageInput `json:"image"`
 }
@@ -477,7 +476,6 @@ func (s *server) handleOpenAIVideoDelete(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, http.StatusOK, officialOrder("openai", map[string]any{"id": operationID, "object": "video.deleted", "deleted": true}))
 }
 
-// writeOpenAIVideoError 写入视频接口错误，视频任务不存在时返回 404
 func writeOpenAIVideoError(w http.ResponseWriter, r *http.Request, err error) {
 	if !shouldWriteRequestError(r, err) {
 		return
@@ -565,7 +563,6 @@ func cleanOperationID(value string) string {
 	return strings.TrimPrefix(strings.TrimSpace(value), "operations/")
 }
 
-// geminiVideoURI 返回视频结果的 Files API 下载地址
 func geminiVideoURI(r *http.Request, driveID string) string {
 	return requestOrigin(r) + "/v1beta/files/" + geminiFileID(driveID) + ":download?alt=media"
 }

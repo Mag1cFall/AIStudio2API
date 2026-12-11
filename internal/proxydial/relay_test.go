@@ -2,6 +2,7 @@ package proxydial
 
 import (
 	"bufio"
+	"context"
 	"encoding/base64"
 	"io"
 	"net"
@@ -9,8 +10,6 @@ import (
 	"net/url"
 	"testing"
 	"time"
-
-	"golang.org/x/net/proxy"
 )
 
 // TestRelayAuthenticatedUpstream 验证中转经带账号密码的 CONNECT 上游转发域名目标，凭据错误时返回 SOCKS5 失败
@@ -73,11 +72,11 @@ func TestRelayAuthenticatedUpstream(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		client, err := proxy.SOCKS5("tcp", relay.Addr().String(), nil, &net.Dialer{Timeout: 5 * time.Second})
+		client, err := Dialer(&url.URL{Scheme: "socks5", Host: relay.Addr().String()})
 		if err != nil {
 			t.Fatal(err)
 		}
-		conn, err := client.Dial("tcp", "aistudio.google.com:443")
+		conn, err := client.DialContext(context.Background(), "tcp", "aistudio.google.com:443")
 		if password == "wrong" {
 			if err == nil {
 				_ = conn.Close()

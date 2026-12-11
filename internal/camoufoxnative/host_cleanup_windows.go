@@ -54,7 +54,6 @@ func RemoveStaleHostArtifacts() (HostCleanupResult, error) {
 	)
 }
 
-// removeStaleHostArtifactsAt 按给定目录与注册表根清理精确命中本产品 Camoufox 目标集合的宿主机遗留产物，解析不到任何产品 Camoufox 时直接返回，供生产启动与离线测试共用
 func removeStaleHostArtifactsAt(
 	shortcutDirs []string,
 	jumpListDir string,
@@ -92,7 +91,6 @@ func removeStaleHostArtifactsAt(
 	return result, errors.Join(errs...)
 }
 
-// productCamoufoxTargets 收录当前通过 validateCamoufoxExecutable 的 CAMOUFOX_PATH 与产品下载目录（runtime\camoufox）中已安装的各版本 Camoufox
 func productCamoufoxTargets() hostCleanupTargets {
 	targets := newHostCleanupTargets()
 	if configured := strings.TrimSpace(os.Getenv("CAMOUFOX_PATH")); configured != "" {
@@ -115,7 +113,6 @@ func productCamoufoxTargets() hostCleanupTargets {
 	return targets
 }
 
-// collectProductDownloadTargets 检查产品下载目录及其一级子目录中已安装的各版本 Camoufox 并加入精确目标集合
 func collectProductDownloadTargets(targets *hostCleanupTargets, dir string) {
 	if hasCamoufoxInstallation(dir) {
 		targets.addCamoufoxDir(dir)
@@ -135,7 +132,6 @@ func collectProductDownloadTargets(targets *hostCleanupTargets, dir string) {
 	}
 }
 
-// hasCamoufoxInstallation 判断 dir 是否包含实际已安装的 Camoufox（存在 camoufox.exe 文件且 application.ini 声明版本）
 func hasCamoufoxInstallation(dir string) bool {
 	exe := filepath.Join(dir, "camoufox.exe")
 	info, err := os.Stat(exe)
@@ -165,8 +161,8 @@ func customDestinationsDir() string {
 	return filepath.Join(appData, "Microsoft", "Windows", "Recent", "CustomDestinations")
 }
 
-// removeStartMenuShortcuts 通过 IShellLinkW 解析开始菜单快捷方式目标路径，仅删除目标为 targets.executables 中 private_browsing.exe 的 .lnk 文件
-// 约束：浏览器自动创建的开始菜单快捷方式只指向 private_browsing.exe，指向 camoufox.exe 的是用户自建，保留
+// removeStartMenuShortcuts 删除开始菜单中指向本产品 private_browsing.exe 的快捷方式
+// 浏览器自动创建的快捷方式只指向 private_browsing.exe，指向 camoufox.exe 的为用户自建，保留
 func removeStartMenuShortcuts(dirs []string, targets hostCleanupTargets) (int, error) {
 	if len(dirs) == 0 || targets.empty() {
 		return 0, nil
@@ -223,7 +219,7 @@ func removeStartMenuShortcuts(dirs []string, targets hostCleanupTargets) (int, e
 	return removed, errors.Join(errs...)
 }
 
-// readShortcutTargetCOM 在当前 COM 线程上调用 IShellLinkW::GetPath(SLGP_RAWPATH) 解析 .lnk 的目标路径
+// readShortcutTargetCOM 调用 IShellLinkW::GetPath(SLGP_RAWPATH) 解析 .lnk 目标路径，调用方须已在当前 OS 线程初始化 COM
 func readShortcutTargetCOM(lnkPath string) (string, error) {
 	pathPtr, err := windows.UTF16PtrFromString(lnkPath)
 	if err != nil {
@@ -240,11 +236,11 @@ func readShortcutTargetCOM(lnkPath string) (string, error) {
 	if int32(hr) < 0 || shellLink == nil {
 		return "", syscall.Errno(hr)
 	}
-	defer syscall.SyscallN(shellLink.vtbl[2], uintptr(unsafe.Pointer(shellLink)))
+	defer syscall.SyscallN(shellLink.vtbl[2], uintptr(unsafe.Pointer(shellLink))) // IUnknown::Release
 
 	var persistFile *comObject
 	hr, _, _ = syscall.SyscallN(
-		shellLink.vtbl[0], // QueryInterface
+		shellLink.vtbl[0], // IUnknown::QueryInterface
 		uintptr(unsafe.Pointer(shellLink)),
 		uintptr(unsafe.Pointer(&iidIPersistFile)),
 		uintptr(unsafe.Pointer(&persistFile)),
@@ -252,7 +248,7 @@ func readShortcutTargetCOM(lnkPath string) (string, error) {
 	if int32(hr) < 0 || persistFile == nil {
 		return "", syscall.Errno(hr)
 	}
-	defer syscall.SyscallN(persistFile.vtbl[2], uintptr(unsafe.Pointer(persistFile)))
+	defer syscall.SyscallN(persistFile.vtbl[2], uintptr(unsafe.Pointer(persistFile))) // IUnknown::Release
 
 	hr, _, _ = syscall.SyscallN(
 		persistFile.vtbl[5], // IPersistFile::Load
@@ -279,7 +275,6 @@ func readShortcutTargetCOM(lnkPath string) (string, error) {
 	return windows.UTF16ToString(buf), nil
 }
 
-// removeJumpLists 删除 CustomDestinations 中内嵌路径精确等于 targets.executables 中任一项的跳转列表文件
 func removeJumpLists(dir string, targets hostCleanupTargets) (int, error) {
 	if dir == "" || targets.empty() {
 		return 0, nil
@@ -318,7 +313,7 @@ func removeJumpLists(dir string, targets hostCleanupTargets) (int, error) {
 	return removed, errors.Join(errs...)
 }
 
-// jumpListMatchesTargets 检查 .customDestinations-ms 二进制内嵌入的 UTF-16LE 路径是否精确等于 targets.executables 中的某一项
+// jumpListMatchesTargets 扫描 .customDestinations-ms 中的 UTF-16LE 路径（奇偶字节对齐各扫一遍），命中 targets.executables 时返回 true
 func jumpListMatchesTargets(data []byte, targets hostCleanupTargets) bool {
 	suffixes := [][]uint16{
 		utf16.Encode([]rune(`\camoufox.exe`)),
@@ -385,7 +380,8 @@ func isASCIILetter(c uint16) bool {
 	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
 }
 
-// removeToastRegistrations 清理注册表 AppUserModelId 下 IconUri 精确等于 targets.toastIcons 中任一项的 Camoufox Toast 标识，及其 InprocServer32 精确等于 targets.toastDLLs 的配对 COM CLSID
+// removeToastRegistrations 清理注册表中属于本产品的 Camoufox Toast AppUserModelId 及其配对 COM CLSID
+// 要求 IconUri 命中 targets.toastIcons；若 CustomActivator 指向已有 InprocServer32，还要求 DLL 命中 targets.toastDLLs
 func removeToastRegistrations(regRoot registry.Key, classesSubkey string, targets hostCleanupTargets) (int, error) {
 	if targets.empty() {
 		return 0, nil

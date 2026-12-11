@@ -10,7 +10,7 @@ runs:
     - shell: bash
       env:
         TARGETS: ${{ inputs.target }}
-        SPIDERMONKEY: v159.0-aistudio2api.4
+        SPIDERMONKEY: v159.0-aistudio2api.7
         LIBWEBP: v1.6.0-aistudio2api.1
       run: |
         set -euo pipefail

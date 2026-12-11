@@ -34,7 +34,7 @@ const replyToolInstructionChinese = "【回复交付硬性要求】必须完全�
 // replyToolInstructionChineseNoOtherTools 在无其他工具时附加中文禁止编造工具提示
 const replyToolInstructionChineseNoOtherTools = "没有其他工具，严禁调用或编造 `final` 以外的任何函数。"
 
-// replyToolParameters 是 final 函数的参数 JSON Schema（more 供模型显式锚定是否还有后续分段，解包时只读取 content）
+// replyToolParameters 是 final 函数的参数 JSON Schema（content 承载正文分段，more 标记是否仍有后续分段以驱动续接）
 var replyToolParameters = json.RawMessage(`{"type":"object","properties":{"content":{"type":"string","description":"One chunk (1-2 natural paragraphs, ~300-600 characters) of the reply."},"more":{"type":"boolean","description":"Set true if more paragraphs will follow in additional parallel final calls in this SAME turn; set false ONLY on the very last final call that finishes the entire reply."}},"required":["content","more"]}`)
 
 type replyToolBypassContextKey struct{}
@@ -195,7 +195,8 @@ func replyToolText(arguments json.RawMessage) (string, bool) {
 	return content, ok
 }
 
-// replyToolContinuationResults 判断本轮上游输出是否仅包含 final 调用且最后一段声明 more=true，是则返回自动续接所需的 FunctionResult 列表
+// replyToolContinuationResults 判断本轮输出是否仅含 final 调用且末段 more=true
+// 满足时返回自动续接所需的 FunctionResult 列表
 func replyToolContinuationResults(parts []Part) ([]Part, bool) {
 	var results []Part
 	hasNonEmpty := false

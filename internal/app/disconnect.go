@@ -12,7 +12,8 @@ import (
 // disconnectWindow 是判断成片断连时回看其他请求终态的时长
 const disconnectWindow = 30 * time.Second
 
-// disconnectTracker 记录每个模型在各通道上最近两个请求的终态：收到首个事件或以连接断开失败
+// disconnectTracker 记录每个模型在各通道上最近两个请求的终态（收到首个事件或连接断开）
+// mu 保护 recent；二元数组按时间顺序存放，[0] 为较早终态，[1] 为最新终态
 type disconnectTracker struct {
 	mu     sync.Mutex
 	recent map[string]map[aistudio.Channel][2]disconnectOutcome
@@ -24,7 +25,7 @@ type disconnectOutcome struct {
 	broken bool
 }
 
-// record 记录模型在通道上一个请求的终态
+// record 追加模型在通道上的单个请求终态（broken 为 false 表示收到首事件，打断连续断连计数）
 func (tracker *disconnectTracker) record(model string, channel aistudio.Channel, broken bool, at time.Time) {
 	tracker.mu.Lock()
 	defer tracker.mu.Unlock()
@@ -38,7 +39,7 @@ func (tracker *disconnectTracker) record(model string, channel aistudio.Channel,
 	tracker.recent[model][channel] = [2]disconnectOutcome{pair[1], {at: at, broken: broken}}
 }
 
-// bursting 返回 started 时成片断连的通道：模型在该通道上最近两个终态都是连接断开，且都在 started 之前 disconnectWindow 内
+// bursting 返回 started 时成片断连的通道：最近两个终态均为连接断开，且较早一条距 started 不超过 disconnectWindow
 func (tracker *disconnectTracker) bursting(model string, started time.Time) map[aistudio.Channel]bool {
 	tracker.mu.Lock()
 	defer tracker.mu.Unlock()

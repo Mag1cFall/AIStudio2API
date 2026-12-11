@@ -8,7 +8,7 @@ import (
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
 )
 
-// videoTokensRequest 是试用页统计视频附件 token 数的请求，file 为 Files API 文件名或 URI，videoMetadata 为视频设置
+// videoTokensRequest 是试用页统计视频附件 token 数的请求，file 接受 Files API 文件名或 URI
 type videoTokensRequest struct {
 	Model         string `json:"model"`
 	File          string `json:"file"`

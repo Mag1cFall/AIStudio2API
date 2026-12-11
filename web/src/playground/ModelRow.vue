@@ -18,7 +18,6 @@ const monthFormat = computed(
 )
 const numberFormat = computed(() => new Intl.NumberFormat(locale.value))
 
-// badgeLabels 是模型标记的文案
 const badgeLabels: Record<'Confidential' | 'New' | 'Paid', TranslationKey> = {
   Confidential: 'pg.badgeConfidential',
   New: 'pg.badgeNew',
@@ -39,7 +38,6 @@ const props = defineProps<{
   selected: boolean
   // agentModel 是 agent 所用模型的名称，有值时显示所选模型标记与按所配置模型计价的说明
   agentModel?: string | undefined
-  // agentLocked 表示所选模型标记不能打开选择面板
   agentLocked?: boolean
 }>()
 const emit = defineEmits<{ choose: []; agent: [] }>()
@@ -48,7 +46,6 @@ const starred = computed(() => starredModels.value.has(props.model.id))
 const badges = computed(() => modelBadges(props.model, props.category))
 const prices = computed(() => (props.agentModel ? [] : priceLines(props.model, t)))
 
-// openAgent 打开 agent 所用模型的选择面板，不选中本行模型
 function openAgent(event: Event): void {
   event.stopPropagation()
   if (!props.agentLocked) emit('agent')

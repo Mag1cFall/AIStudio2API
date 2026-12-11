@@ -20,7 +20,6 @@ const chosen = ref<string>(props.options[0]!.value)
 const option = computed(
   () => props.options.find((item) => item.value === chosen.value) ?? props.options[0]!,
 )
-// language 是下拉框显示的语言
 const language = computed({
   get: () => option.value.value,
   set: (value: string) => (chosen.value = value),
@@ -38,7 +37,6 @@ watch(
   { immediate: true },
 )
 
-// download 下载示例代码
 function download(): void {
   const url = URL.createObjectURL(new Blob([text.value], { type: 'text/plain' }))
   const link = document.createElement('a')

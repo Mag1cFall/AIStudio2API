@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# syso 以 llvm-mingw 自带的 windres 生成 Windows 桌面版 COFF 资源文件，替代安装编译 wails3 CLI
-# 用法：build/windows/syso.sh <版本号(如 0.3.18 或 0.0.0)> <输出 .syso 路径>
+# syso 以 llvm-mingw 的 windres 生成 Windows 桌面版 COFF 资源文件
+# 用法：build/windows/syso.sh <版本号> <输出 .syso 路径>
 set -euo pipefail
 ver=$1
 output=$2

@@ -6,7 +6,7 @@ import (
 	"strings"
 )
 
-// systemRejected 匹配客户端系统提示中整句删去的第三方客户端特征文字与带归属声明的身份句，短语取自 Antigravity 上游拒绝的各客户端系统提示的逐词二分
+// systemRejected 匹配客户端系统提示中需整句删除的第三方客户端特征短语与带归属声明的身份句
 var systemRejected = []*regexp.Regexp{phrases(
 	"RFC 2119 keywords",
 	"Read xd://<tool> for full docs + JSON schema before first use",
@@ -27,7 +27,7 @@ var systemRejected = []*regexp.Regexp{phrases(
 	"The browser provides no implicit DOM, route, or screenshot context",
 ), clientIdentity}
 
-// systemBlocks 匹配客户端系统提示中按原文范围删去的计费头与 omp 旧版的 system-conventions 块
+// systemBlocks 匹配客户端系统提示中按原文范围删去的计费头与 omp 的 system-conventions 块
 var systemBlocks = []*regexp.Regexp{billingHeader, conventionsBlock}
 
 // userRejected 匹配出现在 user 轮中同样整句删去的文字
@@ -36,14 +36,14 @@ var userRejected = []*regexp.Regexp{phrases(
 	"You are Codex, an agent based on GPT-5",
 )}
 
-// clientIdentity 匹配行首带归属声明的身份句：You are 加以 agent、assistant 或 AI 结尾的身份短语，8 个字符内接 created by、built on、based on 等归属声明，到后接空格、Tab、CR 或行尾的句号为止
+// clientIdentity 匹配行首带归属声明的身份句：You are 加以 agent/assistant/AI 结尾的短语，
+// 8 个字符内接 created by、built on、based on 等归属声明，到后接空白或行尾的句号为止
 var clientIdentity = regexp.MustCompile(`(?im)^[ \t]*(?:you are|you're)\s+(?:an?\s+)?(?:[\w'-]+[\s,]+){0,8}(?:agent|assistant|ai)\b[^.!?\n<>]{0,8}?\b(?:(?:created|built|made|developed|designed|trained|powered|maintained|published|released|provided)\s+(?:by|on|upon)|based\s+on)\s+[^\n<>]{1,80}?\.(?:[ \t\r]|$)`)
 
-// billingHeader 匹配客户端系统提示中从计费头名称到行尾的文本
-// 匹配的头依据见 docs/protocol.md 的“公开端点、状态映射与实现”一节中的计费头规则
+// billingHeader 匹配客户端系统提示中从计费头名称到行尾的文本（规则见 docs/protocol.md「公开端点、状态映射与实现」）
 var billingHeader = regexp.MustCompile(`(?im)^[ \t]*(?:x-[a-z0-9_-]*billing[a-z0-9_-]*|[a-z0-9_-]+-billing-(?:header|metadata|token|info)):[^\n]*|^[ \t]*x-[a-z0-9_-]+:[^\n]*(?:cc_version|cc_entrypoint|cch=)[^\n]*|x-anthropic-billing-header:[^\n]*`)
 
-// conventionsBlock 匹配 omp 旧版系统提示中的 system-conventions 块
+// conventionsBlock 匹配 omp 系统提示中的 system-conventions 块
 var conventionsBlock = regexp.MustCompile(`(?i)<system[-_]conventions\b[^>]*>[\s\S]*?</system[-_]conventions\s*>`)
 
 // listMarker 匹配行首的缩进与列表符号
@@ -78,7 +78,8 @@ func clientSystemText(text string) string {
 	return dropRejected(text, systemRejected, systemBlocks)
 }
 
-// dropUserRejected 返回删去 userRejected 所匹配整句后的 contents，只改 user 轮的文本，删句后为空的文本 part 与没有 part 的 user 轮一并去掉，没有匹配时原样返回
+// dropUserRejected 返回删去 userRejected 匹配整句后的 contents（仅改写 user 轮文本）
+// 删空后的文本 part 与空 user 轮一并移除，无匹配时原样返回
 func dropUserRejected(contents []Content) []Content {
 	var dropped []Content
 	for index, content := range contents {
@@ -105,7 +106,6 @@ func dropUserRejected(contents []Content) []Content {
 	return slices.DeleteFunc(dropped, func(content Content) bool { return content.Role == RoleUser && len(content.Parts) == 0 })
 }
 
-// matches 判断 text 是否含 patterns 中任一正则的匹配
 func matches(patterns []*regexp.Regexp, text string) bool {
 	return slices.ContainsFunc(patterns, func(pattern *regexp.Regexp) bool { return pattern.MatchString(text) })
 }
@@ -153,7 +153,9 @@ func dropRejected(text string, sentences, blocks []*regexp.Regexp) string {
 // fullStops 为全角句末标点，其后不需要空白即结束一句
 var fullStops = []string{"。", "！", "？"}
 
-// sentence 返回包含 text[start:end] 的整句范围：句子从同一行中上一个后接空白的句末标点或全角句末标点之后、或行首的缩进与列表符号之后开始，到 start 之后第一个全角句末标点或后接空白的句末标点为止并带上其后的空格，没有句末标点时到 end 之后的行尾
+// sentence 返回包含 text[start:end] 的整句字节范围 [from, to)
+// 起点为同行前一个后接空白的句末标点或全角句末标点之后，或行首缩进与列表符号之后
+// 终点为 start 后首个全角句末标点或后接空白的句末标点（含后续水平空白），无标点时到 end 后的行尾
 func sentence(text string, start, end int) [2]int {
 	lineStart := strings.LastIndexByte(text[:start], '\n') + 1
 	from := lineStart + len(listMarker.FindString(text[lineStart:start]))

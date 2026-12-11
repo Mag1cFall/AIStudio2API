@@ -11,7 +11,6 @@ const rules = defineModel<EgressRule[]>('rules', { required: true })
 defineProps<{ readonly?: boolean }>()
 const { t } = useI18n()
 
-// draft 是对话框中尚未保存的规则
 const draft = ref<EgressRule[]>([])
 // warningOpen 表示展开出站白名单的风险说明，与官网一样默认展开
 const warningOpen = ref(true)
@@ -23,7 +22,6 @@ watch(open, (value) => {
   }))
 })
 
-// save 保存规则并关闭对话框
 function save(): void {
   rules.value = draft.value
   open.value = false

@@ -11,7 +11,6 @@ import (
 	"github.com/wailsapp/wails/v3/pkg/application"
 )
 
-// statusNotifierWatcher 为托盘宿主在会话总线上的名称
 const statusNotifierWatcher = "org.kde.StatusNotifierWatcher"
 
 // startTray 在会话总线上有托盘宿主时创建托盘；没有时（如未装托盘扩展的 GNOME）关闭窗口即退出，托盘宿主出现后再创建托盘
@@ -81,7 +80,6 @@ func (s *App) bindTray(tray *application.SystemTray, click func(), popup func(in
 	}()
 }
 
-// positionTrayMenu 将菜单放在点击坐标旁，并限制在显示器的工作区内
 func (s *App) positionTrayMenu(_ *application.SystemTray, window *application.WebviewWindow, x, y int) {
 	for _, screen := range s.app.Screen.GetAll() {
 		area := screen.WorkArea

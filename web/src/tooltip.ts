@@ -5,20 +5,15 @@ type TooltipModifier = 'overflow' | 'below' | 'left' | 'right'
 
 let tip: HTMLDivElement | null = null
 let timer = 0
-// shown 是当前显示提示的元素
 let shown: HTMLElement | null = null
-// pending 是等待显示提示的元素
 let pending: HTMLElement | null = null
-// hovered 是当前指针悬停的带提示元素
 let hovered: HTMLElement | null = null
 // warmUntil 是上一个提示经指针移开关闭后的热身截止时刻，期间悬停相邻目标免等待
 let warmUntil = 0
-// delegated 表示文档级委托监听器已注册
 let delegated = false
 // sizeCache 按样式与文字缓存提示尺寸，减少连续悬停时的同步布局读取
 const sizeCache = new Map<string, { width: number; height: number }>()
 
-// clearSizeCache 在视口尺寸或字体变化时清空提示尺寸缓存
 function clearSizeCache(): void {
   sizeCache.clear()
 }
@@ -76,7 +71,6 @@ function ensureDelegation(): void {
   })
 }
 
-// tooltipElement 返回全局共用的提示浮层
 function tooltipElement(): HTMLDivElement {
   if (!tip) {
     tip = document.createElement('div')
@@ -88,7 +82,6 @@ function tooltipElement(): HTMLDivElement {
   return tip
 }
 
-// measureSize 读取并缓存当前提示浮层的宽高
 function measureSize(element: HTMLDivElement, cacheKey: string): { width: number; height: number } {
   const cached = sizeCache.get(cacheKey)
   if (cached !== undefined) return cached

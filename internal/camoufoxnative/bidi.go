@@ -24,34 +24,45 @@ import (
 	"github.com/Mag1cFall/AIStudio2API/internal/waa/rhythm"
 )
 
-// bidiCommandTimeout 为单条 BiDi 命令等待响应的最长时间
 const bidiCommandTimeout = 150 * time.Second
 
 type bidiClient struct {
 	connection *websocket.Conn
-	// writeLock 串行化连接写入
+	// writeLock 串行化连接写入，与 mu 不嵌套
 	writeLock sync.Mutex
-	mu        sync.Mutex
-	nextID    int
-	pending   map[int]bidiPending
-	channels  map[string]*bidiChannel
+	// actionsMu 仅串行化共享浏览器内并发的“写剪贴板加 Ctrl+V”临界区，防止跨窗口覆盖系统剪贴板，不包前导停顿、普通按键与鼠标点击，不与 mu 嵌套
+	actionsMu sync.Mutex
+	// mu 保护连接可变状态：nextID、pending、channels、failure、denials、listener、pointerPos、
+	// contextRhythms、contextPointerStyles、pageHandles、loads、localStoragePreloads、
+	// intercepts、removingIntercepts 与 writeErr
+	mu       sync.Mutex
+	nextID   int
+	pending  map[int]bidiPending
+	channels map[string]*bidiChannel
 	// failure 为读取连接失败的原因，之后的命令立即以它返回
 	failure error
 	// done 在读取连接失败时关闭
 	done chan struct{}
 	// accessTokenStatus 为最近一次 GenerateAccessToken 的响应状态
 	accessTokenStatus atomic.Int64
-	// denial 是页面导航到官网拒绝页时的原因，之后的命令立即以它返回
-	denial *AccessDenial
+	// multiContext 为真表示连接服务多个独立账户容器，拒绝态严格按 contextID 隔离而不波及无 context 参数命令
+	multiContext bool
+	// headed 为真表示浏览器以可见窗口运行，粘贴时共享宿主机系统剪贴板并改用全进程剪贴板锁
+	headed bool
+	// denials 按标签页 contextID 保存导航到官网拒绝页时的原因，该标签页之后的命令立即以它返回
+	denials map[string]*AccessDenial
 	// listener 接收 BiDi 事件，在读取连接的协程中调用
 	listener func(map[string]any)
-	// rhythm 是账户点击与粘贴的事件节奏，决定可信指针与键盘动作中的停顿
+	// rhythm 是默认账户点击与粘贴的事件节奏，未登记按标签页覆盖时使用
 	rhythm rhythm.Rhythm
-	// pointerStyle 是账户持久化的指针移动与落点风格
+	// pointerStyle 是默认账户持久化的指针移动与落点风格，未登记按标签页覆盖时使用
 	pointerStyle PointerStyle
-	// pointerPos 记录各标签页最近一次可信指针落点，供分段弧线轨迹计算起点，由 mu 保护
+	// contextRhythms 与 contextPointerStyles 按标签页隔离多账户共享浏览器时的账户节奏与指针风格
+	contextRhythms       map[string]rhythm.Rhythm
+	contextPointerStyles map[string]PointerStyle
+	// pointerPos 记录各标签页最近一次可信指针落点，供分段弧线轨迹计算起点
 	pointerPos map[string]pointerPoint
-	// pageHandles 记录各标签页最近由 pageObjectFunction 创建的页面对象句柄，供剪贴板激活复用，由 mu 保护
+	// pageHandles 记录各标签页最近由 pageObjectFunction 创建的页面对象句柄，供剪贴板激活复用
 	pageHandles map[string]pageHandle
 	// loads 是正在载入官网页面的标签页记下的网络状态，键为标签页的 context
 	loads map[string]*pageLoad
@@ -80,14 +91,14 @@ type pageLoad struct {
 	image bool
 	// bundle 是页面载入的官网前端主程序（boq-makersuite 的 m=_b 模块）地址
 	bundle string
-	// accessTokenRequest、accessTokenBody、accessTokenStatus 与 accessTokenAt 是冷启动期间 GenerateAccessToken 的请求 ID、响应正文、状态码与完成时刻
+	// accessTokenRequest、accessTokenBody、accessTokenStatus 与 accessTokenAt 记录冷启动
+	// GenerateAccessToken 的请求 ID、响应正文、状态码与完成时刻
 	accessTokenRequest string
 	accessTokenBody    []byte
 	accessTokenStatus  int
 	accessTokenAt      time.Time
 }
 
-// bidiPending 是等待响应的一条命令
 type bidiPending struct {
 	method   string
 	response chan bidiResponse
@@ -99,7 +110,6 @@ type bidiCommandError struct {
 	message string
 }
 
-// commandErrorContains 判断 err 是否为消息含 text 的 BiDi 命令错误
 func commandErrorContains(err error, text string) bool {
 	var command *bidiCommandError
 	return errors.As(err, &command) && strings.Contains(command.message, text)
@@ -116,6 +126,9 @@ func newBiDiClient(connection *websocket.Conn, browser *browserProcess) *bidiCli
 		pending:              make(map[int]bidiPending),
 		channels:             make(map[string]*bidiChannel),
 		done:                 make(chan struct{}),
+		denials:              make(map[string]*AccessDenial),
+		contextRhythms:       make(map[string]rhythm.Rhythm),
+		contextPointerStyles: make(map[string]PointerStyle),
 		pointerPos:           make(map[string]pointerPoint),
 		pageHandles:          make(map[string]pageHandle),
 		loads:                make(map[string]*pageLoad),
@@ -138,7 +151,7 @@ func isCleanupCommand(method string, params map[string]any) bool {
 	switch method {
 	case "network.removeDataCollector", "network.removeIntercept",
 		"script.removePreloadScript", "session.unsubscribe",
-		"browsingContext.close", "browser.close", "session.end":
+		"browsingContext.close", "browser.removeUserContext", "browser.close", "session.end":
 		return true
 	case "browsingContext.navigate":
 		rawURL, _ := params["url"].(string)
@@ -148,7 +161,53 @@ func isCleanupCommand(method string, params map[string]any) bool {
 	}
 }
 
-// command 发送一条 BiDi 命令并等待其响应，调用方取消或超过 bidiCommandTimeout 时立即返回，迟到的响应被丢弃；写出失败时关闭连接并等待连接失败的原因，调用方取消或超时时返回写出错误
+// commandContextID 提取 BiDi 命令参数指向的单个标签页 contextID，浏览器级或多标签页命令返回空串
+func commandContextID(params map[string]any) string {
+	if contextID, _ := params["context"].(string); contextID != "" {
+		return contextID
+	}
+	if target, _ := params["target"].(map[string]any); target != nil {
+		if contextID, _ := target["context"].(string); contextID != "" {
+			return contextID
+		}
+	}
+	if contexts, _ := params["contexts"].([]string); len(contexts) == 1 {
+		return contexts[0]
+	}
+	return ""
+}
+
+// denialForLocked 返回 contextID 对应的页面拒绝原因，调用方持有 mu
+// 经典单账户模式（!multiContext）下任意标签页命中拒绝页即令整条连接立即失败
+func (client *bidiClient) denialForLocked(contextID string) *AccessDenial {
+	if len(client.denials) == 0 {
+		return nil
+	}
+	if !client.multiContext {
+		if denial := client.denials[contextID]; denial != nil {
+			return denial
+		}
+		if denial := client.denials[""]; denial != nil {
+			return denial
+		}
+		for _, denial := range client.denials {
+			if denial != nil {
+				return denial
+			}
+		}
+		return nil
+	}
+	if contextID != "" {
+		if denial := client.denials[contextID]; denial != nil {
+			return denial
+		}
+		return client.denials[""]
+	}
+	return client.denials[""]
+}
+
+// command 发送 BiDi 命令并等待响应，ctx 取消或超过 bidiCommandTimeout 时丢弃迟到响应并返回
+// 写出失败时关闭连接并等待读取协程汇总真实断连原因，超时或取消时回退返回写出错误
 func (client *bidiClient) command(ctx context.Context, method string, params map[string]any) (map[string]any, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -156,11 +215,13 @@ func (client *bidiClient) command(ctx context.Context, method string, params map
 	ctx, cancel := context.WithTimeout(ctx, bidiCommandTimeout)
 	defer cancel()
 	response := make(chan bidiResponse, 1)
+	contextID := commandContextID(params)
 	client.mu.Lock()
-	if client.denial != nil && !isCleanupCommand(method, params) {
-		denial := client.denial
-		client.mu.Unlock()
-		return nil, denial
+	if !isCleanupCommand(method, params) {
+		if denial := client.denialForLocked(contextID); denial != nil {
+			client.mu.Unlock()
+			return nil, denial
+		}
 	}
 	if client.failure != nil {
 		failure := client.failure
@@ -188,11 +249,6 @@ func (client *bidiClient) command(ctx context.Context, method string, params map
 	}
 	select {
 	case result := <-response:
-		if method == "browsingContext.close" {
-			if contextID, _ := params["context"].(string); contextID != "" {
-				client.clearContextState(contextID)
-			}
-		}
 		return result.result, result.err
 	case <-ctx.Done():
 		client.forget(id)
@@ -200,7 +256,6 @@ func (client *bidiClient) command(ctx context.Context, method string, params map
 	}
 }
 
-// write 写出一条消息
 func (client *bidiClient) write(message map[string]any) error {
 	client.writeLock.Lock()
 	defer client.writeLock.Unlock()
@@ -210,7 +265,6 @@ func (client *bidiClient) write(message map[string]any) error {
 	return client.connection.WriteJSON(message)
 }
 
-// forget 移除不再等待响应的命令
 func (client *bidiClient) forget(id int) {
 	client.mu.Lock()
 	delete(client.pending, id)
@@ -233,7 +287,6 @@ func (client *bidiClient) read() {
 	}
 }
 
-// respond 把响应交给等待该 ID 的命令
 func (client *bidiClient) respond(id int, message map[string]any) {
 	client.mu.Lock()
 	pending, ok := client.pending[id]
@@ -277,14 +330,14 @@ func (client *bidiClient) fail(err error) {
 	}
 }
 
-// setListener 设置接收 BiDi 事件的函数
 func (client *bidiClient) setListener(listener func(map[string]any)) {
 	client.mu.Lock()
 	client.listener = listener
 	client.mu.Unlock()
 }
 
-// observe 把事件交给 listener 与 script.message 通道，记下载入中标签页的目录 RPC、公共请求头与 WAA 图片请求，以及 GenerateAccessToken 的响应状态和跳转到地区不可用页的导航
+// observe 在读取协程中分发 BiDi 事件：通知 listener、路由 script.message 与阻塞拦截请求
+// 同时记录载入中标签页的目录 RPC、公共请求头、WAA 图片、GenerateAccessToken 状态与页面拒绝跳转
 func (client *bidiClient) observe(message map[string]any) {
 	client.mu.Lock()
 	listener := client.listener
@@ -312,15 +365,28 @@ func (client *bidiClient) observe(message map[string]any) {
 		return
 	case method == "browsingContext.navigationStarted":
 		rawURL, _ := params["url"].(string)
+		navContextID, _ := params["context"].(string)
 		if parsed, err := url.Parse(rawURL); err == nil {
 			if denial := PageDenial(parsed); denial != nil {
 				client.mu.Lock()
-				client.denial = denial
-				for _, load := range client.loads {
-					if load != nil && load.notify != nil {
+				if client.denials == nil {
+					client.denials = make(map[string]*AccessDenial)
+				}
+				client.denials[navContextID] = denial
+				if client.multiContext && navContextID != "" {
+					if load := client.loads[navContextID]; load != nil && load.notify != nil {
 						select {
 						case load.notify <- struct{}{}:
 						default:
+						}
+					}
+				} else {
+					for _, load := range client.loads {
+						if load != nil && load.notify != nil {
+							select {
+							case load.notify <- struct{}{}:
+							default:
+							}
 						}
 					}
 				}
@@ -436,7 +502,6 @@ func (channel *bidiChannel) finish(err error) {
 	}
 }
 
-// next 取出下一条消息，没有消息时等待到达或 ctx 结束
 func (channel *bidiChannel) next(ctx context.Context) (string, error) {
 	for {
 		channel.mu.Lock()
@@ -475,7 +540,6 @@ func (client *bidiClient) openChannel(name string) (*bidiChannel, error) {
 	return channel, nil
 }
 
-// closeChannel 注销 script.message 通道，之后到达的消息被丢弃
 func (client *bidiClient) closeChannel(name string) {
 	client.mu.Lock()
 	delete(client.channels, name)
@@ -484,6 +548,11 @@ func (client *bidiClient) closeChannel(name string) {
 
 // installCookies 按 storage state 的顺序与分区逐个恢复 Cookie
 func (client *bidiClient) installCookies(ctx context.Context, cookies []storageCookie) error {
+	return client.installCookiesForContext(ctx, cookies, "")
+}
+
+// installCookiesForContext 按 storage state 的顺序与分区逐个恢复 Cookie，userContext 非空时限定写入该账户容器
+func (client *bidiClient) installCookiesForContext(ctx context.Context, cookies []storageCookie, userContext string) error {
 	for _, item := range cookies {
 		cookie := map[string]any{
 			"name":     item.Name,
@@ -501,6 +570,10 @@ func (client *bidiClient) installCookies(ctx context.Context, cookies []storageC
 			cookie["sameSite"] = sameSite
 		}
 		params := map[string]any{"cookie": cookie}
+		var partition map[string]any
+		if userContext != "" {
+			partition = map[string]any{"type": "storageKey", "userContext": userContext}
+		}
 		if item.PartitionKey != "" {
 			sourceOrigin := item.PartitionKey
 			if strings.HasPrefix(sourceOrigin, "(") && strings.HasSuffix(sourceOrigin, ")") {
@@ -516,7 +589,13 @@ func (client *bidiClient) installCookies(ctx context.Context, cookies []storageC
 			} else if parsed, err := url.Parse(sourceOrigin); err == nil && (parsed.Scheme == "http" || parsed.Scheme == "https") && parsed.Host != "" {
 				sourceOrigin = parsed.Scheme + "://" + parsed.Host
 			}
-			params["partition"] = map[string]any{"type": "storageKey", "sourceOrigin": sourceOrigin}
+			if partition == nil {
+				partition = map[string]any{"type": "storageKey"}
+			}
+			partition["sourceOrigin"] = sourceOrigin
+		}
+		if partition != nil {
+			params["partition"] = partition
 		}
 		if _, err := client.command(ctx, "storage.setCookie", params); err != nil {
 			if item.PartitionKey != "" {
@@ -529,7 +608,6 @@ func (client *bidiClient) installCookies(ctx context.Context, cookies []storageC
 	return nil
 }
 
-// localStorageSandbox 是恢复 localStorage 使用的独立 BiDi sandbox
 const localStorageSandbox = "aistudio2api-storage"
 
 // installLocalStorage 在站点脚本前恢复各 origin 的 localStorage，无有效条目时跳过，登记的 preload 在 endLoad 时移除
@@ -556,7 +634,9 @@ func (client *bidiClient) installLocalStorage(ctx context.Context, contextID str
   const all = %s;
   const current = all[location.origin];
   if (!current) return;
-  for (const [name, value] of Object.entries(current)) localStorage.setItem(name, value);
+  for (const [name, value] of Object.entries(current)) {
+    if (localStorage.getItem(name) === null) localStorage.setItem(name, value);
+  }
 }`, encoded)
 	preload, err := client.command(ctx, "script.addPreloadScript", map[string]any{
 		"functionDeclaration": function,
@@ -577,7 +657,6 @@ func (client *bidiClient) installLocalStorage(ctx context.Context, contextID str
 	return nil
 }
 
-// evaluate 在页面默认主世界执行表达式
 func (client *bidiClient) evaluate(ctx context.Context, contextID, expression string) (map[string]any, error) {
 	result, err := client.command(ctx, "script.evaluate", map[string]any{
 		"expression":   expression,
@@ -601,12 +680,10 @@ type pageHandle string
 // bidiChannelArgument 作为页面函数参数时成为向同名 script.message 通道发送消息的函数
 type bidiChannelArgument string
 
-// callFunction 在页面默认主世界调用函数声明，参数为字符串、pageHandle 或 bidiChannelArgument，返回结果的 RemoteValue
 func (client *bidiClient) callFunction(ctx context.Context, contextID, declaration string, arguments ...any) (map[string]any, error) {
 	return client.invoke(ctx, contextID, declaration, arguments, map[string]any{})
 }
 
-// callFunctionString 调用函数声明并返回字符串结果
 func (client *bidiClient) callFunctionString(ctx context.Context, contextID, declaration string, arguments ...any) (string, error) {
 	result, err := client.callFunction(ctx, contextID, declaration, arguments...)
 	if err != nil {
@@ -632,7 +709,8 @@ func (client *bidiClient) callFunctionHandle(ctx context.Context, contextID, dec
 	return pageHandle(handle), nil
 }
 
-// invoke 发送 script.callFunction，pageHandle 参数以句柄引用传入，bidiChannelArgument 以通道传入，bool 与数值按对应 BiDi 类型传入，其余参数作为字符串传入
+// invoke 发送 script.callFunction，按参数类型映射 BiDi 值：
+// pageHandle 传句柄引用，bidiChannelArgument 传通道，bool 与整数传对应类型，其余传字符串
 func (client *bidiClient) invoke(ctx context.Context, contextID, declaration string, arguments []any, params map[string]any) (map[string]any, error) {
 	values := make([]map[string]any, len(arguments))
 	for index, argument := range arguments {
@@ -690,10 +768,9 @@ func (client *bidiClient) evaluateBool(ctx context.Context, contextID, expressio
 	return value, nil
 }
 
-// pagePollInterval 为等待页面条件时两次检查的间隔
 const pagePollInterval = 50 * time.Millisecond
 
-// waitFor 将页面条件的等待期限传递给 BiDi 命令
+// waitFor 在 timeout 内轮询页面表达式为真，忽略导航期间可重试的上下文销毁错误
 func (client *bidiClient) waitFor(ctx context.Context, contextID, expression string, timeout time.Duration) error {
 	deadline := time.Now().Add(timeout)
 	ctx, cancel := context.WithDeadline(ctx, deadline)
@@ -743,7 +820,8 @@ func waitContext(ctx context.Context, delay time.Duration) error {
 }
 
 // servicePreloadFunction 是先于官网页面脚本执行、经通道交出官网 WAA service 实例并抢先拦截 Pause 键的 preload
-// 只在仍在解析的顶层官网文档中生效；实例首次调用 getMetadata 时换回原方法并经临时 Symbol 附带按键拦截控制器后交出实例，由 pageObjectFunction 取出并删除该 Symbol
+// 只在仍在解析的顶层官网文档中生效；实例首次调用 getMetadata 时换回原方法，
+// 并经临时 Symbol 附带按键拦截控制器交出实例，由 pageObjectFunction 取出并删除该 Symbol
 const servicePreloadFunction = `emit => {
   if (window !== window.top || location.origin !== 'https://aistudio.google.com' || document.readyState !== 'loading') return;
   let pendingSend = null, swallowKeyup = false;
@@ -792,7 +870,10 @@ const servicePreloadFunction = `emit => {
   }});
 }`
 
-// pageObjectFunction 以官网 WAA service 构造 Worker 持有的页面对象：key 与 original 是 default_MakerSuite 中调用 .snapshot({ 的高层 proof 函数，pause 是早期捕获 Pause 键的控制器（取出后立即删去 service 上的临时 Symbol），snapshot 以该 service 为 digest 取 proof；没有该函数时返回 null
+// pageObjectFunction 从官网 WAA service 构造 Worker 持有的页面对象，找不到高层 proof 函数时返回 null
+//   - key、original：default_MakerSuite 中调用 .snapshot({ 的高层 proof 函数名与引用
+//   - pause：早期捕获 Pause 键的控制器（提取后立即删除 service 上的临时 Symbol）
+//   - snapshot(digest)：以该 service 为上下文调用 original 取 proof
 const pageObjectFunction = `service => {
   let pause = null;
   for (const symbol of Object.getOwnPropertySymbols(service)) {
@@ -822,7 +903,6 @@ const pageObjectFunction = `service => {
 // pageCatalogRPCs 是官网页面载入时读取条款状态、权益与模型目录的 RPC
 var pageCatalogRPCs = []string{"GetLoggingContext", "GetAiStudioBenefitTier", "ListModels"}
 
-// startLoad 开始记下 contextID 标签页载入页面期间的网络状态
 func (client *bidiClient) startLoad(contextID string) {
 	client.mu.Lock()
 	client.loads[contextID] = &pageLoad{
@@ -844,7 +924,6 @@ type bridgeLoadEvent struct {
 	AccessTokenBodyB64 string            `json:"accessTokenBodyB64"`
 }
 
-// applyBridgeLoadEvent 把主窗口桥推送的页面载入网络摘要写入 contextID 对应的 pageLoad 并唤醒等待方
 func (client *bidiClient) applyBridgeLoadEvent(contextID, payload string) {
 	var event bridgeLoadEvent
 	if err := json.Unmarshal([]byte(payload), &event); err != nil {
@@ -923,7 +1002,7 @@ func (client *bidiClient) waitLoad(ctx context.Context, contextID string, timeou
 	defer timer.Stop()
 	for {
 		client.mu.Lock()
-		denial := client.denial
+		denial := client.denialForLocked(contextID)
 		failure := client.failure
 		load := client.loads[contextID]
 		done := load != nil && ready(load)
@@ -1003,7 +1082,7 @@ func parseAccessToken(body []byte) string {
 	return strings.TrimSpace(token)
 }
 
-// pageAccessToken 在页面载入结束前读取冷启动期间已完成的 GenerateAccessToken 响应，不额外等待；未授权(401)时返回 denied=true，读取失败不阻断启动
+// pageAccessToken 读取冷启动期间已完成的 GenerateAccessToken 响应，401 返回 denied=true，未完成或读取失败返回空值
 func (client *bidiClient) pageAccessToken(ctx context.Context, contextID, collector string) (string, time.Time, bool) {
 	client.mu.Lock()
 	load := client.loads[contextID]
@@ -1042,7 +1121,8 @@ func (client *bidiClient) pageAccessToken(ctx context.Context, contextID, collec
 	return token, at, false
 }
 
-// remoteBytes 按 Firefox network.getData 的编码还原响应正文：正文先按 UTF-8 解码为文本，base64 值是文本逐字符取 Latin-1 字节的编码，文本含 U+00FF 以上字符时值为文本本身
+// remoteBytes 按 Firefox network.getData 的编码还原响应正文
+// Firefox 先按 UTF-8 解码正文，base64 为其逐字符 Latin-1 编码；含 U+00FF 以上字符时直接返回原文本
 func remoteBytes(value any) ([]byte, error) {
 	item, _ := value.(map[string]any)
 	raw, _ := item["value"].(string)
@@ -1080,7 +1160,7 @@ type requestContinue struct {
 	URL     string
 	Method  string
 	Headers [][2]string
-	// Body 非 nil 时以 base64 替换请求正文，未显式提供 Headers 时自动去掉旧 Content-Length 由浏览器按新正文重算
+	// Body 非 nil 时以 base64 替换请求正文，未显式传 Headers 时原地更新 Content-Length 以保持原头顺序
 	Body []byte
 	// Fail 为 true 时以 network.failRequest 取消该请求而不发往上游
 	Fail bool
@@ -1094,7 +1174,8 @@ type interceptPattern struct {
 	Pathname string
 }
 
-// addRequestIntercept 在 contexts 上拦截匹配 patterns 的 beforeRequestSent 请求，回调在独立协程运行并返回放行参数；返回的清理函数移除拦截与对应事件订阅
+// addRequestIntercept 拦截 contexts 上匹配 patterns 的 beforeRequestSent 请求并在独立协程调用 handle
+// 返回的清理函数幂等移除拦截器与对应的事件订阅
 func (client *bidiClient) addRequestIntercept(
 	ctx context.Context,
 	contexts []string,
@@ -1242,7 +1323,6 @@ func (client *bidiClient) maybeDispatchIntercept(contextID string, params, reque
 	}()
 }
 
-// continueRequest 放行被 network.beforeRequestSent 拦下的请求，按 options 替换非空字段
 func (client *bidiClient) continueRequest(ctx context.Context, requestID string, origHeaders [][2]string, options requestContinue) error {
 	params := map[string]any{"request": requestID}
 	if options.URL != "" {
@@ -1257,7 +1337,7 @@ func (client *bidiClient) continueRequest(ctx context.Context, requestID string,
 			"value": base64.StdEncoding.EncodeToString(options.Body),
 		}
 		if options.Headers == nil {
-			// Firefox network.continueRequest 替换正文时原地更新 Content-Length，保持与官网原生 XHR 一致的请求头顺序（不删头重算导致追加到 sec-fetch-site 之后）
+			// 替换正文时原地更新 Content-Length 以保持原请求头顺序（删头重算会将其追加到 sec-fetch-site 之后）
 			params["headers"] = bidiRequestHeaders(origHeaders, len(options.Body))
 		}
 	}
@@ -1268,7 +1348,6 @@ func (client *bidiClient) continueRequest(ctx context.Context, requestID string,
 	return err
 }
 
-// requestData 经 collector 读取被记录请求的原始正文
 func (client *bidiClient) requestData(ctx context.Context, requestID, collector string) ([]byte, error) {
 	data, err := client.command(ctx, "network.getData", map[string]any{
 		"request":   requestID,
@@ -1299,13 +1378,11 @@ func bidiRequestHeaders(headers [][2]string, contentLength int) []map[string]any
 	return result
 }
 
-// pointerPoint 是页面视口内的整数指针坐标
 type pointerPoint struct {
 	X int
 	Y int
 }
 
-// lastPointer 返回标签页最近记录的指针位置
 func (client *bidiClient) lastPointer(contextID string) (pointerPoint, bool) {
 	client.mu.Lock()
 	defer client.mu.Unlock()
@@ -1313,7 +1390,6 @@ func (client *bidiClient) lastPointer(contextID string) (pointerPoint, bool) {
 	return pos, ok
 }
 
-// setPointer 更新标签页最近记录的指针位置
 func (client *bidiClient) setPointer(contextID string, x, y int) {
 	client.mu.Lock()
 	if client.pointerPos == nil {
@@ -1323,7 +1399,6 @@ func (client *bidiClient) setPointer(contextID string, x, y int) {
 	client.mu.Unlock()
 }
 
-// setPageHandle 登记标签页当前持有的页面对象句柄，供剪贴板激活在瞬时激活过期时复用早期吞键器
 func (client *bidiClient) setPageHandle(contextID string, handle pageHandle) {
 	client.mu.Lock()
 	if client.pageHandles == nil {
@@ -1333,18 +1408,53 @@ func (client *bidiClient) setPageHandle(contextID string, handle pageHandle) {
 	client.mu.Unlock()
 }
 
-// pageHandleFor 返回标签页当前登记的页面对象句柄
 func (client *bidiClient) pageHandleFor(contextID string) pageHandle {
 	client.mu.Lock()
 	defer client.mu.Unlock()
 	return client.pageHandles[contextID]
 }
 
-// clearContextState 在标签页关闭后清理该标签页缓存的指针坐标与页面对象句柄
+func (client *bidiClient) setContextBehavior(contextID string, account rhythm.Rhythm, style PointerStyle) {
+	client.mu.Lock()
+	if client.contextRhythms == nil {
+		client.contextRhythms = make(map[string]rhythm.Rhythm)
+	}
+	if client.contextPointerStyles == nil {
+		client.contextPointerStyles = make(map[string]PointerStyle)
+	}
+	client.contextRhythms[contextID] = account
+	client.contextPointerStyles[contextID] = style
+	client.mu.Unlock()
+}
+
+func (client *bidiClient) rhythmFor(contextID string) rhythm.Rhythm {
+	client.mu.Lock()
+	defer client.mu.Unlock()
+	if account, ok := client.contextRhythms[contextID]; ok {
+		return account
+	}
+	return client.rhythm
+}
+
+func (client *bidiClient) pointerStyleFor(contextID string) PointerStyle {
+	client.mu.Lock()
+	defer client.mu.Unlock()
+	if style, ok := client.contextPointerStyles[contextID]; ok {
+		return style
+	}
+	return client.pointerStyle
+}
+
 func (client *bidiClient) clearContextState(contextID string) {
 	client.mu.Lock()
 	delete(client.pointerPos, contextID)
 	delete(client.pageHandles, contextID)
+	// 经典单账户模式下关闭标签页仍保留 denials，使整条连接后续命令继续按拒绝态立即失败
+	if client.multiContext {
+		delete(client.denials, contextID)
+	}
+	delete(client.contextRhythms, contextID)
+	delete(client.contextPointerStyles, contextID)
 	client.mu.Unlock()
 }
 

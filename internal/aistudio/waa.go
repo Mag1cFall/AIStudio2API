@@ -5,28 +5,46 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 )
 
-// ProtectedRequest 表示需要 WAA 保护的 AI Studio 请求，Proof 非空时写入该 proof 并直接发送；ProofAt 是编码 Body 时给出的 WAA proof 字段占位 null 的起始字节
+// ProtectedRequest 表示需要 WAA 保护的 AI Studio 请求
+// Proof 非空时直接写入并发送；ProofAt 为 Body 中 proof 占位 null 的起始字节偏移
+// BodyParts 非空时按分段零拷贝发送，ProofPart 指定 proof 占位段下标
 type ProtectedRequest struct {
 	URL        string
 	Headers    http.Header
 	Body       []byte
+	BodyParts  [][]byte
 	ProofAt    int
+	ProofPart  int
 	Prompt     string
 	PagePrompt string
 	Proof      string
 	// Digest 是直接作为 proof 摘要的 binding，为空时取 Prompt 的 SHA-256
 	Digest string
+	// Meta 是预解析的 GenerateContent 轻量元数据，为空时按需从 Body 解析
+	Meta *GenerateBodyMeta
 }
 
-// proofDigest 返回请求 proof 绑定的摘要
+// proofDigest 返回 proof 绑定摘要，优先取 Digest，为空时取 Prompt 的十六进制 SHA-256
 func proofDigest(request ProtectedRequest) string {
 	if request.Digest != "" {
 		return request.Digest
 	}
 	return fmt.Sprintf("%x", sha256.Sum256([]byte(request.Prompt)))
+}
+
+// bodyMeta 返回 GenerateContent 请求的轻量元数据：已预填直接返回，仅传 Body 时单遍解析
+func (request ProtectedRequest) bodyMeta() *GenerateBodyMeta {
+	if request.Meta != nil {
+		return request.Meta
+	}
+	if strings.HasSuffix(request.URL, "/GenerateContent") && len(request.Body) > 0 {
+		return parseGenerateBodyMeta(request.Body)
+	}
+	return nil
 }
 
 // followUp 是受保护请求发出 Delay 后以相同请求头发出的伴随请求，响应被丢弃
@@ -36,7 +54,6 @@ type followUp struct {
 	Delay time.Duration
 }
 
-// followUpKey 是上下文中伴随请求的键
 type followUpKey struct{}
 
 // withFollowUp 返回携带伴随请求的上下文，SpiderMonkey runtime 发出受保护请求时同时安排它
@@ -44,16 +61,19 @@ func withFollowUp(ctx context.Context, item followUp) context.Context {
 	return context.WithValue(ctx, followUpKey{}, item)
 }
 
-// followUpFrom 返回上下文中的伴随请求
 func followUpFrom(ctx context.Context) (followUp, bool) {
 	item, ok := ctx.Value(followUpKey{}).(followUp)
 	return item, ok
 }
 
-// PreparedProtectedRequest 表示已取得 proof 的请求：Body 为原正文，发送时在 ProofAt 处写入 Proof；PagePrompt 为页面输入框中的提示词，由页面界面运行的请求 proof 为空
+// PreparedProtectedRequest 表示已取得 proof 的受保护请求
+// Body 为原正文，BodyParts 非空时按分段零拷贝发送，发送时在 ProofAt 或 ProofPart 处写入 Proof
+// PagePrompt 为页面输入框中的提示词；由页面界面运行的请求 Proof 为空
 type PreparedProtectedRequest struct {
 	Body       []byte
+	BodyParts  [][]byte
 	ProofAt    int
+	ProofPart  int
 	Headers    http.Header
 	Proof      string
 	PagePrompt string
@@ -61,6 +81,9 @@ type PreparedProtectedRequest struct {
 
 // Payload 返回写入 proof 后的完整正文
 func (prepared PreparedProtectedRequest) Payload() []byte {
+	if len(prepared.BodyParts) > 0 {
+		return newProtectedBodyFromRequest(ProtectedRequest{BodyParts: prepared.BodyParts, ProofPart: prepared.ProofPart, Proof: prepared.Proof}).Bytes()
+	}
 	return newProtectedBody(prepared.Body, prepared.ProofAt, prepared.Proof).Bytes()
 }
 

@@ -66,7 +66,8 @@ const props = withDefaults(
 const { logText } = useI18n()
 const fieldText = useLogFieldText()
 
-// fields 是按界面语言显示的字段：part 为 inline 时只取与消息同行的短字段，为 block 时只取另起一行的长字段；duration 为 false 时不含耗时，耗时显示在行尾
+// fields 格式化当前显示的日志字段：part='inline' 取同行短字段，'block' 取另起一行的长字段
+// duration 为 false 时排除耗时字段（由外层行尾单独显示）
 const fields = computed(() =>
   (props.entry.fields ?? [])
     .filter((field) => props.part === 'all' || isBlockField(field) === (props.part === 'block'))

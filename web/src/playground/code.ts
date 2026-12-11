@@ -9,10 +9,8 @@ import {
 } from './protocols'
 import type { GenerateRequest } from './request'
 
-// CodeLanguage 是获取代码对话框的语言选项
 export type CodeLanguage = 'rest' | 'python' | 'typescript' | 'openai-python' | 'openai-typescript'
 
-// CodeInput 是生成示例代码所需的页面请求：协议、是否流式、模型、服务地址、Gemini API 请求、OpenAI Images 参数、Interactions 的 agent 配置与续接的交互 ID
 interface CodeInput {
   model: Model | undefined
   modelID: string
@@ -28,7 +26,6 @@ interface CodeInput {
 // apiKeyMarker 是代码中 API key 的占位，cURL 中换为对应协议的环境变量
 const apiKeyMarker = '__API_KEY__'
 
-// keyVariables 是各协议示例代码读取 API key 的环境变量
 const keyVariables: Record<Protocol, string> = {
   gemini: 'GEMINI_API_KEY',
   'openai-chat': 'OPENAI_API_KEY',
@@ -38,7 +35,6 @@ const keyVariables: Record<Protocol, string> = {
   interactions: 'GEMINI_API_KEY',
 }
 
-// Attachment 是请求中的一个内联附件及其在示例代码中的本地文件名
 interface Attachment {
   file: string
   mimeType: string
@@ -80,15 +76,12 @@ interface Marker {
   kind: 'raw' | 'url'
 }
 
-// markerText 返回附件引用在正文中的占位文本
 function markerText(marker: Marker): string {
   return `__FILE_${marker.kind}_${marker.index}__`
 }
 
-// markerPattern 匹配序列化后正文中带引号的附件占位
 const markerPattern = /(["'])__FILE_(raw|url)_(\d+)__\1/g
 
-// markAttachments 把正文中附件的 Base64 正文与 data URL 换为占位
 function markAttachments(value: unknown, attachments: readonly Attachment[]): unknown {
   if (typeof value === 'string') {
     const index = attachments.findIndex((item) => value === item.data || value === dataURL(item))
@@ -124,12 +117,10 @@ function snakeKeys(value: unknown): unknown {
   )
 }
 
-// pyString 把字符串写为单引号 Python 字面量
 function pyString(value: string): string {
   return `'${JSON.stringify(value).slice(1, -1).replaceAll('\\"', '"').replaceAll("'", "\\'")}'`
 }
 
-// pyLiteral 把 JSON 值写为 Python 字面量
 function pyLiteral(value: unknown, indent = 0): string {
   const pad = '    '.repeat(indent)
   const inner = '    '.repeat(indent + 1)
@@ -155,7 +146,6 @@ function pySignatures(literal: string): string {
   )
 }
 
-// pyAttachments 返回读取附件的 Python 语句与替换附件占位后的字面量
 function pyAttachments(
   literal: string,
   attachments: readonly Attachment[],
@@ -179,7 +169,6 @@ function pyAttachments(
   return { setup, literal: replaced }
 }
 
-// tsAttachments 返回读取附件的 TypeScript 语句与替换附件占位后的字面量
 function tsAttachments(
   literal: string,
   attachments: readonly Attachment[],
@@ -202,7 +191,6 @@ function tsAttachments(
   return { setup, literal: replaced }
 }
 
-// tsLiteral 把 JSON 值写为缩进的 TypeScript 字面量
 function tsLiteral(value: unknown, indent = 0): string {
   return JSON.stringify(value, null, 2).replaceAll('\n', `\n${'  '.repeat(indent)}`)
 }
@@ -228,7 +216,6 @@ function geminiConfig(request: GenerateRequest): {
   return { contents, config }
 }
 
-// interactionsBody 返回页面以 Interactions 发送的请求正文，附件换为占位
 function interactionsBody(input: CodeInput): Record<string, unknown> {
   const call = protocolCall(
     'interactions',
@@ -244,7 +231,6 @@ function interactionsBody(input: CodeInput): Record<string, unknown> {
   return markAttachments(call.body, attachmentsOf(input.request)) as Record<string, unknown>
 }
 
-// interactionsPythonCode 生成 google-genai Python 的 interactions.create 示例，参数与页面以 Interactions 发送的请求相同
 function interactionsPythonCode(input: CodeInput): string {
   const lines = Object.entries(interactionsBody(input))
     .map(([key, value]) => `    ${key}=${pyLiteral(value, 1)},`)
@@ -270,7 +256,6 @@ ${output}
 `
 }
 
-// interactionsTypescriptCode 生成 @google/genai TypeScript 的 interactions.create 示例，参数与页面以 Interactions 发送的请求相同
 function interactionsTypescriptCode(input: CodeInput): string {
   const files = tsAttachments(
     `const response = await ai.interactions.create(${tsLiteral(interactionsBody(input))});`,
@@ -291,7 +276,6 @@ ${output}
 `
 }
 
-// pythonCode 生成 google-genai Python 的 generateContent 示例，正文与页面以 Gemini API 发送的请求相同；所选协议为 Interactions 时为 interactions.create 示例
 function pythonCode(input: CodeInput): string {
   if (input.protocol === 'interactions') return interactionsPythonCode(input)
   const { modelID, baseURL, request, stream } = input
@@ -334,7 +318,6 @@ ${output}
 `
 }
 
-// typescriptCode 生成 @google/genai TypeScript 的 generateContent 示例，正文与页面以 Gemini API 发送的请求相同；所选协议为 Interactions 时为 interactions.create 示例
 function typescriptCode(input: CodeInput): string {
   if (input.protocol === 'interactions') return interactionsTypescriptCode(input)
   const { modelID, baseURL, request, stream } = input
@@ -418,7 +401,6 @@ EOF
 `
 }
 
-// openAIBody 返回 OpenAI SDK 示例的接口与正文：所选协议为 Responses 时与页面以 Responses 发送的请求相同，其余为页面以 Chat Completions 发送的请求
 function openAIBody({ protocol, modelID, request, stream }: CodeInput): {
   responses: boolean
   body: Record<string, unknown>
@@ -428,7 +410,6 @@ function openAIBody({ protocol, modelID, request, stream }: CodeInput): {
   return { responses: false, body: chatRequest(modelID, request, stream) }
 }
 
-// imagesFields 返回 OpenAI Images 示例的方法与参数：带参考图片时为编辑，参数与页面发送的表单或正文相同
 function imagesFields(input: CodeInput): {
   method: 'generate' | 'edit'
   fields: Record<string, unknown>
@@ -455,7 +436,6 @@ function imagesFields(input: CodeInput): {
   return { method: 'edit', fields, files: formFiles(input.request, attachments) }
 }
 
-// imagesPythonCode 生成 OpenAI Python SDK 的图片生成或编辑示例，结果保存为本地文件
 function imagesPythonCode(input: CodeInput): string {
   const { method, fields, files } = imagesFields(input)
   const { stream: _stream, ...args } = fields
@@ -481,7 +461,6 @@ for index, image in enumerate(result.data):
 `
 }
 
-// imagesTypescriptCode 生成 OpenAI TypeScript SDK 的图片生成或编辑示例，结果保存为本地文件
 function imagesTypescriptCode(input: CodeInput): string {
   const { method, fields, files } = imagesFields(input)
   const { stream: _stream, ...args } = fields
@@ -507,7 +486,6 @@ result.data?.forEach((image, index) => {
 `
 }
 
-// openAIPythonCode 生成 OpenAI Python SDK 示例，正文与页面以对应 OpenAI 协议发送的请求相同
 function openAIPythonCode(input: CodeInput): string {
   if (input.protocol === 'openai-images') return imagesPythonCode(input)
   const attachments = attachmentsOf(input.request)
@@ -550,7 +528,6 @@ ${output}
 `
 }
 
-// openAITypescriptCode 生成 OpenAI TypeScript SDK 示例，正文与页面以对应 OpenAI 协议发送的请求相同
 function openAITypescriptCode(input: CodeInput): string {
   if (input.protocol === 'openai-images') return imagesTypescriptCode(input)
   const attachments = attachmentsOf(input.request)
@@ -578,7 +555,6 @@ ${output}
 `
 }
 
-// generateCode 按语言生成示例代码
 export function generateCode(language: CodeLanguage, input: CodeInput): string {
   switch (language) {
     case 'rest':
@@ -594,7 +570,6 @@ export function generateCode(language: CodeLanguage, input: CodeInput): string {
   }
 }
 
-// CodeOption 是获取代码对话框的一种语言：显示名、高亮语言与下载文件名
 export interface CodeOption<Value extends string = string> {
   value: Value
   label: string
@@ -602,7 +577,6 @@ export interface CodeOption<Value extends string = string> {
   file: string
 }
 
-// codeOptions 是对话页获取代码的语言
 export const codeOptions: CodeOption<CodeLanguage>[] = [
   { value: 'python', label: 'Python', highlight: 'python', file: 'main.py' },
   { value: 'typescript', label: 'TypeScript', highlight: 'typescript', file: 'main.ts' },

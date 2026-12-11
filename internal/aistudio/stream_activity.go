@@ -12,7 +12,8 @@ type streamActivityReader struct {
 	notify func(int)
 }
 
-// ContextWithStreamActivityObserver 记录上游响应体实际到达的字节，ctx 已有的观察函数照常收到同样的字节
+// ContextWithStreamActivityObserver 向 ctx 注册上游响应体读取字节数回调
+// ctx 已有回调时按先父后子顺序链式触发
 func ContextWithStreamActivityObserver(ctx context.Context, observer func(int)) context.Context {
 	if parent, _ := ctx.Value(streamActivityContextKey{}).(func(int)); parent != nil {
 		own := observer

@@ -3,7 +3,6 @@ import type { ImportFilterKind } from '@/importCandidates'
 
 export type { ImportFilterKind }
 
-// isProTier 判断权益等级是否属于 Pro+（包含 Ultra、Pro 与 Plus）
 export function isProTier(tier?: string): boolean {
   return tier === 'Ultra' || tier === 'Pro' || tier === 'Plus'
 }

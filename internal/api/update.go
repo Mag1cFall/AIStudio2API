@@ -12,7 +12,6 @@ type UpdateService interface {
 	ApplyUpdate(ctx context.Context) (UpdateStatus, error)
 }
 
-// UpdateStatus 表示当前版本与 GitHub 最新发行版本
 type UpdateStatus struct {
 	Current     string          `json:"current"`
 	Latest      string          `json:"latest,omitempty"`

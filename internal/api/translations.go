@@ -45,19 +45,19 @@ func (s *server) handleOpenAITranslation(w http.ResponseWriter, r *http.Request)
 		}
 		return
 	}
-	file, header, mimeType, ok := openAIAudioFile(w, r)
+	audio, ok := openAIAudioFile(w, r)
 	if !ok {
 		return
 	}
-	defer file.Close()
+	defer audio.close()
 	timestamps := responseFormat != "json" && responseFormat != "text"
 	config := aistudio.GenerationConfig{}
 	if timestamps {
 		config.TranscriptionConfig = &aistudio.TranscriptionConfig{WordTimestamps: true}
 	}
 	transcript, err := service.Transcribe(r.Context(), aistudio.TranscriptionRequest{
-		ID: newID("translation"), Model: transcribeModel, Name: header.Filename, MIME: mimeType,
-		Size: header.Size, Reader: file, Config: config,
+		ID: newID("translation"), Model: transcribeModel, Name: audio.name, MIME: audio.mime,
+		Size: audio.size, Reader: audio.file, Config: config,
 	})
 	if err != nil {
 		if shouldWriteRequestError(r, err) {
@@ -98,10 +98,11 @@ func (s *server) handleOpenAITranslation(w http.ResponseWriter, r *http.Request)
 	if responseFormat == "verbose_json" {
 		result.Usage = transcript.Usage
 	}
-	writeTranscriptionResponse(w, responseFormat, "translate", "english", result, false, wavSeconds(file, header.Size))
+	writeTranscriptionResponse(w, responseFormat, "translate", "english", result, false, wavSeconds(audio.file, audio.size))
 }
 
-// translationModels 返回转录模型与翻译文本模型：model 是转录模型或省略时使用默认文本模型翻译，是其他模型时由默认转录模型转录、该模型翻译
+// translationModels 返回 (转录模型, 翻译文本模型)：
+// model 命中目录中的非转录模型时用默认转录模型转录并由该模型翻译，其余情况由默认文本模型翻译
 func (s *server) translationModels(ctx context.Context, model string) (string, string, error) {
 	model = strings.TrimPrefix(strings.TrimSpace(model), "models/")
 	if model == "" {

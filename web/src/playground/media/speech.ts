@@ -12,16 +12,13 @@ import { pageKindOf } from './kinds'
 import type { SpeechTemplate } from './speech-templates'
 import { useCustomVoices } from './voices'
 
-// SpeechProtocol 是语音页发送请求使用的公开协议
 type SpeechProtocol = 'gemini' | 'openai-speech'
 
-// speechProtocols 是语音页协议下拉的选项
 export const speechProtocols: { value: SpeechProtocol; label: string }[] = [
   { value: 'gemini', label: 'Gemini API' },
   { value: 'openai-speech', label: 'OpenAI Speech' },
 ]
 
-// SpeechBlock 是一段台词：说话人序号、风格与正文
 interface SpeechBlock {
   id: string
   speaker: number
@@ -29,7 +26,7 @@ interface SpeechBlock {
   text: string
 }
 
-// Speaker 是一位说话人：请求中的名称、音色，以及旧版 TTS 模型的音频画像、风格、语速与口音
+// Speaker 是一位说话人：persona、style、pace 与 accent 用于非分段风格 TTS 模型
 export interface Speaker {
   alias: string
   voice: string
@@ -69,7 +66,6 @@ const emotionTags =
     ' ',
   )
 
-// daikonStyles 是支持分段风格的 TTS 模型的风格预设
 const daikonStyles: StylePreset[] = [
   { label: 'pg.styleWhisper', description: 'pg.styleWhisperDetail', value: 'whisper quietly' },
   {
@@ -94,7 +90,6 @@ const daikonStyles: StylePreset[] = [
   },
 ]
 
-// classicStyles 是其他 TTS 模型的风格预设
 const classicStyles: StylePreset[] = [
   {
     label: 'pg.styleVocalSmile',
@@ -129,7 +124,6 @@ const classicStyles: StylePreset[] = [
   },
 ]
 
-// paceOptions 是旧版 TTS 模型说话人语速的预设
 export const paceOptions: StylePreset[] = [
   {
     label: 'pg.paceNatural',
@@ -153,7 +147,6 @@ export const paceOptions: StylePreset[] = [
   },
 ]
 
-// accentOptions 是旧版 TTS 模型说话人口音的预设
 export const accentOptions: StylePreset[] = [
   { label: 'pg.accentNeutral', value: 'Neutral' },
   { label: 'pg.accentAmericanGeneral', value: 'American (General)' },
@@ -170,7 +163,6 @@ export function defaultAlias(index: number): string {
   return `Speaker ${index + 1}`
 }
 
-// newSpeaker 返回第 index 位说话人的初始设置
 function newSpeaker(index: number, voice: string): Speaker {
   return { alias: defaultAlias(index), voice, persona: '', style: '', pace: '', accent: '' }
 }
@@ -183,7 +175,6 @@ function speakerName(index: number): string {
     : alias
 }
 
-// models 返回实时目录中的语音模型
 function models(): Model[] {
   return useConsole().models.value.filter((model) => pageKindOf(model) === 'speech')
 }
@@ -228,21 +219,17 @@ const canRun = computed(
     !openAIMulti.value &&
     state.blocks.some((block) => block.text.trim() !== ''),
 )
-// usedSpeakers 是运行设置中列出的说话人序号
 const usedSpeakers = computed(() => (multi.value ? [0, 1] : [0]))
-// temperature 是请求使用的温度：未设置时为模型默认值
 const temperature = computed(
   () => state.settings.temperature ?? currentModel.value?.temperature ?? 1,
 )
 
-// voiceDetail 返回音色的介绍，自定义声音的介绍为它的描述
 function voiceDetail(name: string): VoiceDetail | undefined {
   const custom = customVoice(name)
   if (custom) return { name, descriptions: [custom.prompted?.input ?? ''] }
   return voices.value.find((voice) => voice.name === name)
 }
 
-// voiceLabel 返回音色在界面上的名称：自定义声音为它的名称，预置音色为音色名
 function voiceLabel(name: string): string {
   return customVoice(name)?.display_name || name
 }
@@ -255,7 +242,6 @@ function defaultVoice(index: number): string {
   return voices.value[index]?.name ?? voices.value[0]?.name ?? ''
 }
 
-// ensureVoices 把不在当前模型中的音色换成默认音色
 function ensureVoices(): void {
   state.speakers.forEach((speaker, index) => {
     if (!voiceDetail(speaker.voice)) speaker.voice = defaultVoice(index)
@@ -271,7 +257,6 @@ function ensureModel(requested?: string): void {
   else ensureVoices()
 }
 
-// setModel 切换模型，音色不在新模型中时换成默认音色
 function setModel(id: string): void {
   const wasDaikon = daikon.value
   state.settings.model = id
@@ -287,13 +272,11 @@ function convertTags(text: string, toDaikon: boolean): string {
     : text.replaceAll(/<([a-zA-Z][a-zA-Z0-9_\s,-]{0,49})>/g, '[$1]')
 }
 
-// reset 恢复模型默认设置
 function reset(): void {
   state.settings.temperature = null
   state.settings.conversational = false
 }
 
-// stopPreview 停止单段试听
 function stopPreview(): void {
   previewController?.abort()
   previewAudio?.pause()
@@ -301,13 +284,11 @@ function stopPreview(): void {
   state.previewLoading = ''
 }
 
-// clearAudio 释放上一次生成的音频
 function clearAudio(): void {
   if (state.audio) URL.revokeObjectURL(state.audio)
   state.audio = ''
 }
 
-// clear 停止生成与试听并清空结果
 function clear(): void {
   controller?.abort()
   stopPreview()
@@ -315,7 +296,6 @@ function clear(): void {
   state.error = ''
 }
 
-// newDialog 打开空白对话：一段第一位说话人的空台词
 function newDialog(): void {
   clear()
   state.speakers = [newSpeaker(0, defaultVoice(0)), newSpeaker(1, defaultVoice(1))]
@@ -324,13 +304,11 @@ function newDialog(): void {
   state.context = ''
 }
 
-// useVoice 与官网一致以新建的声音打开空白对话：第一位说话人使用该声音
 function useVoice(id: string): void {
   newDialog()
   state.speakers[0]!.voice = id
 }
 
-// close 回到语音页空态
 function close(): void {
   clear()
   state.blocks = []
@@ -361,12 +339,10 @@ function addBlock(): void {
   state.blocks.push({ id: newTurnID(), speaker: last?.speaker === 0 ? 1 : 0, style: '', text: '' })
 }
 
-// removeBlock 删除一段台词
 function removeBlock(index: number): void {
   state.blocks.splice(index, 1)
 }
 
-// part 把一段台词写为请求片段：多人模式带说话人名称，有风格时带风格
 function part(block: SpeechBlock, withSpeaker: boolean): Record<string, unknown> {
   const metadata: Record<string, string> = {}
   if (withSpeaker) metadata.speaker = state.speakers[block.speaker]!.alias
@@ -376,7 +352,6 @@ function part(block: SpeechBlock, withSpeaker: boolean): Record<string, unknown>
     : { text: block.text }
 }
 
-// direction 返回旧版 TTS 模型说话人的导演备注：风格、语速与口音
 function direction(speaker: Speaker): string {
   const items = [
     speaker.style && `Style: ${speaker.style.replace(/\.+$/, '')}`,
@@ -388,7 +363,7 @@ function direction(speaker: Speaker): string {
   return value.length > 250 ? `${value.slice(0, 247).join('').trimEnd()}...` : value.join('')
 }
 
-// legacyPrompt 按官网旧版 TTS 模型的写法把场景、音频画像、导演备注与台词合为一段文字
+// legacyPrompt 按官网非分段风格 TTS 模型的提示格式拼合场景、音频画像、导演备注与台词
 function legacyPrompt(blocks: readonly SpeechBlock[], isMulti: boolean): string {
   const header = [
     state.scene.trim() && `## Scene:\n${state.scene.trim()}`,
@@ -432,7 +407,7 @@ function legacyPrompt(blocks: readonly SpeechBlock[], isMulti: boolean): string 
     .join('\n\n')
 }
 
-// requestBody 按官网运行请求组合 generateContent：分段风格模型每段台词为一个带说话人与风格的片段，旧版模型为一段整理后的文字；试听单段时沿用整段对话的说话人设置
+// requestBody 按官网格式组合 generateContent 请求：分段风格模型按段带说话人与风格，非分段风格模型合并为单段文本；单段试听沿用整段对话的说话人设置
 function requestBody(model: Model, blocks: readonly SpeechBlock[]): Record<string, unknown> {
   const isMulti = multi.value
   const speakers = isMulti ? state.speakers : [state.speakers[0]!]
@@ -489,7 +464,6 @@ function openAISpeechBody(
   }
 }
 
-// openAISpeech 调用 /v1/audio/speech 返回音频
 async function openAISpeech(body: unknown, signal: AbortSignal): Promise<Blob> {
   const headers = new Headers({ 'Content-Type': 'application/json' })
   const key = apiKey()
@@ -504,7 +478,6 @@ async function openAISpeech(body: unknown, signal: AbortSignal): Promise<Blob> {
   return response.blob()
 }
 
-// synthesize 按所选协议生成台词的音频
 async function synthesize(
   model: Model,
   blocks: readonly SpeechBlock[],
@@ -519,7 +492,6 @@ async function synthesize(
   throw new Error(reason ? t('pg.noAudioReason').replace('{reason}', reason) : t('pg.noAudio'))
 }
 
-// run 生成整段对话的音频
 async function run(): Promise<void> {
   const model = currentModel.value
   if (state.running || model === undefined || !canRun.value) return
@@ -539,12 +511,10 @@ async function run(): Promise<void> {
   }
 }
 
-// stop 停止当前生成
 function stop(): void {
   controller?.abort()
 }
 
-// preview 与官网一致试听单段台词，再次点击停止
 async function preview(block: SpeechBlock): Promise<void> {
   const model = currentModel.value
   if (state.previewing === block.id) {
@@ -573,7 +543,7 @@ async function preview(block: SpeechBlock): Promise<void> {
   }
 }
 
-// codePrompt 返回获取代码使用的台词文字：分段风格模型为官网的 Transcript 写法，旧版模型与运行请求相同
+// codePrompt 返回示例代码使用的台词文本：分段风格模型采用官网 Transcript 格式，非分段风格模型与运行请求相同
 function codePrompt(): string {
   if (!daikon.value) return legacyPrompt(state.blocks, multi.value)
   const lines = state.blocks.filter((block) => block.text.trim() !== '')
@@ -583,7 +553,6 @@ function codePrompt(): string {
   return `## Transcript:\n${transcript}`
 }
 
-// useSpeech 返回语音页状态与操作
 export function useSpeech() {
   return {
     state,

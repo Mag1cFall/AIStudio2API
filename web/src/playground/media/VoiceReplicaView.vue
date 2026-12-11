@@ -60,7 +60,6 @@ const orb = computed<OrbState>(() => {
     : 'connecting'
 })
 
-// disposed 表示组件已卸载
 let disposed = false
 onUnmounted(() => {
   disposed = true
@@ -70,12 +69,10 @@ onUnmounted(() => {
   stopSample()
 })
 
-// clock 把秒数写成 m:ss
 function clock(seconds: number): string {
   return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`
 }
 
-// finishRecording 停止当前录音并保存到对应的位置，没有录到声音时提示检查麦克风
 async function finishRecording(): Promise<void> {
   const kind = recording.value
   const current = recorder
@@ -120,7 +117,6 @@ async function record(kind: 'sample' | 'consent'): Promise<void> {
   timer = window.setInterval(() => (elapsed.value += 1), 1000)
 }
 
-// remove 删除样本或确认录音
 function remove(kind: 'sample' | 'consent'): void {
   stopSample()
   if (kind === 'sample') sample.value = undefined
@@ -128,7 +124,6 @@ function remove(kind: 'sample' | 'consent'): void {
   voice.value = undefined
 }
 
-// replicate 以两段录音创建复刻声音
 async function replicate(): Promise<void> {
   if (!sample.value || !consent.value || replicating.value) return
   stopSample()
@@ -151,7 +146,6 @@ async function replicate(): Promise<void> {
   }
 }
 
-// startOver 清空录音与结果，重新开始
 function startOver(): void {
   stopSample()
   sample.value = undefined

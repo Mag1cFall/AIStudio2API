@@ -30,7 +30,6 @@ type WeightedPrompt struct {
 // buildPlaybackControls 列出实时音乐可用的播放控制
 var buildPlaybackControls = []string{"PLAY", "PAUSE", "STOP", "RESET_CONTEXT"}
 
-// buildBidiPath 按实时方法返回 Build 代理的 WebSocket 路径
 func buildBidiPath(method string) string {
 	if method == "bidiGenerateMusic" {
 		return buildMusicPath
@@ -38,7 +37,8 @@ func buildBidiPath(method string) string {
 	return buildLivePath
 }
 
-// encodeBuildBidiMessage 把一条 Gemini Live JSON 消息编码为 [路径, JSON, proof] 代理外层，返回正文、proof 字段在正文中的起始字节与 binding
+// encodeBuildBidiMessage 把 Gemini Live JSON 编码为 [路径, JSON, proof] 代理外层
+// 返回正文、proof 占位 null 的起始字节偏移，以及供 WAA 绑定的 "<路径> <JSON>" 串
 func encodeBuildBidiMessage(path string, message any) ([]byte, int, string, error) {
 	body, err := json.Marshal(message)
 	if err != nil {
@@ -51,7 +51,8 @@ func encodeBuildBidiMessage(path string, message any) ([]byte, int, string, erro
 	return wire, proofAt, path + " " + string(body), nil
 }
 
-// EncodeBuildBidiSetup 编码 Build 代理的 Live 或实时音乐 setup，Live 字段与 Playground setup 的语义一致
+// EncodeBuildBidiSetup 编码 Build 代理的 Live 或实时音乐 setup 帧
+// 字段语义与 Playground 一致，详见 docs/build.md「9.2 代理 RPC 与 WAA」
 func EncodeBuildBidiSetup(request BidiRequest) ([]byte, int, string, error) {
 	model := strings.TrimPrefix(strings.TrimSpace(request.Model), "models/")
 	setup := map[string]any{"model": wireModelName(model)}
@@ -152,7 +153,6 @@ func encodeBuildLiveToolResponses(results []FunctionResult) ([]byte, int, string
 	return encodeBuildBidiMessage(buildLivePath, map[string]any{"toolResponse": map[string]any{"functionResponses": responses}})
 }
 
-// webChannelURL 返回会话使用的 WebChannel 地址
 func (s *BidiSession) webChannelURL() string {
 	if s.buildPath != "" {
 		return buildBidiWebChannelURL
@@ -163,7 +163,8 @@ func (s *BidiSession) webChannelURL() string {
 // bidiProofField 是 Playground 实时客户端帧中 WAA proof 的字段号
 const bidiProofField = 6
 
-// liveFrame 按会话通道编码 Live 客户端帧：Playground 会话用 playground，Build Live 会话用 build（为空表示 Build Live 不支持该帧），实时音乐会话返回参数错误
+// liveFrame 按会话通道编码 Live 客户端帧：Playground 走 playground，Build Live 走 build
+// build 为 nil 表示 Build Live 不支持该帧；实时音乐会话一律返回参数错误
 func (s *BidiSession) liveFrame(playground, build func() ([]byte, int, string, error)) ([]byte, int, string, error) {
 	switch s.buildPath {
 	case "":
@@ -178,7 +179,6 @@ func (s *BidiSession) liveFrame(playground, build func() ([]byte, int, string, e
 	}
 }
 
-// parsePayload 按会话通道解码 backchannel payload
 func (s *BidiSession) parsePayload(raw json.RawMessage) ([]BidiEvent, error) {
 	if s.buildPath != "" {
 		return ParseBuildBidiServerPayload(raw)

@@ -52,7 +52,6 @@ export function createPcmPlayer(lead = 0.1): PcmPlayer {
     source.onended = () => sources.delete(source)
   }
 
-  // interrupt 立即停止已排队的音频
   function interrupt(): void {
     for (const source of sources) source.stop()
     sources.clear()

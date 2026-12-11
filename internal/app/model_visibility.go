@@ -13,11 +13,10 @@ import (
 type modelVisibility struct {
 	// buildChatModels 表示提供 Build 对话模型（-build）
 	buildChatModels bool
-	// hidden 是不在公开 API 中提供的目录模型 ID
+	// hidden 是不在公开 API 中提供的目录模型 ID（不含 models/ 前缀）
 	hidden map[string]bool
 }
 
-// modelVisibilityOf 返回 cfg 中公开 API 提供哪些模型的设置
 func modelVisibilityOf(cfg config.Config) *modelVisibility {
 	hidden := make(map[string]bool)
 	for _, id := range config.ModelList(cfg.HideModels) {
@@ -26,7 +25,6 @@ func modelVisibilityOf(cfg config.Config) *modelVisibility {
 	return &modelVisibility{buildChatModels: cfg.BuildChatModels, hidden: hidden}
 }
 
-// currentVisibility 返回之后的请求使用的模型可见性设置
 func (service *trackedService) currentVisibility() modelVisibility {
 	if visibility := service.visibility.Load(); visibility != nil {
 		return *visibility
@@ -34,7 +32,7 @@ func (service *trackedService) currentVisibility() modelVisibility {
 	return modelVisibility{}
 }
 
-// visibleModels 去掉不在公开 API 中提供的模型：隐藏名单中的目录模型，Build 对话模型关闭时的 -build 模型
+// visibleModels 原地过滤 models，去掉隐藏名单中的目录模型以及 Build 对话模型关闭时的 -build 模型
 func (service *trackedService) visibleModels(models []aistudio.Model) []aistudio.Model {
 	visibility := service.currentVisibility()
 	return slices.DeleteFunc(models, func(model aistudio.Model) bool {
@@ -69,7 +67,6 @@ func (err *modelHiddenError) Error() string {
 	return fmt.Sprintf("模型 %s 已在设置中隐藏", err.model)
 }
 
-// Is 让 errors.Is 把它视为 aistudio.ErrModelNotFound
 func (err *modelHiddenError) Is(target error) bool {
 	return target == aistudio.ErrModelNotFound
 }

@@ -33,6 +33,8 @@ export interface Account {
   models: string[]
   benefit_tier: string
   message: string
+  // added_at 是账户加入列表的时间
+  added_at?: string
   // pairing_renewed_at 是远程添加的账户最近一次由原电脑续签的时间
   pairing_renewed_at?: string
   // transition 是账户正在进行的后台操作：draining 停用收尾并关闭 Worker，syncing 同步模型目录，saving 保存配置，refreshing 立即刷新
@@ -44,13 +46,13 @@ export interface Account {
   transition_total?: number
   // transition_since 是进入当前后台阶段的时刻
   transition_since?: string
-  // active_requests 是账户上进行中的请求数
   active_requests: number
   // catalog_error 是已有模型目录的账户最近一次目录同步失败的原因
   catalog_error?: string
   // verification_required 表示账户因 Google 要求完成账户验证而受限，可在账户页打开验证页扫码
   verification_required?: boolean
-  // device_bound_session 表示账户会话带 __Secure-1PSIDRTS 且缺少本地与远程续签材料，约 2 小时内失效
+  // device_bound_session 表示账户为设备绑定会话且缺少续签材料，约 2 小时内失效
+  // 判定依据含 __Secure-1PSIDRTS、DBSC 载荷长度的 1PSIDTS/3PSIDTS 或绑定标记
   device_bound_session?: boolean
   // migrated_models 是账户目录中被 Google 迁移到任务接口的模型 ID
   migrated_models?: string[]
@@ -104,9 +106,7 @@ export interface ChromeImportProfile {
   profile: string
   display_name: string
   email: string
-  // imported 表示该邮箱已存在于账户列表中
   imported?: boolean
-  // benefit_tier 是账户已知或检测出的权益等级
   benefit_tier?: string
   // restricted 是账户服务受限的原因，受限的账户不能导入
   restricted: string
@@ -175,14 +175,13 @@ export interface CookieBrowser {
   auth_user: number
   imported: boolean
   signed_out: boolean
-  // device_bound 为真时 Cookie 带 __Secure-1PSIDRTS，会话绑定原浏览器所在的设备
+  // device_bound 表示会话为设备绑定（含 __Secure-1PSIDRTS 或 DBSC 载荷长度的 1PSIDTS/3PSIDTS），导入副本约 2 小时内失效
   device_bound: boolean
   error: string
   // restricted 是账户服务受限的原因，受限的账户不能导入
   restricted: string
   // sign_in_required 为真时该账户已导入且需要重新登录，导入时原地更新它的认证状态
   sign_in_required: boolean
-  // benefit_tier 是识别阶段读取到的账户权益等级
   benefit_tier?: string
 }
 
@@ -211,15 +210,13 @@ export interface ServiceStatus {
   accounts: AccountCounters
   camoufox: PreparationStatus
   chrome_import: boolean
-  // transition 是生成服务正在进行的启动或停止步骤
   transition?: ServiceTransition
-  // transition_since 是进入当前步骤的时刻
   transition_since?: string
-  // time 是生成这份状态的服务端时刻
   time: string
 }
 
-// ServiceTransition 是生成服务的启动步骤（检测代理池、等待 Camoufox 下载、等待首个账户读取模型目录、开始预热）与停止步骤（停止在途请求、等待模型目录同步停止、关闭 Worker）
+// ServiceTransition 是生成服务的启停阶段：
+// 启动（检测代理池、等待 Camoufox、等待首个目录、开始预热）与停止（停止在途请求、等目录同步停止、关闭 Worker）
 export type ServiceTransition =
   | 'probe_proxies'
   | 'wait_camoufox'
@@ -246,7 +243,6 @@ export interface UpdateStatus {
   retry_at?: string
   updating: boolean
   progress?: UpdateProgress
-  // log_dir 是服务日志目录的绝对路径
   log_dir: string
 }
 
@@ -282,7 +278,6 @@ interface AdminLogStage {
   state?: 'completed' | 'failed' | 'cancelled'
 }
 
-// RequestLog 对应请求日志的结构化载荷
 interface RequestLog {
   id: string
   state: 'running' | 'completed' | 'tool_calls' | 'limited' | 'blocked' | 'failed' | 'cancelled'
@@ -314,10 +309,13 @@ interface RequestLog {
     output_tokens: number
     total_tokens: number
     average_tokens_per_second?: number
+    speed_warning?: 'buffered' | 'stalled'
+    speed_note?: 'whole_request'
   }
 }
 
-// ModelPrice 是模型价格表中的一行，input 与 output 为每百万 token 美元，按次计价时对应 per_request 为真
+// ModelPrice 是模型价格表中的一行，input 与 output 为每百万 token 美元
+// 按次计价时对应 input_per_request 或 output_per_request 为真
 export interface ModelPrice {
   text?: string
   label?: string
@@ -343,7 +341,6 @@ interface ModelDetails {
   pricing_note?: string
 }
 
-// Language 是模型可选语言的代码与显示名
 interface Language {
   code: string
   name: string
@@ -388,7 +385,6 @@ export interface Model {
   paid?: boolean
   // hidden 表示官网前端已配置、ListModels 尚未列出、经上游确认可用的模型
   hidden?: boolean
-  // agent_model 是 agent 默认使用的模型 ID
   agent_model?: string
   channels?: UpstreamChannel[]
   // unavailable 是本服务调用不了模型的原因：只对付费 API key 开放，或上游没有提供任何方法；调用得了时没有
@@ -483,7 +479,6 @@ export interface ServiceConfig {
   active_preview_listen_addr: string
   management_restart_required: boolean
   service_restart_required: boolean
-  // active_requests 是保存时生成服务进行中的请求数
   active_requests: number
   proxy: string
   active_proxy: string
@@ -507,6 +502,9 @@ export interface ServiceConfig {
   model_accounts: string
   api_key_accounts: string
   waa_backend: 'camoufox' | 'spidermonkey'
+  camoufox_headed: boolean
+  camoufox_browser_mode: 'isolated' | 'shared'
+  camoufox_display_available: boolean
   media_output: 'inline' | 'url'
   media_base_url: string
   build_chat_models: boolean
@@ -627,6 +625,11 @@ export interface UsageRecord {
   state: string
   duration_ms: number
   first_event_ms: number
+  last_output_ms: number
+  first_output_tokens: number
+  output_chunks: number
+  reasoning_chunks: number
+  max_chunk_gap_ms: number
   queue_ms: number
   proof_ms: number
   proof_phases: ProofPhases
@@ -664,7 +667,6 @@ export type AdminEvent =
   | { type: 'account_tasks'; data: { tasks: AccountTask[] } }
   | { type: 'request'; data: RequestSummary }
 
-// PromptSummary 是对话库列表中的一项
 export interface PromptSummary {
   id: string
   title: string
@@ -678,7 +680,6 @@ export interface PromptSummary {
   tokens?: number
 }
 
-// PromptInput 是保存对话时提交的内容
 export interface PromptInput<T> {
   title: string
   model: string
@@ -688,12 +689,10 @@ export interface PromptInput<T> {
   data: T
 }
 
-// SavedPrompt 是从对话库读取的完整对话
 export interface SavedPrompt<T> extends PromptSummary {
   data: T
 }
 
-// SystemInstructionPreset 是保存在服务端对话库中的系统指令预设
 export interface SystemInstructionPreset {
   id: string
   title: string

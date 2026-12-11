@@ -14,7 +14,9 @@ import (
 	"github.com/Mag1cFall/AIStudio2API/internal/api"
 )
 
-// requestRegistry 保存活动请求与事件订阅
+// requestRegistry 保存进程级活动请求、内存日志与管理页 SSE 订阅者
+// mu 保护 active、logs、subscribers、consoleClosed 与向 console 的非阻塞写入（缓冲 256，满时丢弃）
+// 锁序：accountsPublishMu → mu → eventSubscriber.mu
 type requestRegistry struct {
 	mu            sync.Mutex
 	active        map[string]trackedRequest
@@ -29,6 +31,10 @@ type requestRegistry struct {
 	accountsPublishMu sync.Mutex
 }
 
+// eventSubscriber 为单个管理页 SSE 连接维护有界合并队列
+// mu 保护 pending、head、baseSeq、singletonSeq、requestSeq、pendingLogs 与 pendingRequests
+// singletonSeq 与 requestSeq 记录队列内逻辑序号（baseSeq 偏移），使同类快照与同 ID 请求原地覆盖合并
+// events（缓冲 16）在 ctx 取消且 run 退出后关闭；wake（缓冲 1）合并唤醒信号
 type eventSubscriber struct {
 	ctx             context.Context
 	mu              sync.Mutex
@@ -43,6 +49,8 @@ type eventSubscriber struct {
 	pendingRequests int
 }
 
+// 日志与请求队列达到 CompactAt 上限时裁剪至 Retain 条，新订阅者首包至多回放 adminLogInitialEvents 条日志
+// adminRequestRefreshLatency（50ms）为管理页快照推送的合并防抖延迟
 const (
 	adminLogRetain             = 2000
 	adminLogCompactAt          = 2200
@@ -198,17 +206,17 @@ func (registry *requestRegistry) cancelAll() {
 	}
 }
 
-// log 记录一条运行日志，attrs 依次为字段的英文标识与取值
+// log 记录一条运行日志，attrs 须成对传入 string 字段标识与取值
 func (registry *requestRegistry) log(source, level, message string, attrs ...any) {
 	registry.recordLog(api.AdminLog{Source: source, Level: level, Message: message, Fields: logFields(attrs), Event: "runtime.message"})
 }
 
-// logStage 记录一条属于 stage 的运行日志，attrs 依次为字段的英文标识与取值
+// logStage 记录一条属于 stage 的运行日志，attrs 须成对传入 string 字段标识与取值
 func (registry *requestRegistry) logStage(source, level string, stage api.LogStage, message string, attrs ...any) {
 	registry.recordLog(api.AdminLog{Source: source, Level: level, Message: message, Fields: logFields(attrs), Stage: &stage, Event: "runtime.message"})
 }
 
-// logFields 把依次排列的标识与取值转为日志字段，取值去掉首尾空白，时长取到毫秒
+// logFields 将成对排列的 string 标识与取值转为日志字段；取值去首尾空白，time.Duration 舍入到毫秒
 func logFields(attrs []any) []api.LogField {
 	if len(attrs) == 0 {
 		return nil
@@ -224,7 +232,7 @@ func logFields(attrs []any) []api.LogField {
 	return fields
 }
 
-// recordLog 将同一结构化事件发布到管理页面与控制台，时间为带时区偏移的本地时间
+// recordLog 将结构化日志发布到管理页与控制台，时间为本地时间；控制台队列满时直接丢弃以防阻塞调用方
 func (registry *requestRegistry) recordLog(entry api.AdminLog) {
 	entry.Time = time.Now()
 	registry.mu.Lock()
@@ -285,7 +293,6 @@ func (registry *requestRegistry) clearLogs() {
 	registry.mu.Unlock()
 }
 
-// newEventSubscriber 创建管理页有界事件队列
 func newEventSubscriber(ctx context.Context) *eventSubscriber {
 	return &eventSubscriber{
 		ctx:          ctx,
@@ -381,6 +388,8 @@ func (subscriber *eventSubscriber) trimPendingLocked(eventType string, retain in
 	}
 }
 
+// activate 以 initial 重置待发队列并叠加激活前暂存的非日志事件
+// 日志已在 activateSubscriber 持 registry.mu 时纳入 initial，跳过暂存日志避免重复推送
 func (subscriber *eventSubscriber) activate(initial []api.AdminEvent) {
 	subscriber.mu.Lock()
 	buffered := append([]api.AdminEvent(nil), subscriber.pending[subscriber.head:]...)
@@ -482,7 +491,8 @@ func (registry *requestRegistry) subscribe(ctx context.Context) *eventSubscriber
 	return subscriber
 }
 
-// activateSubscriber 原子衔接日志请求快照与实时事件
+// activateSubscriber 在持有 registry.mu 期间截取最近日志与活动请求快照并激活订阅者
+// 保证快照与后续实时事件无缝衔接，且按 StartedAt 升序输出活动请求
 func (registry *requestRegistry) activateSubscriber(
 	subscriber *eventSubscriber,
 	prefix []api.AdminEvent,

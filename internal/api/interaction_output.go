@@ -29,7 +29,7 @@ func interactionMedia(media aistudio.Blob, audioFormat string) (map[string]any, 
 	}
 	typeName := interactionContentType(baseType)
 	content := map[string]any{"type": typeName, "mime_type": baseType}
-	data := media.Data
+	var data []byte
 	if typeName == "audio" {
 		data, _, err = encodeSpeechResponse(media, audioFormat)
 		if err != nil {
@@ -46,8 +46,14 @@ func interactionMedia(media aistudio.Blob, audioFormat string) (map[string]any, 
 			channels = value
 		}
 		content["channels"] = channels
+		content["data"] = base64.StdEncoding.EncodeToString(data)
+		return content, nil
 	}
-	content["data"] = base64.StdEncoding.EncodeToString(data)
+	if raw := media.RawBase64(); raw != nil {
+		content["data"] = aistudio.Base64JSON(&media)
+	} else {
+		content["data"] = base64.StdEncoding.EncodeToString(media.Bytes())
+	}
 	return content, nil
 }
 
@@ -134,10 +140,16 @@ func interactionCallStream[V any](step map[string]V) (map[string]any, map[string
 	return start, map[string]any{"type": "arguments_delta", "arguments": string(arguments)}
 }
 
-// interactionWordInfos 把转录逐词时间投影为 word_info 注释，下标为词在 text 中的字节位置加 offset
+// interactionWordInfos 把转录逐词时间或分段说话人投影为 word_info 注释，下标为内容在 text 中的字节位置加 offset
 func interactionWordInfos(transcript *aistudio.TranscriptMetadata, text string, offset int) []map[string]any {
 	if transcript == nil {
 		return nil
+	}
+	if len(transcript.Words) == 0 {
+		if transcript.Speaker == "" {
+			return nil
+		}
+		return []map[string]any{{"type": "word_info", "text": text, "start_index": offset, "end_index": offset + len(text), "speaker": transcript.Speaker}}
 	}
 	annotations := make([]map[string]any, 0, len(transcript.Words))
 	cursor := 0
@@ -156,7 +168,6 @@ func interactionWordInfos(transcript *aistudio.TranscriptMetadata, text string, 
 	return annotations
 }
 
-// shiftWordInfos 把 word_info 注释的下标移动 offset 字节
 func shiftWordInfos(annotations []map[string]any, offset int) []map[string]any {
 	shifted := make([]map[string]any, 0, len(annotations))
 	for _, annotation := range annotations {
@@ -175,9 +186,9 @@ func shiftWordInfos(annotations []map[string]any, offset int) []map[string]any {
 type interactionText struct {
 	content map[string]any
 	spans   []textSpan
+	spacing aistudio.TranscriptSpacing
 }
 
-// interactionCitations 返回引用事件与 grounding 事件携带的引用
 func interactionCitations(event aistudio.Event) []aistudio.Citation {
 	switch event.Kind {
 	case aistudio.EventCitation:
@@ -236,7 +247,7 @@ func annotateInteractionTexts(texts []*interactionText, citations []aistudio.Cit
 	}
 }
 
-// interactionSteps 汇总完整内容并将所有 PCM 分块封装为一段音频，引用写入所在 text 内容
+// interactionSteps 汇总整轮事件为步骤列表，合并全部音频分块为一段音频并将引用写入对应 text 块
 func interactionSteps(result generationResult, audio outputAudioFormat, summaries bool) ([]map[string]any, error) {
 	steps := make([]map[string]any, 0)
 	audioWritten := false
@@ -284,16 +295,25 @@ func interactionSteps(result generationResult, audio outputAudioFormat, summarie
 			for _, item := range items {
 				if len(prior) > 0 && item["type"] == "text" && prior[len(prior)-1]["type"] == "text" {
 					last := prior[len(prior)-1]
+					prevText := last["text"].(string)
+					nextText := item["text"].(string)
+					sep := ""
+					if event.Kind == aistudio.EventText && current != nil {
+						sep = current.spacing.Separator(nextText, event.Transcript != nil)
+					}
 					if words, _ := item["annotations"].([]map[string]any); len(words) > 0 {
 						annotations, _ := last["annotations"].([]map[string]any)
-						last["annotations"] = append(annotations, shiftWordInfos(words, len(last["text"].(string)))...)
+						last["annotations"] = append(annotations, shiftWordInfos(words, len(prevText)+len(sep))...)
 					}
-					last["text"] = last["text"].(string) + item["text"].(string)
+					last["text"] = prevText + sep + nextText
 				} else {
 					prior = append(prior, item)
 					current = nil
 					if field == "content" && item["type"] == "text" {
 						current = &interactionText{content: item}
+						if event.Kind == aistudio.EventText {
+							current.spacing.Separator(event.Text, event.Transcript != nil)
+						}
 						texts = append(texts, current)
 					}
 				}
@@ -309,6 +329,9 @@ func interactionSteps(result generationResult, audio outputAudioFormat, summarie
 			current = nil
 			if content, _ := step["content"].([]map[string]any); step["type"] == "model_output" && len(content) == 1 && content[0]["type"] == "text" {
 				current = &interactionText{content: content[0]}
+				if event.Kind == aistudio.EventText {
+					current.spacing.Separator(event.Text, event.Transcript != nil)
+				}
 				texts = append(texts, current)
 			}
 		}
@@ -322,7 +345,8 @@ func interactionSteps(result generationResult, audio outputAudioFormat, summarie
 	return steps, nil
 }
 
-// interactionTextDelta 返回正文 step.delta 的 SSE 帧，字节与按官方字段顺序编码的同一事件相同，eventID 为空时不写 event_id；其他事件返回 false
+// interactionTextDelta 直接拼装纯文本 step.delta 的 SSE 帧，字节与 officialOrder 编码一致
+// eventID 为空时省略 event_id；其余事件返回 false
 func interactionTextDelta(kind string, value map[string]any, eventID string) ([]byte, bool) {
 	delta, _ := value["delta"].(map[string]any)
 	index, indexed := value["index"].(int)
@@ -423,12 +447,20 @@ func (s *server) streamInteraction(w http.ResponseWriter, r *http.Request, reque
 			text, textLength = &interactionText{}, 0
 		}
 		if text != nil {
-			length := len(delta["text"].(string))
+			rawText := delta["text"].(string)
+			sep := ""
 			if event.Kind == aistudio.EventText {
-				text.spans = appendTextSpan(text.spans, textSpan{source: source, output: textLength, length: length})
-				source += length
+				sep = text.spacing.Separator(rawText, event.Transcript != nil)
+				if sep != "" {
+					delta["text"] = sep + rawText
+					if words, _ := delta["annotations"].([]map[string]any); len(words) > 0 {
+						delta["annotations"] = shiftWordInfos(words, len(sep))
+					}
+				}
+				text.spans = appendTextSpan(text.spans, textSpan{source: source, output: textLength + len(sep), length: len(rawText)})
+				source += len(rawText)
 			}
-			textLength += length
+			textLength += len(sep) + len(rawText)
 		}
 		standalone := kind == "function_call" || interactionToolStepKind(kind)
 		if active != kind || standalone {
@@ -519,7 +551,6 @@ func (s *server) streamInteraction(w http.ResponseWriter, r *http.Request, reque
 	return nil
 }
 
-// interactionErrorEvent 返回交互流的 error 事件正文，eventID 非空时带 event_id
 func interactionErrorEvent(err error, eventID string) map[string]any {
 	event := map[string]any{"event_type": "error", "error": map[string]any{"code": geminiErrorStatus(err), "message": publicReason(err)}}
 	if eventID != "" {

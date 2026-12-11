@@ -10,7 +10,6 @@ import { modelMatches } from '../catalog'
 import { pageKindOf } from './kinds'
 import { requestTitle } from '../title'
 
-// ImagenTurn 是 Imagen 页的一轮：用户轮次记录提示词，模型轮次记录生成的图片
 interface ImagenTurn {
   id: string
   role: 'user' | 'model'
@@ -21,10 +20,8 @@ interface ImagenTurn {
   duration?: number
 }
 
-// ImagenLanguage 是 Imagen 页获取代码的语言
 export type ImagenLanguage = 'python' | 'typescript' | 'rest'
 
-// imagenCodeOptions 是 Imagen 页获取代码的语言选项
 export const imagenCodeOptions: CodeOption<ImagenLanguage>[] = [
   { value: 'python', label: 'Python', highlight: 'python', file: 'main.py' },
   {
@@ -36,7 +33,6 @@ export const imagenCodeOptions: CodeOption<ImagenLanguage>[] = [
   { value: 'rest', label: 'REST', highlight: 'bash', file: 'request.sh' },
 ]
 
-// imagenAspectRatios 是官网 Imagen 页的宽高比选项
 const imagenAspectRatios = ['1:1', '9:16', '16:9', '4:3', '3:4']
 
 const state = reactive({
@@ -54,7 +50,6 @@ let controller: AbortController | undefined
 // 关闭桌面窗口时，生成中与只存在于页面的图片保留页面
 keepPage(() => state.running || state.turns.length > 0)
 
-// imagenModels 返回目录中归属 Imagen 页的模型
 function imagenModels(): Model[] {
   return useConsole().models.value.filter((model) => pageKindOf(model) === 'image')
 }
@@ -102,7 +97,6 @@ async function run(): Promise<void> {
   }
 }
 
-// imagenCode 按语言生成当前提示词与设置的 Imagen 示例代码
 export function imagenCode(language: ImagenLanguage, baseURL: string): string {
   const { model, draft, count, aspectRatio } = state
   switch (language) {
@@ -159,7 +153,6 @@ result.generatedImages?.forEach((generated, index) => {
   }
 }
 
-// useImagen 返回 Imagen 页的状态与操作
 export function useImagen() {
   const currentModel = computed(() => imagenModels().find((model) => model.id === state.model))
   return {
@@ -175,12 +168,10 @@ export function useImagen() {
         list[0]
       if (wanted) state.model = wanted.id
     },
-    // reset 恢复默认运行设置
     reset(): void {
       state.count = 1
       state.aspectRatio = '1:1'
     },
-    // newSession 清空当前会话
     newSession(): void {
       controller?.abort()
       state.turns = []
@@ -188,7 +179,6 @@ export function useImagen() {
       state.draft = ''
     },
     run,
-    // stop 取消进行中的生成
     stop(): void {
       controller?.abort()
     },

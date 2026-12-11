@@ -63,7 +63,6 @@ const columns: { key: SortKey; label: () => string; numeric: boolean }[] = [
   { key: 'last', label: () => t('usage.lastRequest'), numeric: true },
 ]
 
-// sortValue 返回行在排序列上的比较值
 function sortValue(key: string, stats: UsageStats, column: SortKey): number | string {
   switch (column) {
     case 'key':
@@ -95,11 +94,9 @@ const rows = computed(() => {
   })
 })
 
-// 排行每页 50 行，切换维度或排序时回到第一页
 const { page, pages, paged: pagedRows } = usePaged(rows, 50)
 watch([tab, sort], () => (page.value = 1))
 
-// breakdown 是能展开组合明细的维度，其余维度为 null
 const breakdown = computed<Breakdown | null>(() =>
   tab.value === 'account' || tab.value === 'model' ? tab.value : null,
 )
@@ -124,7 +121,6 @@ watch(
   },
 )
 
-// details 是各展开行的组合明细；读取中或读取失败时 note 为提示文字
 const details = computed(() => {
   const result = new Map<
     string,
@@ -147,7 +143,6 @@ const details = computed(() => {
   return result
 })
 
-// toggleSort 切换排序列，再次点击同一列时反转方向
 function toggleSort(key: SortKey): void {
   sort.value =
     sort.value.key === key
@@ -155,7 +150,6 @@ function toggleSort(key: SortKey): void {
       : { key, descending: key !== 'key' }
 }
 
-// toggleRow 展开或收起一行的组合明细，首次展开时读取
 function toggleRow(key: string): void {
   const next = new Set(expanded.value)
   if (next.has(key)) next.delete(key)
@@ -167,7 +161,6 @@ function toggleRow(key: string): void {
   expanded.value = next
 }
 
-// hideRow 在一行的明细收起过渡结束后不再显示它，期间又展开时保留
 function hideRow(key: string): void {
   if (expanded.value.has(key) || !shown.value.has(key)) return
   const next = new Set(shown.value)
@@ -175,7 +168,6 @@ function hideRow(key: string): void {
   shown.value = next
 }
 
-// selectTabByKey 用左右方向键切换维度标签，并把键盘焦点同步到新选中的标签
 function selectTabByKey(current: Tab, step: 1 | -1): void {
   const list = tabs.value
   const next = list[(list.indexOf(current) + step + list.length) % list.length]!
@@ -183,7 +175,6 @@ function selectTabByKey(current: Tab, step: 1 | -1): void {
   document.getElementById(`${id}-tab-${next}`)?.focus()
 }
 
-// applyFilter 把行取值加入筛选；状态码行筛选请求记录
 function applyFilter(key: string): void {
   if (tab.value === 'status') emit('status', key)
   else emit('filter', tab.value, key)

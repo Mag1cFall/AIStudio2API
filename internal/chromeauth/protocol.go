@@ -31,7 +31,6 @@ import (
 // ErrCredentialsRejected 表示上游已拒绝保存的 Chrome 续签材料
 var ErrCredentialsRejected = errors.New("Chrome OAuth 续签材料失效")
 
-// multiloginStatusError 保留续签阶段和上游状态
 func multiloginStatusError(phase string, statusCode int, status string) error {
 	err := fmt.Errorf("OAuthMultilogin %s 阶段失败 HTTP %d status %s", phase, statusCode, status)
 	if status == "INVALID_TOKENS" {
@@ -40,7 +39,6 @@ func multiloginStatusError(phase string, statusCode int, status string) error {
 	return err
 }
 
-// multiloginURL 是 OAuthMultilogin 的地址
 var multiloginURL = "https://accounts.google.com/oauth/multilogin?source=ChromiumAccountReconcilorDice&reuseCookies=0"
 
 // gaiaURL 是解析 DBSC 相对刷新地址的 Gaia 地址
@@ -114,13 +112,12 @@ type deviceBindingKey interface {
 // multiloginHeaderOrder 是 Chrome GaiaAuthFetcher 发出 OAuthMultilogin 的请求头顺序
 var multiloginHeaderOrder = []string{"content-length", "authorization", "content-type", "sec-fetch-site", "sec-fetch-mode", "sec-fetch-dest", "user-agent", "accept-encoding", "accept-language", "priority"}
 
-// chromeIdentity 是本机 Chrome profile 发出 Gaia 请求时的 User-Agent 与 Accept-Language
 type chromeIdentity struct {
 	userAgent      string
 	acceptLanguage string
 }
 
-// readChromeIdentity 按 User Data 的 Last Version 与 profile 的语言设置生成 Chrome 的 User-Agent 与 Accept-Language
+// readChromeIdentity 读取 Last Version 主版本与 profile 语言，构造对应 Chrome 的 UA 与 Accept-Language
 func readChromeIdentity(chromeRoot string, profile string) (chromeIdentity, error) {
 	version, err := os.ReadFile(filepath.Join(chromeRoot, "Last Version"))
 	if err != nil {
@@ -154,7 +151,8 @@ func profileLanguages(chromeRoot string, profile string) string {
 	return preferences.Intl.SelectedLanguages
 }
 
-// acceptLanguageHeader 按 Chromium HttpUtil 的 ExpandLanguageList 与 GenerateAcceptLanguageHeader 把语言设置展开为 Accept-Language
+// acceptLanguageHeader 按 Chromium HttpUtil（ExpandLanguageList/GenerateAcceptLanguageHeader）生成头
+// 为地区变体补全基础语言（x-/i- 私有前缀除外），并依次递减 q 权重（0.9 起最低 0.1）
 func acceptLanguageHeader(languages string) string {
 	items := strings.Split(languages, ",")
 	primary := func(language string) string {
@@ -193,7 +191,8 @@ func acceptLanguageHeader(languages string) string {
 	return header.String()
 }
 
-// fetchGoogleCookies 用 refresh token 经 OAuthMultilogin 取得 Google Cookie，有设备绑定密钥时走 DBSC 挑战与 HPKE 解密，并返回 google.com 的 DBSC 会话登记
+// fetchGoogleCookies 用 refresh token 经 OAuthMultilogin 换取 Google Cookie
+// wrappedKey 为空时走无绑定 bearer 流程；非空时走 DBSC 挑战签名与 HPKE 解密，并返回 google.com 的 DBSC 会话登记
 func fetchGoogleCookies(ctx context.Context, identity chromeIdentity, gaiaID string, token string, wrappedKey []byte, proxyURL string) ([]multiloginCookie, *aistudio.BoundSession, error) {
 	client, err := newOAuthClient(proxyURL, chromeIdle)
 	if err != nil {
@@ -272,7 +271,6 @@ func fetchBoundCookies(ctx context.Context, client *http.Client, identity chrome
 	return second.Cookies, second.googleBoundSession(), nil
 }
 
-// checkMultiloginCookies 核对 OAuthMultilogin 返回的 Cookie 带有名称、值、域，并包含 SAPISID 与 __Secure-1PSID
 func checkMultiloginCookies(cookies []multiloginCookie) error {
 	if len(cookies) == 0 {
 		return fmt.Errorf("OAuthMultilogin 响应缺少 Cookie")
@@ -295,7 +293,8 @@ func checkMultiloginCookies(cookies []multiloginCookie) error {
 	return nil
 }
 
-// requestMultilogin 按 Chrome 的请求头发送一次 OAuthMultilogin：带 assertion 时用 MultiOAuth 头，没有设备绑定的 token 用 MultiBearer 头
+// requestMultilogin 按 Chrome 请求头顺序向 OAuthMultilogin 发送单次 POST（正文为单个空格，响应剥离 ")]}'" 前缀）
+// assertion 非空时使用 MultiOAuth 头，为空时使用 MultiBearer 头
 func requestMultilogin(ctx context.Context, client *http.Client, identity chromeIdentity, gaiaID string, token string, assertion string) (int, multiloginResponse, error) {
 	authorization := "MultiBearer " + token + ":" + gaiaID
 	if assertion != "" {
@@ -344,6 +343,8 @@ func findChallenge(response multiloginResponse) string {
 	return ""
 }
 
+// encodeMultiOAuthHeader 手写编码 MultiOAuthHeader protobuf 并做无填充 base64url：
+// 外层 field 1 为账号子消息，内层 1=gaiaID、2=token、3=assertion
 func encodeMultiOAuthHeader(gaiaID string, token string, assertion string) string {
 	account := appendBytesField(nil, 1, []byte(gaiaID))
 	account = appendBytesField(account, 2, []byte(token))
@@ -351,6 +352,12 @@ func encodeMultiOAuthHeader(gaiaID string, token string, assertion string) strin
 	return base64.RawURLEncoding.EncodeToString(appendBytesField(nil, 1, account))
 }
 
+// createTinkHPKEKeyset 手写编码包含单把 X25519 公钥的 Tink Keyset protobuf（与 hpkeOpen 参数一致）：
+// - HpkeParams: 1=kem(1=DHKEM_X25519_HKDF_SHA256), 2=kdf(1=HKDF_SHA256), 3=aead(1=AES_128_GCM)
+// - HpkePublicKey: 1=version(0), 2=params, 3=public_key
+// - KeyData: 1=type_url, 2=value(HpkePublicKey), 3=key_material_type(3=ASYMMETRIC_PUBLIC)
+// - Keyset.Key: 1=key_data, 2=status(1=ENABLED), 3=key_id(1), 4=output_prefix_type(3=RAW)
+// - Keyset: 1=primary_key_id(1), 2=key
 func createTinkHPKEKeyset(publicKey []byte) []byte {
 	params := appendVarintField(nil, 1, 1)
 	params = appendVarintField(params, 2, 1)
@@ -437,6 +444,8 @@ func appendVarint(output []byte, value uint64) []byte {
 	return binary.AppendUvarint(output, value)
 }
 
+// parsePublicKeyBlob 解析 Windows CNG BCRYPT_ECCKEY_BLOB（P-256）并编码为 DER SPKI 公钥
+// 72 字节布局：4B dwMagic + 4B cbKey（小端，固定为 32）+ 32B 大端 X + 32B 大端 Y
 func parsePublicKeyBlob(blob []byte) ([]byte, error) {
 	if len(blob) != 72 || binary.LittleEndian.Uint32(blob[4:8]) != 32 {
 		return nil, fmt.Errorf("NCrypt ECDSA 公钥格式异常")

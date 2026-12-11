@@ -15,16 +15,13 @@ import (
 	"github.com/gorilla/websocket"
 )
 
-// liveViewFrameInterval 为登录窗口截取画面的最短间隔，约每秒 10 帧
 const liveViewFrameInterval = 100 * time.Millisecond
 
-// liveViewWriteTimeout 为向登录窗口写出一条消息的最长等待
 const liveViewWriteTimeout = 10 * time.Second
 
 // liveViewReadLimit 为登录窗口单条消息的大小上限，可容纳一次粘贴的文本
 const liveViewReadLimit = 1 << 20
 
-// liveViewFormat 为登录窗口画面的截图格式
 var liveViewFormat = map[string]any{"type": "image/jpeg", "quality": 0.8}
 
 // liveViewCapabilities 让 alert、confirm 与 prompt 保持打开，由登录窗口中的用户处理
@@ -32,20 +29,16 @@ var liveViewCapabilities = map[string]any{"alwaysMatch": map[string]any{"unhandl
 	"alert": "ignore", "confirm": "ignore", "prompt": "ignore",
 }}}
 
-// liveViewEvents 为登录窗口跟踪的顶层页面与页面对话框事件
 var liveViewEvents = []string{
 	"browsingContext.contextCreated", "browsingContext.contextDestroyed",
 	"browsingContext.userPromptOpened", "browsingContext.userPromptClosed",
 }
 
-// liveViewMetaExpression 读取画面所属页面的地址、标题、CSS 视口尺寸与 devicePixelRatio
 const liveViewMetaExpression = `JSON.stringify([location.href, document.title, innerWidth, innerHeight, devicePixelRatio])`
 
 const (
-	// liveViewStarting 表示正在启动登录浏览器
 	liveViewStarting = "starting"
-	// liveViewWaiting 表示等待用户在登录窗口中登录
-	liveViewWaiting = "waiting"
+	liveViewWaiting  = "waiting"
 	// liveViewSaving 表示登录完成，正在授权 Drive 并保存认证状态
 	liveViewSaving = "saving"
 	// liveViewChecking 表示账户已保存，正在发一次生成请求核对账户状态
@@ -54,7 +47,6 @@ const (
 	liveViewVerifying = "verifying"
 )
 
-// errLiveViewReplaced 表示同一 LiveView 连接了新的登录窗口
 var errLiveViewReplaced = errors.New("登录窗口已在其他连接中打开")
 
 // LiveView 把无头隔离登录浏览器的画面推给管理页登录窗口，并把窗口中的输入转发给浏览器
@@ -67,17 +59,15 @@ type LiveView struct {
 	dialog      *liveDialog
 	dialogSeq   int
 	// contexts 为顶层页面，按打开顺序排列，画面取最后一个
-	contexts []string
-	viewer   *liveViewer
-	inputs   []liveInput
-	client   *bidiClient
-	// inputReady 在有待转发的输入时唤醒输入协程
+	contexts   []string
+	viewer     *liveViewer
+	inputs     []liveInput
+	client     *bidiClient
 	inputReady chan struct{}
 	// capture 在登录窗口连接或页面对话框关闭时唤醒截图协程
 	capture chan struct{}
 }
 
-// liveViewer 是一个登录窗口连接
 type liveViewer struct {
 	wake chan struct{}
 	done chan struct{}
@@ -124,12 +114,10 @@ type liveBatch struct {
 	source  map[string]any
 }
 
-// NewLiveView 创建尚未连接登录浏览器与登录窗口的 LiveView
 func NewLiveView() *LiveView {
 	return &LiveView{inputReady: make(chan struct{}, 1), capture: make(chan struct{}, 1)}
 }
 
-// signal 非阻塞地唤醒等待者
 func signal(channel chan struct{}) {
 	select {
 	case channel <- struct{}{}:
@@ -137,19 +125,18 @@ func signal(channel chan struct{}) {
 	}
 }
 
-// notify 在持锁期间唤醒当前登录窗口的推送协程
+// notify 唤醒当前登录窗口推送协程，调用方须持有 view.mu
 func (view *LiveView) notify() {
 	if view.viewer != nil {
 		signal(view.viewer.wake)
 	}
 }
 
-// setStatus 更新登录阶段并清除阶段提示错误，view 为 nil 时不做任何事
 func (view *LiveView) setStatus(status string) {
 	view.setStatusWithError(status, "")
 }
 
-// setStatusWithError 更新登录阶段与非致命核对失败原因，view 为 nil 时不做任何事
+// setStatusWithError 更新登录阶段与非致命核对错误
 func (view *LiveView) setStatusWithError(status, errText string) {
 	if view == nil {
 		return
@@ -191,7 +178,6 @@ func (view *LiveView) Serve(ctx context.Context, connection *websocket.Conn) err
 	return errors.Join(err, <-received)
 }
 
-// receive 读取登录窗口的输入与对话框选择，直到连接出错
 func (view *LiveView) receive(connection *websocket.Conn) error {
 	connection.SetReadLimit(liveViewReadLimit)
 	for {
@@ -284,7 +270,7 @@ func (view *LiveView) push(ctx context.Context, connection *websocket.Conn, view
 	}
 }
 
-// answerDialog 按登录窗口的选择关闭页面对话框，打开对话框的命令仍在等待响应
+// answerDialog 关闭页面对话框；由 receive 直接调用，避免被等待对话框关闭的输入协程阻塞
 func (view *LiveView) answerDialog(accept bool, text string) {
 	view.mu.Lock()
 	dialog, client := view.dialog, view.client
@@ -301,7 +287,6 @@ func (view *LiveView) answerDialog(accept bool, text string) {
 	_, _ = client.command(ctx, "browsingContext.handleUserPrompt", params)
 }
 
-// observe 跟踪顶层页面的打开与关闭和等待用户处理的页面对话框
 func (view *LiveView) observe(message map[string]any) {
 	method, _ := message["method"].(string)
 	params, _ := message["params"].(map[string]any)
@@ -335,7 +320,7 @@ func (view *LiveView) observe(message map[string]any) {
 	}
 }
 
-// closeDialog 在持锁期间清除页面对话框并恢复截图
+// closeDialog 清除页面对话框并恢复截图，调用方须持有 view.mu
 func (view *LiveView) closeDialog() {
 	view.dialog = nil
 	view.dialogSeq++
@@ -367,14 +352,12 @@ func (view *LiveView) attach(ctx context.Context, client *bidiClient, root strin
 	}, nil
 }
 
-// watched 判断是否需要截图：登录窗口已连接且页面没有等待处理的对话框
 func (view *LiveView) watched() bool {
 	view.mu.Lock()
 	defer view.mu.Unlock()
 	return view.viewer != nil && view.dialog == nil
 }
 
-// activeContext 返回画面所属的顶层页面，即最后打开且仍存在的页面
 func (view *LiveView) activeContext() string {
 	view.mu.Lock()
 	defer view.mu.Unlock()
@@ -384,7 +367,6 @@ func (view *LiveView) activeContext() string {
 	return view.contexts[len(view.contexts)-1]
 }
 
-// runFrames 在登录窗口连接期间按间隔截取当前顶层页面，画面变化时推给登录窗口
 func (view *LiveView) runFrames(ctx context.Context, client *bidiClient) {
 	for {
 		if !view.watched() {
@@ -403,7 +385,6 @@ func (view *LiveView) runFrames(ctx context.Context, client *bidiClient) {
 	}
 }
 
-// captureFrame 截取当前顶层页面，与上一帧相同时跳过
 func (view *LiveView) captureFrame(ctx context.Context, client *bidiClient) {
 	contextID := view.activeContext()
 	if contextID == "" {
@@ -438,7 +419,6 @@ func (view *LiveView) captureFrame(ctx context.Context, client *bidiClient) {
 	view.mu.Unlock()
 }
 
-// readMeta 读取画面所属页面的地址、标题与视口
 func (frame *liveFrame) readMeta(ctx context.Context, client *bidiClient) bool {
 	encoded, err := client.evaluateString(ctx, frame.Context, liveViewMetaExpression)
 	if err != nil {
@@ -456,7 +436,6 @@ func (frame *liveFrame) readMeta(ctx context.Context, client *bidiClient) bool {
 	return frame.Width > 0 && frame.Height > 0
 }
 
-// runInputs 按到达顺序把登录窗口的输入转成 input.performActions 发给其所属页面
 func (view *LiveView) runInputs(ctx context.Context, client *bidiClient) {
 	for {
 		select {
@@ -538,7 +517,6 @@ func liveBatches(inputs []liveInput, frame *liveFrame, active string) []liveBatc
 	return batches
 }
 
-// livePoint 返回输入在页面视口内的整数坐标
 func livePoint(input liveInput, frame *liveFrame, target string) (int, int) {
 	x, y := int(math.Round(input.X)), int(math.Round(input.Y))
 	if frame != nil && frame.Context == target {
@@ -548,7 +526,6 @@ func livePoint(input liveInput, frame *liveFrame, target string) (int, int) {
 	return x, y
 }
 
-// liveSource 返回 input.performActions 的输入源
 func liveSource(kind string, actions []map[string]any) map[string]any {
 	switch kind {
 	case "pointer":
@@ -560,7 +537,6 @@ func liveSource(kind string, actions []map[string]any) map[string]any {
 	}
 }
 
-// textActions 把粘贴或输入法提交的文本转成逐字符的按下与抬起，换行与制表符按 Enter 与 Tab
 func textActions(text string) []map[string]any {
 	var actions []map[string]any
 	for _, char := range text {
@@ -590,7 +566,6 @@ var webDriverKeys = map[string]string{
 	"Meta": "\uE03D", "ZenkakuHankaku": "\uE040",
 }
 
-// webDriverKey 返回 KeyboardEvent.key 对应的 WebDriver 键值：命名键取键码点，单个字符原样发送，其他键不转发
 func webDriverKey(key string) (string, bool) {
 	if value, ok := webDriverKeys[key]; ok {
 		return value, true

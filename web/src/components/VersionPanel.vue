@@ -27,7 +27,6 @@ const checking = ref(false)
 const confirming = ref(false)
 const phase = ref<'idle' | 'installing' | 'restarting'>('idle')
 const error = ref('')
-// progress 是安装期间最近一次读到的更新阶段与下载字节数
 const progress = ref<UpdateProgress | null>(null)
 
 const latest = computed(() => props.status?.latest ?? '')
@@ -41,7 +40,6 @@ const notes = computed(() => {
   return document.body.innerHTML
 })
 const notesBox = useTemplateRef<HTMLElement>('notesBox')
-// revealFrame 是放出下一段更新说明的动画帧，没有时为 0
 let revealFrame = 0
 
 // revealNotes 让更新说明的前两段随页面排版，其余段落每帧放出一段，首次排版中文时的字形读取与排版分散到多帧
@@ -82,7 +80,6 @@ const percent = computed(() => {
   if (!value || value.total <= 0) return null
   return value.stage === 'download' ? Math.floor((value.downloaded / value.total) * 100) : 100
 })
-// sizeText 是已下载与总大小，按界面语言格式化为 MB
 const sizeText = computed(() => {
   const value = progress.value
   if (!value) return ''
@@ -118,7 +115,6 @@ async function check(refresh: boolean, silent = false): Promise<void> {
   }
 }
 
-// install 下载并替换为最新版本，期间每 250 ms 读取一次更新进度，成功后通知上层等待重启
 async function install(): Promise<void> {
   confirming.value = false
   phase.value = 'installing'
@@ -145,7 +141,6 @@ async function install(): Promise<void> {
   emit('restarting')
 }
 
-// checkMessage 是检查更新失败的原因：限流时为写给用户的说明，其余为服务端给出的原因
 const checkMessage = computed(() =>
   props.status?.error_kind === 'rate_limited'
     ? t('version.rateLimited')
@@ -156,7 +151,6 @@ const retryAt = computed(() =>
   props.status?.error && props.status.retry_at ? serverTime(props.status.retry_at) : 0,
 )
 const now = useSecondClock(() => retryAt.value > Date.now())
-// retryText 是恢复时刻与剩余分钟数，已过恢复时刻时为空
 const retryText = computed(() => {
   if (retryAt.value <= now.value) return ''
   const minutes = Math.ceil((retryAt.value - now.value) / 60_000)
@@ -171,7 +165,6 @@ const retryText = computed(() => {
     .replace('{minutes}', String(minutes))
 })
 
-// active 表示版本页正在显示
 let active = false
 let retryTimer = 0
 // scheduleRetry 在版本页显示期间于恢复时刻过后重新检查一次，服务端到时才再次访问 GitHub

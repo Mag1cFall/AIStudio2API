@@ -91,7 +91,8 @@ const (
 	assistantHistoryRule = "The conversation before the first user message of this chat is transcribed at the end of %s between <conversation_history> and </conversation_history>: user turns between <user_turn> and </user_turn>, and your own earlier replies, including your function_calls blocks, between <assistant_turn> and </assistant_turn>. Attachments in it are numbered like [attachment 1] and are attached in the same order %sat the start of the first user message of this chat. Continue the conversation from the latest message and never write these tags yourself."
 	// assistantInstructionLimit 是上游不截断的自定义指令字节数，超过时上游截到 24KB 并加截断标记
 	assistantInstructionLimit = 24000
-	// assistantTurnTokenLimit 是最后一组直接留在 field 1 提交的本地 Token 数上限，超过时续接原 trajectory 写成最新消息文件、查不到 trajectory 时与之前的对话一起转录
+	// assistantTurnTokenLimit 是最后一组直接留在 field 1 提交的本地 Token 数上限
+	// 超限时续接原 trajectory 写成最新消息文件，无 trajectory 时与前序对话一并转录
 	assistantTurnTokenLimit = 24576
 	// assistantLatestPrompt 是对话全部转录时提交的用户轮，%s 为转录所在的位置
 	assistantLatestPrompt = "Continue the conversation from the last turn of the conversation history at the end of %s."
@@ -119,7 +120,8 @@ var assistantWorkspaceTools = []string{
 	"ask_question", "show_aistudio_ui", "set_up_firebase", "deploy_firebase", "rpc_action", "generate_image", "set_up_oauth", "remove_oauth", "search_web",
 }
 
-// assistantCallFences 是扣下解码的代码块语言标记：function_calls 与 function_results 为调用与结果转录，其余标记只在调用的函数均已声明时解码为调用
+// assistantCallFences 是扣下解码的代码块语言标记：
+// function_calls 与 function_results 分别用于调用与结果转录，其余标记仅在调用函数均已声明时解码为调用
 var assistantCallFences = map[string]bool{"function_calls": true, "function_results": true, "function_call": true, "tool_calls": true, "tool_call": true, "tool_code": true}
 
 // assistantCall 是 function_calls 代码块中的一次调用
@@ -202,9 +204,9 @@ func assistantThinkingLevel(config GenerationConfig, defaults GenerationDefaults
 }
 
 // assistantTarget 是写代码助手提交到的应用、trajectory、游标与协议模式：
-// newApplet 为真时是新建应用的首轮对话（agency 使用 CreateApplet field 4，无游标）；
-// fresh 为真时在已有应用中开启新 trajectory（agency 生成新客户端 UUIDv4 写入 field 2 且无游标，legacy 置 field 22 为 true）；
-// 否则续接 trajectory（agency 携带 trajectory、cursor 与 interactionID，legacy 携带 trajectory）
+//   - newApplet 为 true：新建应用首轮（agency 使用 CreateApplet field 4，无游标）
+//   - fresh 为 true：已有应用新开 trajectory（agency 写新 UUIDv4 至 field 2 无游标，legacy 置 field 23 为 1）
+//   - 否则续接 trajectory（agency 携带 trajectory、cursor 与 interactionID，legacy 携带 trajectory）
 type assistantTarget struct {
 	applet        string
 	trajectory    string
@@ -215,7 +217,6 @@ type assistantTarget struct {
 	agency        bool
 }
 
-// created 表示提交到新应用的第一段对话
 func (target assistantTarget) created() bool {
 	return target.newApplet
 }
@@ -228,8 +229,9 @@ func (c *Client) SetBuildChatProtocol(mode string) {
 	c.assistants.setProtocol(mode)
 }
 
-// resolveAssistantProtocol 按 BUILD_CHAT_PROTOCOL 与账户页面启动数据中的标志 45831005 决定本轮是否采用 agency 协议：设置为 auto 时标志为 true 用 agency，false 或缺失用 legacy
-// 账户的协议或依据变化时写一条服务日志，auto 下标志缺失时为告警；auto 下页面启动数据读取失败且账户还没有读到过标志时返回该错误
+// resolveAssistantProtocol 按 docs/build.md「协议选择（`BUILD_CHAT_PROTOCOL`）」决定本轮是否用 agency
+// auto 下依据页面标志 45831005（true 用 agency，false 或缺失用 legacy）；协议或依据变化时记日志
+// auto 下页面启动数据读取失败且账户无历史标志记录时返回该错误
 func (c *Client) resolveAssistantProtocol(ctx context.Context, accountID string) (bool, error) {
 	var agency bool
 	var basis string
@@ -271,8 +273,9 @@ func (c *Client) resolveAssistantProtocol(ctx context.Context, accountID string)
 	return agency, nil
 }
 
-// EncodeAssistantRequest 编码写代码助手 agency 协议一轮的 StreamRunAgentTask 请求
-// field 4 由 WAA proof 写入；contents 为空且带 trajectory 时用于同一任务的断流重连
+// EncodeAssistantRequest 按 docs/build.md「StreamRunAgentTask（`agency`）」编码 agency 请求
+// 槽位（9 元或续接 13 元）：field 1 应用、2 trajectory、3 contents、4 WAA proof、5 选项(框架=2)、
+// 6 模型、7 思考配置、8 游标、9 runID、13 [interactionID, cursor]；空 contents 带 trajectory 用于断流重连
 func EncodeAssistantRequest(request GenerateRequest, defaults GenerationDefaults, target assistantTarget, requestID string) ([]byte, int, error) {
 	contents := []any{}
 	if len(request.Contents) > 0 {
@@ -317,7 +320,9 @@ func EncodeAssistantRequest(request GenerateRequest, defaults GenerationDefaults
 	return marshalWAAArray(wire, assistantProofField)
 }
 
-// EncodeLegacyAssistantRequest 编码写代码助手 legacy 协议一轮的 CodeAssistantOffline 请求（29 元数组，field 2 为 WAA proof）
+// EncodeLegacyAssistantRequest 按 docs/build.md「CodeAssistantOffline（`legacy`）」编码 29 元数组请求
+// 槽位：field 1 contents、2 WAA proof、6(1/2)、8 模型、9 自定义指令、12 应用、14([2,null,2]/[2])、
+// 16(1)、19 思考配置、21 续接 trajectory、23(fresh=1)、29 runID
 func EncodeLegacyAssistantRequest(request GenerateRequest, defaults GenerationDefaults, target assistantTarget, requestID string) ([]byte, int, error) {
 	contents, err := encodeContents(request.Contents)
 	if err != nil {
@@ -362,7 +367,11 @@ func assistantAgentBinding(applet string, contents []Content) string {
 			case part.Text != "":
 				values = append(values, part.Text)
 			case part.InlineData != nil:
-				values = append(values, base64.StdEncoding.EncodeToString(part.InlineData.Data))
+				if raw := part.InlineData.RawBase64(); raw != nil {
+					values = append(values, string(raw))
+				} else {
+					values = append(values, base64.StdEncoding.EncodeToString(part.InlineData.Bytes()))
+				}
 			case part.File != nil:
 				values = append(values, part.File.ID)
 			default:
@@ -406,7 +415,7 @@ func assistantContextDigest(request GenerateRequest) (string, error) {
 // assistantToolPrompt 改写写代码助手的一轮请求，返回改写后的请求与是否用了说明文件
 // 前 transcriptEnd 轮转录，只提交 start 起的对话轮
 // file 为真或自定义指令超过 assistantInstructionLimit 字节时用说明文件，context 为真时说明文件含系统提示词
-// 转录与说明文件的格式依据见 docs/build.md 的“对话历史转录”与“说明文件”两节
+// 转录与说明文件的格式依据见 docs/build.md「对话历史转录」「说明文件」
 func assistantToolPrompt(request GenerateRequest, transcriptEnd int, start int, file bool, context bool) (GenerateRequest, bool, error) {
 	system, declarations, err := assistantContext(request)
 	if err != nil {
@@ -495,7 +504,8 @@ func assistantToolPrompt(request GenerateRequest, transcriptEnd int, start int, 
 	return request, file, nil
 }
 
-// assistantEncodedTurns 关联对话轮中的函数调用与结果、按前置调用顺序重排乱序结果（兼顾单轮多结果与连续 RoleTool 轮），并在多调用批次仅返回部分结果时附带调用参数，最后把相邻调用与结果改写为代码块
+// assistantEncodedTurns 关联函数调用与结果并按前置调用顺序重排（兼顾单轮多结果与连续 RoleTool 轮）
+// 多调用批次仅返回部分结果时附带 <=512 字节的调用参数，最后把相邻调用与结果合并为代码块
 func assistantEncodedTurns(contents []Content, transcriptEnd int, start int) ([][]Part, error) {
 	type alignedPart struct {
 		part    Part
@@ -767,7 +777,8 @@ func assistantEncodedTurns(contents []Content, transcriptEnd int, start int) ([]
 	return turns, nil
 }
 
-// assistantTranscript 返回 contents 按 open 与 close 包住转录成的文本与其中的附件：各轮取 turns 中同一位置改写后的 Part，去掉思考与空 Part，附件写为编号，附件依次以编号文本 Part 与附件 Part 返回
+// assistantTranscript 按 open/close 包住 contents 转录为文本并收集附件
+// 各轮取 turns 同位置改写后的 Part，忽略思考与空 Part，附件编为 [attachment N] 并成对返回编号文本与附件 Part
 func assistantTranscript(contents []Content, turns [][]Part, open string, close string) (string, []Part) {
 	var transcript strings.Builder
 	var attachments []Part
@@ -826,7 +837,7 @@ func assistantPartsTooLong(contents []Content) bool {
 
 // planAssistantTurn 按续接的 trajectory 改写请求，返回本轮之后自定义指令中转录的开头分组数与说明文件摘要
 // 用了说明文件时开头分组数为 0
-// 续接与开启新 trajectory 的转录规则见 docs/build.md 的“对话历史转录”与“说明文件”两节
+// 续接与开启新 trajectory 的转录规则见 docs/build.md「对话历史转录」「说明文件」
 func planAssistantTurn(request GenerateRequest, links []turnLink, trajectory *assistantTrajectory, start int) (GenerateRequest, int, string, error) {
 	context, err := assistantContextDigest(request)
 	if err != nil {
@@ -872,7 +883,9 @@ func assistantPromptText(contents []Content) string {
 	return strings.Join(texts, "\n")
 }
 
-// prepareAssistantTurn 决定本轮提交到的 trajectory 并改写请求：对话续接得上账户应用中保存的 trajectory 时只提交续接位置之后的轮次，否则在应用中开启新 trajectory，账户没有应用或应用已被删除时照官网新建应用；附件与说明文件的上传和新建应用、开启新 trajectory 的请求同时进行
+// prepareAssistantTurn 按 docs/build.md「对话与应用」确定本轮提交目标并改写请求
+// 续接已有 trajectory 时仅提交续接点后轮次，否则新开 trajectory；无应用或 404 时新建应用
+// 附件与说明文件上传和新建应用、开启新 trajectory 并发执行
 func (c *Client) prepareAssistantTurn(ctx context.Context, lease *AccountLease, request GenerateRequest, rawContents []Content, links []turnLink, apiKey string, agency bool) (assistantTurn, error) {
 	applet := lease.assistantAppletID()
 	var opened assistantOpenedApplet
@@ -1227,7 +1240,8 @@ func (c *Client) openAssistantAgencyGeneration(ctx context.Context, request Gene
 	return response, nil
 }
 
-// openAssistantLegacyGeneration 经 MakerSuiteService/CodeAssistantOffline 提交任务，再经 StreamCodeAssistantOfflineGeneration 打开任务流
+// openAssistantLegacyGeneration 经 CodeAssistantOffline 提交任务，
+// 再经 StreamCodeAssistantOfflineGeneration 打开任务流
 func (c *Client) openAssistantLegacyGeneration(ctx context.Context, request GenerateRequest, entry modelEntry, target assistantTarget, runID string) (assistantGeneration, []byte, *RPCResponse, error) {
 	body, proofAt, err := EncodeLegacyAssistantRequest(request, entry.defaults, target, runID)
 	if err != nil {
@@ -1322,7 +1336,9 @@ func assistantHistoryDigest(contents []Content) string {
 	return hex.EncodeToString(digest.Sum(nil))
 }
 
-// assistantSearchHistory 按 API key、之前的对话与模型回复正文保存该轮 search_web 的查询与摘要，同一 key 回传同一对话与回复时补回对话历史
+// assistantSearchHistory 按 API key、前序对话摘要与回复正文缓存 search_web 结果
+// 采用 FIFO 淘汰（上限 assistantSearchHistoryLimit），mu 保护 entries 与 order，并发安全
+// 同一 key 回传同一对话与回复时补回历史
 type assistantSearchHistory struct {
 	mu      sync.Mutex
 	entries map[assistantSearchKey][]string
@@ -1419,19 +1435,22 @@ func (c *Client) uploadAssistantAttachments(ctx context.Context, accountID strin
 				return nil, fmt.Errorf("AI Studio transport 不支持写代码助手附件上传")
 			}
 			count++
-			path, err := uploader.UploadAssistantFile(ctx, accountID, *blob)
+			rawBlob := *blob
+			rawBlob.Data = blob.Bytes()
+			path, err := uploader.UploadAssistantFile(ctx, accountID, rawBlob)
 			if err != nil {
 				return nil, fmt.Errorf("上传写代码助手附件 %d: %w", count, err)
 			}
 			parts[partIndex].InlineData = nil
-			parts[partIndex].Upload = &UploadRef{MIME: blob.MIME, Path: path, Name: fmt.Sprintf("attachment-%d%s", count, assistantAttachmentExtensions[blob.MIME]), Size: int64(len(blob.Data))}
+			parts[partIndex].Upload = &UploadRef{MIME: blob.MIME, Path: path, Name: fmt.Sprintf("attachment-%d%s", count, assistantAttachmentExtensions[blob.MIME]), Size: int64(len(rawBlob.Data))}
 		}
 		rewritten[index] = Content{Role: content.Role, Parts: parts}
 	}
 	return rewritten, nil
 }
 
-// assistantCleanup 在任务流关闭后按本轮是否完整结束保存或放弃 trajectory 的续接位置，取消未完成的任务、发送每轮 MakerSuiteService/Log 与回复后的伴随请求，完成后归还请求开始时保留的账户租约
+// assistantCleanup 在任务流关闭后收尾：保存或放弃 trajectory 续接点，后台取消未完成任务、发 Log 与后置伴随请求，最终归还租约
+// once 保证收尾只执行一次；completed/record/history 使用原子字段供流读取协程与收尾协程无锁交接
 type assistantCleanup struct {
 	client *Client
 	// ctx 是不随请求取消、带有账户租约的请求上下文
@@ -1570,7 +1589,8 @@ func (cleanup *assistantCleanup) snapshotCancel() assistantRunSnapshot {
 	}
 }
 
-// cancel 按协议取消正在运行的任务：agency 发 CancelAgentTask + ListAppletSecrets，legacy 发 CancelCodeAssistantOfflineGeneration；任务已结束或不存在视为已停止
+// cancel 按 docs/build.md「取消」取消运行中的任务：agency 发 CancelAgentTask + ListAppletSecrets，
+// legacy 发 CancelCodeAssistantOfflineGeneration；上游返回 FAILED_PRECONDITION(9) 或 NOT_FOUND(5) 视为已停止
 func (cleanup *assistantCleanup) cancel(ctx context.Context) error {
 	run := cleanup.snapshotCancel()
 	accountID := cleanup.lease.Account().ID
@@ -1613,7 +1633,8 @@ func (cleanup *assistantCleanup) cancel(ctx context.Context) error {
 	return err
 }
 
-// run 执行一次清理：保存或放弃续接位置，未完成的任务取消、每轮结束的 MakerSuiteService/Log 与回复后的伴随请求都在后台以独立期限发送，之后归还租约；只剩伴随请求时账户立即可接其他 -build 请求
+// run 执行一次性清理：先更新续接点，再以独立期限（assistantCleanupTimeout）在后台执行取消、Log 与伴随请求并归还租约
+// 仅剩后置伴随请求时立即释放账户 -build 占用，允许接下一轮请求
 func (cleanup *assistantCleanup) run() {
 	cleanup.once.Do(func() {
 		accountID := cleanup.lease.Account().ID
@@ -1693,7 +1714,6 @@ type assistantStreamBody struct {
 	cleanup *assistantCleanup
 }
 
-// Close 关闭任务流并清理
 func (body *assistantStreamBody) Close() error {
 	err := body.ReadCloser.Close()
 	body.cleanup.run()

@@ -40,7 +40,8 @@ type EmbeddingService interface {
 	Embed(context.Context, EmbeddingRequest) (EmbeddingResult, error)
 }
 
-// BuildProtectedTransport 原子完成 Build 代理请求的 fresh WAA proof、field 3 写入和同 context 发送，string 参数为写入页面的提示词
+// BuildProtectedTransport 原子完成 Build 代理请求的 fresh WAA proof、field 3 写入和同 context 发送
+// string 参数为写入页面的提示词
 type BuildProtectedTransport interface {
 	DoProtectedBuild(context.Context, AccountSelection, string, RPCRequest) (*RPCResponse, error)
 }
@@ -157,7 +158,6 @@ func (c *Client) embed(ctx context.Context, request EmbeddingRequest) (Embedding
 	return result, nil
 }
 
-// embedBatch 发送一次 batchEmbedContents
 func (c *Client) embedBatch(ctx context.Context, transport BuildProtectedTransport, request EmbeddingRequest, requests []EmbedContentRequest) (EmbeddingResult, error) {
 	path, body, err := EncodeBuildEmbedRequest(request.Model, requests)
 	if err != nil {

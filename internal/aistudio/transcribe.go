@@ -3,7 +3,11 @@ package aistudio
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
+	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 func validateTranscriptionConfig(config *TranscriptionConfig, model Model) error {
@@ -17,8 +21,8 @@ func validateTranscriptionConfig(config *TranscriptionConfig, model Model) error
 	}{
 		{config.WordTimestamps, "transcription_word_timestamps", "word timestamps"},
 		{config.SpeakerLabels, "transcription_speaker_labels", "speaker labels"},
-		{len(config.LanguageCodes) > 0, "transcription_language_codes", "language codes"},
-		{len(config.CustomVocabulary) > 0, "transcription_custom_vocabulary", "custom vocabulary"},
+		{len(config.LanguageCodes) > 0 || len(config.LanguageHints) > 0, "transcription_language_codes", "language codes"},
+		{len(config.CustomVocabulary) > 0 || len(config.AdaptationPhrases) > 0, "transcription_custom_vocabulary", "custom vocabulary"},
 		{config.SmartTranscription, "transcription_smart", "smart transcription"},
 	}
 	for _, check := range checks {
@@ -53,12 +57,18 @@ func buildTranscriptionConfig(config TranscriptionConfig) map[string]any {
 	if config.LanguageAuto {
 		encoded["languageAuto"] = map[string]any{}
 	}
+	if config.SourceText != "" {
+		encoded["sourceText"] = config.SourceText
+	}
 	if config.SmartTranscription {
 		encoded["mode"] = "SMART"
 	}
 	return encoded
 }
 
+// encodeTranscriptionConfig 按 docs/protocol.md「Gemini Transcribe」编码 generation config field 32
+// 槽位（field N 对应下标 N-1）：[3]=sourceText，[4]=wordTimestamp(1)，[5]=diarization(1)，
+// [6]=customVocabulary，[7]=languageCodes，[8]=mode(SMART=2)；SMART 不可与词级时间戳或说话人区分同开
 func encodeTranscriptionConfig(config *TranscriptionConfig) ([]any, error) {
 	if config == nil {
 		return nil, nil
@@ -67,14 +77,8 @@ func encodeTranscriptionConfig(config *TranscriptionConfig) ([]any, error) {
 		return nil, fmt.Errorf("smart transcription 不能同时启用 word timestamps 或 speaker labels")
 	}
 	var wire []any
-	if config.LanguageAuto {
-		wire = setWireField(wire, 1, []any{})
-	}
-	if len(config.LanguageHints) > 0 {
-		wire = setWireField(wire, 2, []any{config.LanguageHints})
-	}
-	if len(config.AdaptationPhrases) > 0 {
-		wire = setWireField(wire, 3, config.AdaptationPhrases)
+	if config.SourceText != "" {
+		wire = setWireField(wire, 3, config.SourceText)
 	}
 	if config.WordTimestamps {
 		wire = setWireField(wire, 4, int64(1))
@@ -82,14 +86,15 @@ func encodeTranscriptionConfig(config *TranscriptionConfig) ([]any, error) {
 	if config.SpeakerLabels {
 		wire = setWireField(wire, 5, int64(1))
 	}
+	// 仅开启词级时间戳时显式占满 6 槽（[5]=null），与官网数组形态一致
 	if config.WordTimestamps && len(wire) < 6 {
 		wire = setWireField(wire, 5, nil)
 	}
-	if len(config.CustomVocabulary) > 0 {
-		wire = setWireField(wire, 6, config.CustomVocabulary)
+	if vocabulary := mergeUniqueStrings(config.CustomVocabulary, config.AdaptationPhrases); len(vocabulary) > 0 {
+		wire = setWireField(wire, 6, vocabulary)
 	}
-	if len(config.LanguageCodes) > 0 {
-		wire = setWireField(wire, 7, config.LanguageCodes)
+	if languages := mergeUniqueStrings(config.LanguageCodes, config.LanguageHints); len(languages) > 0 {
+		wire = setWireField(wire, 7, languages)
 	}
 	if config.SmartTranscription {
 		wire = setWireField(wire, 8, int64(2))
@@ -97,6 +102,62 @@ func encodeTranscriptionConfig(config *TranscriptionConfig) ([]any, error) {
 	return wire, nil
 }
 
+func mergeUniqueStrings(primary, fallback []string) []string {
+	var merged []string
+	for _, item := range slices.Concat(primary, fallback) {
+		if !slices.Contains(merged, item) {
+			merged = append(merged, item)
+		}
+	}
+	return merged
+}
+
+// TranscriptSpacing 跟踪相邻转录正文片段并在拉丁/数字等非 CJK 片段间补空格；单流私有，非并发安全
+type TranscriptSpacing struct {
+	lastText       string
+	lastTranscript bool
+}
+
+// Separator 返回下一段正文前应补的空格并更新状态
+func (s *TranscriptSpacing) Separator(next string, transcript bool) string {
+	sep := ""
+	if transcript && s.lastTranscript && needsTranscriptSpace(s.lastText, next) {
+		sep = " "
+	}
+	if next != "" {
+		s.lastText = next
+		s.lastTranscript = transcript
+	}
+	return sep
+}
+
+func needsTranscriptSpace(prev, next string) bool {
+	if prev == "" || next == "" {
+		return false
+	}
+	left, _ := utf8.DecodeLastRuneInString(prev)
+	right, _ := utf8.DecodeRuneInString(next)
+	if unicode.IsSpace(left) || unicode.IsSpace(right) {
+		return false
+	}
+	if strings.ContainsRune(",.;:!?)]}，。；：！？、》）】」』", right) {
+		return false
+	}
+	if strings.ContainsRune("([{《（【「『", left) {
+		return false
+	}
+	if isTranscriptCJK(left) && isTranscriptCJK(right) {
+		return false
+	}
+	return true
+}
+
+func isTranscriptCJK(r rune) bool {
+	return unicode.In(r, unicode.Han, unicode.Hiragana, unicode.Katakana, unicode.Hangul)
+}
+
+// decodeTranscriptMetadata 按 docs/protocol.md「Gemini Transcribe」解码 Part field 23
+// 槽位：[0]=text，[1]=speaker，[2]=repeated WordInfo
 func decodeTranscriptMetadata(raw json.RawMessage, path string, evidence json.RawMessage) (TranscriptMetadata, error) {
 	values, err := rawArray(raw, path, evidence)
 	if err != nil {
@@ -115,26 +176,24 @@ func decodeTranscriptMetadata(raw json.RawMessage, path string, evidence json.Ra
 			return TranscriptMetadata{}, withMethod(err, "GenerateContent")
 		}
 	}
-	wordsRaw := rawAt(values, 2)
-	if isJSONNull(wordsRaw) {
-		return metadata, nil
-	}
-	words, err := rawArray(wordsRaw, path+"[2]", evidence)
-	if err != nil {
-		return TranscriptMetadata{}, withMethod(err, "GenerateContent")
-	}
-	metadata.Words = make([]TranscriptWord, 0, len(words))
-	for index, wordRaw := range words {
-		word, err := decodeTranscriptWord(wordRaw, fmt.Sprintf("%s[2][%d]", path, index), evidence)
+	if wordsRaw := rawAt(values, 2); !isJSONNull(wordsRaw) {
+		words, err := rawArray(wordsRaw, path+"[2]", evidence)
 		if err != nil {
-			return TranscriptMetadata{}, err
+			return TranscriptMetadata{}, withMethod(err, "GenerateContent")
 		}
-		metadata.Words = append(metadata.Words, word)
+		metadata.Words = make([]TranscriptWord, 0, len(words))
+		for index, wordRaw := range words {
+			word, err := decodeTranscriptWord(wordRaw, fmt.Sprintf("%s[2][%d]", path, index), evidence)
+			if err != nil {
+				return TranscriptMetadata{}, err
+			}
+			metadata.Words = append(metadata.Words, word)
+		}
 	}
 	return metadata, nil
 }
 
-// decodeTranscriptWord 解码 AudioTranscription.WordInfo：word、start_offset、end_offset
+// decodeTranscriptWord 解码 WordInfo：[0]=word，[1]=start_offset，[2]=end_offset（均为 [seconds, nanos]）
 func decodeTranscriptWord(raw json.RawMessage, path string, evidence json.RawMessage) (TranscriptWord, error) {
 	values, err := rawArray(raw, path, evidence)
 	if err != nil {
@@ -170,6 +229,7 @@ func parseTranscriptDuration(value string) TranscriptDuration {
 	return TranscriptDuration{Seconds: int64(duration / time.Second), Nanos: int64(duration % time.Second)}
 }
 
+// decodeTranscriptDuration 解码 [seconds, nanos]（单位分别为秒与纳秒）
 func decodeTranscriptDuration(raw json.RawMessage, path string, evidence json.RawMessage) (TranscriptDuration, error) {
 	values, err := rawArray(raw, path, evidence)
 	if err != nil {

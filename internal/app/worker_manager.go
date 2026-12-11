@@ -14,10 +14,18 @@ import (
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
 	"github.com/Mag1cFall/AIStudio2API/internal/api"
 	"github.com/Mag1cFall/AIStudio2API/internal/camoufoxnative"
+	"github.com/Mag1cFall/AIStudio2API/internal/egress"
 	"github.com/Mag1cFall/AIStudio2API/internal/waa/prooftime"
 )
 
-// accountWorkerManager 管理每账户的长驻 WAA worker
+// accountWorkerManager 管理各账户常驻 WAA Worker 的生命周期、热池容量与空闲回收，见 aistudio/waa/waa.md「1. 后端与职责边界」
+// 锁归属：mu 保护 accounts 与 closed；fillMu 串行化预热轮次；rebalanceMu 保护 openings 并串行化槽位核算与摘除；
+// 叶子锁 signalMu/victimMu/backgroundMu/headersMu 各自保护对应字段且不嵌套其他锁
+// 加锁顺序：fillMu -> account.startupMu -> rebalanceMu -> account.mu -> manager.mu
+// manager.mu 写锁见于 Add、Close 与 Remove（在 rebalanceMu 内）；嵌套在 account.mu 内时只取读锁复核
+// Close 须先释放 manager.mu 再等待 renewals、fillMu 与各账户停机
+// 原子字段 hotGlobalProxy、initTimeout（纳秒）、warmTarget、maxActive、warming 及
+// camoufoxHeaded、camoufoxSharedBrowser 支持无锁热更
 type accountWorkerManager struct {
 	mu             sync.RWMutex
 	fillMu         sync.Mutex
@@ -28,12 +36,15 @@ type accountWorkerManager struct {
 	requests       *requestRegistry
 	refresher      *authRuntimeRefresher
 	proxyFailed    func(proxy string, accountID string, err error)
-	camoufox       string
-	hotGlobalProxy atomic.Pointer[string]
+	camoufox              string
+	camoufoxHeaded        atomic.Bool
+	camoufoxSharedBrowser atomic.Bool
+	hotGlobalProxy        atomic.Pointer[string]
 	initTimeout    atomic.Int64
 	warmTarget     atomic.Int64
 	maxActive      atomic.Int64
 	startup        startupLimiter
+	egressNav      egressNavGate
 	lifecycle      context.Context
 	cancel         context.CancelFunc
 	closed         bool
@@ -52,43 +63,54 @@ type accountWorkerManager struct {
 	pageHeaders map[string]http.Header
 	// warming 表示一轮预热已开始而还没有给出第一个结果
 	warming atomic.Bool
-	// startups 是在 Worker 页面就绪时提前交给请求的租约与该 Worker 的启动结果，键为 *aistudio.AccountLease，值为 *workerStartup，租约归还后移除
+	// startups 记录页面就绪时提前交出租约对应的 Worker 启动结果，租约归还后移除
+	// 键为 *aistudio.AccountLease，值为 *workerStartup
 	startups sync.Map
 }
 
+// accountWorker 保存单个账户的 WAA Worker 运行态、跨进程 runtime 租约与占用退避状态
+// 锁归属与顺序：startupMu -> mu
+//   - startupMu：串行化冷启动、配置更新与停机；可经 pending preparer 或 accountWorkerUpdate 跨函数移交
+//   - mu：保护 label、config、worker、runtimeLease、cleanupWorker、cleanupLease、
+//     busy*、expandFailedUntil 与 closing
+//   - 原子字段：warm、readyAt（Unix 纳秒）、generation（每次替换或关闭在用 Worker 递增）
 type accountWorker struct {
-	mu             sync.Mutex
-	startupMu      sync.Mutex
-	id             string
-	label          string
-	config         camoufoxnative.Options
-	worker         *aistudio.NativeWorker
-	bootstrapModel string
-	runtimeLease   *aistudio.AccountRuntimeLease
-	cleanupWorker  *aistudio.NativeWorker
-	cleanupLease   *aistudio.AccountRuntimeLease
-	warm           atomic.Bool
-	readyAt        atomic.Int64
-	generation     atomic.Uint64
-	busyUntil      time.Time
-	busyDelay      time.Duration
-	busyErr        error
+	mu                sync.Mutex
+	startupMu         sync.Mutex
+	id                string
+	label             string
+	config            camoufoxnative.Options
+	worker            *aistudio.NativeWorker
+	runtimeLease      *aistudio.AccountRuntimeLease
+	cleanupWorker     *aistudio.NativeWorker
+	cleanupLease      *aistudio.AccountRuntimeLease
+	warm              atomic.Bool
+	readyAt           atomic.Int64
+	generation        atomic.Uint64
+	busyUntil         time.Time
+	busyDelay         time.Duration
+	busyErr           error
+	expandFailedUntil time.Time
 	// closing 表示持有启动锁的调用方正在释放状态锁关闭 Worker
 	closing bool
 }
 
-// accountWorkerPreparer 是账户 Worker 的受保护请求 preparer，pending 时 Worker 尚未发布，preparer 持有账户启动锁，由 activateAccountWorker、discardAccountWorker 或 closePendingWorker 释放
+// accountWorkerPreparer 是账户 Worker 的受保护请求 preparer
+// 约束：pending 为 true 时 Worker 尚未发布且持有 account.startupMu
+// 必须由 activateAccountWorker、discardAccountWorker 或 closePendingWorker 释放该锁
 type accountWorkerPreparer struct {
-	account        *accountWorker
-	worker         *aistudio.NativeWorker
-	bootstrapModel string
-	manager        *accountWorkerManager
-	runtimeLease   *aistudio.AccountRuntimeLease
-	ownsLease      bool
-	startedAt      time.Time
-	pending        bool
+	account      *accountWorker
+	worker       *aistudio.NativeWorker
+	pageModel    string
+	manager      *accountWorkerManager
+	runtimeLease *aistudio.AccountRuntimeLease
+	ownsLease    bool
+	startedAt    time.Time
+	pending      bool
 }
 
+// accountWorkerUpdate 表示待发布的单账户 Worker 配置更新
+// 约束：由 prepareUpdate 持 account.startupMu 返回，调用方必须以 Commit 或 Discard 释放该锁
 type accountWorkerUpdate struct {
 	account *accountWorker
 	config  camoufoxnative.Options
@@ -113,6 +135,7 @@ const (
 )
 
 const (
+	// workerEvictionTimeout 是驱逐空闲 Worker 时等待账户独占租约的上限，超时视作账户已变忙
 	workerEvictionTimeout = 100 * time.Millisecond
 )
 
@@ -151,7 +174,6 @@ func (preparer *accountWorkerPreparer) SendProtected(ctx context.Context, reques
 	return preparer.worker.SendProtected(prooftime.With(ctx, timing), request)
 }
 
-// accessLogProof 返回 timing 累计的各分项，Total 为分项之和
 func accessLogProof(timing *prooftime.Timing) api.ProofTiming {
 	proof := api.ProofTiming{
 		Lock: timing.Duration(prooftime.Lock), Interaction: timing.Duration(prooftime.Interaction),
@@ -173,14 +195,15 @@ func (preparer *accountWorkerPreparer) BrowserStorageState(ctx context.Context) 
 	return state, err
 }
 
-// current 在账户锁内核对 Worker 与页面模型未被替换，浏览器 RPC 在锁外执行，失败后再次核对
+// current 在账户锁内核对 Worker 未被替换，浏览器 RPC 在锁外执行，失败后再次核对
 func (preparer *accountWorkerPreparer) current() bool {
 	preparer.account.mu.Lock()
 	defer preparer.account.mu.Unlock()
-	return preparer.account.worker == preparer.worker && preparer.account.bootstrapModel == preparer.bootstrapModel
+	return preparer.account.worker == preparer.worker
 }
 
-// accountWorkerInitError 表示单个账户的 WAA worker 初始化失败
+// accountWorkerInitError 表示单账户 WAA Worker 初始化失败
+// authHandled 为 true 表示已执行过认证恢复或确认，调用方不再重复续签；proxy 记录失败时所用出口
 type accountWorkerInitError struct {
 	err         error
 	authHandled bool
@@ -195,7 +218,7 @@ func (err *accountWorkerInitError) Unwrap() error {
 	return err.err
 }
 
-// newAccountWorkerManager 创建账户 worker 配置
+// newAccountWorkerManager 初始化账户 Worker 管理器并启动池变更转发、空闲回收与后台会话续签协程
 func newAccountWorkerManager(
 	pool *aistudio.AccountPool,
 	accounts []*aistudio.Account,
@@ -227,6 +250,27 @@ func newAccountWorkerManager(
 	return manager
 }
 
+// SetCamoufoxOptions 设置后续及尚未启动的 Camoufox Worker 的有头与共享浏览器选项
+func (manager *accountWorkerManager) SetCamoufoxOptions(headed, sharedBrowser bool) {
+	if manager == nil {
+		return
+	}
+	manager.camoufoxHeaded.Store(headed)
+	manager.camoufoxSharedBrowser.Store(sharedBrowser)
+	manager.mu.RLock()
+	accounts := make([]*accountWorker, 0, len(manager.accounts))
+	for _, account := range manager.accounts {
+		accounts = append(accounts, account)
+	}
+	manager.mu.RUnlock()
+	for _, account := range accounts {
+		account.mu.Lock()
+		account.config.Headless = !headed
+		account.config.SharedBrowser = sharedBrowser
+		account.mu.Unlock()
+	}
+}
+
 // SetGlobalProxy 替换后续新建或重建 Worker 使用的默认代理
 func (manager *accountWorkerManager) SetGlobalProxy(proxy string) {
 	if manager == nil {
@@ -236,7 +280,6 @@ func (manager *accountWorkerManager) SetGlobalProxy(proxy string) {
 	manager.hotGlobalProxy.Store(&trimmed)
 }
 
-// currentGlobalProxy 返回当前默认代理
 func (manager *accountWorkerManager) currentGlobalProxy() string {
 	if manager == nil {
 		return ""
@@ -255,7 +298,6 @@ func (manager *accountWorkerManager) SetInitTimeout(timeout time.Duration) {
 	manager.initTimeout.Store(int64(timeout))
 }
 
-// currentInitTimeout 返回当前初始化超时
 func (manager *accountWorkerManager) currentInitTimeout() time.Duration {
 	if manager == nil {
 		return 0
@@ -273,7 +315,7 @@ func (manager *accountWorkerManager) SetCapacity(warmTarget int, maxActive int, 
 	}()
 }
 
-// setLimits 保存 Worker 数量上限，纯 Go 后端同时启动的 Worker 数只受峰值上限约束
+// setLimits 保存 Worker 数量上限，SpiderMonkey 后端启动并发直接取峰值上限 maxActive
 func (manager *accountWorkerManager) setLimits(warmTarget int, maxActive int, startupConcurrency int) {
 	if manager.camoufox == "" {
 		startupConcurrency = maxActive
@@ -283,25 +325,32 @@ func (manager *accountWorkerManager) setLimits(warmTarget int, maxActive int, st
 	manager.startup.setLimit(max(startupConcurrency, 1))
 }
 
-// warmLimit 返回常驻 Worker 数
 func (manager *accountWorkerManager) warmLimit() int {
 	return int(manager.warmTarget.Load())
 }
 
-// activeLimit 返回峰值 Worker 上限
 func (manager *accountWorkerManager) activeLimit() int {
 	return int(manager.maxActive.Load())
 }
 
+// expandFailureBackoff 是后台预起待命账户失败后的退避时长
+const expandFailureBackoff = time.Minute
+
 // expandInBackground 在后台为账户启动 Worker，就绪后由调度信号唤醒排队请求
+// 真正启动失败时记下 expandFailureBackoff 退避期，期间不再为该账户触发后台预起
 func (manager *accountWorkerManager) expandInBackground(accountID string, modelID string) {
 	ctx := manager.backgroundContext()
 	go func() {
 		_, err := manager.ensureWorker(ctx, accountID, modelID, false, false)
-		if err == nil || ctx.Err() != nil || errors.Is(err, errAccountWorkerOpening) ||
+		if err == nil {
+			manager.clearExpandFailed(accountID)
+			return
+		}
+		if ctx.Err() != nil || errors.Is(err, errAccountWorkerOpening) ||
 			errors.Is(err, errAccountWorkerCapacity) || errors.Is(err, errAccountRuntimeBusy) {
 			return
 		}
+		manager.markExpandFailed(accountID)
 		manager.requests.log(accountID, "WARN", "WAA Worker 后台扩容失败", "error", err)
 		var startup *accountWorkerInitError
 		if manager.proxyFailed != nil && errors.As(err, &startup) && proxyNetworkError(ctx, err) {
@@ -310,7 +359,52 @@ func (manager *accountWorkerManager) expandInBackground(accountID string, modelI
 	}()
 }
 
-// spareForCooling 在热 Worker 账户对模型进入请求不排队等待的长冷却后，峰值未满时在后台为一个对该模型未冷却、没有 Worker 的候选账户启动 Worker，冷却的 Worker 保留给其他模型与指定账户的请求
+func (manager *accountWorkerManager) markExpandFailed(accountID string) {
+	manager.mu.RLock()
+	account := manager.accounts[accountID]
+	manager.mu.RUnlock()
+	if account == nil {
+		return
+	}
+	account.mu.Lock()
+	account.expandFailedUntil = time.Now().Add(expandFailureBackoff)
+	account.mu.Unlock()
+}
+
+func (manager *accountWorkerManager) clearExpandFailed(accountID string) {
+	manager.mu.RLock()
+	account := manager.accounts[accountID]
+	manager.mu.RUnlock()
+	if account == nil {
+		return
+	}
+	account.mu.Lock()
+	account.expandFailedUntil = time.Time{}
+	account.mu.Unlock()
+}
+
+func (manager *accountWorkerManager) withoutExpandBackoff(accountIDs []string) []string {
+	now := time.Now()
+	filtered := make([]string, 0, len(accountIDs))
+	for _, accountID := range accountIDs {
+		manager.mu.RLock()
+		account := manager.accounts[accountID]
+		manager.mu.RUnlock()
+		if account != nil {
+			account.mu.Lock()
+			until := account.expandFailedUntil
+			account.mu.Unlock()
+			if until.After(now) {
+				continue
+			}
+		}
+		filtered = append(filtered, accountID)
+	}
+	return filtered
+}
+
+// spareForCooling 在热 Worker 账户进入长冷却（超 cooldownQueueLimit）且峰值未满时后台预起备选账户
+// 原冷却 Worker 保留给其他模型或指定账户请求
 func (manager *accountWorkerManager) spareForCooling(ctx context.Context, selection aistudio.AccountSelection, accountID string, until time.Time) {
 	if time.Until(until) <= cooldownQueueLimit {
 		return
@@ -326,6 +420,7 @@ func (manager *accountWorkerManager) spareForCooling(ctx context.Context, select
 	}
 	standby, _ := manager.runtimeAvailable(groups.StandbyReady)
 	standby, _ = manager.withoutOpening(standby)
+	standby = manager.withoutExpandBackoff(standby)
 	if cold := manager.coldAccounts(standby); len(cold) > 0 {
 		manager.expandInBackground(cold[0], selection.ModelID)
 	}
@@ -411,13 +506,15 @@ func (manager *accountWorkerManager) runtimeAvailable(accountIDs []string) ([]st
 // workerIdleTimeout 为超出热池目标的 Worker 空闲多久后关闭
 const workerIdleTimeout = 5 * time.Minute
 
-// boundRenewInterval 为后台检查常驻 Worker DBSC 绑定会话剩余有效期的间隔
+// boundRenewInterval 是后台巡检常驻 Worker DBSC 续签与非绑定 RotateCookies 的周期
+// 详见 docs/protocol.md「Windows Chrome DBSC 导入」
 var boundRenewInterval = 30 * time.Second
 
 // backgroundRenewTimeout 为后台巡检中单个账户执行一次会话刷新或轮换的超时上限，沿用 oauthClientTimeout
 var backgroundRenewTimeout = 30 * time.Second
 
-// renewBoundSessions 定期在常驻 Worker 的 DBSC 绑定 Cookie 到期前于后台刷新并推给页面
+// renewBoundSessions 按 interval 后台巡检常驻 Worker 的会话状态
+// 每轮依次执行 DBSC 绑定会话续签与 SpiderMonkey 非绑定页面的到期 RotateCookies
 func (manager *accountWorkerManager) renewBoundSessions(interval time.Duration) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
@@ -433,7 +530,8 @@ func (manager *accountWorkerManager) renewBoundSessions(interval time.Duration) 
 	}
 }
 
-// renewUnboundOnce 仅对当前运行中的 SpiderMonkey 非设备绑定 Worker 在页面空闲期执行到期的 RotateCookies 轮换；Camoufox 后端与未运行的冷备账户不由 Go 侧后台轮换
+// renewUnboundOnce 对运行中的 SpiderMonkey 非设备绑定 Worker 在空闲期执行到期 RotateCookies
+// Camoufox 后端由浏览器自行维护，未运行的冷备账户不在 Go 侧后台轮换
 func (manager *accountWorkerManager) renewUnboundOnce() {
 	if manager.refresher == nil || manager.pool == nil {
 		return
@@ -586,14 +684,13 @@ func (manager *accountWorkerManager) notifyScheduling() {
 	manager.dispatch.wakeHeads()
 }
 
-// finishOpening 结束账户 Worker 启动占位并唤醒等待容量的请求
+// finishOpening 结束账户 Worker 启动占位并唤醒等待容量的请求；调用方必须持有 rebalanceMu
 func (manager *accountWorkerManager) finishOpening(accountID string, opening chan struct{}) {
 	delete(manager.openings, accountID)
 	close(opening)
 	manager.notifyScheduling()
 }
 
-// Add 注册新账户的 WAA worker 配置
 func (manager *accountWorkerManager) Add(account *aistudio.Account) error {
 	manager.mu.Lock()
 	defer manager.mu.Unlock()
@@ -627,7 +724,8 @@ func (manager *accountWorkerManager) reset(accountID string, trigger string) err
 	return manager.stopAccountWorker(account, trigger)
 }
 
-// stopAccountWorker 在持有账户启动锁与状态锁时关闭账户当前 Worker 并记录停止阶段日志，没有 Worker 时直接返回；trigger 为 idle_reclaim 时结束日志带关闭后的热池 Worker 数
+// stopAccountWorker 关闭账户当前 Worker 并记录停止阶段日志，调用方必须持有 account.startupMu 与 account.mu
+// trigger 为 idle_reclaim 时结束日志附带关闭后的热池 Worker 数
 func (manager *accountWorkerManager) stopAccountWorker(account *accountWorker, trigger string) error {
 	if account.worker == nil && account.cleanupWorker == nil && account.runtimeLease == nil && account.cleanupLease == nil {
 		return nil
@@ -675,7 +773,7 @@ func (manager *accountWorkerManager) MergeCookies(ctx context.Context, accountID
 	return worker.MergeSetCookieHeaders(ctx, headers, requestURL)
 }
 
-// WorkerGeneration 返回账户当前 Worker 版本号
+// WorkerGeneration 返回账户当前 Worker 代际号，账户不存在时返回 0
 func (manager *accountWorkerManager) WorkerGeneration(accountID string) uint64 {
 	manager.mu.RLock()
 	account := manager.accounts[accountID]
@@ -765,7 +863,8 @@ func (manager *accountWorkerManager) ResetIfGeneration(ctx context.Context, acco
 	return manager.stopAccountWorker(account, "")
 }
 
-// prepareUpdate 关闭旧 Worker 并保持新配置待发布
+// prepareUpdate 关闭账户旧 Worker 并持 account.startupMu 返回待发布更新
+// 调用方必须随后调用 Commit 或 Discard 释放启动锁
 func (manager *accountWorkerManager) prepareUpdate(
 	account *aistudio.Account,
 	config aistudio.AccountConfig,
@@ -792,7 +891,7 @@ func (manager *accountWorkerManager) prepareUpdate(
 	return update, nil
 }
 
-// Commit 发布已准备的 Worker 配置
+// Commit 写入已准备的 Worker 配置与标签并释放 account.startupMu
 func (update *accountWorkerUpdate) Commit() {
 	update.account.mu.Lock()
 	update.account.config = update.config
@@ -801,7 +900,7 @@ func (update *accountWorkerUpdate) Commit() {
 	update.account.startupMu.Unlock()
 }
 
-// Discard 放弃已准备的 Worker 配置
+// Discard 放弃已准备的 Worker 更新并释放 account.startupMu
 func (update *accountWorkerUpdate) Discard() {
 	update.account.startupMu.Unlock()
 }
@@ -833,7 +932,7 @@ func (manager *accountWorkerManager) ResetAll() error {
 	return errors.Join(resetErrors...)
 }
 
-// Remove 删除账户的 WAA worker 配置
+// Remove 从管理器摘除账户配置并关闭其 Worker；先在 rebalanceMu 与 mu 下摘除，释锁后再关闭
 func (manager *accountWorkerManager) Remove(accountID string) error {
 	manager.rebalanceMu.Lock()
 	manager.mu.Lock()
@@ -876,12 +975,13 @@ func (manager *accountWorkerManager) workerConfigFor(
 		Locale:           config.Locale,
 		Timezone:         config.Timezone,
 		Proxy:            proxy,
-		Headless:         true,
+		Headless:         !manager.camoufoxHeaded.Load(),
+		SharedBrowser:    manager.camoufoxSharedBrowser.Load(),
 		AuthUser:         config.AuthUser,
 	}
 }
 
-// WarmAccountIDs 返回当前驻留的健康 WAA worker
+// WarmAccountIDs 返回当前驻留热池的账户 ID（仅检查 warm 标记，不校验 Worker 健康状态）
 func (manager *accountWorkerManager) WarmAccountIDs() []string {
 	manager.mu.RLock()
 	accounts := make([]*accountWorker, 0, len(manager.accounts))
@@ -934,7 +1034,7 @@ func (manager *accountWorkerManager) occupiedWorkers() workerOccupancy {
 	return occupied
 }
 
-// ReadyWarmAccountIDs 返回可生成 proof 的预热账户
+// ReadyWarmAccountIDs 返回热池中处于 WorkerReady 或 WorkerBusy、可立即生成 proof 的账户 ID
 func (manager *accountWorkerManager) ReadyWarmAccountIDs() []string {
 	manager.mu.RLock()
 	accounts := make([]*accountWorker, 0, len(manager.accounts))
@@ -1074,7 +1174,9 @@ func (manager *accountWorkerManager) Worker(ctx context.Context, accountID strin
 	return manager.ensureWorker(ctx, accountID, modelID, true, false)
 }
 
-// PageCatalog 返回账户页面载入时目录 RPC 的响应：有常驻 Worker 的账户取其当前页面，reload 时先在 Worker 中重新载入页面，登录态失效时续签后重新启动 Worker；其余账户在常驻名额未满时启动常驻 Worker，否则临时载入页面，取得响应后关闭；ctx 要求 ResidentCatalog 时常驻名额已满也启动常驻 Worker
+// PageCatalog 返回账户页面载入时目录 RPC 的响应
+// - 已有常驻 Worker：直接返回当前页面目录；reload 为 true 时先刷新 DBSC 并重载页面，认证失效时恢复后重建
+// - 无常驻 Worker：常驻名额未满或 ctx 要求 ResidentCatalog 时启动常驻 Worker，否则临时载入页面后即关闭
 func (manager *accountWorkerManager) PageCatalog(ctx context.Context, accountID string, reload bool) (camoufoxnative.PageCatalog, error) {
 	if err := manager.waitOpening(ctx, accountID); err != nil {
 		return camoufoxnative.PageCatalog{}, err
@@ -1159,7 +1261,7 @@ func (manager *accountWorkerManager) waitOpening(ctx context.Context, accountID 
 	}
 }
 
-// beginOpeningWait 把 ctx 中的账户租约标记为等待 Worker 启动占位，让启动中的认证续签不等待它，ctx 没有租约时为空操作
+// beginOpeningWait 将 ctx 中账户租约标为等待 Worker 启动占位，使启动期认证续签不等待它
 func beginOpeningWait(ctx context.Context) func() {
 	lease, ok := aistudio.AccountLeaseFromContext(ctx)
 	if !ok {
@@ -1205,17 +1307,17 @@ func (manager *accountWorkerManager) reloadWorker(ctx context.Context, accountID
 	if err := manager.rememberPageHeaders(accountID, worker); err != nil {
 		return err
 	}
-	manager.requests.log(label, "INFO", "WAA Worker 页面已重新载入", "duration", time.Since(startedAt))
+	if pageModel := worker.PageModel(); pageModel != "" {
+		manager.requests.log(label, "INFO", "WAA Worker 页面已重新载入", "page_model", pageModel, "duration", time.Since(startedAt))
+	} else {
+		manager.requests.log(label, "INFO", "WAA Worker 页面已重新载入", "duration", time.Since(startedAt))
+	}
 	return nil
 }
 
 // loadTemporaryPage 以账户 runtime 临时载入页面，取得目录响应与公共头后关闭
 func (manager *accountWorkerManager) loadTemporaryPage(ctx context.Context, accountID string) (camoufoxnative.PageCatalog, error) {
-	bootstrapModel, err := manager.pool.BootstrapModel(accountID)
-	if err != nil {
-		return camoufoxnative.PageCatalog{}, err
-	}
-	preparer, err := manager.startAuthenticatedWorker(context.WithValue(ctx, temporaryPageKey{}, true), accountID, bootstrapModel)
+	preparer, err := manager.startAuthenticatedWorker(context.WithValue(ctx, temporaryPageKey{}, true), accountID)
 	if err != nil {
 		return camoufoxnative.PageCatalog{}, err
 	}
@@ -1227,7 +1329,7 @@ func (manager *accountWorkerManager) loadTemporaryPage(ctx context.Context, acco
 		return camoufoxnative.PageCatalog{}, err
 	}
 	manager.requests.logStage(preparer.account.label, "INFO", api.LogStage{Name: "WAA Worker 启动", State: "completed"}, "WAA Worker 临时页面已关闭",
-		"page_model", bootstrapModel, "duration", time.Since(preparer.startedAt))
+		"page_model", preparer.pageModel, "duration", time.Since(preparer.startedAt))
 	return catalog, nil
 }
 
@@ -1250,7 +1352,6 @@ func (manager *accountWorkerManager) lastPageHeaders(accountID string) http.Head
 	return manager.pageHeaders[accountID].Clone()
 }
 
-// accountLabel 返回账户的显示名
 func (manager *accountWorkerManager) accountLabel(accountID string) string {
 	manager.mu.RLock()
 	account := manager.accounts[accountID]
@@ -1263,7 +1364,8 @@ func (manager *accountWorkerManager) accountLabel(accountID string) string {
 	return account.label
 }
 
-func (manager *accountWorkerManager) readyWorker(accountID string, bootstrapModel string) (aistudio.ProtectedPreparer, bool, error) {
+// readyWorker 检查账户是否已有就绪的常驻 Worker；正在关闭时返回未就绪，残留待清理资源时返回错误
+func (manager *accountWorkerManager) readyWorker(accountID string) (aistudio.ProtectedPreparer, bool, error) {
 	manager.mu.RLock()
 	if manager.closed {
 		manager.mu.RUnlock()
@@ -1290,19 +1392,20 @@ func (manager *accountWorkerManager) readyWorker(accountID string, bootstrapMode
 	}
 	if account.worker != nil {
 		phase := account.worker.State().Phase
-		if (phase == aistudio.WorkerReady || phase == aistudio.WorkerBusy) && account.bootstrapModel == bootstrapModel {
+		if phase == aistudio.WorkerReady || phase == aistudio.WorkerBusy {
 			return &accountWorkerPreparer{
-				account: account, worker: account.worker, bootstrapModel: account.bootstrapModel,
+				account: account, worker: account.worker, pageModel: account.worker.PageModel(),
 			}, true, nil
 		}
 	}
 	return nil, false, nil
 }
 
+// startReservedWorker 获取账户启动锁与跨进程 runtime 租约后冷启动 Worker
+// 成功且新启动时返回 pending 为 true 的 preparer（仍持有 account.startupMu），复用已就绪实例或失败时释放锁
 func (manager *accountWorkerManager) startReservedWorker(
 	ctx context.Context,
 	accountID string,
-	bootstrapModel string,
 ) (*accountWorkerPreparer, error) {
 	manager.mu.RLock()
 	if manager.closed {
@@ -1331,9 +1434,9 @@ func (manager *accountWorkerManager) startReservedWorker(
 	}
 	if account.worker != nil {
 		phase := account.worker.State().Phase
-		if (phase == aistudio.WorkerReady || phase == aistudio.WorkerBusy) && account.bootstrapModel == bootstrapModel {
+		if phase == aistudio.WorkerReady || phase == aistudio.WorkerBusy {
 			preparer := &accountWorkerPreparer{
-				account: account, worker: account.worker, bootstrapModel: account.bootstrapModel,
+				account: account, worker: account.worker, pageModel: account.worker.PageModel(),
 			}
 			account.mu.Unlock()
 			account.startupMu.Unlock()
@@ -1384,9 +1487,8 @@ func (manager *accountWorkerManager) startReservedWorker(
 		}
 		manager.requests.logStage(label, "INFO", api.LogStage{Name: "WAA Worker 启动", Step: step, Steps: 7}, message, attrs...)
 	}
-	logStep(1, "初始化页面", "page_model", bootstrapModel)
+	logStep(1, "初始化页面")
 	initCtx, cancel := context.WithTimeout(ctx, manager.currentInitTimeout())
-	options.Model = bootstrapModel
 	options.StartupProgress = func(stage camoufoxnative.StartupStage) {
 		logStep(workerStartupProgress(stage))
 	}
@@ -1411,7 +1513,7 @@ func (manager *accountWorkerManager) startReservedWorker(
 		account.startupMu.Unlock()
 		if err := ctx.Err(); err != nil {
 			manager.requests.logStage(label, "WARN", api.LogStage{Name: "WAA Worker 启动", State: "cancelled"}, "WAA Worker 启动已取消",
-				"page_model", bootstrapModel, "duration", time.Since(startedAt))
+				"duration", time.Since(startedAt))
 			return nil, err
 		}
 		if manager.refresher != nil && !reload && aistudio.DefinitiveAuthenticationFailure(initErr) {
@@ -1419,16 +1521,18 @@ func (manager *accountWorkerManager) startReservedWorker(
 			return nil, &accountWorkerInitError{err: initErr, proxy: options.Proxy}
 		}
 		manager.requests.logStage(label, "ERROR", api.LogStage{Name: "WAA Worker 启动", State: "failed"}, "WAA Worker 启动失败",
-			"page_model", bootstrapModel, "duration", time.Since(startedAt), "error", initErr)
+			"duration", time.Since(startedAt), "error", initErr)
 		return nil, &accountWorkerInitError{err: initErr, proxy: options.Proxy}
 	}
+	pageModel := worker.PageModel()
 	return &accountWorkerPreparer{
-		account: account, worker: worker, bootstrapModel: bootstrapModel, manager: manager,
+		account: account, worker: worker, pageModel: pageModel, manager: manager,
 		runtimeLease: runtimeLease, ownsLease: ownsLease, startedAt: startedAt, pending: true,
 	}, nil
 }
 
-// activateAccountWorker 将已启动 Worker 发布到热池；replacing 为 true 时这个 Worker 替换了一个空闲 Worker，就绪日志记录起因与发布后的热池 Worker 数，超出常驻名额的按需启动同样记录
+// activateAccountWorker 将 pending Worker 发布到热池并释放 account.startupMu
+// replacing 为 true 或发布后超出常驻目标时，就绪日志记录触发原因与当前热池占用
 func activateAccountWorker(preparer *accountWorkerPreparer, replacing bool) error {
 	if !preparer.pending {
 		return nil
@@ -1454,7 +1558,6 @@ func activateAccountWorker(preparer *accountWorkerPreparer, replacing bool) erro
 		}
 	}
 	preparer.account.worker = preparer.worker
-	preparer.account.bootstrapModel = preparer.bootstrapModel
 	if preparer.ownsLease {
 		preparer.account.runtimeLease = preparer.runtimeLease
 	}
@@ -1476,13 +1579,13 @@ func activateAccountWorker(preparer *accountWorkerPreparer, replacing bool) erro
 		attrs = append(attrs, "trigger", trigger, "workers", fmt.Sprintf("%d/%d", warm, preparer.manager.activeLimit()))
 	}
 	preparer.manager.requests.logStage(label, "INFO", api.LogStage{Name: "WAA Worker 启动", State: "completed"}, "WAA Worker 就绪",
-		append(attrs, "page_model", preparer.bootstrapModel, "pid", preparer.worker.State().PID, "duration", time.Since(preparer.startedAt))...)
+		append(attrs, "page_model", preparer.pageModel, "pid", preparer.worker.State().PID, "duration", time.Since(preparer.startedAt))...)
 	preparer.pending = false
 	preparer.account.startupMu.Unlock()
 	return nil
 }
 
-// discardAccountWorker 关闭尚未发布的 Worker
+// discardAccountWorker 关闭未发布的 pending Worker、释放 account.startupMu 并记录启动取消日志
 func discardAccountWorker(preparer *accountWorkerPreparer) error {
 	if !preparer.pending {
 		return nil
@@ -1492,7 +1595,7 @@ func discardAccountWorker(preparer *accountWorkerPreparer) error {
 	label := preparer.account.label
 	preparer.account.mu.Unlock()
 	preparer.manager.requests.logStage(label, "WARN", api.LogStage{Name: "WAA Worker 启动", State: "cancelled"}, "WAA Worker 启动已取消",
-		"page_model", preparer.bootstrapModel, "duration", time.Since(preparer.startedAt))
+		"page_model", preparer.pageModel, "duration", time.Since(preparer.startedAt))
 	return cleanupErr
 }
 
@@ -1529,6 +1632,7 @@ func (account *accountWorker) closeUnlocked(worker *aistudio.NativeWorker) error
 	return err
 }
 
+// accountWorkerCleanupPending 判断账户是否仍有未释放的 Worker 或 runtime 租约；调用方必须持有 account.mu
 func accountWorkerCleanupPending(account *accountWorker) bool {
 	if account.cleanupWorker != nil || account.cleanupLease != nil || account.worker == nil && account.runtimeLease != nil {
 		return true
@@ -1581,6 +1685,16 @@ func (manager *accountWorkerManager) victimReserved(accountID string) bool {
 
 // idleWarmVictimFor 选择空闲热 Worker，优先冷却中的账户，其次最久未用；coolingOnly 时只返回冷却中的账户
 func (manager *accountWorkerManager) idleWarmVictimFor(excludeID string, modelID string, coolingOnly bool) string {
+	return manager.idleWarmVictimMinCooldown(excludeID, modelID, coolingOnly, 0)
+}
+
+// idleWarmVictimMinCooldown 选择空闲热 Worker；minCooling 大于 0 时仅将剩余冷却超过该时长的账户视为冷却
+func (manager *accountWorkerManager) idleWarmVictimMinCooldown(
+	excludeID string,
+	modelID string,
+	coolingOnly bool,
+	minCooling time.Duration,
+) string {
 	warm := manager.WarmAccountIDs()
 	var selected string
 	var selectedUsed time.Time
@@ -1605,7 +1719,8 @@ func (manager *accountWorkerManager) idleWarmVictimFor(excludeID string, modelID
 		if busy {
 			continue
 		}
-		cooling := manager.pool.AccountCoolingDown(accountID, modelID)
+		until := manager.pool.AccountCooldownUntil(accountID, modelID)
+		cooling := !until.IsZero() && (minCooling <= 0 || time.Until(until) > minCooling)
 		if coolingOnly && !cooling {
 			continue
 		}
@@ -1637,7 +1752,9 @@ func (manager *accountWorkerManager) evictIdleWorker(ctx context.Context, accoun
 	return true, errors.Join(resetErr, releaseErr)
 }
 
-// ensureWorker 返回账户就绪的 Worker，没有时在峰值上限内启动，满额时替换空闲的其他账户 Worker；warmOnly 为 true 时只在常驻名额未满时启动，不替换其他账户的 Worker；ctx 没有账户租约时先取得同一账户的租约
+// ensureWorker 返回账户就绪的 Worker；无就绪实例时在峰值上限内启动，满额时替换空闲热 Worker
+// - warmOnly 为 true 时仅在常驻名额未满时启动，不驱逐其他账户 Worker
+// - waitForOpening 为 false 时遇同账户正在启动或满额直接返回哨兵错误，ctx 缺租约时自动获取
 func (manager *accountWorkerManager) ensureWorker(
 	ctx context.Context,
 	accountID string,
@@ -1652,10 +1769,6 @@ func (manager *accountWorkerManager) ensureWorker(
 		cancel()
 	}()
 	ctx = workerCtx
-	bootstrapModel, err := manager.pool.BootstrapModel(accountID)
-	if err != nil {
-		return nil, err
-	}
 	if _, leased := aistudio.AccountLeaseFromContext(ctx); !leased {
 		lease, err := manager.pool.AcquireFor(ctx, aistudio.AccountSelection{AccountID: accountID})
 		if err != nil {
@@ -1684,7 +1797,7 @@ func (manager *accountWorkerManager) ensureWorker(
 				continue
 			}
 		}
-		preparer, ready, err := manager.readyWorker(accountID, bootstrapModel)
+		preparer, ready, err := manager.readyWorker(accountID)
 		if err != nil {
 			manager.rebalanceMu.Unlock()
 			return nil, err
@@ -1727,24 +1840,24 @@ func (manager *accountWorkerManager) ensureWorker(
 		reservation := manager.startup.reserve(accountID)
 		manager.rebalanceMu.Unlock()
 		return manager.detachStartup(context.WithValue(ctx, startupReservationKey{}, reservation), func(ctx context.Context) (*accountWorkerPreparer, error) {
-			return manager.openWorker(ctx, accountID, modelID, bootstrapModel, opening, reservation, victim)
+			return manager.openWorker(ctx, accountID, modelID, opening, reservation, victim)
 		})
 	}
 }
 
-// openWorker 在已登记的启动占位上启动账户 Worker 并发布到热池；victim 不为空时峰值已满，先回收一个空闲 Worker 再发布，victim 在回收前变忙时改选其他空闲 Worker；返回前结束占位
+// openWorker 在已登记的 openings 占位上启动并发布 Worker，返回前总是清理占位并唤醒调度
+// victim 非空表示峰值已满，须先回收该空闲 Worker（变忙时重选）再发布新 Worker
 func (manager *accountWorkerManager) openWorker(
 	ctx context.Context,
 	accountID string,
 	modelID string,
-	bootstrapModel string,
 	opening chan struct{},
 	reservation *startupReservation,
 	victim string,
 ) (*accountWorkerPreparer, error) {
 	defer reservation.release()
 	replacing := victim != ""
-	preparer, err := manager.startAuthenticatedWorker(ctx, accountID, bootstrapModel)
+	preparer, err := manager.startAuthenticatedWorker(ctx, accountID)
 	if err == nil && replacing {
 		victim, err = manager.evictForOpening(ctx, accountID, modelID, victim)
 	}
@@ -1848,7 +1961,6 @@ type workerStartup struct {
 	err  error
 }
 
-// finished 返回启动是否已经结束
 func (startup *workerStartup) finished() bool {
 	select {
 	case <-startup.done:
@@ -1858,7 +1970,8 @@ func (startup *workerStartup) finished() bool {
 	}
 }
 
-// startWorker 运行 Worker 启动 run：early 为 false 时等到启动结束才返回；为 true 时 run 调用 ctx 中的页面就绪回调后即返回，此时租约已可上传附件，取 proof 要等 startup.done
+// startWorker 异步执行 Worker 启动 run 并返回结果句柄
+// early 为 true 时在页面就绪回调触发后即返回（可提前上传附件），取 proof 前须再等 startup.done
 func startWorker(ctx context.Context, early bool, run func(context.Context) error) *workerStartup {
 	startup := &workerStartup{done: make(chan struct{})}
 	ready := make(chan struct{})
@@ -1898,8 +2011,9 @@ func (manager *accountWorkerManager) awaitStartup(ctx context.Context, lease *ai
 	}
 }
 
-// startAuthenticatedWorker 在启动锁释放后恢复同一账户的认证
-func (manager *accountWorkerManager) startAuthenticatedWorker(ctx context.Context, accountID, model string) (*accountWorkerPreparer, error) {
+// startAuthenticatedWorker 刷新即将到期的 DBSC 会话并冷启动 Worker
+// 启动遇明确认证失败时在释放启动锁后执行一次认证恢复并重试启动，仍失败则标记 authHandled 避免上层重复续签
+func (manager *accountWorkerManager) startAuthenticatedWorker(ctx context.Context, accountID string) (*accountWorkerPreparer, error) {
 	lease, leased := aistudio.AccountLeaseFromContext(ctx)
 	if !leased {
 		var err error
@@ -1921,7 +2035,7 @@ func (manager *accountWorkerManager) startAuthenticatedWorker(ctx context.Contex
 	}
 	started := err == nil
 	if started {
-		worker, err = manager.startReservedWorker(ctx, accountID, model)
+		worker, err = manager.startReservedWorker(ctx, accountID)
 	}
 	if denial := aistudio.RestrictionDenial(err); denial != nil {
 		return nil, errors.Join(err, manager.pool.MarkRestricted(accountID, denial))
@@ -1932,7 +2046,7 @@ func (manager *accountWorkerManager) startAuthenticatedWorker(ctx context.Contex
 	if manager.refresher != nil {
 		recoverCtx := context.WithValue(ctx, workerStartupRenewalKey{}, true)
 		if recoverErr := manager.refresher.Recover(recoverCtx, err, generation); recoverErr == nil {
-			worker, err = manager.startReservedWorker(context.WithValue(ctx, workerReloadKey{}, started), accountID, model)
+			worker, err = manager.startReservedWorker(context.WithValue(ctx, workerReloadKey{}, started), accountID)
 			if err == nil {
 				return worker, nil
 			}
@@ -1965,7 +2079,8 @@ func (manager *accountWorkerManager) withoutOpening(accountIDs []string) ([]stri
 	return result, pending
 }
 
-// StartPrewarm 启动有界预热并在当前可用账户完成后返回
+// StartPrewarm 启动异步有界预热并返回首个结果通道（已有预热进行中时直接返回）
+// 通道在首个 Worker 就绪、预热完成或无可用账户失败时收到结果并关闭
 func (manager *accountWorkerManager) StartPrewarm(ctx context.Context) <-chan error {
 	first := make(chan error, 1)
 	manager.mu.RLock()
@@ -2006,7 +2121,139 @@ type temporaryPageKey struct{}
 // startupReservationKey 是 context 中常驻或按需启动的启动名额预约的键，启动取得名额后结束预约
 type startupReservationKey struct{}
 
-// fillWarm 逐个补足常驻 Worker：候选账户的目录就绪后启动，上一个 Worker 启动结束后再分类候选并启动下一个
+var lookupEgress = egress.Lookup
+
+const (
+	egressNavIPTTL         = 5 * time.Minute
+	egressNavLookupTimeout = 3 * time.Second
+)
+
+var egressNavIPFailTTL = 30 * time.Second
+
+type egressNavIPCache struct {
+	ip      string
+	expires time.Time
+}
+
+// egressNavGate 串行化预热阶段同一出口公网 IP 的 AI Studio 页面导航，不同出口 IP 互不阻塞
+// mu 保护 slots、ips（成功按 egressNavIPTTL、失败按 egressNavIPFailTTL 缓存）与 inflight（合并同代理并发出口 IP 查询）
+type egressNavGate struct {
+	mu       sync.Mutex
+	slots    map[string]chan struct{}
+	ips      map[string]egressNavIPCache
+	inflight map[string]chan struct{}
+}
+
+func (g *egressNavGate) resolveIP(ctx context.Context, proxy string) string {
+	key := strings.TrimSpace(proxy)
+	for {
+		now := time.Now()
+		g.mu.Lock()
+		if cached, ok := g.ips[key]; ok && now.Before(cached.expires) {
+			g.mu.Unlock()
+			return cached.ip
+		}
+		if wait, ok := g.inflight[key]; ok {
+			g.mu.Unlock()
+			select {
+			case <-wait:
+				continue
+			case <-ctx.Done():
+				return ""
+			}
+		}
+		if g.inflight == nil {
+			g.inflight = make(map[string]chan struct{})
+		}
+		wait := make(chan struct{})
+		g.inflight[key] = wait
+		g.mu.Unlock()
+
+		lookupCtx, cancel := context.WithTimeout(ctx, egressNavLookupTimeout)
+		exit, err := lookupEgress(lookupCtx, key)
+		cancel()
+		ip := ""
+		if err == nil {
+			ip = strings.TrimSpace(exit.IP)
+		}
+		g.mu.Lock()
+		if g.ips == nil {
+			g.ips = make(map[string]egressNavIPCache)
+		}
+		if ip != "" {
+			g.ips[key] = egressNavIPCache{ip: ip, expires: time.Now().Add(egressNavIPTTL)}
+		} else if ctx.Err() == nil {
+			g.ips[key] = egressNavIPCache{ip: "", expires: time.Now().Add(egressNavIPFailTTL)}
+		}
+		delete(g.inflight, key)
+		close(wait)
+		g.mu.Unlock()
+		return ip
+	}
+}
+
+func (g *egressNavGate) acquire(ctx context.Context, proxy string, resolveIP bool) (func(), error) {
+	key := "proxy:" + strings.TrimSpace(proxy)
+	if resolveIP {
+		if ip := g.resolveIP(ctx, proxy); ip != "" {
+			key = "ip:" + ip
+		}
+	}
+	g.mu.Lock()
+	if g.slots == nil {
+		g.slots = make(map[string]chan struct{})
+	}
+	slot := g.slots[key]
+	if slot == nil {
+		slot = make(chan struct{}, 1)
+		g.slots[key] = slot
+	}
+	g.mu.Unlock()
+	select {
+	case slot <- struct{}{}:
+		var once sync.Once
+		return func() { once.Do(func() { <-slot }) }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func (manager *accountWorkerManager) accountProxy(accountID string) string {
+	manager.mu.RLock()
+	account := manager.accounts[accountID]
+	manager.mu.RUnlock()
+	if account == nil {
+		return ""
+	}
+	account.mu.Lock()
+	defer account.mu.Unlock()
+	return strings.TrimSpace(account.config.Proxy)
+}
+
+func (manager *accountWorkerManager) hasMultipleAccountProxies() bool {
+	manager.mu.RLock()
+	accounts := make([]*accountWorker, 0, len(manager.accounts))
+	for _, account := range manager.accounts {
+		accounts = append(accounts, account)
+	}
+	manager.mu.RUnlock()
+	first := ""
+	hasFirst := false
+	for _, account := range accounts {
+		account.mu.Lock()
+		proxy := strings.TrimSpace(account.config.Proxy)
+		account.mu.Unlock()
+		if !hasFirst {
+			first = proxy
+			hasFirst = true
+		} else if proxy != first {
+			return true
+		}
+	}
+	return false
+}
+
+// fillWarm 按启动并发上限并行补足常驻 Worker，首个就绪后立即通知 first；调用方须先持有 fillMu，结束时释放
 func (manager *accountWorkerManager) fillWarm(ctx context.Context, first chan<- error, cleanup func()) {
 	startedAt := time.Now()
 	defer cleanup()
@@ -2039,6 +2286,16 @@ func (manager *accountWorkerManager) fillWarm(ctx context.Context, first chan<- 
 		failures.Add(result.accountID, result.err)
 		failedAccounts[result.accountID] = struct{}{}
 	}
+	waitResult := func() {
+		timer := time.NewTimer(100 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+		case result := <-results:
+			collect(result)
+		case <-timer.C:
+		}
+		timer.Stop()
+	}
 	defer func() {
 		for len(starting) > 0 {
 			collect(<-results)
@@ -2059,26 +2316,32 @@ func (manager *accountWorkerManager) fillWarm(ctx context.Context, first chan<- 
 			notify(nil)
 			return
 		}
-		if len(starting) > 0 {
-			timer := time.NewTimer(100 * time.Millisecond)
-			select {
-			case <-ctx.Done():
-			case result := <-results:
-				collect(result)
-			case <-timer.C:
-			}
-			timer.Stop()
-			continue
-		}
 		opening := manager.openingCount()
-		launch := min(1, limit-len(warm)-opening)
+		inFlight := max(opening, len(starting))
+		concurrency := max(1, manager.startup.currentLimit())
+		launch := min(limit-len(warm)-inFlight, concurrency-inFlight)
+		if launch <= 0 {
+			if len(starting) > 0 {
+				waitResult()
+				continue
+			}
+			if opening > 0 {
+				if len(warm) > 0 {
+					notify(nil)
+				}
+				if err := waitScheduling(ctx, nil, 100*time.Millisecond); err != nil {
+					notify(errors.Join(failures.Join(warmAccountError), err))
+				}
+				continue
+			}
+		}
 		groups, err := manager.classifyBootstrapCandidates(ctx, warm)
 		var runtimeBusyErr error
 		if err != nil {
 			failures.Add("", err)
 		} else {
-			groups.StandbyReady = excludeAccountIDs(groups.StandbyReady, failedAccounts)
-			groups.StandbyBusy = excludeAccountIDs(groups.StandbyBusy, failedAccounts)
+			groups.StandbyReady = excludeAccountIDs(excludeAccountIDs(groups.StandbyReady, failedAccounts), starting)
+			groups.StandbyBusy = excludeAccountIDs(excludeAccountIDs(groups.StandbyBusy, failedAccounts), starting)
 			var readyBusyErr, standbyBusyErr error
 			groups.StandbyReady, readyBusyErr = manager.runtimeAvailable(groups.StandbyReady)
 			groups.StandbyBusy, standbyBusyErr = manager.runtimeAvailable(groups.StandbyBusy)
@@ -2087,17 +2350,29 @@ func (manager *accountWorkerManager) fillWarm(ctx context.Context, first chan<- 
 		pendingBusy := err == nil && len(groups.StandbyBusy) > 0
 		if err == nil {
 			ready := groups.StandbyReady[:max(0, min(launch, len(groups.StandbyReady)))]
+			resolveIP := len(ready) > 0 && manager.hasMultipleAccountProxies()
 			for _, accountID := range ready {
 				starting[accountID] = struct{}{}
 				launched++
+				proxy := manager.accountProxy(accountID)
+				if resolveIP {
+					go manager.egressNav.resolveIP(ctx, proxy)
+				}
+				warmCtx := camoufoxnative.WithPrewarmNavigateGate(ctx, func(navCtx context.Context) (func(), error) {
+					return manager.egressNav.acquire(navCtx, proxy, resolveIP)
+				})
 				go func() {
-					_, err := manager.Worker(ctx, accountID, "")
+					_, err := manager.Worker(warmCtx, accountID, "")
 					results <- warmResult{accountID: accountID, err: err}
 				}()
 			}
 			if len(ready) > 0 {
 				continue
 			}
+		}
+		if len(starting) > 0 {
+			waitResult()
+			continue
 		}
 		if pendingBusy {
 			if err := waitScheduling(ctx, nil, 100*time.Millisecond); err != nil {
@@ -2144,7 +2419,6 @@ func (manager *accountWorkerManager) fillWarm(ctx context.Context, first chan<- 
 	}
 }
 
-// openingCount 返回正在启动的账户 Worker 数
 func (manager *accountWorkerManager) openingCount() int {
 	manager.rebalanceMu.Lock()
 	defer manager.rebalanceMu.Unlock()
@@ -2176,7 +2450,7 @@ func (manager *accountWorkerManager) waitPrewarm() {
 	manager.fillMu.Unlock()
 }
 
-// Close 关闭全部账户 worker
+// Close 取消生命周期并关闭全部账户 Worker；须先释放 manager.mu 再等待续签、预热与各账户停机
 func (manager *accountWorkerManager) Close() error {
 	manager.mu.Lock()
 	if manager.closed {

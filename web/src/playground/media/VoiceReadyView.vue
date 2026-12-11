@@ -5,7 +5,6 @@ import ThinkingOrb from '@/playground/ui/ThinkingOrb.vue'
 import UiIcon from '@/playground/ui/UiIcon.vue'
 import { copyToClipboard } from '../clipboard'
 
-// VoiceReadyView 是声音创建完成的界面：名称、说明与使用、复制 ID、再创建一个声音三个操作
 withDefaults(
   defineProps<{
     name: string

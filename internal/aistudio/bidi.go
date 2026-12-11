@@ -41,6 +41,20 @@ type BidiTranscriptionConfig struct {
 	LanguageCodes    []string `json:"language_codes,omitempty"`
 	CustomVocabulary []string `json:"custom_vocabulary,omitempty"`
 	Smart            bool     `json:"smart,omitempty"`
+	SourceText       string   `json:"source_text,omitempty"`
+	WordTimestamps   bool     `json:"word_timestamps,omitempty"`
+	SpeakerLabels    bool     `json:"speaker_labels,omitempty"`
+}
+
+// BidiAutomaticActivityDetection 表示实时输入的自动语音活动检测参数
+// 约束：StartOfSpeechSensitivity 与 EndOfSpeechSensitivity 取 0（默认）、1（高）或 2（低）
+// PrefixPaddingMS 与 SilenceDurationMS 单位为毫秒
+type BidiAutomaticActivityDetection struct {
+	Disabled                 bool   `json:"disabled,omitempty"`
+	StartOfSpeechSensitivity int64  `json:"start_of_speech_sensitivity,omitempty"`
+	PrefixPaddingMS          *int64 `json:"prefix_padding_ms,omitempty"`
+	EndOfSpeechSensitivity   int64  `json:"end_of_speech_sensitivity,omitempty"`
+	SilenceDurationMS        *int64 `json:"silence_duration_ms,omitempty"`
 }
 
 // BidiContextWindow 表示 Live 会话的滑动上下文窗口，上下文达到 TriggerTokens 时缩减到 TargetTokens
@@ -55,7 +69,8 @@ var bidiMediaResolutions = map[string]int64{"low": 1, "medium": 2, "high": 3}
 // bidiThinkingLevels 是 Live setup 思考档位的取值与上游编号
 var bidiThinkingLevels = map[string]int64{"low": 1, "medium": 2, "high": 3, "minimal": 4}
 
-// bidiSpeechConfig 编码 SpeechConfig：voice_ 与 voicekey_ 开头的自定义声音写入 VoiceConfig field 5，其余为预置音色，voice 为空且 language 非空时返回 [null, language]
+// bidiSpeechConfig 编码 SpeechConfig：[voiceConfig, language?]
+// voice_ 与 voicekey_ 开头的自定义音色写 VoiceConfig field 5，其余为预置音色；仅 language 时返回 [null, language]
 func bidiSpeechConfig(voice, language string) []any {
 	voice = strings.TrimPrefix(voice, "voices/")
 	var config []any
@@ -76,7 +91,8 @@ func bidiSpeechConfig(voice, language string) []any {
 }
 
 // BidiRequest 定义一条双向实时会话
-// 约束：TurnCoverage 取 0（不发送）、1（只含活动）、2（含全部输入）或 3（含音频活动与全部视频）
+// 约束：ActivityHandling 取 0（不发送）、1（开始活动打断）或 2（不打断）
+// TurnCoverage 取 0（不发送）、1（只含活动）、2（含全部输入）或 3（含音频活动与全部视频）
 type BidiRequest struct {
 	Model string
 	Mode  BidiMode
@@ -88,16 +104,20 @@ type BidiRequest struct {
 	SystemInstruction string
 	Voice             string
 	// LanguageCode 是对话模型的语音 BCP-47 语言代码
-	LanguageCode             string
-	MediaResolution          string
-	ThinkingLevel            string
-	ContextWindow            *BidiContextWindow
-	GoogleSearch             bool
-	ProactiveAudio           bool
-	ProactiveVideo           bool
-	AffectiveDialog          bool
-	TurnCoverage             int64
-	AccountID                string
+	LanguageCode                      string
+	MediaResolution                   string
+	ThinkingLevel                     string
+	ContextWindow                     *BidiContextWindow
+	AutomaticActivityDetection        *BidiAutomaticActivityDetection
+	ActivityHandling                  int64
+	InterimTranscriptTimestampEnabled bool
+	GoogleSearch                      bool
+	ProactiveAudio                    bool
+	ProactiveVideo                    bool
+	AffectiveDialog                   bool
+	TurnCoverage                      int64
+	SessionResumption                 bool
+	AccountID                         string
 	AllowedAccountIDs        []string
 	SessionToken             string
 	ModelAccessScope         string
@@ -148,9 +168,13 @@ func validateLiveVariant(request BidiRequest) error {
 	if request.variant != bidiVariantConversation && (len(request.Tools) > 0 || request.GoogleSearch) {
 		return fmt.Errorf("%w: 模型 %s 不支持 tools", ErrInvalidArgument, request.Model)
 	}
-	if request.variant != bidiVariantConversation && (request.MediaResolution != "" || request.ThinkingLevel != "" || request.ContextWindow != nil ||
+	if request.variant == bidiVariantTranslation && (request.MediaResolution != "" || request.ThinkingLevel != "" || request.ContextWindow != nil ||
 		request.ProactiveAudio || request.ProactiveVideo || request.AffectiveDialog || request.TurnCoverage != 0) {
 		return fmt.Errorf("%w: 模型 %s 不支持 media_resolution、thinking_level、context_window_compression、proactive_audio、proactive_video、enable_affective_dialog 与 turn_coverage", ErrInvalidArgument, request.Model)
+	}
+	if request.variant == bidiVariantTranscription && (request.ThinkingLevel != "" ||
+		request.ProactiveAudio || request.ProactiveVideo || request.AffectiveDialog || request.TurnCoverage != 0) {
+		return fmt.Errorf("%w: 模型 %s 不支持 thinking_level、proactive_audio、proactive_video、enable_affective_dialog 与 turn_coverage", ErrInvalidArgument, request.Model)
 	}
 	if request.variant == bidiVariantTranscription && request.Voice != "" {
 		return fmt.Errorf("%w: 模型 %s 不支持 voice", ErrInvalidArgument, request.Model)
@@ -175,9 +199,6 @@ func validateLiveVariant(request BidiRequest) error {
 			}
 		}
 	}
-	if request.variant == bidiVariantTranscription && request.SystemInstruction != "" {
-		return fmt.Errorf("%w: 模型 %s 不支持 system_instruction", ErrInvalidArgument, request.Model)
-	}
 	switch request.variant {
 	case bidiVariantTranslation:
 		if output == "text" {
@@ -187,7 +208,7 @@ func validateLiveVariant(request BidiRequest) error {
 			return fmt.Errorf("%w: 模型 %s 需要 translation.target_language_code", ErrInvalidArgument, request.Model)
 		}
 	case bidiVariantTranscription:
-		if output != "text" {
+		if output != "" && output != "text" {
 			return fmt.Errorf("%w: 模型 %s 的 output_modalities 必须是 [text]", ErrInvalidArgument, request.Model)
 		}
 	default:
@@ -242,7 +263,7 @@ const (
 	BidiEventError BidiEventKind = "error"
 )
 
-// BidiTranscription 保存实时转写字段
+// BidiTranscription 保存实时转写字段，DurationMS 单位为毫秒
 type BidiTranscription struct {
 	Text         string `json:"text"`
 	Finished     bool   `json:"finished,omitempty"`
@@ -267,7 +288,10 @@ type BidiEvent struct {
 	Err      error           `json:"-"`
 }
 
-// EncodeBidiSetupRequest 编码 Live 或 Robotics 的已验证 setup 帧，系统指令按 clientSystemText 改写
+// EncodeBidiSetupRequest 编码 Live 或 Robotics 的 setup 帧，见 docs/protocol.md「Live 与 Robotics WebSocket」
+// 外层为 [..., proof(field 6), setup(field 7)]；setup 槽位：0 model、1 generationConfig、2 system、
+// 3 tools、5 realtimeInputConfig、6 sessionResumption、7 contextWindow、9/10 input/outputTranscription、
+// 11 proactivity、15 clientMetadata(timezone)；系统指令按 clientSystemText 改写
 func EncodeBidiSetupRequest(request BidiRequest, runtime RequestContext) ([]byte, int, string, error) {
 	request.SystemInstruction = clientSystemText(request.SystemInstruction)
 	model := strings.TrimPrefix(strings.TrimSpace(request.Model), "models/")
@@ -284,7 +308,8 @@ func EncodeBidiSetupRequest(request BidiRequest, runtime RequestContext) ([]byte
 		}
 		switch request.variant {
 		case bidiVariantTranslation:
-			// 官网实时翻译 setup：无思考与 MediaResolution，选了音色时 field 16 为带目标语言的 SpeechConfig，field 31 为 TranslationConfig
+			// 官网实时翻译 setup：无思考与 MediaResolution
+			// 选音色时 field 16 为带目标语言的 SpeechConfig，field 31 为 TranslationConfig
 			conversation = false
 			configuration = make([]any, 31)
 			configuration[13] = int64(0)
@@ -349,7 +374,7 @@ func EncodeBidiSetupRequest(request BidiRequest, runtime RequestContext) ([]byte
 	}
 	if sessionToken := strings.TrimSpace(request.SessionToken); sessionToken != "" {
 		setup[6] = []any{sessionToken}
-	} else if conversation {
+	} else if conversation || request.SessionResumption {
 		setup[6] = []any{}
 	}
 	if conversation {
@@ -359,28 +384,21 @@ func EncodeBidiSetupRequest(request BidiRequest, runtime RequestContext) ([]byte
 			window.TargetTokens = cmp.Or(custom.TargetTokens, window.TargetTokens)
 		}
 		setup[7] = []any{window.TriggerTokens, []any{window.TargetTokens}}
+	} else if request.variant == bidiVariantTranscription && request.ContextWindow != nil {
+		window := *request.ContextWindow
+		if window.TriggerTokens > 0 || window.TargetTokens > 0 {
+			var sliding []any
+			if window.TargetTokens > 0 {
+				sliding = []any{window.TargetTokens}
+			}
+			setup[7] = []any{window.TriggerTokens, sliding}
+		}
 	}
-	setup[9] = []any{}
-	if config := request.Transcription; config != nil && (len(config.LanguageCodes) > 0 || len(config.CustomVocabulary) > 0 || config.Smart) {
-		// AudioTranscriptionConfig field 7、8、9 为 custom vocabulary、language codes 与 mode，mode 2 为 Smart transcription
-		transcription := make([]any, 9)
-		if len(config.CustomVocabulary) > 0 {
-			transcription[6] = append([]string(nil), config.CustomVocabulary...)
-		}
-		if len(config.LanguageCodes) > 0 {
-			transcription[7] = append([]string(nil), config.LanguageCodes...)
-		}
-		if config.Smart {
-			transcription[8] = int64(2)
-		}
-		for transcription[len(transcription)-1] == nil {
-			transcription = transcription[:len(transcription)-1]
-		}
-		setup[9] = transcription
-	}
+	setup[9] = encodeBidiTranscriptionConfig(request.Transcription)
 	setup[10] = []any{}
 	if request.ProactiveAudio || request.ProactiveVideo {
-		// BidiGenerateContentSetup field 12 为 ProactivityConfig，field 1 为 Proactive audio，field 2 为 Proactive video
+		// BidiGenerateContentSetup field 12 为 ProactivityConfig
+		// field 1 为 Proactive audio，field 2 为 Proactive video
 		proactivity := []any{nil, int64(1)}
 		if request.ProactiveAudio {
 			proactivity[0] = int64(1)
@@ -390,9 +408,9 @@ func EncodeBidiSetupRequest(request BidiRequest, runtime RequestContext) ([]byte
 		}
 		setup[11] = proactivity
 	}
-	if request.TurnCoverage != 0 {
-		// BidiGenerateContentSetup field 6 为 RealtimeInputConfig，field 4 为 turn coverage
-		setup[5] = []any{nil, nil, nil, request.TurnCoverage}
+	if realtimeInputConfig := encodeBidiRealtimeInputConfig(request); len(realtimeInputConfig) > 0 {
+		// BidiGenerateContentSetup field 6 为 RealtimeInputConfig
+		setup[5] = realtimeInputConfig
 	}
 	if timezone := strings.TrimSpace(runtime.Timezone); timezone != "" {
 		setup[15] = []any{nil, nil, nil, nil, []any{timezone}}
@@ -439,6 +457,85 @@ func validateBidiText(text string) error {
 	return nil
 }
 
+// encodeBidiTranscriptionConfig 编码 setup field 10 的 AudioTranscriptionConfig
+// field 4..9 依次为 sourceText、wordTimestamp、diarization、customVocabulary、languageCodes、mode
+func encodeBidiTranscriptionConfig(config *BidiTranscriptionConfig) []any {
+	if config == nil {
+		return []any{}
+	}
+	wire := make([]any, 9)
+	if config.SourceText != "" {
+		wire[3] = config.SourceText
+	}
+	if config.WordTimestamps {
+		wire[4] = int64(1)
+	}
+	if config.SpeakerLabels {
+		wire[5] = int64(1)
+	}
+	if len(config.CustomVocabulary) > 0 {
+		wire[6] = append([]string(nil), config.CustomVocabulary...)
+	}
+	if len(config.LanguageCodes) > 0 {
+		wire[7] = append([]string(nil), config.LanguageCodes...)
+	}
+	if config.Smart {
+		wire[8] = int64(2)
+	}
+	for len(wire) > 0 && wire[len(wire)-1] == nil {
+		wire = wire[:len(wire)-1]
+	}
+	if len(wire) == 0 {
+		return []any{}
+	}
+	return wire
+}
+
+// encodeBidiRealtimeInputConfig 编码 setup field 6 的 RealtimeInputConfig
+// field 1 为 AutomaticActivityDetection（2 disabled、3 起始灵敏度、4 前缀填充毫秒、5 结束灵敏度、6 静音毫秒）
+// field 3 activityHandling、4 turnCoverage、5 interimTranscriptTimestampEnabled
+func encodeBidiRealtimeInputConfig(request BidiRequest) []any {
+	var aad []any
+	if config := request.AutomaticActivityDetection; config != nil {
+		aad = make([]any, 6)
+		if config.Disabled {
+			aad[1] = int64(1)
+		}
+		if config.StartOfSpeechSensitivity != 0 {
+			aad[2] = config.StartOfSpeechSensitivity
+		}
+		if config.PrefixPaddingMS != nil {
+			aad[3] = *config.PrefixPaddingMS
+		}
+		if config.EndOfSpeechSensitivity != 0 {
+			aad[4] = config.EndOfSpeechSensitivity
+		}
+		if config.SilenceDurationMS != nil {
+			aad[5] = *config.SilenceDurationMS
+		}
+		for len(aad) > 0 && aad[len(aad)-1] == nil {
+			aad = aad[:len(aad)-1]
+		}
+	}
+	wire := make([]any, 5)
+	if len(aad) > 0 {
+		wire[0] = aad
+	}
+	if request.ActivityHandling != 0 {
+		wire[2] = request.ActivityHandling
+	}
+	if request.TurnCoverage != 0 {
+		wire[3] = request.TurnCoverage
+	}
+	if request.InterimTranscriptTimestampEnabled {
+		wire[4] = int64(1)
+	}
+	for len(wire) > 0 && wire[len(wire)-1] == nil {
+		wire = wire[:len(wire)-1]
+	}
+	return wire
+}
+
 // validateBidiMedia 校验实时媒体输入非空且为 16 kHz PCM 音频或 JPEG 图像
 func validateBidiMedia(mimeType string, data []byte) error {
 	if len(data) == 0 {
@@ -466,7 +563,7 @@ func validateBidiToolResponses(results []FunctionResult) error {
 	return nil
 }
 
-// EncodeBidiTextRequest 编码官网文本输入帧
+// EncodeBidiTextRequest 编码客户端文本输入帧（wire[2] realtimeInput field 5，wire[5] WAA proof）
 func EncodeBidiTextRequest(text string) ([]byte, int, string, error) {
 	if err := validateBidiText(text); err != nil {
 		return nil, 0, "", err
@@ -477,7 +574,7 @@ func EncodeBidiTextRequest(text string) ([]byte, int, string, error) {
 	return body, proofAt, "", nil
 }
 
-// EncodeBidiMediaRequest 编码官网实时音频或图像输入帧
+// EncodeBidiMediaRequest 编码客户端实时媒体帧（audio/pcm 写 realtimeInput[1]，image/jpeg 写 [3]）
 func EncodeBidiMediaRequest(mimeType string, data []byte) ([]byte, int, string, error) {
 	mimeType = strings.TrimSpace(mimeType)
 	if err := validateBidiMedia(mimeType, data); err != nil {
@@ -498,7 +595,7 @@ func EncodeBidiMediaRequest(mimeType string, data []byte) ([]byte, int, string, 
 	return body, proofAt, "", nil
 }
 
-// EncodeBidiMediaEndRequest 编码官网实时媒体结束帧
+// EncodeBidiMediaEndRequest 编码客户端实时媒体结束帧（realtimeInput field 3 = 1）
 func EncodeBidiMediaEndRequest() ([]byte, int, string, error) {
 	wire := make([]any, 6)
 	wire[2] = []any{nil, nil, int64(1)}
@@ -506,7 +603,23 @@ func EncodeBidiMediaEndRequest() ([]byte, int, string, error) {
 	return body, proofAt, "", nil
 }
 
-// EncodeBidiToolResponseRequest 编码官网函数响应帧
+// EncodeBidiActivityStartRequest 编码官网实时手动活动开始帧（realtimeInput field 6）
+func EncodeBidiActivityStartRequest() ([]byte, int, string, error) {
+	wire := make([]any, 6)
+	wire[2] = []any{nil, nil, nil, nil, nil, []any{}}
+	body, proofAt, _ := marshalWAAArray(wire, bidiProofField)
+	return body, proofAt, "", nil
+}
+
+// EncodeBidiActivityEndRequest 编码官网实时手动活动结束帧（realtimeInput field 7）
+func EncodeBidiActivityEndRequest() ([]byte, int, string, error) {
+	wire := make([]any, 6)
+	wire[2] = []any{nil, nil, nil, nil, nil, nil, []any{}}
+	body, proofAt, _ := marshalWAAArray(wire, bidiProofField)
+	return body, proofAt, "", nil
+}
+
+// EncodeBidiToolResponseRequest 编码客户端函数响应帧（wire[3] toolResponse field 2）
 func EncodeBidiToolResponseRequest(results []FunctionResult) ([]byte, int, string, error) {
 	if err := validateBidiToolResponses(results); err != nil {
 		return nil, 0, "", err
@@ -550,7 +663,7 @@ type BidiContextUpdate struct {
 	GoogleSearch      bool
 }
 
-// EncodeBidiClientContentRequest 编码官网客户端消息的 clientContent 帧，field 1 为 turns，field 2 为 turn_complete
+// EncodeBidiClientContentRequest 编码 clientContent 帧（wire[1]：field 1 turns、field 2 turn_complete）
 func EncodeBidiClientContentRequest(turns []BidiTurn, turnComplete bool) ([]byte, int, string, error) {
 	if len(turns) == 0 && !turnComplete {
 		return nil, 0, "", fmt.Errorf("%w: bidi client_content 不能为空", ErrInvalidArgument)
@@ -561,10 +674,15 @@ func EncodeBidiClientContentRequest(turns []BidiTurn, turnComplete bool) ([]byte
 		parts := make([]any, 0, len(turn.Parts))
 		for _, part := range turn.Parts {
 			if part.InlineData != nil {
-				if strings.TrimSpace(part.InlineData.MIME) == "" || len(part.InlineData.Data) == 0 {
+				if strings.TrimSpace(part.InlineData.MIME) == "" || part.InlineData.Empty() {
 					return nil, 0, "", fmt.Errorf("%w: inline data 缺少 MIME 或数据", ErrInvalidArgument)
 				}
-				encoded := base64.StdEncoding.EncodeToString(part.InlineData.Data)
+				var encoded string
+				if raw := part.InlineData.RawBase64(); raw != nil {
+					encoded = string(raw)
+				} else {
+					encoded = base64.StdEncoding.EncodeToString(part.InlineData.Bytes())
+				}
 				parts = append(parts, []any{nil, nil, []any{strings.TrimSpace(part.InlineData.MIME), encoded}})
 				bindingParts = append(bindingParts, encoded)
 				continue
@@ -591,7 +709,7 @@ func EncodeBidiClientContentRequest(turns []BidiTurn, turnComplete bool) ([]byte
 	return body, proofAt, strings.Join(bindingParts, " "), nil
 }
 
-// EncodeBidiContextUpdateRequest 编码官网客户端消息的 contextUpdate 帧，field 1 为工具列表的包装，field 3 为系统指令
+// EncodeBidiContextUpdateRequest 编码 contextUpdate 帧（wire[8]：field 1 工具包装、field 3 系统指令）
 func EncodeBidiContextUpdateRequest(update BidiContextUpdate) ([]byte, int, string, error) {
 	if update.SystemInstruction == nil && !update.UpdateTools {
 		return nil, 0, "", fmt.Errorf("%w: bidi context_update 不能为空", ErrInvalidArgument)
@@ -743,6 +861,9 @@ func parseBidiStatusPayload(raw json.RawMessage) (BidiEvent, bool, error) {
 	}, true, nil
 }
 
+// parseBidiServerMessage 解码服务端消息数组，见 docs/protocol.md「Live 与 Robotics WebSocket」
+// 槽位：1 setupComplete、2 serverContent、3 toolCall、4 toolCallCancellation、
+// 5 usage、6 goAway、7 sessionResumption
 func parseBidiServerMessage(message []json.RawMessage, evidence json.RawMessage) ([]BidiEvent, error) {
 	events := make([]BidiEvent, 0, 4)
 	if setup := rawAt(message, 1); !isJSONNull(setup) {
@@ -869,6 +990,8 @@ func parseBidiToolCallCancellation(raw json.RawMessage, evidence json.RawMessage
 	return BidiEvent{Kind: BidiEventToolCallCancellation, ToolCallIDs: ids}, nil
 }
 
+// parseBidiServerContent 解码 serverContent（message[2]）：0 modelTurn、1 turnComplete、
+// 2 interrupted、3 grounding、4 generationComplete、5/6/10 input/output/interimTranscription
 func parseBidiServerContent(raw json.RawMessage, evidence json.RawMessage) ([]BidiEvent, error) {
 	content, err := rawArray(raw, "$message[2]", evidence)
 	if err != nil {

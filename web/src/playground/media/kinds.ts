@@ -1,10 +1,8 @@
 import type { Model } from '@/types'
 import { Capability, hasCategory, hasCode } from '../catalog'
 
-// PageKind 是 Playground 的页面类型
 export type PageKind = 'chat' | 'live' | 'image' | 'video' | 'speech' | 'music'
 
-// pageRoutes 是各页面类型的新会话路径
 export const pageRoutes: Record<PageKind, string> = {
   chat: '/prompts/new_chat',
   live: '/live',
@@ -17,7 +15,7 @@ export const pageRoutes: Record<PageKind, string> = {
 // unsavedKinds 是内容不保存到历史记录的页面类型，切换模型时提示内容会丢失
 export const unsavedKinds: readonly PageKind[] = ['live', 'speech', 'music']
 
-// pageKindOf 按官网规则返回模型所属页面：能力码 26 实时、19 图片、20 视频、37 语音、53 且属音乐分类为音乐，只有实时音乐方法的模型为音乐，其余为对话
+// pageKindOf 按官网路由规则归类模型：分类 16 为音乐，优先级由高到低依次为实时、图片、视频、语音、音乐、对话
 export function pageKindOf(model: Model | undefined): PageKind {
   if (model === undefined) return 'chat'
   if (hasCode(model, Capability.LiveRoute)) return 'live'

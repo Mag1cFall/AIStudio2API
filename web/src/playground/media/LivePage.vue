@@ -69,13 +69,10 @@ const zeroConfig = computed(() => ({
   ] satisfies Example[],
 }))
 
-// liveModels 是目录中的 Live 模型，顺序沿用目录
 const liveModels = computed(() =>
   store.models.value.filter((model) => pageKindOf(model) === 'live'),
 )
-// conversation 表示当前模型是对话类 Live 模型
 const conversation = computed(() => variant.value === 'conversation')
-// zero 表示会话未开始且页面没有内容
 const zero = computed(
   () =>
     state.status === 'idle' &&
@@ -88,16 +85,11 @@ const zero = computed(
 const geminiConfig = computed(
   () => conversation.value && (currentModel.value?.id.startsWith('gemini-') ?? false),
 )
-// connected 表示会话连接中或进行中
 const connected = computed(() => state.status === 'connecting' || state.status === 'live')
-// toolsLocked 表示工具不可修改：会话进行中且模型不支持会话中更新工具
 const toolsLocked = computed(() => connected.value && !live.canUpdateTools.value)
-// can 返回模型能否使用一种能力：66 麦克风、67 摄像头、68 屏幕、78 转写中间结果
 const can = (code: number) => hasCode(currentModel.value, code)
-// inputs 与 outputs 是翻译与转录面板的段落
 const inputs = computed(inputParagraphs)
 const outputs = computed(outputParagraphs)
-// chips 是 Try the Live API 下方的入口按钮，按模型能力列出
 const chips = computed(() => {
   const items: { source: LiveSource; icon: IconName; label: string }[] = []
   if (can(Capability.LiveMicrophone))
@@ -127,7 +119,6 @@ const streamButtons = computed(() => {
     })
   return items
 })
-// tools 是 Tools 菜单中的 Live 工具
 const tools = computed(() => [
   {
     id: 'functionCalling' as const,
@@ -136,25 +127,20 @@ const tools = computed(() => [
   },
   { id: 'googleSearch' as const, label: t('pg.googleSearch'), icon: 'google' as IconName },
 ])
-// enabledTools 是已开启并显示为标签的工具
 const enabledTools = computed(() => tools.value.filter((tool) => state.settings[tool.id]))
 // handset 与官网一致，768 px 及以下 Tools 只显示图标，已启用的工具列在提示中
 const handset = useMediaQuery('(max-width: 768px)')
-// statusText 是会话状态行的文字
 const statusText = computed(() => {
   if (state.status === 'connecting') return t('pg.streamConnecting')
   if (state.status === 'live') return t('pg.streamLive')
   return state.error ? logText(state.error) : t('pg.streamStart')
 })
-// canRun 表示输入框有文字且会话不在连接中
 const canRun = computed(() => state.draft.trim() !== '' && state.status !== 'connecting')
 
-// failed 表示一路实时输入打不开过且未在采集
 function failed(source: LiveSource): boolean {
   return state.denied.includes(source) && !state.sources.includes(source)
 }
 
-// sourceTip 返回实时输入按钮的提示，与官网一致麦克风与摄像头打不开时显示失败说明
 function sourceTip(source: LiveSource): string {
   const active = state.sources.includes(source)
   if (source === 'mic') {
@@ -185,7 +171,6 @@ function videoLocked(source: LiveSource): boolean {
   )
 }
 
-// submit 发送输入框中的文本
 function submit(): void {
   if (live.requireDisclaimer()) return
   const text = state.draft
@@ -193,29 +178,24 @@ function submit(): void {
   void live.sendText(text)
 }
 
-// setTool 开关一个工具，不能在会话中更新工具时保持不变
 function setTool(id: 'functionCalling' | 'googleSearch', enabled: boolean): void {
   if (!toolsLocked.value) state.settings[id] = enabled
 }
 
-// separated 表示该轮前显示分隔线：第一轮之后的用户轮次
 function separated(turn: LiveTurn, index: number): boolean {
   return turn.role === 'user' && index > 0
 }
 
-// streamingPart 表示该片段是正在生成的最后一个片段
 function streamingPart(turn: LiveTurn, index: number): boolean {
   return state.status === 'live' && turn === state.turns.at(-1) && index === turn.parts.length - 1
 }
 
-// responseTip 是发送响应按钮的提示
 function responseTip(part: Extract<LivePart, { type: 'call' }>): string {
   if (part.cancelled) return t('pg.callCancelled')
   if (part.response.trim() === '') return t('pg.responseInvalid')
   return t('pg.sendResponse')
 }
 
-// code 生成 Live 示例代码
 function code(language: LiveCodeLanguage): string {
   const { session_token: _token, ...setup } = live.setupFrame()
   return liveCode(language, { baseURL: window.location.origin, setup, prompt: state.draft })
@@ -223,7 +203,6 @@ function code(language: LiveCodeLanguage): string {
 
 // videoBox 是视频浮窗相对默认位置的偏移与拖动缩放后的宽度，width 为 0 时使用默认宽度
 const videoBox = reactive({ x: 0, y: 0, width: 0 })
-// VideoDrag 是一次拖动或缩放：handle 为 move 或四角之一
 interface VideoDrag {
   handle: 'move' | 'tl' | 'tr' | 'bl' | 'br'
   pointerX: number
@@ -235,7 +214,6 @@ interface VideoDrag {
 }
 let videoDrag: VideoDrag | undefined
 
-// startVideoDrag 开始拖动或缩放视频浮窗
 function startVideoDrag(event: PointerEvent, handle: VideoDrag['handle']): void {
   const target = event.currentTarget as HTMLElement
   const container = target.closest<HTMLElement>('.video-container')!
@@ -251,7 +229,6 @@ function startVideoDrag(event: PointerEvent, handle: VideoDrag['handle']): void 
   }
 }
 
-// moveVideoDrag 按指针位移移动浮窗，四角缩放时保持视频比例
 function moveVideoDrag(event: PointerEvent): void {
   if (videoDrag === undefined) return
   const dx = event.clientX - videoDrag.pointerX
@@ -269,7 +246,6 @@ function moveVideoDrag(event: PointerEvent): void {
   videoBox.y = videoDrag.y + (videoDrag.handle.startsWith('b') ? grown * videoDrag.ratio : 0)
 }
 
-// endVideoDrag 结束拖动或缩放
 function endVideoDrag(): void {
   videoDrag = undefined
 }

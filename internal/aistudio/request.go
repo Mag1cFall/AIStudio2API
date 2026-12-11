@@ -15,12 +15,13 @@ type UnverifiedProtocolError struct {
 	Feature string
 }
 
-// Error 返回未验证协议能力的说明
 func (e *UnverifiedProtocolError) Error() string {
 	return "AI Studio 协议能力尚无成功现场证据: " + e.Feature
 }
 
-// EncodeCountTokensRequest 编码 CountTokens 请求
+// EncodeCountTokensRequest 编码 CountTokens 请求，见 docs/protocol.md「CountTokens」
+// 纯文本对话编码为 [model, contents]；含系统指令、工具、分辨率或非纯文本 Part 时
+// 改用内嵌 GenerateContent 形态 [model, null, [model, contents, nil, config, nil, system, tools]]
 func EncodeCountTokensRequest(request TokenCountRequest) ([]byte, error) {
 	tools, explicitTools, err := encodeRequestedTools(request.Tools)
 	if err != nil {
@@ -69,7 +70,9 @@ func EncodeCountTokensRequest(request TokenCountRequest) ([]byte, error) {
 	return json.Marshal([]any{wireModelName(request.Model), contents})
 }
 
-// ParseTokenCount 解码 CountTokens field 1
+// ParseTokenCount 解码 CountTokens 响应，见 docs/protocol.md「CountTokens」
+// field 1 为总数，2/3/4 为 system/contents/tools 明细，6 为模态细分
+// 上游将 system 按 user 角色计入总数与 TEXT 模态，此处扣除 system.RoleTokens
 func ParseTokenCount(source io.Reader) (TokenCount, error) {
 	raw, err := io.ReadAll(newSparseJSONReader(source))
 	if err != nil {
@@ -212,7 +215,7 @@ func encodeContents(contents []Content) ([]any, error) {
 	return wire, nil
 }
 
-// linkedContents 返回逐个 content 经 linkFunctionResults 关联函数结果后的 contents，不修改输入
+// linkedContents 克隆 contents 并按轮次经 linkFunctionResults 关联函数调用与结果
 func linkedContents(contents []Content) ([]Content, error) {
 	linked := slices.Clone(contents)
 	var pendingCalls []FunctionCall
@@ -229,7 +232,8 @@ func linkedContents(contents []Content) ([]Content, error) {
 	return linked, nil
 }
 
-// linkFunctionResults 记录 content 中的函数调用，按调用 ID、唯一待返回调用或同名调用关联函数结果并补齐缺少的名称，关联不到调用的函数结果改写为文本转录
+// linkFunctionResults 维护待返回函数调用队列，按 ID、唯一待返回或同名依次关联结果并补齐名称
+// 无法匹配到前序调用的结果改写为文本转录；遇到不含结果的 user 轮时清空待返回队列
 func linkFunctionResults(content Content, pendingCalls *[]FunctionCall) (Content, error) {
 	if content.Role == RoleUser && !slices.ContainsFunc(content.Parts, func(part Part) bool { return part.FunctionResult != nil }) {
 		*pendingCalls = nil
@@ -306,6 +310,10 @@ func encodeContent(content Content, mediaIndex *int) ([]any, error) {
 	return []any{parts, role}, nil
 }
 
+// encodePart 按 JSON+protobuf 数组编码单个 Part，见 docs/protocol.md「Content、Part 与 system」
+// 主要槽位（索引 = field-1）：1 text、2 inlineData、6 externalMedia、7 executableCode、
+// 8 codeExecutionResult、10 functionCall、11 functionResponse、12 thought、14 thoughtSignature、
+// 17 upload、25/26 serverToolCall/Response、40 speechMetadata
 func encodePart(part Part) ([]any, error) {
 	variants := 0
 	if part.Text != "" {
@@ -363,10 +371,10 @@ func encodePart(part Part) ([]any, error) {
 		return setPartThoughtSignature(wire, part.ThoughtSignature), nil
 	}
 	if part.InlineData != nil {
-		if part.InlineData.MIME == "" || len(part.InlineData.Data) == 0 {
+		if part.InlineData.MIME == "" || part.InlineData.Empty() {
 			return nil, fmt.Errorf("inline data 缺少 MIME 或数据")
 		}
-		blob := []any{part.InlineData.MIME, part.InlineData.Data}
+		blob := []any{part.InlineData.MIME, BlobBase64JSON{blob: part.InlineData}}
 		if part.DisplayName != "" {
 			// Blob field 6 为文件显示名，与官网内联附件的 CountTokens / GenerateContent 一致
 			blob = append(blob, nil, nil, nil, part.DisplayName)
@@ -418,6 +426,7 @@ func encodePart(part Part) ([]any, error) {
 			signature = part.FunctionCall.ThoughtSignature
 		}
 		if signature == "" {
+			// 上游校验历史函数调用的思考签名，缺失时写入官网约定跳过校验的占位串
 			signature = "skip_thought_signature_validator"
 		}
 		return setPartThoughtSignature(wire, signature), nil
@@ -509,7 +518,8 @@ func setPartThoughtSignature(wire []any, signature string) []any {
 	return setWireField(wire, 14, signature)
 }
 
-// stripThoughtSignatures 返回去掉思考签名的对话：只带签名的 Part 删除，其余 Part 与函数调用的签名清空，函数调用发送时带跳过校验的占位签名
+// stripThoughtSignatures 移除对话中的思考签名：仅含签名的 Part 丢弃，其余清空签名
+// 清除后的函数调用在 encodePart 时自动补写 skip_thought_signature_validator
 func stripThoughtSignatures(contents []Content) []Content {
 	stripped := make([]Content, 0, len(contents))
 	for _, content := range contents {

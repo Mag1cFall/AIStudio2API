@@ -12,13 +12,13 @@ import (
 	"github.com/Mag1cFall/AIStudio2API/internal/proxydial"
 )
 
-// proxyProbeInterval 为代理池的定时检测间隔
+// proxyProbeInterval 为代理池后台定时探测的间隔
 const proxyProbeInterval = 5 * time.Minute
 
-// proxyProbeTarget 为代理检测建立隧道的地址
+// proxyProbeTarget 为代理探测建立 TCP 隧道的目标地址
 const proxyProbeTarget = "aistudio.google.com:443"
 
-// checkProxy 经代理建立到 AI Studio 的隧道，建立成功即判定代理可用
+// checkProxy 经代理向 AI Studio 建立 TCP 隧道（单次拨号超时 15s），建连成功即判定代理可用并关闭连接
 func checkProxy(ctx context.Context, proxy string) error {
 	parsed, err := url.Parse(strings.TrimSpace(proxy))
 	if err != nil {
@@ -37,7 +37,8 @@ func checkProxy(ctx context.Context, proxy string) error {
 	return connection.Close()
 }
 
-// proxyNetworkError 判断请求失败是否为经代理的网络错误
+// proxyNetworkError 判断请求失败是否为经代理的网络错误，ctx 已取消时返回 false
+// 识别 *url.Error、Camoufox 代理不可达与浏览器 fetch 网络错误
 func proxyNetworkError(ctx context.Context, err error) bool {
 	if ctx.Err() != nil {
 		return false
@@ -57,7 +58,7 @@ func (service *trackedService) reportProxyFailure(proxy string, label string, er
 	}
 }
 
-// probeProxyPool 在生成服务启动时检测多个代理，账户先改绑到可用代理再载入页面与预热 Worker
+// probeProxyPool 在生成服务启动且代理数 >= 2 时检测代理池，先改绑不可用代理上的账户再预热 Worker
 func (service *trackedService) probeProxyPool(ctx context.Context) {
 	proxies := len(service.proxies.Status())
 	if proxies < 2 {
@@ -90,7 +91,8 @@ func (admin *runtimeAdmin) probeProxies(ctx context.Context) {
 	}
 }
 
-// syncProxyProbe 按代理池中的代理数量动态启动或停止定时探测协程；initialProbe 为 true 且新启动探测时先异步立即检测一次
+// syncProxyProbe 在 admin.probeMu 下按代理数量启停后台定时探测协程（<= 1 时停止，> 1 时保活）
+// 代理数 > 1 且 initialProbe 为 true 时（无论定时协程是否已在运行）均异步立即探测一次
 func (admin *runtimeAdmin) syncProxyProbe(proxyCount int, initialProbe bool) {
 	admin.probeMu.Lock()
 	if proxyCount <= 1 {
@@ -118,7 +120,7 @@ func (admin *runtimeAdmin) syncProxyProbe(proxyCount int, initialProbe bool) {
 	go admin.probeProxies(probeCtx)
 }
 
-// stopProxyProbe 停止代理池定时探测协程
+// stopProxyProbe 在 admin.probeMu 下停止代理池定时探测协程
 func (admin *runtimeAdmin) stopProxyProbe() {
 	admin.probeMu.Lock()
 	cancel := admin.probeCancel
@@ -137,7 +139,7 @@ func (admin *runtimeAdmin) runProxyProbeOnce(ctx context.Context) {
 	admin.rebindAccounts(changed)
 }
 
-// rebindAccounts 在后台按代理池的新绑定各自重建受影响账户的请求头客户端与 Worker
+// rebindAccounts 为受代理变更影响的账户各自启动后台协程，按账户独占租约重建客户端与 Worker
 func (admin *runtimeAdmin) rebindAccounts(accountIDs []string) {
 	for _, accountID := range accountIDs {
 		go func() {

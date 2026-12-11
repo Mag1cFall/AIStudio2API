@@ -14,7 +14,6 @@ const emit = defineEmits<{ change: [value: string] }>()
 const { t, errorText } = useI18n()
 const { showNotice } = useConsole()
 
-// filled 返回去掉空白与空项后的路径
 function filled(paths: string[]): string[] {
   return paths.map((item) => item.trim()).filter(Boolean)
 }
@@ -33,12 +32,10 @@ watch(
   },
 )
 
-// commit 写回已填写的路径
 function commit(): void {
   emit('change', filled(rows.value).join(','))
 }
 
-// remove 删除一行路径，始终保留一个输入框
 function remove(index: number): void {
   rows.value.splice(index, 1)
   if (rows.value.length === 0) rows.value.push('')
@@ -55,14 +52,13 @@ function add(): void {
   void reveal(true)
 }
 
-// choose 用选中的路径填入一行
 function choose(index: number, path: string): void {
   rows.value[index] = path
   picking.value = -1
   commit()
 }
 
-// browse 为一行选择路径：桌面窗口中调用系统对话框，其余情况打开页内选择器；系统对话框出错时显示原因
+// browse 在桌面窗口调用系统文件对话框，浏览器端打开页内路径选择器
 async function browse(index: number): Promise<void> {
   if (desktopPlatform === '') {
     picking.value = index
@@ -77,7 +73,6 @@ async function browse(index: number): Promise<void> {
 }
 </script>
 
-<!-- PathList 是可增删的多行路径输入：每行可手填，也可在服务所在机器上浏览选择；行数多时在列表内滚动 -->
 <template>
   <div class="space-y-1.5">
     <div ref="list" class="append-list space-y-1.5">

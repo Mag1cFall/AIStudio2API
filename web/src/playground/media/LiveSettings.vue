@@ -36,21 +36,14 @@ const contextOpen = ref(false)
 const toolsOpen = ref(true)
 const vocabularyDraft = ref('')
 
-// locked 表示会话进行中，运行设置不可修改
 const locked = computed(() => state.status === 'connecting' || state.status === 'live')
-// lockedTip 在会话进行中的说明后附加官网提示
 const lockedTip = (tip: string) => (locked.value ? `${tip} (${t('pg.liveLocked')})` : tip)
-// toolsLocked 表示工具设置不可修改：会话进行中且模型不支持会话中更新工具
 const toolsLocked = computed(() => locked.value && !live.canUpdateTools.value)
-// toolsTip 在工具设置不可修改时附加官网提示
 const toolsTip = (tip: string) => (toolsLocked.value ? `${tip} (${t('pg.liveLocked')})` : tip)
-// maxContextLimit 是 Max context size 的上限：模型输入上限
 const maxContextLimit = computed(() => currentModel.value?.input_token_limit ?? 131072)
-// systemSubtitle 是系统指令卡片的副标题
 const systemSubtitle = computed(
   () => settings.value.systemInstruction.trim() || t('pg.systemPlaceholder'),
 )
-// mediaOptions 是官网 Live 页的媒体分辨率选项
 const mediaOptions: { value: 'low' | 'medium'; label: TranslationKey }[] = [
   { value: 'low', label: 'pg.liveMediaLow' },
   { value: 'medium', label: 'pg.liveMediaMedium' },
@@ -68,7 +61,6 @@ const languages = computed(() => {
   const collator = new Intl.Collator(locale.value)
   return first ? [first, ...rest.sort((a, b) => collator.compare(a.name, b.name))] : []
 })
-// languageLabel 是转录语言的选择结果：未选为 Detect，否则列出所选语言
 const languageLabel = computed(() => {
   const selected = languages.value.filter((language) =>
     settings.value.languages.includes(language.code),
@@ -84,23 +76,19 @@ function setMaxContext(value: number): void {
     settings.value.targetContext = Math.max(minContext, value - 1)
 }
 
-// setTargetContext 修改滑动后保留的上下文
 function setTargetContext(value: number): void {
   settings.value.targetContext = Math.min(Math.max(value, minContext), settings.value.maxContext)
 }
 
-// numberInput 读取数字输入框的值
 function numberInput(event: Event): number {
   return Math.round(Number((event.target as HTMLInputElement).value))
 }
 
-// toggleLanguage 选择或取消一种转录语言
 function toggleLanguage(code: string, checked: boolean): void {
   const languages = settings.value.languages.filter((item) => item !== code)
   settings.value.languages = checked ? [...languages, code] : languages
 }
 
-// addVocabulary 把输入的词加入自定义词表
 function addVocabulary(): void {
   const value = vocabularyDraft.value.trim()
   if (value !== '' && !settings.value.customVocabulary.includes(value))

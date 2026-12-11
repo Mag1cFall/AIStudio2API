@@ -16,12 +16,6 @@ func (s *App) attachMenu(tray *application.SystemTray) {
 	s.mu.Unlock()
 }
 
-// trayMessage 只在 Windows 上拦截托盘消息
-func (s *App) trayMessage(uintptr, uint32, uintptr, uintptr) (uintptr, bool) {
-	return 0, false
-}
-
-// localizeMenus 按界面语言设置应用菜单与菜单栏图标的菜单
 func (s *App) localizeMenus(locale string) {
 	text := macMenuTexts[locale]
 	s.app.Menu.Set(appMenu(text))
@@ -33,7 +27,6 @@ func (s *App) localizeMenus(locale string) {
 	}
 }
 
-// trayMenu 返回菜单栏图标的菜单：显示窗口、在浏览器中打开、登录时打开与退出，登录时打开的勾选取自系统设置
 func (s *App) trayMenu(text macMenuText) *application.Menu {
 	menu := application.NewMenu()
 	menu.Add(text.ShowWindow).OnClick(func(*application.Context) { s.show() })
@@ -53,7 +46,6 @@ func (s *App) trayMenu(text macMenuText) *application.Menu {
 	return menu
 }
 
-// appMenu 返回 macOS 应用菜单：应用、文件、编辑、显示与窗口菜单，各项为系统标准操作
 func appMenu(text macMenuText) *application.Menu {
 	menu := application.NewMenu()
 	app := menu.AddSubmenu("AIStudio2API")
@@ -92,13 +84,11 @@ func appMenu(text macMenuText) *application.Menu {
 	return menu
 }
 
-// addRole 在 menu 末尾加入系统标准操作 role，文字为 label
 func addRole(menu *application.Menu, role application.Role, label string) {
 	menu.AddRole(role)
 	menu.FindByRole(role).SetLabel(label)
 }
 
-// macMenuText 为 macOS 应用菜单与菜单栏菜单在一种界面语言下的文字
 type macMenuText struct {
 	About, Services, Hide, HideOthers, ShowAll, Quit                          string
 	File, CloseWindow                                                         string

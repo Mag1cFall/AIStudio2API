@@ -33,7 +33,8 @@ var clientToolDeclarations = map[string]aistudio.FunctionDeclaration{
 // computerAction 是 computer_call 单个动作的参数 Schema
 const computerAction = `{"type":"object","properties":{"type":{"type":"string","enum":["click","double_click","drag","keypress","move","screenshot","scroll","type","wait"]},"button":{"type":"string","enum":["left","right","wheel","back","forward"]},"x":{"type":"integer"},"y":{"type":"integer"},"path":{"type":"array","items":{"type":"object","properties":{"x":{"type":"integer"},"y":{"type":"integer"}},"required":["x","y"]}},"keys":{"type":"array","items":{"type":"string"}},"scroll_x":{"type":"integer"},"scroll_y":{"type":"integer"},"text":{"type":"string"}},"required":["type"]}`
 
-// computerToolDeclaration 把 computer_use_preview 与 computer 工具声明为名为 computer 的函数：前者参数为单个动作并在描述中写屏幕尺寸与环境，后者参数为按顺序执行的动作列表
+// computerToolDeclaration 将 computer_use_preview 与 computer 工具声明为名为 computer 的函数
+// computer_use_preview 参数为单个动作并在说明中写入屏幕尺寸与环境；computer 参数为顺序执行的 actions 数组
 func computerToolDeclaration(tool responsesTool) aistudio.FunctionDeclaration {
 	description := "Controls the user's computer with the mouse and keyboard. screenshot captures the screen, click presses button at x and y, double_click double-clicks at x and y, drag holds the left button along path, keypress presses keys together, move moves the mouse to x and y, scroll scrolls by scroll_x and scroll_y at x and y, type types text, wait pauses briefly."
 	if tool.Type == "computer_use_preview" {
@@ -88,7 +89,6 @@ func customToolDeclaration(name string, description string, format json.RawMessa
 	return aistudio.FunctionDeclaration{Name: name, Description: description, Parameters: customToolParameters}
 }
 
-// customToolArguments 把 custom 工具的原始输入包装为函数参数
 func customToolArguments(input string) json.RawMessage {
 	encoded, _ := json.Marshal(map[string]string{"input": input})
 	return encoded
@@ -148,7 +148,7 @@ func responsesToolKind(tools []responsesTool, name string) string {
 	return "function"
 }
 
-// localShellAction 把 local_shell 函数参数补成 exec 动作
+// localShellAction 将 local_shell 函数参数补全为 Responses exec 动作（缺省 env 置空对象）
 func localShellAction(arguments json.RawMessage) map[string]any {
 	action := map[string]any{}
 	_ = json.Unmarshal(arguments, &action)
@@ -166,7 +166,6 @@ func shellAction(arguments json.RawMessage) map[string]any {
 	return action
 }
 
-// localShellArguments 去掉 exec 动作的类型字段作为函数参数
 func localShellArguments(action json.RawMessage) json.RawMessage {
 	values := map[string]json.RawMessage{}
 	_ = json.Unmarshal(action, &values)
@@ -175,7 +174,6 @@ func localShellArguments(action json.RawMessage) json.RawMessage {
 	return encoded
 }
 
-// rawObjectArguments 返回 JSON object 形式的动作或操作，缺失时为空对象
 func rawObjectArguments(raw json.RawMessage) json.RawMessage {
 	if !rawJSONConfigured(raw) {
 		return json.RawMessage(`{}`)
@@ -183,7 +181,6 @@ func rawObjectArguments(raw json.RawMessage) json.RawMessage {
 	return raw
 }
 
-// chatCustomTool 返回函数名是否属于 Chat custom 工具
 func chatCustomTool(tools []openAITool, name string) bool {
 	for _, tool := range tools {
 		if tool.Type == "custom" && tool.Custom.Name == name {

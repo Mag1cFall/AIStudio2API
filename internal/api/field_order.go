@@ -3,19 +3,20 @@ package api
 import (
 	_ "embed"
 	"encoding/json"
-	"encoding/json/jsontext"
-	jsonv2 "encoding/json/v2"
-	"maps"
+	"io"
 	"slices"
+	"strconv"
 	"strings"
+
+	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
+	"github.com/Mag1cFall/AIStudio2API/internal/jsonscan"
 )
 
-// fieldOrderJSON 是各公开协议输出对象的官方字段顺序表
-//
 //go:embed field_order.json
 var fieldOrderJSON []byte
 
-// fieldOrder 是一个公开协议输出对象的官方字段顺序：Global 为全协议统一的先后，Kinds 按对象种类给出先后，TypeFirst 为 type 在前、其余按字母序
+// fieldOrder 定义单个公开协议输出对象的官方字段排序规则
+// Global 为全协议统一顺序，Kinds 按对象类型或父键给出顺序，TypeFirst 将 type 置首其余按字母序，Opaque 列出不重排其内部字段的父键
 type fieldOrder struct {
 	Global    []string            `json:"global"`
 	Kinds     map[string][]string `json:"kinds"`
@@ -25,10 +26,9 @@ type fieldOrder struct {
 	kinds     map[string]map[string]int
 }
 
-// fieldOrders 是 gemini、chat、responses、anthropic 与 interactions 输出的字段顺序
+// fieldOrders 是 gemini、chat、openai、responses、anthropic 与 interactions 输出的字段顺序
 var fieldOrders = loadFieldOrders()
 
-// loadFieldOrders 解析内嵌的字段顺序表
 func loadFieldOrders() map[string]*fieldOrder {
 	var orders map[string]*fieldOrder
 	if err := json.Unmarshal(fieldOrderJSON, &orders); err != nil {
@@ -44,7 +44,6 @@ func loadFieldOrders() map[string]*fieldOrder {
 	return orders
 }
 
-// fieldRanks 返回字段名到先后位置的映射
 func fieldRanks(keys []string) map[string]int {
 	if len(keys) == 0 {
 		return nil
@@ -56,12 +55,12 @@ func fieldRanks(keys []string) map[string]int {
 	return ranks
 }
 
-// anthropicStartUsage 是 message_start 的用量字段
+// anthropicStartUsage 按 Anthropic 官方字段顺序定义 message_start 的用量对象
 type anthropicStartUsage struct {
 	InputTokens              int64 `json:"input_tokens"`
 	CacheCreationInputTokens int64 `json:"cache_creation_input_tokens"`
 	CacheReadInputTokens     int64 `json:"cache_read_input_tokens"`
-	// CacheCreation、ServerToolUse、ServiceTier 与 InferenceGeo 是 Usage 必有、可为 null 的成员
+	// CacheCreation、ServerToolUse、ServiceTier 与 InferenceGeo 始终输出，后两者可为 null
 	CacheCreation struct {
 		Ephemeral5mInputTokens int64 `json:"ephemeral_5m_input_tokens"`
 		Ephemeral1hInputTokens int64 `json:"ephemeral_1h_input_tokens"`
@@ -74,93 +73,225 @@ type anthropicStartUsage struct {
 
 // officialOrder 把响应中的动态对象按 protocol 的官方字段顺序编码
 func officialOrder(protocol string, value any) any {
-	return fieldOrders[protocol].value(value, "")
+	return orderedValue{value: value, order: fieldOrders[protocol]}
 }
 
-// orderedJSON 是按官方字段顺序编码的动态对象
-type orderedJSON struct {
-	fields map[string]any
+// orderedValue 延迟按官方字段顺序写出任意嵌套 map/slice，不构造中间副本
+type orderedValue struct {
+	value  any
 	order  *fieldOrder
 	parent string
 }
 
-// value 为动态字段准备嵌套对象，其余值交给 encoding/json
-func (order *fieldOrder) value(value any, parent string) any {
-	if slices.Contains(order.Opaque, parent) {
-		return value
-	}
-	switch value := value.(type) {
-	case nil:
-		return json.RawMessage("null")
-	case map[string]any:
-		if value == nil {
-			return value
-		}
-		fields := make(map[string]any, len(value))
-		for key, item := range value {
-			fields[key] = order.value(item, key)
-		}
-		return orderedJSON{fields: fields, order: order, parent: parent}
-	case map[string]string:
-		if value == nil {
-			return value
-		}
-		fields := make(map[string]any, len(value))
-		for key, item := range value {
-			fields[key] = item
-		}
-		return orderedJSON{fields: fields, order: order, parent: parent}
-	case map[string]json.RawMessage:
-		if value == nil {
-			return value
-		}
-		fields := make(map[string]any, len(value))
-		for key, item := range value {
-			fields[key] = item
-		}
-		return orderedJSON{fields: fields, order: order, parent: parent}
-	case []map[string]any:
-		if value == nil {
-			return value
-		}
-		items := make([]any, len(value))
-		for index, item := range value {
-			items[index] = order.value(item, parent)
-		}
-		return items
-	case []any:
-		if value == nil {
-			return value
-		}
-		items := make([]any, len(value))
-		for index, item := range value {
-			items[index] = order.value(item, parent)
-		}
-		return items
-	}
-	return value
-}
-
-// MarshalJSONTo 只排列当前动态对象的键，字段值由 encoding/json 编码
-func (o orderedJSON) MarshalJSONTo(encoder *jsontext.Encoder) error {
-	keys := slices.Collect(maps.Keys(o.fields))
-	ranks := o.order.ranksFor(o.fields, o.parent)
-	slices.SortFunc(keys, func(a, b string) int { return o.order.compare(ranks, a, b) })
-	if err := encoder.WriteToken(jsontext.BeginObject); err != nil {
+// WriteJSONTo 按官方字段顺序流式写入 w，大内联媒体零拷贝直写不整体缓冲，结尾补换行与 json.Encoder 一致
+func (o orderedValue) WriteJSONTo(w io.Writer) error {
+	sw := orderedWriter{w: w, buf: make([]byte, 0, 4096)}
+	if err := sw.writeValue(o.order, o.value, o.parent); err != nil {
 		return err
 	}
-	for _, key := range keys {
-		if err := encoder.WriteToken(jsontext.String(key)); err != nil {
-			return err
-		}
-		if err := jsonv2.MarshalEncode(encoder, o.fields[key]); err != nil {
-			return err
-		}
-	}
-	return encoder.WriteToken(jsontext.EndObject)
+	sw.buf = append(sw.buf, '\n')
+	return sw.flush()
 }
 
-// ranksFor 返回对象所属种类的字段先后：Global 优先，否则按 type、object 或所在字段名查 Kinds
+// MarshalJSON 复用 orderedWriter 按官方字段顺序编码为单段 JSON 字节切片
+func (o orderedValue) MarshalJSON() ([]byte, error) {
+	sw := orderedWriter{buf: make([]byte, 0, 256)}
+	if err := sw.writeValue(o.order, o.value, o.parent); err != nil {
+		return nil, err
+	}
+	return sw.buf, nil
+}
+
+// orderedWriter 统一处理流式直写（w != nil）与字节切片编码（w == nil）
+type orderedWriter struct {
+	w   io.Writer
+	buf []byte
+}
+
+func (sw *orderedWriter) flush() error {
+	if sw.w == nil || len(sw.buf) == 0 {
+		return nil
+	}
+	_, err := sw.w.Write(sw.buf)
+	sw.buf = sw.buf[:0]
+	return err
+}
+
+func (sw *orderedWriter) maybeFlush() error {
+	if sw.w != nil && len(sw.buf) >= 3584 {
+		return sw.flush()
+	}
+	return nil
+}
+
+func (sw *orderedWriter) writeValue(order *fieldOrder, value any, parent string) error {
+	if value == nil {
+		sw.buf = append(sw.buf, "null"...)
+		return nil
+	}
+	if order != nil && len(order.Opaque) > 0 && slices.Contains(order.Opaque, parent) {
+		encoded, err := json.Marshal(value)
+		if err != nil {
+			return err
+		}
+		sw.buf = append(sw.buf, encoded...)
+		return sw.maybeFlush()
+	}
+	switch v := value.(type) {
+	case orderedValue:
+		return sw.writeValue(v.order, v.value, v.parent)
+	case string:
+		sw.buf = jsonscan.AppendString(sw.buf, v)
+		return sw.maybeFlush()
+	case int:
+		sw.buf = strconv.AppendInt(sw.buf, int64(v), 10)
+		return nil
+	case int64:
+		sw.buf = strconv.AppendInt(sw.buf, v, 10)
+		return nil
+	case bool:
+		sw.buf = strconv.AppendBool(sw.buf, v)
+		return nil
+	case aistudio.BlobBase64JSON:
+		if sw.w != nil {
+			if err := sw.flush(); err != nil {
+				return err
+			}
+			return v.WriteJSONStringTo(sw.w)
+		}
+		sw.buf = v.AppendJSON(sw.buf)
+		return nil
+	case map[string]any:
+		if v == nil {
+			sw.buf = append(sw.buf, "null"...)
+			return nil
+		}
+		var stack [16]string
+		keys := stack[:0]
+		if len(v) > len(stack) {
+			keys = make([]string, 0, len(v))
+		}
+		for k := range v {
+			keys = append(keys, k)
+		}
+		ranks := order.ranksFor(v, parent)
+		slices.SortFunc(keys, func(a, b string) int { return order.compare(ranks, a, b) })
+		sw.buf = append(sw.buf, '{')
+		for i, key := range keys {
+			if i > 0 {
+				sw.buf = append(sw.buf, ',')
+			}
+			sw.buf = jsonscan.AppendString(sw.buf, key)
+			sw.buf = append(sw.buf, ':')
+			if err := sw.writeValue(order, v[key], key); err != nil {
+				return err
+			}
+		}
+		sw.buf = append(sw.buf, '}')
+		return sw.maybeFlush()
+	case map[string]string:
+		if v == nil {
+			sw.buf = append(sw.buf, "null"...)
+			return nil
+		}
+		var stack [16]string
+		keys := stack[:0]
+		if len(v) > len(stack) {
+			keys = make([]string, 0, len(v))
+		}
+		for k := range v {
+			keys = append(keys, k)
+		}
+		ranks := order.ranksForStringMap(v, parent)
+		slices.SortFunc(keys, func(a, b string) int { return order.compare(ranks, a, b) })
+		sw.buf = append(sw.buf, '{')
+		for i, key := range keys {
+			if i > 0 {
+				sw.buf = append(sw.buf, ',')
+			}
+			sw.buf = jsonscan.AppendString(sw.buf, key)
+			sw.buf = append(sw.buf, ':')
+			sw.buf = jsonscan.AppendString(sw.buf, v[key])
+		}
+		sw.buf = append(sw.buf, '}')
+		return sw.maybeFlush()
+	case map[string]json.RawMessage:
+		if v == nil {
+			sw.buf = append(sw.buf, "null"...)
+			return nil
+		}
+		var stack [16]string
+		keys := stack[:0]
+		if len(v) > len(stack) {
+			keys = make([]string, 0, len(v))
+		}
+		for k := range v {
+			keys = append(keys, k)
+		}
+		ranks := order.ranksForRawMap(v, parent)
+		slices.SortFunc(keys, func(a, b string) int { return order.compare(ranks, a, b) })
+		sw.buf = append(sw.buf, '{')
+		for i, key := range keys {
+			if i > 0 {
+				sw.buf = append(sw.buf, ',')
+			}
+			sw.buf = jsonscan.AppendString(sw.buf, key)
+			sw.buf = append(sw.buf, ':')
+			raw := v[key]
+			if len(raw) == 0 {
+				sw.buf = append(sw.buf, "null"...)
+			} else {
+				encoded, err := json.Marshal(raw)
+				if err != nil {
+					return err
+				}
+				sw.buf = append(sw.buf, encoded...)
+			}
+		}
+		sw.buf = append(sw.buf, '}')
+		return sw.maybeFlush()
+	case []any:
+		if v == nil {
+			sw.buf = append(sw.buf, "null"...)
+			return nil
+		}
+		sw.buf = append(sw.buf, '[')
+		for i, item := range v {
+			if i > 0 {
+				sw.buf = append(sw.buf, ',')
+			}
+			if err := sw.writeValue(order, item, parent); err != nil {
+				return err
+			}
+		}
+		sw.buf = append(sw.buf, ']')
+		return sw.maybeFlush()
+	case []map[string]any:
+		if v == nil {
+			sw.buf = append(sw.buf, "null"...)
+			return nil
+		}
+		sw.buf = append(sw.buf, '[')
+		for i, item := range v {
+			if i > 0 {
+				sw.buf = append(sw.buf, ',')
+			}
+			if err := sw.writeValue(order, item, parent); err != nil {
+				return err
+			}
+		}
+		sw.buf = append(sw.buf, ']')
+		return sw.maybeFlush()
+	}
+	encoded, err := json.Marshal(value)
+	if err != nil {
+		return err
+	}
+	sw.buf = append(sw.buf, encoded...)
+	return sw.maybeFlush()
+}
+
+// ranksFor 返回对象适用的字段优先级表：Global 优先，TypeFirst 返回 nil，其余依次按 type、object 或父字段名查 Kinds
 func (order *fieldOrder) ranksFor(object map[string]any, parent string) map[string]int {
 	if order.global != nil {
 		return order.global
@@ -168,15 +299,50 @@ func (order *fieldOrder) ranksFor(object map[string]any, parent string) map[stri
 	if order.TypeFirst {
 		return nil
 	}
-	for _, field := range []string{"type", "object"} {
-		if name := mapString(object, field); name != "" {
-			return order.kinds[field+":"+name]
+	if name := mapString(object, "type"); name != "" {
+		return order.kinds["type:"+name]
+	}
+	if name := mapString(object, "object"); name != "" {
+		return order.kinds["object:"+name]
+	}
+	return order.kinds["key:"+parent]
+}
+
+func (order *fieldOrder) ranksForStringMap(object map[string]string, parent string) map[string]int {
+	if order.global != nil {
+		return order.global
+	}
+	if order.TypeFirst {
+		return nil
+	}
+	if name := object["type"]; name != "" {
+		return order.kinds["type:"+name]
+	}
+	if name := object["object"]; name != "" {
+		return order.kinds["object:"+name]
+	}
+	return order.kinds["key:"+parent]
+}
+
+func (order *fieldOrder) ranksForRawMap(object map[string]json.RawMessage, parent string) map[string]int {
+	if order.global != nil {
+		return order.global
+	}
+	if order.TypeFirst {
+		return nil
+	}
+	for _, field := range [2]string{"type", "object"} {
+		if raw := object[field]; len(raw) > 0 {
+			var name string
+			if json.Unmarshal(raw, &name) == nil && name != "" {
+				return order.kinds[field+":"+name]
+			}
 		}
 	}
 	return order.kinds["key:"+parent]
 }
 
-// compare 比较同一对象中的两个字段：表中的字段按表的先后在前，其余按字母序
+// compare 比较同一对象中的两个字段：TypeFirst 时 type 置首，表内字段按表序在前，其余按字母序
 func (order *fieldOrder) compare(ranks map[string]int, a, b string) int {
 	if order.TypeFirst && (a == "type") != (b == "type") {
 		if a == "type" {

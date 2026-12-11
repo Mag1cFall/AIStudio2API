@@ -13,6 +13,9 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
+
+	"github.com/Mag1cFall/AIStudio2API/internal/base64simd"
+	"github.com/Mag1cFall/AIStudio2API/internal/jsonscan"
 )
 
 // ProtocolEvidenceError 保存无法解释的协议位置和原始值
@@ -58,7 +61,6 @@ type AbnormalFinishError struct {
 	Usage *Usage
 }
 
-// Error 返回上游异常结束生成的原因
 func (e *AbnormalFinishError) Error() string {
 	if e.Message != "" {
 		return fmt.Sprintf("AI Studio 异常结束生成且没有输出: %s: %s", strings.ToUpper(e.Reason), e.Message)
@@ -66,7 +68,6 @@ func (e *AbnormalFinishError) Error() string {
 	return fmt.Sprintf("AI Studio 异常结束生成且没有输出: %s", strings.ToUpper(e.Reason))
 }
 
-// Error 返回上游结束生成的内容策略原因
 func (e *ContentPolicyError) Error() string {
 	if e.Message != "" {
 		return fmt.Sprintf("AI Studio 因内容策略结束生成: %s: %s", strings.ToUpper(e.Reason), e.Message)
@@ -74,7 +75,6 @@ func (e *ContentPolicyError) Error() string {
 	return fmt.Sprintf("AI Studio 因内容策略结束生成: %s", strings.ToUpper(e.Reason))
 }
 
-// Error 返回协议证据错误
 func (e *ProtocolEvidenceError) Error() string {
 	if e.Method == "" {
 		return fmt.Sprintf("协议位置 %s: %s", e.Path, e.Detail)
@@ -82,7 +82,6 @@ func (e *ProtocolEvidenceError) Error() string {
 	return fmt.Sprintf("AI Studio %s 协议位置 %s: %s", e.Method, e.Path, e.Detail)
 }
 
-// Error 返回上游输入拒绝原因
 func (e *PromptFeedbackError) Error() string {
 	if e.Message != "" {
 		return fmt.Sprintf("AI Studio 拒绝当前输入: %s: %s", e.Reason, e.Message)
@@ -105,12 +104,10 @@ type StreamInterruptedError struct {
 	Err    error
 }
 
-// Error 返回中断前已接收的帧数与读取错误
 func (e *StreamInterruptedError) Error() string {
 	return fmt.Sprintf("AI Studio %s 上游流中断（已接收 %d 帧）: %v", e.Method, e.Frames, e.Err)
 }
 
-// Unwrap 返回读取错误
 func (e *StreamInterruptedError) Unwrap() error {
 	return e.Err
 }
@@ -137,6 +134,8 @@ func (reader *streamReadRecorder) failure(method string, frames int, decodeErr e
 	return &StreamInterruptedError{Method: method, Frames: frames, Err: reader.err}
 }
 
+// sparseJSONReader 将 Google 稀疏 JSON 数组省略的空槽（如 [,1] 或 [1,]）流式补齐为 null
+// 见 docs/protocol.md「协议范围、入口与公共头」
 type sparseJSONReader struct {
 	source        *bufio.Reader
 	pending       []byte
@@ -182,7 +181,8 @@ func (r *sparseJSONReader) Read(destination []byte) (int, error) {
 	return written, nil
 }
 
-// scan 按字节更新扫描状态，返回第一个前面是数组空位的字节的位置；没有空位时返回 len(chunk) 与 false；字符串内容按 bytes.IndexByte 跳到下一个引号或反斜杠
+// scan 扫描 chunk 并返回首个数组空位后的字节下标；无空位时返回 len(chunk), false
+// 字符串内部经 bytes.IndexByte 跳过非引号、非反斜杠字节
 func (r *sparseJSONReader) scan(chunk []byte) (int, bool) {
 	quote, slash := -1, -1
 	next := func(cached *int, value byte, from int) int {
@@ -257,7 +257,8 @@ func decodeJSONValue(raw []byte) (json.RawMessage, error) {
 	return value, nil
 }
 
-// decodeGenerateItems 依次把 GenerateContent 流 field 1 中的帧交给 consume：补齐空位后单遍切出各值并逐个校验，切分或校验不接受时按标准解码从最后交出的帧之后重放，最后交出的帧以同样结束方式的空值代替
+// decodeGenerateItems 依次把 GenerateContent 流 field 1 中的帧交给 consume
+// 补齐空位后先经 frameScanner 单遍切分校验，不接受时以等价闭合的占位值切入标准 JSON 解码重放
 func decodeGenerateItems(source io.Reader, consume func(json.RawMessage) error) error {
 	reader := &streamReadRecorder{source: source}
 	scanner := &frameScanner{source: newSparseJSONReader(reader)}
@@ -313,7 +314,10 @@ func (reader *replayReader) Read(buffer []byte) (int, error) {
 	return count, nil
 }
 
-// frameScanner 从补齐空位后的 GenerateContent 流中切出根数组内的各值：filled 从 mark 起是尚未切完的字节，此前读到的字节从流内位置 doneAt 起依次存入 done；kept 是最后交出的帧之后的流内位置，closed 表示该帧以括号结束，ends 保存 kept 之后每次读取结束时的流内位置，done 与 ends 只保留重放所需的部分
+// frameScanner 从补齐空位后的 GenerateContent 流中单遍切出根数组各值，并保留回退重放窗口
+// - filled[mark:] 为尚未切完的字节；done 按序保存此前已读块，流内起始偏移为 doneAt
+// - kept 为最后已交出帧之后的流内偏移；closed 标记该帧是否以 ']' 或 '}' 结尾
+// - ends 记录 kept 之后每次底层 Read 的流内结束偏移，供 replayReader 复现原读取边界
 type frameScanner struct {
 	source io.Reader
 	done   [][]byte
@@ -395,7 +399,7 @@ func (s *frameScanner) value() ([]byte, bool) {
 			switch s.filled[position] {
 			case '"':
 				from := position + 1
-				end, closed := stringEnd(s.filled, from)
+				end, closed := jsonscan.StringEnd(s.filled, from)
 				for !closed {
 					from = len(s.filled)
 					for from > position+1 && s.filled[from-1] == '\\' {
@@ -406,7 +410,7 @@ func (s *frameScanner) value() ([]byte, bool) {
 						return nil, false
 					}
 					position, from = position-shift, from-shift
-					end, closed = stringEnd(s.filled, from)
+					end, closed = jsonscan.StringEnd(s.filled, from)
 				}
 				position = end + 1
 				if depth == 0 {
@@ -463,7 +467,7 @@ func (s *frameScanner) decode(consume func(json.RawMessage) error) (int, error) 
 	} else {
 		for {
 			raw, ok := s.value()
-			if !ok || !json.Valid(raw) {
+			if !ok || !jsonscan.ValidArray(raw) {
 				return frames, errFrameReplay
 			}
 			if err := consume(raw); err != nil {
@@ -494,7 +498,7 @@ func (s *frameScanner) decode(consume func(json.RawMessage) error) (int, error) 
 			return frames, errFrameReplay
 		}
 		raw, ok := s.value()
-		if !ok || !json.Valid(raw) {
+		if !ok || !jsonscan.ValidArray(raw) {
 			return frames, errFrameReplay
 		}
 		if field == 1 {
@@ -509,7 +513,8 @@ func (s *frameScanner) decode(consume func(json.RawMessage) error) (int, error) 
 	return frames, nil
 }
 
-// decodeGenerateItemsStandard 以标准 JSON 解码逐个读取补齐空位后的 GenerateContent 流，前 skip 帧已经交出，不再交给 consume；skip 大于 0 时 source 以代替最后交出那一帧的占位值开始
+// decodeGenerateItemsStandard 以标准 JSON 解码读取补齐空位后的 GenerateContent 流
+// 前 skip 帧已由单遍切分交出；skip > 0 时 source 以对应闭合形态的占位值开头以对齐数组语法
 func decodeGenerateItemsStandard(source io.Reader, reader *streamReadRecorder, skip int, consume func(json.RawMessage) error) error {
 	decoder := json.NewDecoder(source)
 	decoder.UseNumber()
@@ -610,8 +615,15 @@ func rawArray(raw json.RawMessage, path string, evidence json.RawMessage) ([]jso
 }
 
 func rawString(raw json.RawMessage, path string, evidence json.RawMessage) (string, error) {
+	trimmed := bytes.Trim(raw, " \t\r\n")
+	if len(trimmed) >= 2 && trimmed[0] == '"' && trimmed[len(trimmed)-1] == '"' {
+		inner := trimmed[1 : len(trimmed)-1]
+		if base64simd.ScanJSONSafeASCIIBytes(inner) == len(inner) {
+			return string(inner), nil
+		}
+	}
 	var buffer [256]byte
-	if unquoted, err := jsontext.AppendUnquote(buffer[:0], bytes.Trim(raw, " \t\r\n")); err == nil {
+	if unquoted, err := jsontext.AppendUnquote(buffer[:0], trimmed); err == nil {
 		return string(unquoted), nil
 	}
 	var value string
@@ -621,44 +633,18 @@ func rawString(raw json.RawMessage, path string, evidence json.RawMessage) (stri
 	return value, nil
 }
 
-// splitArray 返回与 rawArray 相同的元素与错误，raw 须为合法 JSON：按顶层逗号切分数组，元素追加到调用方提供的 values 之后，与 raw 共用字节且容量截止到元素末尾
+// splitArray 按顶层逗号切分合法 JSON 数组，语义与 rawArray 一致
+// 元素追加到调用方提供的 values，与 raw 共用底层字节且容量截止到元素末尾
 func splitArray(raw json.RawMessage, path string, evidence json.RawMessage, values []json.RawMessage) ([]json.RawMessage, error) {
 	trimmed := bytes.TrimSpace(raw)
 	if bytes.Equal(trimmed, []byte("null")) {
 		return nil, nil
 	}
-	if len(trimmed) == 0 || trimmed[0] != '[' {
+	out, ok := jsonscan.SplitArrayAppend(trimmed, values)
+	if !ok {
 		return nil, &ProtocolEvidenceError{Path: path, Detail: "期望数组", Raw: cloneEvidence(raw, evidence)}
 	}
-	depth, start := 0, 1
-	for position := 1; position < len(trimmed); position++ {
-		switch trimmed[position] {
-		case '"':
-			closing, ok := stringEnd(trimmed, position+1)
-			if !ok {
-				return nil, &ProtocolEvidenceError{Path: path, Detail: "期望数组", Raw: cloneEvidence(raw, evidence)}
-			}
-			position = closing
-		case '[', '{':
-			depth++
-		case ']', '}':
-			if depth > 0 {
-				depth--
-				continue
-			}
-			if element := bytes.TrimSpace(trimmed[start:position]); len(element) > 0 {
-				values = append(values, element[:len(element):len(element)])
-			}
-			return values, nil
-		case ',':
-			if depth == 0 {
-				element := bytes.TrimSpace(trimmed[start:position])
-				values = append(values, element[:len(element):len(element)])
-				start = position + 1
-			}
-		}
-	}
-	return nil, &ProtocolEvidenceError{Path: path, Detail: "期望数组", Raw: cloneEvidence(raw, evidence)}
+	return out, nil
 }
 
 // canonicalInt64 解析不带符号以外修饰、没有前导零、不超过 18 位的 JSON 整数字面量，其余写法返回 false

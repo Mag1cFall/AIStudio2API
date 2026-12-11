@@ -9,13 +9,11 @@ import (
 // youtubeURLPattern 匹配文本中由 ASCII URL 字符组成的链接，遇到空白、引号、尖括号、反引号与非 ASCII 字符结束
 var youtubeURLPattern = regexp.MustCompile(`https?://[A-Za-z0-9\-._~:/?#\[\]@!$&()*+,;=%]+`)
 
-// youtubeVideoIDPattern 匹配 11 位的 YouTube 视频 ID
 var youtubeVideoIDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{11}$`)
 
-// youtubeWatchURL 是发往 AI Studio 的 YouTube 视频地址前缀
 const youtubeWatchURL = "https://www.youtube.com/watch?v="
 
-// ExternalMediaForURL 返回 AI Studio 可直接读取的外部媒体
+// ExternalMediaForURL 识别 AI Studio 支持的 YouTube 链接（youtu.be/watch/shorts/live/embed）并归一为 watch 地址
 func ExternalMediaForURL(raw string) (*ExternalMedia, bool) {
 	raw = strings.TrimRight(strings.TrimSpace(raw), ".,;:!?)]}")
 	parsed, err := url.Parse(raw)

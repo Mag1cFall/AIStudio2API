@@ -2,6 +2,7 @@ package aistudio
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"time"
 )
@@ -10,18 +11,16 @@ import (
 type Role string
 
 const (
-	// RoleUser 表示用户消息
 	RoleUser Role = "user"
-	// RoleAssistant 表示模型消息
 	RoleAssistant Role = "assistant"
-	// RoleTool 表示工具结果消息
 	RoleTool Role = "tool"
 )
 
-// Blob 表示内联二进制内容
+// Blob 表示内联二进制内容；经 NewLazyBlob 创建的大附件延迟到 Bytes 调用时才从已校验标准 Base64 解码
 type Blob struct {
 	MIME string `json:"mime"`
 	Data []byte `json:"data"`
+	lazy *blobLazy
 }
 
 // ExternalMedia 表示可由 AI Studio 直接读取的外部媒体
@@ -35,6 +34,9 @@ type FileRef struct {
 	ID   string `json:"id"`
 	Name string `json:"name,omitempty"`
 	MIME string `json:"mime,omitempty"`
+	// inlineSHA256 与 inlineMIME 记录由 InlineData 改写为 Drive 引用前的原始摘要与 MIME，仅用于进程内 modelTurnHistory 跨轮匹配
+	inlineSHA256 [sha256.Size]byte
+	inlineMIME   string
 }
 
 // UploadRef 表示经 AI Studio /_/upload 上传的附件引用
@@ -290,11 +292,8 @@ type Tools struct {
 type ResponseModality string
 
 const (
-	// ResponseModalityText 表示文本输出
 	ResponseModalityText ResponseModality = "TEXT"
-	// ResponseModalityImage 表示图片输出
 	ResponseModalityImage ResponseModality = "IMAGE"
-	// ResponseModalityAudio 表示音频输出
 	ResponseModalityAudio ResponseModality = "AUDIO"
 )
 
@@ -357,6 +356,8 @@ type TranscriptionConfig struct {
 	LanguageHints []string `json:"language_hints,omitempty"`
 	// LanguageAuto 要求模型自动检测语言
 	LanguageAuto bool `json:"language_auto,omitempty"`
+	// SourceText 是 SMART 模式下供语音改写或删除的原文
+	SourceText string `json:"source_text,omitempty"`
 }
 
 // GenerationConfig 表示已验证的生成参数
@@ -387,7 +388,8 @@ type GenerationConfig struct {
 	HideThinking bool `json:"hide_thinking,omitempty"`
 }
 
-// AgentConfig 是 Interactions API 的 agent_config：Antigravity 所用的模型与 token 上限，Deep Research 的思考摘要（auto、none）、可视化（auto、off）与协作规划，空值为官网默认
+// AgentConfig 是 Interactions API 的 agent_config，空值使用官网默认
+// 覆盖 Antigravity 的模型与 token 上限，以及 Deep Research 的思考摘要（auto/none）、可视化（auto/off）与协作规划
 type AgentConfig struct {
 	Type                  string `json:"type,omitempty"`
 	Model                 string `json:"model,omitempty"`
@@ -441,7 +443,6 @@ type GenerateRequest struct {
 	Store *bool `json:"store,omitempty"`
 	// Labels 是请求的计费标签
 	Labels map[string]string `json:"labels,omitempty"`
-	// AgentConfig 是 agent 的运行配置
 	AgentConfig *AgentConfig `json:"agent_config,omitempty"`
 	// Environment 是 agent 的远程环境，nil 时为官网默认的新环境
 	Environment *AgentEnvironment `json:"environment,omitempty"`
@@ -540,7 +541,8 @@ type Model struct {
 	CapabilityOptions map[string][]string `json:"capability_options,omitempty"`
 	// VoiceDetails 是 TTS 与 Live 模型的音色介绍，顺序与官网音色列表一致
 	VoiceDetails []VoiceDetail `json:"voice_details,omitempty"`
-	// DefaultVoice 是 Live 或 TTS 模型官网默认选中的音色：Live 取目录 field 89 第一项（未给出时对话模型为 Live 音色列表第一个，翻译模型为空），TTS 取 field 89 第二项
+	// DefaultVoice 是 Live 或 TTS 模型官网默认音色（ListModels field 89）
+	// Live 取第一项（缺失时对话模型取 Live 音色首项，翻译模型为空），TTS 取第二项
 	DefaultVoice string `json:"default_voice,omitempty"`
 	// Languages 是实时翻译与转录模型可选的语言，顺序与官网语言列表一致
 	Languages   []Language `json:"languages,omitempty"`
@@ -596,7 +598,8 @@ type ModelDetails struct {
 	PricingNote     string       `json:"pricing_note,omitempty"`
 }
 
-// ModelPrice 是模型价格的一行：Text 为上游给出的整句说明；Input、Output 为每百万 token 美元，按次计价时对应 PerRequest 为真；UpTo 为该档输入 token 上限，Thinking 标记思考档
+// ModelPrice 是模型价格的一行：Text 为上游整句说明，UpTo 为该档输入 token 上限，Thinking 标记思考档
+// Input、Output 单位为每百万 token 美元，对应 PerRequest 为真时改为按次计价
 type ModelPrice struct {
 	Text             string   `json:"text,omitempty"`
 	Label            string   `json:"label,omitempty"`
@@ -634,7 +637,8 @@ type UsageDetails struct {
 	CandidatesTokensDetails    []ModalityTokenCount `json:"candidatesTokensDetails,omitempty"`
 	ToolUsePromptTokensDetails []ModalityTokenCount `json:"toolUsePromptTokensDetails,omitempty"`
 	ServiceTier                string               `json:"serviceTier,omitempty"`
-	// BilledToolCalls、ToolCallStats、ModelInvocationTokenCounts、RawPromptTokenCount 与 NonGroundingModelInvocationTokenCounts 是 Gemini API 输出但不在公开定义中的用量字段
+	// BilledToolCalls、ToolCallStats、ModelInvocationTokenCounts、RawPromptTokenCount 与
+	// NonGroundingModelInvocationTokenCounts 为 Gemini API 透传的非公开扩展用量字段
 	BilledToolCalls                        json.RawMessage `json:"billedToolCalls,omitempty"`
 	ToolCallStats                          json.RawMessage `json:"toolCallStats,omitempty"`
 	ModelInvocationTokenCounts             json.RawMessage `json:"modelInvocationTokenCounts,omitempty"`
@@ -669,7 +673,7 @@ type TranscriptWord struct {
 	End   TranscriptDuration `json:"end"`
 }
 
-// TranscriptMetadata 表示转录正文附带的说话人和逐词时间
+// TranscriptMetadata 表示转录正文附带的说话人与逐词时间
 type TranscriptMetadata struct {
 	Text    string           `json:"text"`
 	Speaker string           `json:"speaker,omitempty"`

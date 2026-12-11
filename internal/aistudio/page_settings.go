@@ -110,7 +110,7 @@ func (log *pageElements) rowsInView(seen time.Time) {
 	}
 }
 
-// listedBox 返回 All 分类中 model 一行的 ve 元素相对行上缘的位置与高度
+// listedBox 返回模型面板中 model 一行内 ve 元素相对行上缘的偏移与高度（CSS 像素）
 func listedBox(model catalogModel, ve int) (float64, float64) {
 	switch ve {
 	case veModelRow:
@@ -204,7 +204,8 @@ func rowElementDetail(ve int, tab string, model string) []any {
 	return rowDetail(tab, model)
 }
 
-// openSelector 记录在 at 点击模型选择卡片，模型面板随后曝光各分类页签与 Featured 分类中的每行模型，面板展开中曝光的元素都跟踪可见性；Featured 列表把页面模型一行滚到列表中央
+// openSelector 记录在 at 点击模型选择卡片，随后曝光各分类页签与 Featured 分类模型行
+// 面板展开中曝光的元素全部跟踪可见性，Featured 列表将当前页面模型行滚到列表中央
 func (log *pageElements) openSelector(at time.Time) {
 	log.mu.Lock()
 	defer log.mu.Unlock()
@@ -243,7 +244,9 @@ func (log *pageElements) openSelector(at time.Time) {
 	})
 }
 
-// openAll 记录在 at 点击模型面板的 All 页签，随后按 ListModels 顺序曝光每个模型的一行（带运行环境的模型一行另带环境标记），9 ms 后各页签进入视口：Firefox 的滚动锚定让 Featured 列表中第一个露出的行留在原处，曝光时不在视口内的元素跟踪可见性
+// openAll 记录在 at 点击模型面板 All 页签，随后按 ListModels 顺序曝光全部模型行
+// 带运行环境的模型行另带环境标记，9 ms 后各页签进入视口
+// 按 Firefox 滚动锚定保持原 Featured 首个露出行位置不变，曝光时不在视口内的元素跟踪可见性
 func (log *pageElements) openAll(at time.Time) {
 	log.mu.Lock()
 	defer log.mu.Unlock()
@@ -309,7 +312,9 @@ func (log *pageElements) openAll(at time.Time) {
 	})
 }
 
-// pickModel 记录模型面板中 model 一行滚入列表后跟踪可见性的元素在 seen 进入视口、在 at 点击这一行，面板关闭后页面以新模型重新曝光入门卡片（没有入门卡片系列时为各分类卡片，免费账户换成需要付费的模型时为付费提示）、Run 按钮与取值变化的思考档位下拉框：这一行在列表上方时滚到列表顶部、在下方时滚到列表底部；Featured 分类中各页签先进入视口
+// pickModel 记录模型行滚入列表后的可见性（seen）与点击（at），目标行越界时滚至列表顶或底
+// Featured 分类下先记录各页签进入视口；点击后切换页面模型与默认思考档位
+// 面板关闭后重新曝光入门卡片（无系列为分类卡片，免费账户选付费模型为付费提示）、Run 与变化的档位框
 func (log *pageElements) pickModel(seen, at time.Time, model string) {
 	log.mu.Lock()
 	defer log.mu.Unlock()
@@ -343,15 +348,33 @@ func (log *pageElements) pickModel(seen, at time.Time, model string) {
 	shown := at.Add(renderDelay())
 	log.later(shown, func() {
 		log.series = modelSeries(log.allSeries, model)
+		log.galleryCardsShown = false
 		if log.series == nil || log.paidNotice() {
 			log.showZeroState(shown)
 		} else {
+			log.cards = true
+			var previews []string
+			for _, card := range log.series.Cards {
+				if card.Preview != "" {
+					previews = append(previews, card.Preview)
+				}
+			}
+			if len(previews) > 0 {
+				log.rendered(pageRenderCards, previews)
+			}
 			for _, card := range log.series.Cards {
 				var applet any
 				if card.Applet != "" {
 					applet = []any{card.Applet}
 				}
 				log.shown(veCard, shown, []any{nil, []any{model}, applet, nil, log.series.ID + ":" + card.Title}, false)
+			}
+			if log.series.GalleryTag != "" {
+				if len(log.galleryApplets) > 0 {
+					log.showGalleryCards(shown)
+				} else {
+					log.ensureGalleryLocked()
+				}
 			}
 		}
 		log.shown(veRun, shown, modelDetail(model), false)
@@ -472,7 +495,7 @@ func interLines(text string, width float64) int {
 
 // 官网模型面板一行与运行设置模型卡片的排版，单位为 CSS 像素
 const (
-	// rowHeader 是一行的标题区高度，rowPadding 是详情列表下方的留白，rowItemGap 是详情各项的间距，rowLine 是详情的行高，rowText 是详情文字的行宽
+	// rowHeader 为标题区高，rowPadding 为详情下留白，rowItemGap 为项间距，rowLine/rowText 为行高与行宽
 	rowHeader  = 64
 	rowPadding = 12
 	rowItemGap = 8
@@ -488,7 +511,9 @@ const (
 	cardText = 227
 )
 
-// modelLayout 按 ListModels 中模型的说明字段（下标 38）返回模型面板中该行的高度与运行设置中模型卡片的高度：一行的详情依次为别名、说明、每档价格或价格说明（带链接时后接 Learn more）、发布日期，各占折行后的行数；带运行环境的模型不列价格，改为所选模型与价格两栏
+// modelLayout 按 ListModels 模型说明字段（0-based 下标 38）计算面板行高与设置卡片高度（CSS 像素）
+// 详情依次取 details[14] 别名、details[9] 说明、details[0] 价格（带链接加 Learn more）与 details[19] 发布日期
+// environment 为真时不列价格，改计所选模型与价格两栏高度（agentRow）
 func modelLayout(details []json.RawMessage, environment bool) (float64, float64) {
 	field := func(index int) string {
 		var text string

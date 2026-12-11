@@ -3,7 +3,6 @@ package aistudio
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -23,9 +22,12 @@ import (
 )
 
 // NativeWorker 将单个账户的 Camoufox 或 SpiderMonkey WAA runtime 适配为受保护请求 preparer
+// 锁归属：reloadMu 串行化 Reload；operationMu 串行化主页面界面操作与关闭；openingMu 串行化后台新开页
+// tabsMu 保护 tabs、onPage、spare、openErr、tabsChanged 及各 pageTab 字段；runtimeMu 保护 runtime
+// stateMu 保护 state；锁序：reloadMu -> operationMu -> openingMu -> tabsMu
+// tabsMu 之下可按需获取 runtimeMu、stateMu、lease.operation 或 lease.pool.mu
 type NativeWorker struct {
 	accountID string
-	// runtimeMu 保护 runtime，重新载入页面后切换为新页面的 runtime
 	runtimeMu sync.RWMutex
 	runtime   workerRuntime
 	// camoufox 指向 Camoufox 后端 Worker，供无锁读取可用标签页数
@@ -34,14 +36,14 @@ type NativeWorker struct {
 	operationMu sync.Mutex
 	stateMu     sync.RWMutex
 	state       WorkerState
-	// tabsMu 保护 tabs、onPage 与各页面的 holder、used、retired；tabs 是账户的各页面，第一个是主页面，其余是账户并发时按需打开的页面与重新载入前仍有请求在用、等其租约归还后关闭的页面
+	// tabsMu 保护 tabs（首项为主页面，其余为并发按需新开页与待租约归还的退役页）及 onPage
 	tabsMu sync.Mutex
 	tabs   []*pageTab
 	// onPage 保存等待页面就绪的租约回调，租约取得页面时执行并移除，租约归还时清理
 	onPage map[*AccountLease][]func(context.Context, workerRuntime)
 	// readyPages 是 SpiderMonkey 后端当前未退役的可用页面数（0 表示仅主页面，-1 表示已关闭），供选号路径无锁读取
 	readyPages atomic.Int32
-	// openingMu 串行化按需新开页面，关闭页面时先等进行中的新开结束；spare 表示后台正在打开一个页面，openErr 是最近一次后台新开失败的原因，tabsChanged 在有页面空出、新开结束或 Worker 关闭时关闭并换新，都由 tabsMu 保护
+	// openingMu 串行化后台新开页；spare、openErr 与 tabsChanged（页面状态变化广播）由 tabsMu 保护
 	openingMu   sync.Mutex
 	spare       bool
 	openErr     error
@@ -62,6 +64,11 @@ type camoufoxRuntime struct {
 // Reload 在新标签页中按官网冷启动重新载入页面，载入成功后切换过去并关闭空闲原标签页，原标签页有进行中的请求时在其请求结束后关闭；返回同一 runtime
 func (runtime camoufoxRuntime) Reload(ctx context.Context) (workerRuntime, error) {
 	return runtime, runtime.Worker.Reload(ctx)
+}
+
+// PageModel 返回 Camoufox 当前页面选中的模型短名（不含 models/ 前缀）
+func (runtime camoufoxRuntime) PageModel() string {
+	return runtime.Worker.State().PageModel
 }
 
 // SendProtected 在页面中以 fetch 发出写入 proof 后的完整正文
@@ -129,33 +136,67 @@ type functionContinuer interface {
 	ContinuesFunctionCall([]byte) bool
 }
 
+// functionContentsContinuer 按已归一化的轮次指纹列表判断页面最后一轮是否为请求所回应的函数调用
+type functionContentsContinuer interface {
+	ContinuesFunctionCallContents([]json.RawMessage) bool
+}
+
+// materializeProtectedBody 把可能分段的受保护请求正文拼为连续字节切片，并返回 proof 字段偏移
+func materializeProtectedBody(request ProtectedRequest) ([]byte, int) {
+	if len(request.Body) > 0 || len(request.BodyParts) == 0 {
+		return request.Body, request.ProofAt
+	}
+	total := 0
+	for _, seg := range request.BodyParts {
+		total += len(seg)
+	}
+	body := make([]byte, 0, total)
+	proofAt := request.ProofAt
+	for i, seg := range request.BodyParts {
+		if i == request.ProofPart {
+			proofAt = len(body)
+		}
+		body = append(body, seg...)
+	}
+	return body, proofAt
+}
+
 // skipFunctionTabKey 标记请求在函数调用标签页不可用后改走非界面取 proof 路径
 type skipFunctionTabKey struct{}
 
-// generator 返回在页面界面运行该请求的 runtime：Camoufox 后端、未带 proof 的 GenerateContent，最后一个轮次是带文本或附件的 user 轮次，或是回应页面最后一轮函数调用的函数结果
+// generator 返回可在页面界面运行该请求的 runtime：要求 Camoufox 后端且未带 proof 的 GenerateContent
+// 末尾轮次须为带文本或附件的 user 轮次，或回应页面最后一轮函数调用的函数结果（未设 skipFunctionTabKey）
 func (worker *NativeWorker) generator(ctx context.Context, request ProtectedRequest) (pageGenerator, bool) {
 	runtime := worker.current()
 	generator, ok := runtime.(pageGenerator)
 	if !ok || request.Proof != "" || !strings.HasSuffix(request.URL, "/GenerateContent") {
 		return nil, false
 	}
-	if _, typed := camoufoxnative.GeneratePrompt(request.Body); typed {
+	meta := request.bodyMeta()
+	if meta == nil {
+		return nil, false
+	}
+	if meta.HasLastUserPrompt {
 		return generator, true
 	}
-	if _, result := wireFunctionResult(request.Body); result {
+	if meta.HasFunctionResult {
 		if ctx.Value(skipFunctionTabKey{}) != nil {
 			return nil, false
 		}
+		if continuer, ok := runtime.(functionContentsContinuer); ok && len(meta.Contents) > 0 {
+			return generator, continuer.ContinuesFunctionCallContents(meta.Contents)
+		}
 		continuer, ok := runtime.(functionContinuer)
-		return generator, ok && continuer.ContinuesFunctionCall(request.Body)
+		if !ok {
+			return nil, false
+		}
+		body, _ := materializeProtectedBody(request)
+		return generator, continuer.ContinuesFunctionCall(body)
 	}
-	if camoufoxnative.GenerateAttachments(request.Body) > 0 {
-		return generator, true
-	}
-	return nil, false
+	return generator, meta.LastUserAttachments > 0
 }
 
-// missingFunctionTab 判断请求本应在 Camoufox 函数调用标签页由页面取 proof，但该标签页已不可用
+// missingFunctionTab 判断请求是否为 Camoufox 后端带函数结果的 GenerateContent（在 generator 落空后表示函数调用标签页已不可用）
 func (worker *NativeWorker) missingFunctionTab(request ProtectedRequest) bool {
 	if !strings.HasSuffix(request.URL, "/GenerateContent") {
 		return false
@@ -167,8 +208,8 @@ func (worker *NativeWorker) missingFunctionTab(request ProtectedRequest) bool {
 	if _, ok := runtime.(functionContinuer); !ok {
 		return false
 	}
-	_, result := wireFunctionResult(request.Body)
-	return result
+	meta := request.bodyMeta()
+	return meta != nil && meta.HasFunctionResult
 }
 
 // resultSubmitter 是像官网用户一样在函数调用块中粘贴函数结果并点击提交后取 proof 的 workerRuntime
@@ -176,35 +217,15 @@ type resultSubmitter interface {
 	SubmitProof(ctx context.Context, digest, result string, rounds int) (string, error)
 }
 
-// submitRounds 返回提交函数结果时页面对话的轮数：GenerateContent 正文中除最后一个函数结果外的 user 轮次数
-func submitRounds(body []byte) int {
-	fields, ok := wireArray(body)
-	if !ok || len(fields) < 2 {
-		return 1
-	}
-	contents, ok := wireArray(fields[1])
-	if !ok {
-		return 1
-	}
-	rounds := 0
-	for _, raw := range contents {
-		content, _ := wireArray(raw)
-		var role string
-		if len(content) > 1 && json.Unmarshal(content[1], &role) == nil && role == "user" {
-			rounds++
-		}
-	}
-	return max(rounds-1, 1)
-}
-
-// Prepare 生成 fresh proof，请求带 Proof 时沿用该 proof，正文原样返回，发送时在 ProofAt 处写入；在页面界面运行的 GenerateContent 由页面应用取 proof，只返回公共协议头
+// Prepare 生成 fresh proof（已带 Proof 时沿用），正文原样返回并在发送时于 ProofAt/ProofPart 写入 proof
+// 在页面界面运行的 GenerateContent 由页面应用自行取 proof，此处仅返回公共协议头
 func (worker *NativeWorker) Prepare(ctx context.Context, request ProtectedRequest) (PreparedProtectedRequest, error) {
 	if _, ok := worker.generator(ctx, request); ok {
 		headers, err := worker.current().ProtocolHeaders(ctx)
 		if err != nil {
 			return PreparedProtectedRequest{}, err
 		}
-		return PreparedProtectedRequest{Body: request.Body, Headers: headers, PagePrompt: request.PagePrompt}, nil
+		return PreparedProtectedRequest{Body: request.Body, BodyParts: request.BodyParts, ProofPart: request.ProofPart, Headers: headers, PagePrompt: request.PagePrompt}, nil
 	}
 	proof, page := request.Proof, request.PagePrompt
 	var headers http.Header
@@ -217,22 +238,23 @@ func (worker *NativeWorker) Prepare(ctx context.Context, request ProtectedReques
 		_, rerun := ctx.Value(pageRerunKey{}).(int)
 		generate := strings.HasSuffix(request.URL, "/GenerateContent")
 		assistantGen := strings.HasSuffix(request.URL, "/StreamRunAgentTask") || strings.HasSuffix(request.URL, "/CodeAssistantOffline")
+		meta := request.bodyMeta()
 		result, submit := "", false
-		if generate && request.PagePrompt == "" && !rerun {
-			result, submit = wireFunctionResult(request.Body)
+		if generate && request.PagePrompt == "" && !rerun && meta != nil {
+			result, submit = meta.FunctionResult, meta.HasFunctionResult
 		}
 		runBody := request.Body
 		if assistantGen {
 			runBody = nil
 		}
-		proof, page, headers, err = worker.proofAndHeaders(gesture, proofDigest(request), request.PagePrompt, runBody, (generate && (request.PagePrompt != "" || rerun)) || (assistantGen && request.PagePrompt != ""), result, submit)
+		proof, page, headers, err = worker.proofAndHeaders(withBodyMeta(gesture, meta), proofDigest(request), request.PagePrompt, runBody, (generate && (request.PagePrompt != "" || rerun)) || (assistantGen && request.PagePrompt != ""), result, submit)
 	} else {
 		headers, err = worker.current().ProtocolHeaders(ctx)
 	}
 	if err != nil {
 		return PreparedProtectedRequest{}, err
 	}
-	return PreparedProtectedRequest{Body: request.Body, ProofAt: request.ProofAt, Headers: headers, Proof: proof, PagePrompt: page}, nil
+	return PreparedProtectedRequest{Body: request.Body, BodyParts: request.BodyParts, ProofAt: request.ProofAt, ProofPart: request.ProofPart, Headers: headers, Proof: proof, PagePrompt: page}, nil
 }
 
 // pageRunner 是按 GenerateContent 正文点击 Run 或 Rerun 后取 proof 的 workerRuntime，返回 proof 与粘贴进页面的提示词
@@ -240,7 +262,9 @@ type pageRunner interface {
 	RunProof(ctx context.Context, digest, prompt string, body []byte) (string, string, error)
 }
 
-// proofAndHeaders 把 page 写入页面提示词后为 digest 生成 fresh proof，run 时写入后点击 Run，submit 时在函数调用块中粘贴函数结果 result 后点击提交，再取公共协议头；返回 proof、页面输入框中的提示词（run 时为页面实际粘贴的文本）与协议头
+// proofAndHeaders 在锁定页面后为 digest 生成 fresh proof 并取公共协议头
+// run 为真时粘贴提示词并点击 Run；submit 为真时在函数调用块中粘贴 result 并点击提交；否则仅同步提示词
+// 返回 proof、页面输入框实际提示词与协议头，非取消失败时将 Worker 阶段置为 WorkerFailed
 func (worker *NativeWorker) proofAndHeaders(ctx context.Context, digest, page string, body []byte, run bool, result string, submit bool) (string, string, http.Header, error) {
 	lockStarted := time.Now()
 	tab, err := worker.usePage(ctx)
@@ -256,7 +280,11 @@ func (worker *NativeWorker) proofAndHeaders(ctx context.Context, digest, page st
 	if runner, ok := runtime.(pageRunner); ok && run {
 		proof, page, err = runner.RunProof(ctx, digest, page, body)
 	} else if submits && submit {
-		proof, err = submitter.SubmitProof(ctx, digest, result, submitRounds(body))
+		rounds := 1
+		if meta := bodyMetaFrom(ctx); meta != nil {
+			rounds = meta.SubmitRounds
+		}
+		proof, err = submitter.SubmitProof(ctx, digest, result, rounds)
 	} else {
 		proof, err = runtime.Proof(ctx, digest, page)
 	}
@@ -276,33 +304,37 @@ func (worker *NativeWorker) proofAndHeaders(ctx context.Context, digest, page st
 	return proof, page, headers, nil
 }
 
-// marshalWAAArray 把 wire 编码为与 json.Marshal 相同的 JSON 数组，返回正文与第 field 个元素（WAA proof 字段，取值为 nil）在正文中的起始字节
+// marshalWAAArray 将 wire 编码为与 json.Marshal 相同的 JSON 数组
+// field 为 1-based 的 WAA proof 字段号（占位值为 nil），返回编码正文与该 null 起始字节偏移
 func marshalWAAArray(wire []any, field int) ([]byte, int, error) {
-	var buffer bytes.Buffer
-	encoder := json.NewEncoder(&buffer)
-	buffer.WriteByte('[')
+	buffer := make([]byte, 0, estimateWAAJSON(wire))
+	buffer = append(buffer, '[')
 	at := 0
 	for index, item := range wire {
 		if index > 0 {
-			buffer.WriteByte(',')
+			buffer = append(buffer, ',')
 		}
 		if index == field-1 {
-			at = buffer.Len()
+			at = len(buffer)
 		}
-		if err := encoder.Encode(item); err != nil {
+		var err error
+		buffer, err = appendWAAJSONValue(buffer, item)
+		if err != nil {
 			return nil, 0, err
 		}
-		buffer.Truncate(buffer.Len() - 1)
 	}
-	buffer.WriteByte(']')
-	return buffer.Bytes(), at, nil
+	buffer = append(buffer, ']')
+	return buffer, at, nil
 }
 
-// protectedBody 是发往上游的受保护请求正文：data 中第 at 字节起的 null 发送时换成 proof 的 JSON 字符串，proof 为空时原样发送
+// protectedBody 是发往上游的受保护请求正文
+// 单块模式在 data 第 at 字节起的 null 处替换 proof；分段模式替换 parts[proofPart] 并零拷贝流式写出
 type protectedBody struct {
-	data  []byte
-	at    int
-	proof []byte
+	data      []byte
+	at        int
+	parts     [][]byte
+	proofPart int
+	proof     []byte
 }
 
 // newProtectedBody 返回在 data 第 at 字节起的 null 处写入 proof 的正文，proof 为空时原样发送
@@ -314,16 +346,77 @@ func newProtectedBody(data []byte, at int, proof string) protectedBody {
 	return protectedBody{data: data, at: at, proof: encoded}
 }
 
+// newProtectedBodyFromRequest 按 ProtectedRequest 构造单块或零拷贝分段发送正文
+func newProtectedBodyFromRequest(request ProtectedRequest) protectedBody {
+	if len(request.BodyParts) == 0 {
+		return newProtectedBody(request.Body, request.ProofAt, request.Proof)
+	}
+	var encoded []byte
+	if request.Proof != "" {
+		encoded, _ = json.Marshal(request.Proof)
+	}
+	return protectedBody{parts: request.BodyParts, proofPart: request.ProofPart, proof: encoded}
+}
+
 // Len 返回发送的正文字节数
 func (body protectedBody) Len() int {
+	if len(body.parts) > 0 {
+		total := 0
+		for i, seg := range body.parts {
+			if body.proof != nil && i == body.proofPart {
+				total += len(body.proof)
+			} else {
+				total += len(seg)
+			}
+		}
+		return total
+	}
 	if body.proof == nil {
 		return len(body.data)
 	}
 	return len(body.data) - len("null") + len(body.proof)
 }
 
-// Reader 依次读出 proof 之前的正文、proof 与其后的正文，不复制正文
+type partsReader struct {
+	parts     [][]byte
+	proofPart int
+	proof     []byte
+	idx       int
+	off       int
+}
+
+func (r *partsReader) Read(p []byte) (int, error) {
+	total := 0
+	for len(p) > 0 && r.idx < len(r.parts) {
+		seg := r.parts[r.idx]
+		if r.proof != nil && r.idx == r.proofPart {
+			seg = r.proof
+		}
+		if r.off >= len(seg) {
+			r.idx++
+			r.off = 0
+			continue
+		}
+		n := copy(p, seg[r.off:])
+		r.off += n
+		total += n
+		p = p[n:]
+		if r.off >= len(seg) {
+			r.idx++
+			r.off = 0
+		}
+	}
+	if total == 0 {
+		return 0, io.EOF
+	}
+	return total, nil
+}
+
+// Reader 依次读出正文的各段并在 proof 位写入 proof，不复制正文
 func (body protectedBody) Reader() io.Reader {
+	if len(body.parts) > 0 {
+		return &partsReader{parts: body.parts, proofPart: body.proofPart, proof: body.proof}
+	}
 	if body.proof == nil {
 		return bytes.NewReader(body.data)
 	}
@@ -332,44 +425,35 @@ func (body protectedBody) Reader() io.Reader {
 
 // Bytes 返回写入 proof 后的完整正文
 func (body protectedBody) Bytes() []byte {
+	if len(body.parts) > 0 {
+		out := make([]byte, 0, body.Len())
+		for i, seg := range body.parts {
+			if body.proof != nil && i == body.proofPart {
+				out = append(out, body.proof...)
+			} else {
+				out = append(out, seg...)
+			}
+		}
+		return out
+	}
 	if body.proof == nil {
 		return body.data
 	}
 	return slices.Concat(body.data[:body.at], body.proof, body.data[body.at+len("null"):])
 }
 
-// stringEnd 返回从 from 开始的 JSON 字符串内容之后结束引号的位置：前面连续反斜杠为偶数个的引号
-func stringEnd(body []byte, from int) (int, bool) {
-	for from <= len(body) {
-		quote := bytes.IndexByte(body[from:], '"')
-		if quote < 0 {
-			return 0, false
-		}
-		quote += from
-		escapes := 0
-		for escapes < quote-from && body[quote-1-escapes] == '\\' {
-			escapes++
-		}
-		if escapes%2 == 0 {
-			return quote, true
-		}
-		from = quote + 1
-	}
-	return 0, false
-}
-
-// pageCountTokensDelayMin 是官网页面在 GenerateContent 发出后统计用户轮次 token 的最短时延，实际按官网实测在 [1970, 2150] ms 内抽样
+// pageCountTokensDelayMin 与 pageCountTokensDelaySpan 定义 GenerateContent 后伴随 CountTokens 的发出时延
+// 实际在 [1970, 2150) ms 内抽样，见 aistudio/waa/waa.md「网络形状」
 const (
 	pageCountTokensDelayMin  = 1970 * time.Millisecond
 	pageCountTokensDelaySpan = 180 * time.Millisecond
 )
 
-// pageCountTokensDelay 返回官网页面伴随 CountTokens 的发出时延
 func pageCountTokensDelay() time.Duration {
 	return pageCountTokensDelayMin + rand.N(pageCountTokensDelaySpan)
 }
 
-// pageSubmitCountDelay 是官网页面提交函数结果、发出 GenerateContent 后统计函数调用与函数结果两轮 token 的最短时延，实际另加不超过 150 ms 的随机值
+// pageSubmitCountDelay 是提交函数结果后伴随 CountTokens 的最短时延，实际在 [250, 400) ms 内抽样
 const pageSubmitCountDelay = 250 * time.Millisecond
 
 // SendProtected 经账户 WAA runtime 流式发送已准备的请求，响应带实际写入的 proof
@@ -394,7 +478,7 @@ func (worker *NativeWorker) SendProtected(ctx context.Context, request Protected
 	if err != nil {
 		return nil, err
 	}
-	response, err := worker.tabPage(tab).SendProtected(ctx, request.URL, headers, newProtectedBody(request.Body, request.ProofAt, request.Proof))
+	response, err := worker.tabPage(tab).SendProtected(withBodyMeta(ctx, request.bodyMeta()), request.URL, headers, newProtectedBodyFromRequest(request))
 	if err != nil {
 		var transport *url.Error
 		if errors.As(err, &transport) {
@@ -413,13 +497,20 @@ func (worker *NativeWorker) SendProtected(ctx context.Context, request Protected
 	}, nil
 }
 
-// generate 在页面界面运行 GenerateContent，proof 绑定 request.Prompt 的 SHA-256；页面发出之前以当前界面步骤报告请求阶段，发出后报告等待响应头
+// generate 在页面界面运行 GenerateContent，proof 绑定 request.Digest 或 request.Prompt 的 SHA-256
+// 发出前按界面步骤上报请求阶段，发出后触发 ProtectedSent 回调并上报等待响应头
 func (worker *NativeWorker) generate(ctx context.Context, generator pageGenerator, request ProtectedRequest) (*RPCResponse, error) {
-	digest := sha256.Sum256([]byte(request.Prompt))
-	result, _ := wireFunctionResult(request.Body)
+	digest := proofDigest(request)
+	var result string
+	var contents []json.RawMessage
+	if meta := request.bodyMeta(); meta != nil {
+		result = meta.FunctionResult
+		contents = meta.Contents
+	}
+	body, proofAt := materializeProtectedBody(request)
 	worker.setPhase(WorkerBusy)
 	response, err := generator.Generate(ctx, camoufoxnative.GenerateTurn{
-		Body: request.Body, ProofStart: request.ProofAt, ProofEnd: request.ProofAt + len("null"), Digest: fmt.Sprintf("%x", digest), Result: result,
+		Body: body, Contents: contents, ProofStart: proofAt, ProofEnd: proofAt + len("null"), Digest: digest, Result: result,
 		Step: func(step camoufoxnative.GenerateStep) {
 			if step == camoufoxnative.StepSent {
 				if onSent := camoufoxnative.ProtectedSent(ctx); onSent != nil {
@@ -443,32 +534,24 @@ func (worker *NativeWorker) generate(ctx context.Context, generator pageGenerato
 	return &RPCResponse{StatusCode: response.StatusCode, Header: response.Header, Body: response.Body, Proof: response.Proof}, nil
 }
 
-// countTokensBody 按官网页面对用户轮次的统计，以 GenerateContent 的模型构造 CountTokens 正文并返回发出时延：带页面提示词时统计页面提示词，提交函数结果时统计最后的函数调用与函数结果两轮；都不是时返回 false
+// countTokensBody 按 GenerateContent 构造伴随 CountTokens 正文与发出时延
+// 带页面提示词时统计该提示词，提交函数结果时统计最后两轮（函数调用与结果），其余情况返回 false
 func countTokensBody(generate ProtectedRequest) ([]byte, time.Duration, bool) {
-	if !strings.HasSuffix(generate.URL, "/GenerateContent") {
-		return nil, 0, false
-	}
-	fields, ok := wireArray(generate.Body)
-	var model string
-	if !ok || len(fields) < 2 || json.Unmarshal(fields[0], &model) != nil {
+	meta := generate.bodyMeta()
+	if meta == nil || meta.Model == "" {
 		return nil, 0, false
 	}
 	if generate.PagePrompt != "" {
-		body, err := json.Marshal([]any{model, []any{[]any{[]any{[]any{nil, generate.PagePrompt}}, "user"}}})
+		body, err := json.Marshal([]any{meta.Model, []any{[]any{[]any{[]any{nil, generate.PagePrompt}}, "user"}}})
 		return body, pageCountTokensDelay(), err == nil
 	}
-	if _, result := wireFunctionResult(generate.Body); !result {
+	if !meta.HasFunctionResult || len(meta.FunctionCountBody) == 0 {
 		return nil, 0, false
 	}
-	contents, ok := wireArray(fields[1])
-	if !ok || len(contents) < 2 {
-		return nil, 0, false
-	}
-	body, err := json.Marshal([]any{model, contents[len(contents)-2:]})
-	return body, pageSubmitCountDelay + rand.N(150*time.Millisecond), err == nil
+	return meta.FunctionCountBody, pageSubmitCountDelay + rand.N(150*time.Millisecond), true
 }
 
-// storageStateProvider 允许进程内 runtime 直接返回 Cookie 状态，跳过 JSON 往返编解码
+// storageStateProvider 由进程内 runtime 实现，直接返回结构化的 StorageState
 type storageStateProvider interface {
 	StorageState(ctx context.Context) (StorageState, error)
 }
@@ -494,7 +577,8 @@ func (worker *NativeWorker) BrowserStorageState(ctx context.Context) (StorageSta
 	return state, nil
 }
 
-// SendPageRPC 像官网页面一样在当前页面中发出一次 MakerSuite RPC：带页面的公共协议头与 rpc 的请求头，以页面当前的 Cookie 签名，Cookie 由页面自己附带
+// SendPageRPC 在当前页面中发出一次 MakerSuite RPC，Cookie 由页面附带
+// 请求头合并页面公共协议头与 rpc.Header，并以页面当前 Cookie 生成 Authorization 签名
 func (worker *NativeWorker) SendPageRPC(ctx context.Context, signer *Signer, rpc RPCRequest) (*RPCResponse, error) {
 	state, err := worker.BrowserStorageState(ctx)
 	if err != nil {
@@ -516,7 +600,7 @@ func (worker *NativeWorker) SendPageRPC(ctx context.Context, signer *Signer, rpc
 		}
 	}
 	headers.Set("Authorization", authorization)
-	response, err := runtime.SendProtected(ctx, rpc.URL, headers, protectedBody{data: rpc.Body})
+	response, err := runtime.SendProtected(ctx, rpc.URL, headers, protectedBody{data: rpc.Body, parts: rpc.BodyParts})
 	if err != nil {
 		return nil, err
 	}
@@ -544,7 +628,8 @@ func (worker *NativeWorker) PageLoadedAt() time.Time {
 	return time.Time{}
 }
 
-// RotateSessionCookies 在 SpiderMonkey 后端以当前账户的页面身份与传输执行一次 RotateCookiesPage -> RotateCookies；Camoufox 后端由真实浏览器页面持有会话，直接返回空结果
+// RotateSessionCookies 在 SpiderMonkey 后端以当前页面身份与传输执行 RotateCookiesPage -> RotateCookies
+// Camoufox 后端由真实浏览器维护会话，直接返回零值
 func (worker *NativeWorker) RotateSessionCookies(ctx context.Context) (RotateCookiesResult, error) {
 	if worker == nil || worker.camoufox != nil {
 		return RotateCookiesResult{}, nil
@@ -553,6 +638,22 @@ func (worker *NativeWorker) RotateSessionCookies(ctx context.Context) (RotateCoo
 		return rt.rotateSessionCookies(ctx)
 	}
 	return RotateCookiesResult{}, nil
+}
+
+// pageModelProvider 返回页面当前选中的模型短名（不含 models/ 前缀）
+type pageModelProvider interface {
+	PageModel() string
+}
+
+// PageModel 返回账户当前页面选中的模型短名（不含 models/ 前缀），未知时返回空串
+func (worker *NativeWorker) PageModel() string {
+	if worker == nil {
+		return ""
+	}
+	if provider, ok := worker.current().(pageModelProvider); ok {
+		return provider.PageModel()
+	}
+	return ""
 }
 
 // PageCatalog 返回账户当前页面载入时目录 RPC 的响应正文
@@ -565,14 +666,15 @@ func (worker *NativeWorker) ProtocolHeaders(ctx context.Context, _ string) (http
 	return worker.current().ProtocolHeaders(ctx)
 }
 
-// current 返回账户当前页面的 runtime
 func (worker *NativeWorker) current() workerRuntime {
 	worker.runtimeMu.RLock()
 	defer worker.runtimeMu.RUnlock()
 	return worker.runtime
 }
 
-// Reload 按官网冷启动重新载入账户页面，新页面就绪后切换：还没在旧页面上取 proof、上传附件或发送的请求在新页面上取 proof，已在旧页面或新开页面上取过 proof、上传附件或发送的请求在原页面上完成，原页面在其租约归还后关闭，新页面同时分给其他请求
+// Reload 按官网冷启动重新载入账户页面并在就绪后切换主 runtime
+// 已绑定旧页或额外页的在途请求在原页完成并于租约归还后关闭，新请求立即使用新页面
+// 持 reloadMu 串行化，切换时按 operationMu -> runtimeMu 加锁，随后经 retirePages 处置旧页
 func (worker *NativeWorker) Reload(ctx context.Context) error {
 	worker.reloadMu.Lock()
 	defer worker.reloadMu.Unlock()
@@ -600,14 +702,14 @@ func (worker *NativeWorker) State() WorkerState {
 	return worker.state
 }
 
-// Retire 让 Camoufox 后端的页面在后台离开并关闭浏览器，随后的 Close 不再等待；SpiderMonkey 后端不做操作
+// Retire 仅对 Camoufox 后端生效，在后台离开页面并关闭浏览器，使后续 Close 无需等待
 func (worker *NativeWorker) Retire() {
 	if runtime, ok := worker.current().(camoufoxRuntime); ok {
 		runtime.Worker.Retire()
 	}
 }
 
-// Close 关闭账户 WAA runtime
+// Close 持 operationMu 关闭全部额外页与当前主页面，将阶段置为 WorkerClosing（无错时置为 WorkerClosed）
 func (worker *NativeWorker) Close() error {
 	worker.operationMu.Lock()
 	defer worker.operationMu.Unlock()

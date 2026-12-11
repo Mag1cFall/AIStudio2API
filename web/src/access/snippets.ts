@@ -1,10 +1,8 @@
-// SnippetInput 是接入页自写示例所需的服务地址与模型 ID
 export interface SnippetInput {
   origin: string
   modelID: string
 }
 
-// anthropicPython 生成 Anthropic Python SDK 的 Messages 示例
 export function anthropicPython({ origin, modelID }: SnippetInput): string {
   return `import os
 

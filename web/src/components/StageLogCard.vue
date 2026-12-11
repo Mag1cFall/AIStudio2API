@@ -19,7 +19,6 @@ const stage = computed(() => props.row.stage!)
 // open 是步骤列表是否展开，由日志页按行保存
 const open = defineModel<boolean>('open', { required: true })
 
-// stateKeys 是阶段状态的显示文案键
 const stateKeys: Record<LogStageState, TranslationKey> = {
   running: 'state.running',
   completed: 'state.completed',
@@ -27,22 +26,16 @@ const stateKeys: Record<LogStageState, TranslationKey> = {
   cancelled: 'state.cancelled',
 }
 
-// progress 是阶段当前步骤与总步骤数，阶段没有编号的步骤时为空
 const progress = computed(() =>
   stage.value.steps > 0 ? `${stage.value.step}/${stage.value.steps}` : '',
 )
-// latest 是阶段最近一条日志，结束后为结束日志
 const latest = computed(() => props.row.events.at(-1)!)
-// ended 是阶段是否已结束，结束后标题行只显示结束日志的字段
 const ended = computed(() => stage.value.state !== 'running')
-// blocks 是最近一条日志是否带另起一行的长字段
 const blocks = computed(() => latest.value.fields?.some(isBlockField) ?? false)
-// duration 是最近一条日志的耗时，显示在行尾
 const duration = computed(() => {
   const ms = logDuration(latest.value)
   return ms === undefined ? '' : formatLogDuration(ms, locale.value)
 })
-// mainTooltip 返回阶段主行的完整文字，供截断时悬停显示
 const mainTooltip = computed(() =>
   [
     logText(stage.value.name),
@@ -52,7 +45,6 @@ const mainTooltip = computed(() =>
     .filter(Boolean)
     .join(' '),
 )
-// blocksTooltip 返回阶段原因行的完整文字，供截断时悬停显示
 const blocksTooltip = computed(() =>
   blocks.value ? formatLine(latest.value, { message: false, part: 'block' }) : '',
 )
@@ -115,7 +107,6 @@ const blocksTooltip = computed(() =>
 .stage-detail :deep(.log-line-message) {
   color: var(--color-gray-300);
 }
-/* stage-blocks 为最近一步另起一行的错误或原因字段，单行截断，悬停或步骤列表中看全文 */
 .stage-blocks {
   overflow: hidden;
   margin: 0;

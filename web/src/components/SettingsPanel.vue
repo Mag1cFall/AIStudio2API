@@ -68,8 +68,8 @@ type SectionID =
   | 'sillytavern'
   | 'network'
   | 'security'
+  | 'advanced'
 
-// sections 是设置分组与各组包含的可编辑字段
 const sections: {
   id: SectionID
   label: TranslationKey
@@ -170,6 +170,12 @@ const sections: {
       'log_max_total_mb',
     ],
   },
+  {
+    id: 'advanced',
+    label: 'settings.section.advanced',
+    icon: 'settings',
+    fields: ['camoufox_headed', 'camoufox_browser_mode'],
+  },
 ]
 const section = useQueryParam<SectionID>(
   'section',
@@ -183,7 +189,23 @@ const waaBackendOptions: { value: ServiceConfig['waa_backend']; label: Translati
   { value: 'camoufox', label: 'settings.waaBackendCamoufox' },
   { value: 'spidermonkey', label: 'settings.waaBackendSpiderMonkey' },
 ]
-// userMessageRewriteOptions 是用户消息改写模式与对应的实时预览文案键
+const camoufoxBrowserModeOptions: {
+  value: ServiceConfig['camoufox_browser_mode']
+  label: TranslationKey
+}[] = [
+  { value: 'isolated', label: 'settings.camoufoxBrowserModeIsolated' },
+  { value: 'shared', label: 'settings.camoufoxBrowserModeShared' },
+]
+// camoufoxHeadedActive 表示已请求有头模式且宿主机具备图形界面
+const camoufoxHeadedActive = computed(
+  () => form.camoufox_headed && props.config?.camoufox_display_available === true,
+)
+const effectiveCamoufoxBrowserMode = computed<ServiceConfig['camoufox_browser_mode']>({
+  get: () => (camoufoxHeadedActive.value ? 'isolated' : form.camoufox_browser_mode),
+  set: (value) => {
+    form.camoufox_browser_mode = value
+  },
+})
 const userMessageRewriteOptions: {
   value: ServiceConfig['user_message_rewrite']
   label: TranslationKey
@@ -214,7 +236,6 @@ const userMessageRewritePreview = computed(() => {
 const inputClass =
   'w-full rounded-md border border-line bg-canvas px-3 py-2 text-sm text-white transition focus:border-blue-500 focus:outline-none'
 
-// capacityItems 是合并到一行的容量字段
 const capacityItems: {
   field:
     | 'warm_worker_limit'
@@ -229,7 +250,6 @@ const capacityItems: {
   { field: 'per_account_concurrency', label: 'settings.perAccountConcurrency' },
 ]
 
-// capacityLocked 是由环境变量决定的容量字段对应的变量名，没有时为 undefined
 const capacityLocked = computed(() => {
   const keys = capacityItems
     .map((item) => environmentKey(item.field))
@@ -246,19 +266,39 @@ const previewFallback = computed(
     props.config.preview_listen_addr !== props.config.active_preview_listen_addr,
 )
 
-// capacityLimit 是 Worker 滑块的上限：所选 WAA 后端默认峰值的两倍（SpiderMonkey 20、Camoufox 10），账户数或输入的峰值更大时取其值
+// finiteNumber 返回有效数字，输入框清空变成空串或 NaN 时沿用 fallback
+function finiteNumber(value: unknown, fallback: number): number {
+  return typeof value === 'number' && Number.isFinite(value) ? value : fallback
+}
+
+const effectiveWarmWorkerLimit = computed(() =>
+  finiteNumber(form.warm_worker_limit, props.config?.warm_worker_limit ?? 0),
+)
+const effectiveMaxActiveWorkers = computed(() =>
+  finiteNumber(form.max_active_workers, props.config?.max_active_workers ?? 1),
+)
+const effectiveWarmStartupConcurrency = computed(() =>
+  finiteNumber(form.warm_startup_concurrency, props.config?.warm_startup_concurrency ?? 1),
+)
+const effectivePerAccountConcurrency = computed(() =>
+  finiteNumber(form.per_account_concurrency, props.config?.per_account_concurrency ?? 1),
+)
+
+// capacityLimit 为 Worker 滑块上限，至少取 20（Camoufox）或 40（SpiderMonkey），即各后端默认峰值的两倍
+// 账户数或已填峰值更高时随其放大
 const capacityLimit = computed(() =>
   Math.max(
     form.waa_backend === 'camoufox' ? 20 : 40,
     props.accounts.length,
-    form.max_active_workers,
+    effectiveMaxActiveWorkers.value,
   ),
 )
 
-// setWorkerRange 把滑块的两端写回常驻数与峰值上限
 function setWorkerRange(range: number[] | undefined): void {
   if (range === undefined) return
-  ;[form.warm_worker_limit, form.max_active_workers] = range as [number, number]
+  const [warm, peak] = range as [number, number]
+  form.max_active_workers = Math.max(1, peak)
+  form.warm_worker_limit = Math.max(0, Math.min(warm, form.max_active_workers))
 }
 
 // capacitySummary 是当前容量下最多同时处理的请求数：运行的 Worker 数不超过账户数
@@ -267,14 +307,15 @@ const capacitySummary = computed(() =>
     .replace(
       '{requests}',
       String(
-        Math.min(form.max_active_workers, props.accounts.length || form.max_active_workers) *
-          form.per_account_concurrency,
+        Math.min(
+          effectiveMaxActiveWorkers.value,
+          props.accounts.length || effectiveMaxActiveWorkers.value,
+        ) * effectivePerAccountConcurrency.value,
       ),
     )
     .replace('{accounts}', String(props.accounts.length)),
 )
 
-// changedFields 返回表单中与已保存配置不同的字段
 const changedFields = computed(() => {
   const saved = props.config
   if (saved === null) return new Set<keyof ServiceConfig>()
@@ -284,7 +325,6 @@ const changedFields = computed(() => {
   )
 })
 const changedCount = computed(() => changedFields.value.size + (adminPassword.value ? 1 : 0))
-// formEl 是设置表单的滚动区域，contentEl 是其中的内容列
 const formEl = ref<HTMLFormElement>()
 const contentEl = ref<HTMLElement>()
 const sectionNav = useTemplateRef<HTMLElement>('sectionNav')
@@ -292,7 +332,6 @@ const navFadeRight = useHorizontalNavFade(sectionNav)
 // contentFits 表示内容列不加底部留白时放得下滚动区域，放得下时不留底部留白
 const contentFits = ref(true)
 
-// measureFit 按去掉底部留白后的内容高度更新 contentFits
 function measureFit(): void {
   const padding = parseFloat(getComputedStyle(contentEl.value!).paddingBottom)
   contentFits.value = formEl.value!.scrollHeight - padding <= formEl.value!.clientHeight
@@ -306,7 +345,6 @@ watch(contentEl, (content, _, onCleanup) => {
   onCleanup(() => observer.disconnect())
 })
 
-// sectionChanged 判断分组是否有未保存的修改
 function sectionChanged(item: (typeof sections)[number]): boolean {
   if (item.id === 'security' && adminPassword.value) return true
   return item.fields.some((field) => changedFields.value.has(field))
@@ -322,18 +360,15 @@ function toggleUpstreamChannel(channel: UpstreamChannel, enabled: boolean): void
 
 // latencies 是各模型与通道近期原请求首事件等待的 p95
 const latencies = ref<FirstEventLatency[]>([])
-// busiest 是近期样本最多的模型与通道
 const busiest = computed(() =>
   latencies.value.reduce<FirstEventLatency | undefined>(
     (best, item) => (best === undefined || item.samples > best.samples ? item : best),
     undefined,
   ),
 )
-// suggestedSeconds 是 busiest 的 p95 向上取整的秒数，没有样本时为 60
 const suggestedSeconds = computed(() =>
   busiest.value === undefined ? 60 : Math.max(1, Math.ceil(busiest.value.p95_ms / 1000)),
 )
-// hedgeMode 是首字超时备用请求的方式，选自定义时填入建议的秒数
 const hedgeMode = computed({
   get: () =>
     form.first_event_hedge === 'off' || form.first_event_hedge === 'auto'
@@ -344,7 +379,6 @@ const hedgeMode = computed({
   },
 })
 
-// firstEventTimeoutMode 是单次首字超时的方式，选自定义时填入默认 120 秒
 const firstEventTimeoutMode = computed({
   get: () => (form.first_event_timeout === 'off' ? 'off' : 'custom'),
   set: (mode: string) => {
@@ -352,7 +386,6 @@ const firstEventTimeoutMode = computed({
   },
 })
 
-// quotaSwitchesMode 是额度用尽换号上限的方式，选自定义时填入 1 次
 const quotaSwitchesMode = computed({
   get: () => (form.max_quota_switches === 'off' ? 'off' : 'custom'),
   set: (mode: string) => {
@@ -360,7 +393,6 @@ const quotaSwitchesMode = computed({
   },
 })
 
-// switchIntervalMode 是换号最短间隔的方式，选自定义时填入 5 秒
 const switchIntervalMode = computed({
   get: () => (form.account_switch_interval === 'off' ? 'off' : 'custom'),
   set: (mode: string) => {
@@ -368,7 +400,6 @@ const switchIntervalMode = computed({
   },
 })
 
-// firstEventTimeoutHedgeWarning 在同时自定义首字超时与首字对冲且首字超时不大于对冲秒数时提醒
 const firstEventTimeoutHedgeWarning = computed(() => {
   if (firstEventTimeoutMode.value !== 'custom' || hedgeMode.value !== 'custom') return false
   const timeout = Number(form.first_event_timeout)
@@ -382,14 +413,12 @@ const firstEventTimeoutHedgeWarning = computed(() => {
   )
 })
 
-// hedgeDescription 是问号里的说明，自动方式时附上取值规则
 const hedgeDescription = computed(() =>
   hedgeMode.value === 'auto'
     ? `${t('settings.firstEventHedgeHelp')}。${t('settings.firstEventHedgeAutoHint')}`
     : t('settings.firstEventHedgeHelp'),
 )
 
-// hedgeHint 是自定义方式下 busiest 的近期 p95 参考
 const hedgeHint = computed(() => {
   const item = busiest.value
   if (hedgeMode.value !== 'custom' || item === undefined) return ''
@@ -407,7 +436,6 @@ function environmentKey(field: keyof ServiceConfig): string | undefined {
   return props.config?.environment.includes(key) ? key : undefined
 }
 
-// apiKeyList 是表单中逗号分隔的各个 API key
 const apiKeyList = computed(() => splitKeys(form.proxy_api_key ?? ''))
 
 // writeKeyAccounts 按 API key 的顺序写回 api_key_accounts，去掉已不在 key 列表中的绑定
@@ -418,17 +446,14 @@ function writeKeyAccounts(bindings: Map<string, string[]>): void {
     .join(',')
 }
 
-// keyBindings 是表单中各 API key 可用的账户 ID
 const keyBindings = computed(() => parseAccountBindings(form.api_key_accounts ?? ''))
 
-// keyAccountsText 是 key 可用的全部账户名称，下拉按钮截断时悬停显示
 function keyAccountsText(key: string): string {
   return (keyBindings.value.get(key) ?? [])
     .map((id) => props.accounts.find((account) => account.id === id)?.label ?? id)
     .join(', ')
 }
 
-// setKeyAccounts 设置 key 可用的账户，空列表表示可用全部账户
 function setKeyAccounts(key: string, ids: string[]): void {
   const bindings = new Map(keyBindings.value)
   if (ids.length > 0) bindings.set(key, ids)
@@ -436,7 +461,6 @@ function setKeyAccounts(key: string, ids: string[]): void {
   writeKeyAccounts(bindings)
 }
 
-// focusKeyInput 切到服务分组，把本地 API 密钥的输入框滚入视野并聚焦
 async function focusKeyInput(): Promise<void> {
   section.value = 'service'
   await nextTick()
@@ -450,7 +474,6 @@ const sillyTavernKeys = computed(() =>
   splitKeys(form.sillytavern_api_keys ?? '').filter((key) => apiKeyList.value.includes(key)),
 )
 
-// sillyTavernKeysLabel 是生效密钥下拉按钮的文字：未选时为全部密钥，选中时为第一个密钥
 const sillyTavernKeysLabel = computed(() => {
   const first = sillyTavernKeys.value[0]
   if (first === undefined) return t('settings.sillyTavernKeysAll')
@@ -462,7 +485,6 @@ const migratedAccounts = computed(() =>
   props.accounts.filter((account) => (account.migrated_models?.length ?? 0) > 0),
 )
 
-// buildChatAccounts 是表单中专用于 -build 对话模型的账户 ID，只保留号池中现有的账户
 const buildChatAccounts = computed(() =>
   (form.build_chat_accounts ?? '')
     .split(',')
@@ -470,7 +492,6 @@ const buildChatAccounts = computed(() =>
     .filter((id) => props.accounts.some((account) => account.id === id)),
 )
 
-// generateContentAccounts 是表单中迁移模型改走 GenerateContent 的账户 ID
 const generateContentAccounts = computed(() =>
   (form.generate_content_accounts ?? '')
     .split(',')
@@ -478,13 +499,11 @@ const generateContentAccounts = computed(() =>
     .filter(Boolean),
 )
 
-// accountsMigratedFirst 是账户下拉的选项顺序：已迁移的账户排在前面
 const accountsMigratedFirst = computed(() => [
   ...migratedAccounts.value,
   ...props.accounts.filter((account) => !migratedAccounts.value.includes(account)),
 ])
 
-// migratedMark 返回已迁移账户在下拉中的标记与它被迁移的模型
 function migratedMark(id: string): { text: string; tip: string } | undefined {
   const models = props.accounts.find((account) => account.id === id)?.migrated_models ?? []
   if (models.length === 0) return undefined
@@ -494,12 +513,10 @@ function migratedMark(id: string): { text: string; tip: string } | undefined {
   }
 }
 
-// unselectedMigrated 是已识别为迁移、尚未选中的账户
 const unselectedMigrated = computed(() =>
   migratedAccounts.value.filter((account) => !generateContentAccounts.value.includes(account.id)),
 )
 
-// selectMigrated 把全部已迁移的账户加入改走 GenerateContent 的账户
 function selectMigrated(): void {
   form.generate_content_accounts = [
     ...generateContentAccounts.value,
@@ -507,18 +524,14 @@ function selectMigrated(): void {
   ].join(',')
 }
 
-// modelIDs 是模型目录中的全部模型 ID
 const modelIDs = computed(() => props.models.map((model) => model.id))
 
-// modelOptions 是行编辑器中可选的模型
 const modelOptions = computed(() => modelIDs.value.map((id) => ({ value: id, label: id })))
 
-// channelOptions 是行编辑器中可选的上游通道
 const channelOptions = computed(() =>
   upstreamChannelOptions.map((channel) => ({ value: channel, label: t(channelLabelKey(channel)) })),
 )
 
-// hedgeModels 是表单中发起备用请求的模型
 const hedgeModels = computed(() =>
   (form.first_event_hedge_models ?? '')
     .split(',')
@@ -526,7 +539,6 @@ const hedgeModels = computed(() =>
     .filter(Boolean),
 )
 
-// hedgeModelsLabel 是备用请求模型选择按钮的文字
 const hedgeModelsLabel = computed(() => {
   if (hedgeModels.value.length === 0) return t('settings.hedgeModelsNone')
   return hedgeModels.value.length === 1 ? hedgeModels.value[0]! : t('settings.hedgeModelsSome')
@@ -582,12 +594,9 @@ watch(
 watch(serviceState, (state) => {
   if (state === 'stopping' || state === 'stopped') restartPending.value = false
 })
-// restartDialog 表示保存后询问是否立即重启生成服务
 const restartDialog = ref(false)
 const restarting = ref(false)
-// activeRequests 是生成服务进行中的请求数
 const activeRequests = computed(() => status.value?.active_requests ?? 0)
-// restartImpact 是重启生成服务会中断的请求数说明
 const restartImpact = computed(() => {
   if (activeRequests.value === 0) return t('settings.restartNoRequests')
   return t(
@@ -618,10 +627,8 @@ async function restartService(): Promise<void> {
   }
 }
 
-// editableFields 是设置页全部可编辑字段集合
 const editableFields = new Set<keyof ServiceConfig>(sections.flatMap((item) => item.fields))
 
-// resetForm 用已保存配置覆盖表单
 function resetForm(config: ServiceConfig): void {
   Object.assign(form, JSON.parse(JSON.stringify(config)) as ServiceConfig)
   adminPassword.value = ''
@@ -656,7 +663,6 @@ watch([() => form.admin_auth_enabled, adminPassword], () => {
   if (!form.admin_auth_enabled || adminPassword.value.trim() !== '') adminPasswordError.value = ''
 })
 
-// warnUnsaved 在存在未保存修改时请求浏览器确认离开页面
 function warnUnsaved(event: BeforeUnloadEvent): void {
   if (changedCount.value > 0) event.preventDefault()
 }
@@ -704,7 +710,6 @@ onUnmounted(() => {
   removeLeaveGuard()
 })
 
-// saveConfig 原子保存全局配置
 async function saveConfig(): Promise<void> {
   if (form.admin_auth_enabled && !form.admin_password_set && adminPassword.value.trim() === '') {
     adminPasswordError.value = t('settings.adminPasswordRequired')
@@ -716,7 +721,11 @@ async function saveConfig(): Promise<void> {
   adminPasswordError.value = ''
   saving.value = true
   const restartFields =
-    changedFields.value.has('waa_backend') || changedFields.value.has('auth_states')
+    changedFields.value.has('waa_backend') ||
+    changedFields.value.has('auth_states') ||
+    (form.waa_backend === 'camoufox' &&
+      (changedFields.value.has('camoufox_headed') ||
+        changedFields.value.has('camoufox_browser_mode')))
   const sessionFields =
     changedFields.value.has('admin_auth_enabled') ||
     changedFields.value.has('admin_username') ||
@@ -724,8 +733,13 @@ async function saveConfig(): Promise<void> {
   try {
     const saved = await api.saveConfig({
       ...form,
-      warm_worker_limit: Math.min(form.warm_worker_limit, form.max_active_workers),
-      warm_startup_concurrency: Math.min(form.warm_startup_concurrency, form.max_active_workers),
+      max_active_workers: effectiveMaxActiveWorkers.value,
+      warm_worker_limit: Math.min(effectiveWarmWorkerLimit.value, effectiveMaxActiveWorkers.value),
+      warm_startup_concurrency: Math.min(
+        effectiveWarmStartupConcurrency.value,
+        effectiveMaxActiveWorkers.value,
+      ),
+      per_account_concurrency: effectivePerAccountConcurrency.value,
       ...(adminPassword.value ? { admin_password: adminPassword.value } : {}),
     })
     resetForm(saved)
@@ -1034,8 +1048,8 @@ async function saveConfig(): Promise<void> {
             >
               <div role="group" aria-labelledby="setting-capacity-label" class="space-y-3">
                 <SliderRoot
-                  :model-value="[form.warm_worker_limit, form.max_active_workers]"
-                  :min="1"
+                  :model-value="[effectiveWarmWorkerLimit, effectiveMaxActiveWorkers]"
+                  :min="0"
                   :max="capacityLimit"
                   :step="1"
                   thumb-alignment="overflow"
@@ -1071,7 +1085,7 @@ async function saveConfig(): Promise<void> {
                       v-model.number="form[item.field]"
                       :class="[inputClass, 'mt-1.5 disabled:opacity-50']"
                       type="number"
-                      min="1"
+                      :min="item.field === 'warm_worker_limit' ? 0 : 1"
                       :disabled="environmentKey(item.field) !== undefined"
                     />
                   </label>
@@ -1801,7 +1815,7 @@ async function saveConfig(): Promise<void> {
             </SettingRow>
           </template>
 
-          <template v-else>
+          <template v-else-if="section === 'security'">
             <SettingRow
               :label="t('settings.adminAuth')"
               control-id="setting-admin-auth"
@@ -1891,6 +1905,65 @@ async function saveConfig(): Promise<void> {
                 type="number"
                 min="20"
               />
+            </SettingRow>
+          </template>
+
+          <template v-else>
+            <p v-if="form.waa_backend !== 'camoufox'" class="mb-2 text-xs leading-5 text-gray-400">
+              {{ t('settings.camoufoxOnlyHint') }}
+            </p>
+            <SettingRow
+              :label="t('settings.camoufoxHeaded')"
+              control-id="setting-camoufox-headed"
+              :description="t('settings.camoufoxHeadedHelp')"
+              effect="service"
+              :changed="changedFields.has('camoufox_headed')"
+              :env="environmentKey('camoufox_headed')"
+              :disabled="form.waa_backend !== 'camoufox'"
+            >
+              <template
+                v-if="
+                  form.waa_backend === 'camoufox' &&
+                  form.camoufox_headed &&
+                  !config.camoufox_display_available
+                "
+                #note
+              >
+                <p class="mt-1 flex items-start gap-1.5 text-xs leading-5 text-gray-400">
+                  <UiIcon name="warning" :size="13" class="mt-1 shrink-0 text-amber-400" />
+                  {{ t('settings.camoufoxHeadedNoDisplay') }}
+                </p>
+              </template>
+              <UiSwitch id="setting-camoufox-headed" v-model="form.camoufox_headed" />
+            </SettingRow>
+            <SettingRow
+              :label="t('settings.camoufoxBrowserMode')"
+              control-id="setting-camoufox-browser-mode"
+              :description="t('settings.camoufoxBrowserModeHelp')"
+              effect="service"
+              :changed="changedFields.has('camoufox_browser_mode')"
+              :env="environmentKey('camoufox_browser_mode')"
+              :disabled="form.waa_backend !== 'camoufox' || camoufoxHeadedActive"
+            >
+              <template v-if="form.waa_backend === 'camoufox' && camoufoxHeadedActive" #note>
+                <p class="mt-1 text-xs leading-5 text-gray-400">
+                  {{ t('settings.camoufoxBrowserModeHeadedNote') }}
+                </p>
+              </template>
+              <UiSelect
+                id="setting-camoufox-browser-mode"
+                v-model="effectiveCamoufoxBrowserMode"
+                :disabled="form.waa_backend !== 'camoufox' || camoufoxHeadedActive"
+                :class="inputClass"
+              >
+                <option
+                  v-for="option in camoufoxBrowserModeOptions"
+                  :key="option.value"
+                  :value="option.value"
+                >
+                  {{ t(option.label) }}
+                </option>
+              </UiSelect>
             </SettingRow>
           </template>
         </div>

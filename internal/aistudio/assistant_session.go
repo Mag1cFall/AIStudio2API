@@ -11,9 +11,9 @@ import (
 // assistantTrajectoryLimit 是账户运行状态保存的可续接 trajectory 数上限
 const assistantTrajectoryLimit = 200
 
-// assistantApplet 是账户的 Build 写代码助手应用与其中可续接的 trajectory
+// assistantApplet 按 docs/build.md「对话与应用」记录账户的 Build 应用与可续接 trajectory
+// 内存读写受 AccountPool.mu 保护，持久写回经 AccountPool.updateRuntime 事务锁同步
 type assistantApplet struct {
-	// ID 是应用 ID
 	ID string `json:"id"`
 	// Trajectories 是可续接的 trajectory，最近续接的排在末尾
 	Trajectories []assistantTrajectory `json:"trajectories,omitempty"`
@@ -25,8 +25,7 @@ type assistantTrajectory struct {
 	Tip string `json:"tip"`
 	// CallTip 是请求所用 API key 与到最后一轮模型回复为止、函数调用按服务生成的调用 ID 与名称计入的续接位置，不含调用或缺少 ID 时为空
 	CallTip string `json:"call_tip,omitempty"`
-	// ID 是 trajectory ID
-	ID string `json:"id"`
+	ID      string `json:"id"`
 	// Cursor 是 StreamRunAgentTask 返回的最新游标，用于续接时的 field 8 与 field 13
 	Cursor int64 `json:"cursor,omitempty"`
 	// InteractionID 是 StreamRunAgentTask 返回的交互 ID，用于续接时的 field 13
@@ -53,7 +52,8 @@ func assistantTipLink(links []turnLink) int {
 	return len(links) - 2
 }
 
-// assistantCallLinkDigest 返回在 previous 之后接上一组含函数调用的模型轮、函数调用仅计入非空调用 ID 与名称的摘要；不含函数调用或存在缺少 ID 的调用时返回 false
+// assistantCallLinkDigest 计算在 previous 后接含函数调用的模型轮的备选摘要（仅计入非空调用 ID 与名称）
+// 不含函数调用或存在缺少 ID 的调用时返回 false
 func assistantCallLinkDigest(previous string, parts []Part) (string, bool) {
 	calls := 0
 	digest, ok := encodeTurnLinkDigest(previous, true, parts, func(call *FunctionCall) (any, bool) {
@@ -69,7 +69,8 @@ func assistantCallLinkDigest(previous string, parts []Part) (string, bool) {
 	return digest, true
 }
 
-// assistantNextTips 返回在 rawContents（其分组为 links）后接上本轮模型回复 reply 后的精确续接位置与按调用 ID 的备选续接位置，分组口径与 turnLinks 一致
+// assistantNextTips 返回在 rawContents（分组 links）后接本轮回复 reply 后的精确与备选续接位置
+// 末尾已为模型轮时合并进同一分组，与 turnLinks 口径一致
 func assistantNextTips(apiKey string, rawContents []Content, links []turnLink, reply []Part) (string, string) {
 	prevDigest := ""
 	parts := reply
@@ -175,7 +176,8 @@ func (l *AccountLease) setAssistantApplet(applet string) error {
 	return err
 }
 
-// storeAssistantTrajectory 把 trajectory 的新续接位置写入账户运行状态，替换同一 trajectory 之前的续接位置，超过 assistantTrajectoryLimit 时丢弃最早的；账户的应用已不是 applet 时不写入
+// storeAssistantTrajectory 将 trajectory 新续接位置写入账户运行状态，替换同 ID/Tip/CallTip 的旧条目
+// 超出 assistantTrajectoryLimit 时丢弃最早条目；账户当前应用已非 applet 时跳过写入
 func (l *AccountLease) storeAssistantTrajectory(applet string, trajectory assistantTrajectory) error {
 	_, err := l.pool.updateRuntime(l.account.ID, func(_ *Account, runtimeState *accountRuntimeState) (bool, func(*Account), error) {
 		current := runtimeState.Assistant
@@ -206,7 +208,8 @@ func (l *AccountLease) dropAssistantTrajectory(tip string) error {
 	return err
 }
 
-// finishAssistantGeneration 在本轮生成结束后让账户接其他 -build 请求，租约仍保留到回复后的伴随请求结束
+// finishAssistantGeneration 持 l.pool.mu 清除 assistantBusy 并唤醒等待者，允许账户接新 -build 请求
+// 租约本身保留至回复后的伴随请求结束再释放
 func (l *AccountLease) finishAssistantGeneration() {
 	l.pool.mu.Lock()
 	defer l.pool.mu.Unlock()
@@ -251,7 +254,8 @@ func assistantSystemFirstTurn(system []string, contents []Content) ([]Content, b
 	return append([]Content{{Role: RoleUser, Parts: []Part{{Text: text}}}}, contents...), true
 }
 
-// resolveAssistantSystemTurn 仅在以 assistant 开头且保留系统指令的对话直接续不上、而把原始系统指令作为首轮能续上账户已保存 trajectory 时切换为该形态，否则保留显式 System
+// resolveAssistantSystemTurn 在以 assistant 开头且带系统指令的对话直接续接失败时，
+// 若把原始系统指令作为首条 user 轮能匹配已保存 trajectory 则切换为该形态，否则保留显式 System
 func (l *AccountLease) resolveAssistantSystemTurn(apiKey string, system []string, contents []Content) ([]string, []Content) {
 	alt, ok := assistantSystemFirstTurn(system, contents)
 	if !ok {

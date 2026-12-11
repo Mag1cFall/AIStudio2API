@@ -97,3 +97,16 @@ jobs:
             ~/go/pkg/mod
             ~/.cache/go-build
           key: go-checks-windows-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum') }}-${{ github.sha }}
+
+  go-arm64:
+    runs-on: ubuntu-24.04-arm
+    env:
+      CGO_ENABLED: '0'
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Test arm64 SIMD
+        run: go test -mod=readonly -trimpath -count=1 ./internal/base64simd/...

@@ -1,11 +1,18 @@
 package aistudio
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"reflect"
 	"strings"
 	"testing"
 )
+
+func sha256Hex(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:])
+}
 
 // listModelRowWithField79 构造带指定 field 79 的最小 ListModels 模型行用于核对官网路由换算
 func listModelRowWithField79(id string, field79 any, extraCaps ...int64) []any {
@@ -215,8 +222,8 @@ func TestCreateInteractionModelTargetMatchesOfficialShape(t *testing.T) {
 		wantJSON, _ := json.Marshal(want)
 		t.Fatalf("\n got=%s\nwant=%s", body, wantJSON)
 	}
-	if prompt, err := bindingPrompt(GenerateRequest{Contents: binding}); err != nil || prompt != "Reply with the single word OK." {
-		t.Fatalf("binding=%q err=%v", prompt, err)
+	if digest, err := bindingDigest(binding); err != nil || digest != sha256Hex("Reply with the single word OK.") {
+		t.Fatalf("binding=%q err=%v", digest, err)
 	}
 
 	// Turn 2 对照官网续接现场：带 previous_interaction_id 写 interaction[16]，只发最后模型轮后的新输入
@@ -243,8 +250,8 @@ func TestCreateInteractionModelTargetMatchesOfficialShape(t *testing.T) {
 		wantJSON, _ := json.Marshal(want)
 		t.Fatalf("Turn 2\n got=%s\nwant=%s", body, wantJSON)
 	}
-	if prompt, err := bindingPrompt(GenerateRequest{Contents: binding}); err != nil || prompt != "Now reply with the single word YES." {
-		t.Fatalf("Turn 2 binding=%q err=%v", prompt, err)
+	if digest, err := bindingDigest(binding); err != nil || digest != sha256Hex("Now reply with the single word YES.") {
+		t.Fatalf("Turn 2 binding=%q err=%v", digest, err)
 	}
 
 	// Turn 3 Low(2) 与 ExtraHigh(5) 思考档位对照官网 hLb/mMb 枚举映射
@@ -307,8 +314,8 @@ func TestCreateInteractionModelTargetMatchesOfficialShape(t *testing.T) {
 		t.Fatalf("step kinds mismatch: %s", body)
 	}
 	// WAA binding 仅含 user/model 文本，不含 tool_call/tool_result
-	if prompt, err := bindingPrompt(GenerateRequest{Contents: binding}); err != nil || prompt != "Remember code 7391 and check weather. Noted 7391. Tokyo is 22C. What code?" {
-		t.Fatalf("binding=%q err=%v", prompt, err)
+	if digest, err := bindingDigest(binding); err != nil || digest != sha256Hex("Remember code 7391 and check weather. Noted 7391. Tokyo is 22C. What code?") {
+		t.Fatalf("binding=%q err=%v", digest, err)
 	}
 
 	// 客户端没有回传签名的函数调用历史以占位签名步骤开头，上游现场接受该形状
@@ -335,5 +342,66 @@ func TestCreateInteractionModelTargetMatchesOfficialShape(t *testing.T) {
 	steps = multi[3].([]any)[26].([]any)[0].([]any)
 	if len(steps) != 6 || !reflect.DeepEqual(steps[1], []any{nil, nil, []any{"skip_thought_signature_validator"}}) || steps[2].([]any)[3] == nil || steps[3].([]any)[3] == nil {
 		t.Fatalf("unsigned parallel calls: %s", body)
+	}
+}
+
+// TestInteractionToolsMatchesSupportedTools 核对 Interaction 模型放行的内置工具都能由 interactionTools 编码，并核对搜索的 Tool field 6 (cLa) 编码
+func TestInteractionToolsMatchesSupportedTools(t *testing.T) {
+	model := Model{
+		ID: "gemini-nano-banana-3",
+		Capabilities: map[string]bool{
+			"interactions_api":   true,
+			"interaction_stream": true,
+			"interaction_model":  true,
+			"code_execution":     true,
+			"google_search":      true,
+			"image_search":       true,
+			"browse":             true,
+		},
+	}
+	for _, tc := range []struct {
+		name  string
+		tools Tools
+		want  []any
+	}{
+		{
+			name:  "code_execution",
+			tools: Tools{Google: []string{"code_execution"}},
+			want:  []any{[]any{nil, []any{}}},
+		},
+		{
+			name:  "url_context",
+			tools: Tools{Google: []string{"url_context"}},
+			want:  []any{[]any{nil, nil, []any{}}},
+		},
+		{
+			name:  "web only",
+			tools: Tools{Google: []string{"google_search"}, GoogleSearch: &GoogleSearchOptions{WebSearch: true}},
+			want:  []any{[]any{nil, nil, nil, nil, nil, []any{}}},
+		},
+		{
+			name:  "image only",
+			tools: Tools{Google: []string{"image_search"}, GoogleSearch: &GoogleSearchOptions{ImageSearch: true}},
+			want:  []any{[]any{nil, nil, nil, nil, nil, []any{[]int64{2}}}},
+		},
+		{
+			name:  "web and image",
+			tools: Tools{Google: []string{"google_search", "image_search"}, GoogleSearch: &GoogleSearchOptions{WebSearch: true, ImageSearch: true}},
+			want:  []any{[]any{nil, nil, nil, nil, nil, []any{[]int64{1, 2}}}},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			filtered, err := supportedTools(tc.tools, model)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := interactionTools(filtered, model, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("got=%#v want=%#v", got, tc.want)
+			}
+		})
 	}
 }

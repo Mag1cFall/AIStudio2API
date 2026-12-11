@@ -15,12 +15,10 @@ const themes: { value: ThemePreference; label: 'theme.light' | 'theme.dark' | 'p
     { value: 'dark', label: 'theme.dark' },
     { value: 'system', label: 'pg.themeSystem' },
   ]
-// submitKeys 与官网一致的运行快捷键选项
 const submitKeys: { value: SubmitKey; label: 'pg.submitCtrlEnter' | 'pg.submitEnter' }[] = [
   { value: 'ctrl-enter', label: 'pg.submitCtrlEnter' },
   { value: 'enter', label: 'pg.submitEnter' },
 ]
-// microphones 是浏览器列出的音频输入设备
 const microphones = ref<{ id: string; label: string }[]>([])
 
 // loadMicrophones 列出音频输入设备，未授权时设备名为空并按序号显示，非安全上下文无媒体接口时跳过

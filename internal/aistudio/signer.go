@@ -25,20 +25,19 @@ var signatureCookies = [...]struct {
 	{label: "SAPISID3PHASH", name: "__Secure-3PAPISID"},
 }
 
-// Signer 为 AI Studio 请求生成三段 SAPISID 授权头
+// Signer 按 docs/protocol.md「SAPISID 授权」生成三段 SAPISID 授权头，无状态且并发安全
 type Signer struct{}
 
-// NewSigner 创建 AI Studio 官方来源的签名器
 func NewSigner() *Signer {
 	return &Signer{}
 }
 
-// Authorization 使用当前时间生成授权头
+// Authorization 使用当前时间生成三段 SAPISID 授权头，缺少任一有效 Cookie 时返回 ErrAuthenticationRequired
 func (s *Signer) Authorization(state StorageState) (string, error) {
 	return s.AuthorizationAt(state, time.Now())
 }
 
-// signatureValues 单遍扫描取出三段签名所需的有效 Cookie 值
+// signatureValues 单遍扫描三段签名 Cookie，跳过已过期与分区项，同名项优先最长匹配路径
 func signatureValues(state StorageState, nowSec float64) ([len(signatureCookies)]string, error) {
 	var values [len(signatureCookies)]string
 	paths := [len(signatureCookies)]int{-1, -1, -1}
@@ -100,7 +99,7 @@ func (s *Signer) OriginHashes(state StorageState) (string, error) {
 	return b.String(), nil
 }
 
-// AuthorizationAt 使用指定时间生成授权头
+// AuthorizationAt 使用指定时间生成三段 SAPISID 授权头，缺少任一有效 Cookie 时返回 ErrAuthenticationRequired
 func (s *Signer) AuthorizationAt(state StorageState, now time.Time) (string, error) {
 	timestamp := now.Unix()
 	values, err := signatureValues(state, float64(timestamp))

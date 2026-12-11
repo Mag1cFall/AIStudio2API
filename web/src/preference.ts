@@ -6,7 +6,6 @@ export function readPreference<T>(key: string, fallback: T, valid: (value: unkno
   return valid(value) ? (value as T) : fallback
 }
 
-// writePreference 保存界面偏好
 export function writePreference(key: string, value: unknown): void {
   window.localStorage.setItem(key, JSON.stringify(value))
 }

@@ -14,7 +14,6 @@ if (typeof window !== 'undefined') {
   window.addEventListener('keydown', yieldOnInput, { capture: true, passive: true })
 }
 
-// hasPendingInput 检测浏览器是否有待处理的用户输入
 function hasPendingInput(): boolean {
   const sched = (navigator as Navigator & { scheduling?: { isInputPending?: () => boolean } })
     .scheduling
@@ -36,7 +35,7 @@ export function whenVisible(task: () => void): () => void {
   return () => document.removeEventListener('visibilitychange', onChange)
 }
 
-// scheduleIdle 在页面可见、无待处理输入且有空闲预算时执行单片预热任务，超时兜底时不抢占用户输入
+// scheduleIdle 在页面可见、无待处理输入且有空闲预算时执行单片预热任务，超时触发时同样让出用户输入
 export function scheduleIdle(task: () => void, timeout = 1200): () => void {
   let cancelled = false
   let cancelVisible: (() => void) | undefined

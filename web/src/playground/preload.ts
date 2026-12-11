@@ -1,7 +1,7 @@
 import { cachedLoader } from '@/lazy'
 import { warmStudioFonts } from '@/warmup'
 
-// 试用页与高频弹窗的共用按需加载器，空闲预取后直接复用已解析模块不再插入宏任务等待
+// 试用页与高频弹窗的共用按需加载器，空闲预取后同步复用已解析模块，避免额外的宏任务等待
 export const studioLayoutLoader = cachedLoader(() => import('./StudioLayout.vue'))
 export const playgroundPageLoader = cachedLoader(() => import('./PlaygroundPage.vue'))
 export const periodicTableLoader = cachedLoader(() => import('./PeriodicTable.vue'))

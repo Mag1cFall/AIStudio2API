@@ -10,7 +10,6 @@ import (
 	"strings"
 )
 
-// autostartEntry 返回 XDG 自动启动目录中本应用的桌面项路径
 func autostartEntry() (string, error) {
 	config, err := os.UserConfigDir()
 	if err != nil {
@@ -19,7 +18,7 @@ func autostartEntry() (string, error) {
 	return filepath.Join(config, "autostart", "aistudio2api.desktop"), nil
 }
 
-// launcher 返回登录时启动的程序：从 AppImage 运行时为 AppImage 文件，否则为当前可执行文件
+// launcher 返回登录启动的程序路径；AppImage 运行时 os.Executable() 指向临时挂载点，须优先取 APPIMAGE
 func launcher() (string, error) {
 	if image := os.Getenv("APPIMAGE"); image != "" {
 		return image, nil
@@ -27,7 +26,6 @@ func launcher() (string, error) {
 	return os.Executable()
 }
 
-// autostartEnabled 返回自动启动目录中的桌面项是否在登录时启动当前程序
 func (s *App) autostartEnabled() (bool, error) {
 	path, err := autostartEntry()
 	if err != nil {
@@ -47,7 +45,6 @@ func (s *App) autostartEnabled() (bool, error) {
 	return entryLaunches(string(data), program), nil
 }
 
-// setAutostart 开启时写入以 -open-ui=false 启动当前程序的桌面项，关闭时删除它
 func (s *App) setAutostart(enabled bool) error {
 	path, err := autostartEntry()
 	if err != nil {
@@ -70,7 +67,6 @@ func (s *App) setAutostart(enabled bool) error {
 	return os.WriteFile(path, []byte(entry), 0o644)
 }
 
-// entryLaunches 返回桌面项是否在登录时启动 program：Exec 的程序为 program，且没有以 Hidden=true 或 X-GNOME-Autostart-enabled=false 停用
 func entryLaunches(entry, program string) bool {
 	launches := false
 	for line := range strings.Lines(entry) {
@@ -90,7 +86,6 @@ func quoteExec(value string) string {
 	return `"` + strings.NewReplacer(`\`, `\\`, `"`, `\"`, "`", "\\`", `$`, `\$`).Replace(value) + `"`
 }
 
-// execProgram 返回 Exec 中的程序路径，带双引号时去掉引号并还原转义的字符
 func execProgram(exec string) string {
 	rest, quoted := strings.CutPrefix(exec, `"`)
 	if !quoted {

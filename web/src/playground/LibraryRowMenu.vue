@@ -4,7 +4,6 @@ import AnchoredMenu from '@/components/AnchoredMenu.vue'
 import { useI18n } from '@/i18n'
 import UiIcon from '@/playground/ui/UiIcon.vue'
 
-// LibraryRowMenu 是历史页各行共用的更多选项菜单
 const open = defineModel<boolean>('open', { required: true })
 defineProps<{ anchor: HTMLElement | undefined }>()
 const emit = defineEmits<{ rename: []; copy: []; remove: [] }>()

@@ -21,7 +21,8 @@ type VideoFrameService interface {
 	VideoFrameTokens(context.Context, VideoFramesRequest) (int64, error)
 }
 
-// encodeVideoFramesRequest 按官网编码 StreamExtractVideoFrames：field 1 模型、field 3 Drive 文件，设置截取或帧率时 field 7 为截取与帧率
+// encodeVideoFramesRequest 按官网编码 StreamExtractVideoFrames 请求
+// 槽位：field 1 模型、field 3 Drive 文件，设置截取或帧率时 field 7 为视频元数据
 func encodeVideoFramesRequest(request VideoFramesRequest) ([]byte, error) {
 	wire := []any{wireModelName(request.Model), nil, []any{request.FileID}}
 	metadata, err := videoMetadataWire(request.VideoMetadata)

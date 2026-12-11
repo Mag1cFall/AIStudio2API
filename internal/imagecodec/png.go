@@ -1,4 +1,5 @@
-// Package imagecodec 提供生成图片输出的 PNG 编码与 CatmullRom 缩放，热点循环由 amd64 AVX2 与 arm64 NEON 汇编实现，PNG 的过滤与解压后数据和 image/png 逐字节相同，缩放与 x/image/draw 逐像素相同
+// Package imagecodec 提供 PNG 编码与 CatmullRom 缩放，热点循环由 amd64 AVX2 与 arm64 NEON 汇编实现
+// PNG 的过滤与解压后数据与 image/png 逐字节相同，缩放结果与 x/image/draw 逐像素相同
 package imagecodec
 
 import (
@@ -19,7 +20,6 @@ import (
 // rowPad 是行缓冲数据前后的保留字节数，汇编按整向量读取行首左邻并越过行尾写入
 const rowPad = 64
 
-// PNG 行过滤类型
 const (
 	filterNone = iota
 	filterSub
@@ -31,8 +31,7 @@ const (
 // pngSource 是快速路径支持的图片类型的行字节来源
 type pngSource struct {
 	bitDepth, colorType, bpp int
-	// row 把第 y 行的 PNG 原始字节写入 dst
-	row func(y int, dst []byte)
+	row                      func(y int, dst []byte)
 }
 
 // EncodePNG 把 m 编码为 PNG，各行过滤与解压后的数据与 png.Encode 逐字节相同，压缩分段并行；没有 SIMD 内核时与快速路径之外的图片类型由 png.Encode 编码
@@ -91,7 +90,6 @@ func newPNGSource(m image.Image) (pngSource, bool) {
 	return pngSource{}, false
 }
 
-// rgbRow 把 RGBA 或 NRGBA 行去掉 alpha 写入 dst
 func rgbRow(dst, src []byte) {
 	n := len(src) / 4 &^ 7
 	if n > 0 {
@@ -110,7 +108,6 @@ type pngWriter struct {
 	footer [4]byte
 }
 
-// writeChunk 写出类型为 name、数据为 b 的数据块
 func (e *pngWriter) writeChunk(b []byte, name string) {
 	if e.err != nil {
 		return
@@ -144,7 +141,6 @@ const stripBytes = 256 << 10
 // dictionaryBytes 是每段压缩前以上一段末尾数据预置的 deflate 字典长度
 const dictionaryBytes = 32 << 10
 
-// deflaters 复用默认级别的 deflate 写入器
 var deflaters = sync.Pool{New: func() any {
 	w, _ := flate.NewWriter(nil, flate.DefaultCompression)
 	return w
@@ -158,7 +154,8 @@ type strip struct {
 	err     error
 }
 
-// writeIDATs 按 stripBytes 把行分段，各段并行转换、过滤并以默认级别 deflate 压缩，段间以上一段末尾 32 KiB 作字典并以同步刷新衔接，按顺序写入 32 KiB 的 IDAT 块；解压后的数据与 image/png 逐字节相同
+// writeIDATs 按 stripBytes 把行分段，各段并行转换、过滤并以默认级别 deflate 压缩，按顺序写入 32 KiB IDAT 块
+// 段间以上一段末尾 32 KiB 作字典并以同步刷新衔接，解压后数据与 image/png 逐字节相同
 func (e *pngWriter) writeIDATs(source pngSource, n, height int) error {
 	rows := max(1, stripBytes/(n+1))
 	count := (height + rows - 1) / rows

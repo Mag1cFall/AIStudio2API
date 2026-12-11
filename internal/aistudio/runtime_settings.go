@@ -2,6 +2,7 @@ package aistudio
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"strings"
 	"time"
@@ -38,16 +39,32 @@ const (
 // settingSteps 返回点击 Run 之前把页面运行设置改成 body 所需的各组可信界面操作
 // 各步点击时记录官网界面元素事件并更新页面状态，放不进空闲区间的组不做，页面状态不变
 func (runtime *goWAARuntime) settingSteps(body []byte) [][]waa.SettingStep {
+	return runtime.settingStepsMeta(body, nil)
+}
+
+func (runtime *goWAARuntime) settingStepsMeta(body []byte, meta *GenerateBodyMeta) [][]waa.SettingStep {
 	elements := runtime.elements
 	if elements == nil {
 		return nil
 	}
-	fields, ok := wireArray(body)
-	if !ok || len(fields) < 2 {
-		return nil
-	}
 	var model string
-	_ = json.Unmarshal(fields[0], &model)
+	var level int64
+	var system, tools json.RawMessage
+	if meta != nil {
+		model = meta.Model
+		level = meta.ThinkingLevel
+		system = meta.SystemRaw
+		tools = meta.ToolsRaw
+	} else {
+		fields, ok := wireArray(body)
+		if !ok || len(fields) < 2 {
+			return nil
+		}
+		_ = json.Unmarshal(fields[0], &model)
+		level = bodyThinkingLevel(fields)
+		system = rawField(fields, 5)
+		tools = rawField(fields, 6)
+	}
 	var groups [][]waa.SettingStep
 	wait := func() time.Duration {
 		if len(groups) == 0 {
@@ -56,20 +73,24 @@ func (runtime *goWAARuntime) settingSteps(body []byte) [][]waa.SettingStep {
 		return pickedPause
 	}
 	if model != "" && model != elements.pageModel() && elements.listedModel(model) {
+		featured := elements.featuredModel(model)
 		hold := time.Duration((runtime.rhythm.Press + runtime.rhythm.Hold) * float64(time.Millisecond))
 		group := []waa.SettingStep{{Wait: wait(), To: "selector", Clicked: elements.openSelector}}
-		if !elements.featuredModel(model) {
+		if !featured {
 			group = append(group, waa.SettingStep{Wait: selectorPause, To: "all", Clicked: elements.openAll})
 		}
-		groups = append(groups, append(group, waa.SettingStep{Wait: selectorPause, To: "row", Clicked: func(at time.Time) { elements.pickModel(at.Add(-hold), at, model) }}))
+		groups = append(groups, append(group, waa.SettingStep{Wait: selectorPause, To: "row", Clicked: func(at time.Time) {
+			elements.pickModel(at.Add(-hold), at, model)
+			runtime.persistPickedModel(context.Background(), model, featured)
+		}}))
 	}
-	if level := bodyThinkingLevel(fields); level != 0 && level != elements.pageLevel(model) {
+	if level != 0 && level != elements.pageLevel(model) {
 		groups = append(groups, []waa.SettingStep{
 			{Wait: wait(), To: "level"},
 			{Wait: levelPause, To: "option", Clicked: func(at time.Time) { elements.changeLevel(at, level) }},
 		})
 	}
-	if system := rawField(fields, 5); !bytes.Equal(system, runtime.settings.system) {
+	if !bytes.Equal(system, runtime.settings.system) {
 		if text := systemText(system); text != "" {
 			groups = append(groups, []waa.SettingStep{
 				{Wait: wait(), To: "system", Clicked: elements.openSystem},
@@ -78,7 +99,7 @@ func (runtime *goWAARuntime) settingSteps(body []byte) [][]waa.SettingStep {
 			})
 		}
 	}
-	if tools := rawField(fields, 6); !bytes.Equal(tools, runtime.settings.tools) && bytes.Contains(tools, []byte(`"`)) {
+	if !bytes.Equal(tools, runtime.settings.tools) && bytes.Contains(tools, []byte(`"`)) {
 		var group []waa.SettingStep
 		pause := wait()
 		if !runtime.settings.groundingOff {
@@ -104,7 +125,7 @@ func (runtime *goWAARuntime) settingSteps(body []byte) [][]waa.SettingStep {
 	return groups
 }
 
-// rawField 返回 GenerateContent 正文第 index 个字段，缺少或为 null 时为 nil
+// rawField 返回 GenerateContent JSON 数组 0-based 下标 index 处的元素，缺失或为 null 时返回 nil
 func rawField(fields []json.RawMessage, index int) json.RawMessage {
 	if index >= len(fields) || string(fields[index]) == "null" {
 		return nil
@@ -112,7 +133,16 @@ func rawField(fields []json.RawMessage, index int) json.RawMessage {
 	return fields[index]
 }
 
-// bodyThinkingLevel 返回 GenerateContent 正文思考配置中的档位在 ListModels 中的编号，没有档位时为 0
+// catalogThinkingLevel 将 GenerateContent 请求中的思考档位编号换算为 ListModels 目录编号（仅 Extra High 由 6 映为 5）
+func catalogThinkingLevel(level int64) int64 {
+	if level == 6 {
+		return 5
+	}
+	return level
+}
+
+// bodyThinkingLevel 返回 GenerateContent 思考档位对应的 ListModels 编号，缺失时返回 0
+// 从 fields[3][16][3]（0-based）读取档位，并将编码值 6 映射为目录编号 5
 func bodyThinkingLevel(fields []json.RawMessage) int64 {
 	var config []json.RawMessage
 	var thinking []json.RawMessage
@@ -120,13 +150,10 @@ func bodyThinkingLevel(fields []json.RawMessage) int64 {
 	if json.Unmarshal(rawField(fields, 3), &config) != nil || len(config) <= 16 || json.Unmarshal(config[16], &thinking) != nil || len(thinking) <= 3 || json.Unmarshal(thinking[3], &level) != nil {
 		return 0
 	}
-	if level == 6 {
-		return 5
-	}
-	return level
+	return catalogThinkingLevel(level)
 }
 
-// systemText 返回 GenerateContent 系统指令各文本 Part 以换行连接的文本
+// systemText 返回 GenerateContent 系统指令（instruction[0] 各 part[1]）以换行拼接的文本
 func systemText(system json.RawMessage) string {
 	var instruction []json.RawMessage
 	var parts [][]json.RawMessage

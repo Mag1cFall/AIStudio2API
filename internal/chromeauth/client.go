@@ -17,13 +17,11 @@ import (
 	"github.com/Mag1cFall/fhttp/cookiejar"
 	"github.com/Mag1cFall/fhttp/http2"
 	tls "github.com/bogdanfinn/utls"
-	"golang.org/x/net/proxy"
 )
 
 const (
 	// oauthClientTimeout 是单次 OAuthMultilogin 与 DBSC 刷新请求的超时上限
-	oauthClientTimeout = 30 * time.Second
-	// chromeIdleConnTimeout 是 OAuth/DBSC 传输空闲连接的保留时长
+	oauthClientTimeout    = 30 * time.Second
 	chromeIdleConnTimeout = 90 * time.Second
 	// chromeConnectionFlow 是 Chrome 157 在 HTTP/2 SETTINGS 后发送的连接级 WINDOW_UPDATE 增量
 	chromeConnectionFlow uint32 = 15663105
@@ -42,7 +40,7 @@ var (
 	chromeHighest = chromePriority{weight: 255, header: "u=0, i"}
 )
 
-// chromeTrustAnchors 是本机 Chrome 157 trust_anchors 扩展的内容，即 Chrome 根证书库的信任锚 ID 列表
+// chromeTrustAnchors 是 Chrome 157 trust_anchors（0xca34）扩展载荷，即 Chrome 根证书库的信任锚 ID 列表
 var chromeTrustAnchors, _ = hex.DecodeString("00b80582df1302010582df1302060582df13020d0582df13020e0582df13020f0582df1302120582df1302130582df13021408839a648c9b2d010708839a648c9b2d010808839a648c9b2d010908839a648c9b2d010a08839a648c9b2d010b08839a648c9b2d010c08839a648c9b2d010d08839a648c9b2d011208839a648c9b2d011304d679090104d679090404d679090504d679090604d679090704d679090804d679090a04d679090b04d679090c04d679090d04d679090f")
 
 // chromeHTTP2Settings 是 Chrome 157 在每条 HTTP/2 连接开头发送的 SETTINGS
@@ -53,7 +51,7 @@ var chromeHTTP2Settings = map[http2.SettingID]uint32{
 	http2.SettingMaxHeaderListSize: 262144,
 }
 
-// chromeHTTP2SettingsOrder 是 chromeHTTP2Settings 在 SETTINGS 帧中的顺序
+// chromeHTTP2SettingsOrder 是 Chrome 157 在 HTTP/2 SETTINGS 帧中的参数线序
 var chromeHTTP2SettingsOrder = []http2.SettingID{
 	http2.SettingHeaderTableSize,
 	http2.SettingEnablePush,
@@ -64,7 +62,8 @@ var chromeHTTP2SettingsOrder = []http2.SettingID{
 // chromePseudoHeaderOrder 是 Chrome 157 请求 HEADERS 帧的伪头顺序
 var chromePseudoHeaderOrder = []string{":method", ":authority", ":scheme", ":path"}
 
-// chrome157ClientHello 返回本机 Chrome 157 的 TLS ClientHello 定义，签名算法含 GREASE 与 ML-DSA，trust_anchors 按 Chrome 根证书库
+// chrome157ClientHello 返回 Chrome 157 的 TLS ClientHello 定义
+// 签名算法含随机 GREASE 与 ML-DSA-44/65/87（0x0904..0x0906），扩展 0xca34 携带 Chrome 根证书库 trust_anchors
 func chrome157ClientHello() tls.ClientHelloID {
 	return tls.ClientHelloID{
 		Client:  "Chrome",
@@ -145,8 +144,11 @@ func chrome157ClientHello() tls.ClientHelloID {
 }
 
 // chromeRoundTripper 按 Chrome 157 的 TLS 与 HTTP/2 形状建立连接，按 ALPN 分派 HTTP/2 或 HTTP/1.1 传输
+// 首次访问某 HTTPS 地址时，transportFor 先完成一次 TLS 握手探测 ALPN，并将已建连接暂存至 stashed[addr]；
+// 随后底层传输调用 dialTLS 消费该连接复用握手，若 RoundTrip 返回时仍未被消费则由 discardStash 关闭防泄漏
+// 锁归属与锁序：transportsMu 保护 transports，stashMu 保护 stashed；同时持锁时按 transportsMu → stashMu 获取
 type chromeRoundTripper struct {
-	dialer   proxy.ContextDialer
+	dialer   proxydial.ContextDialer
 	priority chromePriority
 	rootCAs  *x509.CertPool
 
@@ -157,9 +159,10 @@ type chromeRoundTripper struct {
 	stashed map[string]net.Conn
 }
 
-// newOAuthClient 返回按本机 Chrome 157 的 TLS 与 HTTP/2 形状、以 priority 发出请求的客户端，扩展顺序与 Chrome 一样每条连接随机排列
+// newOAuthClient 返回按 Chrome 157 TLS/HTTP2 形状、以 priority 发出请求的客户端
+// 每条连接随机排列 TLS 扩展顺序，不自动跟随重定向（由调用方检查 3xx 状态）
 func newOAuthClient(proxyURL string, priority chromePriority) (*http.Client, error) {
-	var dialer proxy.ContextDialer = &net.Dialer{Timeout: oauthClientTimeout, KeepAlive: 30 * time.Second}
+	var dialer proxydial.ContextDialer = &net.Dialer{Timeout: oauthClientTimeout, KeepAlive: 30 * time.Second}
 	if proxyURL = strings.TrimSpace(proxyURL); proxyURL != "" {
 		parsed, err := url.Parse(proxyURL)
 		if err != nil || parsed.Hostname() == "" {

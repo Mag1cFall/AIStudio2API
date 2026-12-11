@@ -48,13 +48,10 @@ const heading = computed(() => {
   }
   return ''
 })
-// toggleText 是底栏的展开或折叠提示
 const toggleText = computed(() =>
   expanded.value ? t('pg.collapseThoughts') : t('pg.expandThoughts'),
 )
-// showHeading 表示折叠的底栏显示最新的思考小标题，没有小标题时提示展开
 const showHeading = computed(() => !expanded.value && heading.value !== '')
-// meta 是思考结束后标题行右侧的思考耗时与思考 token 数
 const meta = computed(() =>
   [
     props.duration === undefined ? '' : formatDuration(props.duration / 1000),
@@ -66,7 +63,6 @@ const meta = computed(() =>
     .join(' · '),
 )
 
-// onKey 以回车或空格切换展开
 function onKey(event: KeyboardEvent): void {
   if (event.key !== 'Enter' && event.key !== ' ') return
   event.preventDefault()

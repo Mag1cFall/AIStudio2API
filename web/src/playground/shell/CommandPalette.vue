@@ -17,7 +17,6 @@ import UiIcon from '@/playground/ui/UiIcon.vue'
 // PaletteMode 是命令面板当前的列表：根列表、/chat 模型列表、/chat 选定模型后的提示词输入或 /shortcuts 快捷键列表
 export type PaletteMode = 'root' | 'chat' | 'prompt' | 'shortcuts'
 
-// PaletteItem 是命令面板中的一行
 interface PaletteItem {
   id: string
   icon?: IconName
@@ -36,7 +35,6 @@ const store = useConsole()
 const playground = usePlayground()
 const query = ref('')
 const selected = ref(-1)
-// commandKey 是当前平台的主修饰键名称，macOS 显示 ⌘，其余平台显示 Ctrl
 const commandKey = mac ? '⌘' : 'Ctrl'
 const saved = ref<PromptSummary[]>([])
 const input = ref<HTMLInputElement>()
@@ -61,7 +59,6 @@ const shortcuts: { label: TranslationKey; description: TranslationKey; keys: str
   },
 ]
 
-// close 关闭命令面板
 function close(): void {
   open.value = false
 }
@@ -72,13 +69,11 @@ function press(init: KeyboardEventInit): void {
   void nextTick(() => window.dispatchEvent(new KeyboardEvent('keydown', init)))
 }
 
-// openPage 关闭面板并打开地址
 function openPage(path: string): void {
   close()
   void router.push(path)
 }
 
-// startChat 以输入的文字开始新对话，文字填入输入框
 function startChat(text: string): void {
   close()
   playground.newChat()
@@ -86,7 +81,6 @@ function startChat(text: string): void {
   void router.push('/prompts/new_chat')
 }
 
-// sendPrompt 以选定模型开始新对话，输入文字时直接发送
 async function sendPrompt(model: Model, text: string): Promise<void> {
   close()
   playground.newChat()
@@ -95,7 +89,6 @@ async function sendPrompt(model: Model, text: string): Promise<void> {
   if (text.trim() !== '') await playground.submit()
 }
 
-// modelItem 返回 /chat 列表中的一个模型
 function modelItem(model: Model): PaletteItem {
   return {
     id: `model-${model.id}`,
@@ -114,7 +107,6 @@ function modelItem(model: Model): PaletteItem {
   }
 }
 
-// matches 判断文字是否包含查询
 const matches = (text: string) => text.toLowerCase().includes(query.value.trim().toLowerCase())
 
 // fuzzy 判断查询中的字符是否按顺序出现在文字中
@@ -224,12 +216,9 @@ const sections = computed<{ title: string; items: PaletteItem[] }[]>(() => {
   ]
 })
 
-// items 是全部可选的行，按显示顺序
 const items = computed(() => sections.value.flatMap((section) => section.items))
-// firstSelection 在列表非空时返回首项下标，空列表时为 -1
 const firstSelection = () => (items.value.length > 0 ? 0 : -1)
 
-// runShortcut 执行快捷键列表中的一项
 function runShortcut(label: TranslationKey): void {
   if (label === 'pg.shortcutFocus') press({ key: '/' })
   else if (label === 'pg.shortcutPalette') setMode('root')
@@ -238,7 +227,6 @@ function runShortcut(label: TranslationKey): void {
   else setMode('shortcuts')
 }
 
-// setMode 切换面板列表并清空输入
 function setMode(next: PaletteMode): void {
   mode.value = next
   query.value = ''
@@ -246,7 +234,6 @@ function setMode(next: PaletteMode): void {
   void nextTick(() => input.value?.focus())
 }
 
-// onKeydown 处理面板内的方向键、Tab 焦点停留、回车、退格与 Escape
 function onKeydown(event: KeyboardEvent): void {
   if (event.key === 'Tab') {
     event.preventDefault()

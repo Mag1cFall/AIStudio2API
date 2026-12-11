@@ -1,7 +1,8 @@
 import type { TranslationKey } from '@/i18n'
 import type { Model, ModelPrice, ThinkingLevel } from '@/types'
 
-// Capability 是官网模型目录 ListModels field 10 的主能力码，编号与服务端 internal/aistudio/models.go 的 capabilityNames 相同
+// Capability 是官网模型目录 ListModels field 10 的主能力码
+// 编号与服务端 internal/aistudio/models.go 的 capabilityNames 一致
 export const Capability = {
   Chat: 1,
   StructuredOutput: 6,
@@ -43,7 +44,6 @@ export const Capability = {
   UpdateTools: 101,
 } as const
 
-// hasCode 返回模型是否带某个主能力码
 export function hasCode(model: Model | undefined, code: number): boolean {
   return model?.capabilities?.[`capability_code_${code}`] === true
 }
@@ -66,7 +66,6 @@ export function isOmniModel(model: Model | undefined): boolean {
 // ModelCategory 是模型选择面板的分类：Starred 为本机收藏，All 为全部，数字为官网分类码
 export type ModelCategory = 'Starred' | 'All' | number
 
-// categoryLabels 是官网分类码的名称
 export const categoryLabels: Record<number, TranslationKey> = {
   10: 'pg.categoryFeatured',
   5: 'pg.categoryConfidential',
@@ -80,7 +79,7 @@ export const categoryLabels: Record<number, TranslationKey> = {
   3: 'pg.categoryGemma',
 }
 
-// categoryOrder 是官网分类按钮的顺序
+// categoryOrder 是官网分类栏按钮的固定顺序
 export const categoryOrder: ModelCategory[] = [
   'Starred',
   'All',
@@ -99,7 +98,6 @@ export const categoryOrder: ModelCategory[] = [
 // familyOrder 是模型所属的官网产品分类，按模型选择面板的顺序，一个模型归入第一个所属的分类
 const familyOrder = [17, 18, 15, 14, 13, 16, 19, 3]
 
-// modelFamily 返回模型所属的官网产品分类码，不属于任何产品分类时为 undefined
 export function modelFamily(model: Model): number | undefined {
   return familyOrder.find((code) => hasCategory(model, code))
 }
@@ -125,7 +123,6 @@ const capabilityKeys: Partial<Record<string, TranslationKey>> = {
   interactions_api: 'models.capability.interactions',
 }
 
-// capabilityNames 返回模型明确启用、且有界面名称的能力
 export function capabilityNames(model: Model, t: (key: TranslationKey) => string): string[] {
   return Object.entries(model.capabilities ?? {}).flatMap(([name, enabled]) => {
     const key = capabilityKeys[name]
@@ -140,13 +137,11 @@ export function outputLimit(model: Model | undefined): number | undefined {
     : model?.output_token_limit
 }
 
-// tokenLimit 按界面语言格式化模型的 token 上限，没有上限时为破折号
 export function tokenLimit(value: number | undefined, locale: string): string {
   if (value === undefined || value === 0) return '—'
   return new Intl.NumberFormat(locale).format(value)
 }
 
-// Tool 是运行设置中的工具开关
 export type Tool =
   | 'structured_output'
   | 'code_execution'
@@ -156,7 +151,6 @@ export type Tool =
   | 'google_maps'
   | 'url_context'
 
-// toolCodes 是各工具开关对应的模型能力码
 export const toolCodes: Record<Tool, number> = {
   structured_output: Capability.StructuredOutput,
   code_execution: Capability.CodeExecution,
@@ -185,7 +179,6 @@ export function toolCompatible(
   return enabled.every((item) => compatible.has(item))
 }
 
-// thinkingLevelLabels 是思考档位的显示名
 export const thinkingLevelLabels: Record<ThinkingLevel, TranslationKey> = {
   MINIMAL: 'pg.minimal',
   LOW: 'pg.low',
@@ -194,7 +187,6 @@ export const thinkingLevelLabels: Record<ThinkingLevel, TranslationKey> = {
   EXTRA_HIGH: 'pg.extraHigh',
 }
 
-// thinkingLevelTooltips 是官网思考档位选项的说明
 export const thinkingLevelTooltips: Partial<Record<ThinkingLevel, TranslationKey>> = {
   LOW: 'pg.thinkingLowTip',
   MEDIUM: 'pg.thinkingMediumTip',
@@ -202,7 +194,6 @@ export const thinkingLevelTooltips: Partial<Record<ThinkingLevel, TranslationKey
   EXTRA_HIGH: 'pg.thinkingExtraHighTip',
 }
 
-// modelMatches 返回地址中的模型 ID 是否为该模型的 ID 或目录别名
 export function modelMatches(model: Model, id: string | undefined): boolean {
   return (
     id !== undefined && (model.id === id || (model.capability_options?.aliases ?? []).includes(id))
@@ -244,7 +235,6 @@ export function defaultImageModel(models: readonly Model[]): Model | undefined {
   return models.find((model) => isChatModel(model) && hasCategory(model, 15))
 }
 
-// modelIcon 按官网规则返回模型行图标名
 export function modelIcon(
   model: Model,
 ):
@@ -277,7 +267,6 @@ const priceNumber = new Intl.NumberFormat('en-US', {
 })
 const tokenNumber = new Intl.NumberFormat('en-US', { maximumFractionDigits: 2 })
 
-// compactTokens 按官网规则把 token 数写为 K、M、B 缩写
 function compactTokens(value: number): string {
   if (value < 1e3) return tokenNumber.format(value)
   if (value < 1e6) return `${tokenNumber.format(value / 1e3)}K`
@@ -285,7 +274,6 @@ function compactTokens(value: number): string {
   return `${tokenNumber.format(value / 1e9)}B`
 }
 
-// priceLabel 按官网规则返回分档名称：上游名称、全部上下文、思考档或输入 token 区间
 function priceLabel(
   pricing: ModelPrice[],
   index: number,
@@ -303,7 +291,6 @@ function priceLabel(
   return index === pricing.length - 1 ? `> ${previous}` : `> ${previous} <= ${tokens(row.up_to)}`
 }
 
-// priceLines 按官网规则把模型价格整理为卡片中的价格说明
 export function priceLines(model: Model, t: (key: TranslationKey) => string): PriceLine[] {
   const details = model.details
   const pricing = details?.pricing ?? []

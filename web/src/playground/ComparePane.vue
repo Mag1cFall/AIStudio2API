@@ -20,7 +20,6 @@ const settingsOpen = ref(false)
 const codeOpen = ref(false)
 const confirmClose = ref(false)
 
-// close 确认后关闭窗格
 function close(): void {
   confirmClose.value = false
   closePane(props.index)

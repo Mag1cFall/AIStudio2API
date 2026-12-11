@@ -16,7 +16,6 @@ const { t } = useI18n()
 const { clock, ago } = useUsageFormat()
 const now = inject(usageClock)!
 
-// tip 是刷新按钮的提示：数据更新时间与账本中最新请求距今多久
 const tip = computed(() =>
   [
     t('app.refresh'),

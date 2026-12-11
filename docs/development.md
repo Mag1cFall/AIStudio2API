@@ -440,6 +440,8 @@ Camoufox 运行中与服务的 WebDriver BiDi 连接断开时，服务最多等 
 - `FIRST_EVENT_HEDGE_MODELS`：模型 ID，逗号分隔
 - `FIRST_EVENT_TIMEOUT`：`off` 或正整数秒，每次尝试从取得账户起到首个语义事件的上限；保存后停止再启动生成服务生效
 - `WAA_BACKEND`：`spidermonkey` 或 `camoufox`
+- `CAMOUFOX_HEADED`：`true` 或 `false`（默认 `false`），仅 `WAA_BACKEND=camoufox` 时生效；开启后以可见窗口启动 Worker，无图形界面（无 `DISPLAY`/`WAYLAND_DISPLAY` 或容器环境）时记录日志并按无头运行；保存后停止再启动生成服务生效
+- `CAMOUFOX_BROWSER_MODE`：`isolated`（默认，每个账户独立浏览器）或 `shared`（多个账户共用一个浏览器，3 个以上账户启动更快、内存更低，多个请求同时进行时响应更慢），仅 `WAA_BACKEND=camoufox` 时生效；有头模式开启时按 `isolated` 运行；保存后停止再启动生成服务生效
 - `MEDIA_OUTPUT`：Chat Completions 与 Messages 正文中生成媒体的引用方式，`inline` 或 `url`
 - `MEDIA_BASE_URL`：`http` 或 `https`；留空时取请求的协议与 Host
 
@@ -457,7 +459,7 @@ Camoufox 运行中与服务的 WebDriver BiDi 连接断开时，服务最多等 
 | --- | --- |
 | `auth_states`、`proxy`、`init_timeout`、`request_timeout` | 下一次启动生成服务时使用的保存值 |
 | `warm_worker_limit`、`max_active_workers`、`warm_startup_concurrency`、`per_account_concurrency` | 保存后立即作用于当前生成服务的容量参数 |
-| `waa_backend`、`upstream_channels`、`build_native_nonstream` | 下一次启动生成服务时使用的 WAA 与上游通道配置 |
+| `waa_backend`、`camoufox_headed`、`camoufox_browser_mode`、`upstream_channels`、`build_native_nonstream` | 下一次启动生成服务时使用的 WAA、Camoufox 启动方式与上游通道配置 |
 | `nonstream_keepalive`、`fake_stream` | 保存后立即作用于新请求的非流式保活与假流式设置 |
 | `youtube_links` | 下一次启动生成服务时使用的 YouTube 链接识别设置 |
 | `search_model_aliases` | 保存后立即作用于新请求与模型列表的搜索后缀型号开关 |
@@ -592,10 +594,11 @@ POST /api/control/start
 
 选号顺序：
 
-- `ROUTING_STRATEGY=round-robin` 在每个模型的候选账户间轮询，按上次选中的账户 ID 继续
-- `fill-first` 持续使用 `ACCOUNT_ORDER` 顺序（未列出的账户在后并按 ID 排序）中的首个可用账户，并在并发槽位用满、冷却或不可用时切换
-- 带内联附件的生成请求优先选择已上传其中最多附件的账户，该账户并发槽位用满、冷却或不可用时再按策略选择
+- `ROUTING_STRATEGY=round-robin` 按最久未用在可用账户之间轮转，只有请求指定账户、Drive 文件绑定（`ResourceID`）与 `-build` 对话续接固定账户；策略为轮询且启用账户多于常驻数时，没载入的账户会在后台启动并加入轮转，同时载入的数量以峰值上限为限（峰值已满且存在空闲长冷却 Worker 时替换冷却 Worker）
+- `fill-first` 持续使用 `ACCOUNT_ORDER` 顺序（未列出的账户在后并按 ID 排序）中的首个可用账户，在该账户并发槽位用满、冷却或不可用时切换到下一个；需同步上传到 Drive 的大附件（单图超过 6 MiB、非图片超过 4 MiB、整批超过 6 MiB，或 Interactions 模型的非图片附件）优先选择已持有对应 Drive 缓存的账户，该账户并发槽位用满、冷却或不可用时再按策略选择
 - 已有生成请求在等待或生成 WAA proof（Camoufox 后端界面运行时到页面发出请求为止）的账户排在其余已就绪账户之后：会话粘性没有指定账户时，请求按策略先在没有 proof 排队的账户中选择，都在排队时再在全部有空槽位的账户中选择
+- 超过 8 MiB 的附件把已知没有 Drive 的账户排到最后
+- 后台启动失败的账户 1 分钟内不再后台启动
 
 上游通道：
 
@@ -832,7 +835,7 @@ npm run build
 - `npm run typecheck` 由 vue-tsc 检查脚本与模板类型
 - `npm run format:check` 由 Oxfmt 检查格式
 
-Vite+ 将生产产物写入 `internal/webui/dist`，脚本、样式与 SVG 以 gzip 压缩后只保留 `.gz` 文件，`index.html` 与字体保持原样；KaTeX 经 `web/src/playground/katex.scss` 只打包 woff2 字体。管理端通过本机 `/api` 路由管理生成服务、日志、账户、配置、模型冷却、活动请求和 SSE 状态事件；认证状态与 WAA 对象只保存在服务端。
+Vite+ 将生产产物写入 `internal/webui/dist`，静态资源以 zstd 压缩后只保留 `.zst` 文件，`index.html` 与 woff2 字体保持原样；KaTeX 经 `web/src/playground/katex.scss` 只打包 woff2 字体。管理端通过本机 `/api` 路由管理生成服务、日志、账户、配置、模型冷却、活动请求和 SSE 状态事件；认证状态与 WAA 对象只保存在服务端。
 
 管理端提供简体中文、繁體中文、English、日本語、한국어、Français 与 Deutsch：
 
@@ -862,8 +865,8 @@ Vite+ 将生产产物写入 `internal/webui/dist`，脚本、样式与 SVG 以 g
 
 `internal/webui/embed.go` 使用 `//go:embed dist`，Go 构建前必须生成当前前端产物。管理端的静态文件与 `/api` 响应：
 
-- 静态文件由 `statigz` 返回，接受 gzip 的客户端直接收到 `.gz` 内容，其余客户端收到解压后的内容
-- `/assets/` 下文件名带内容哈希的静态文件带 `Cache-Control: public, max-age=31536000, immutable`；其余页面与静态文件带 `Cache-Control: no-store`，对带 `If-None-Match` 的请求也返回完整正文
+- 预压缩的 `.zst` 静态文件按 `Accept-Encoding` 返回：接受 zstd 的客户端直接收到 `.zst` 内容；接受 gzip 而不接受 zstd 的客户端收到由解压原文首次压出并缓存在内存的 gzip 内容；其余客户端收到解压后的原文；响应带对应的 `Content-Encoding` 与 `Vary: Accept-Encoding`
+- `/assets/` 下文件名带内容哈希的静态文件带 `Cache-Control: public, max-age=31536000, immutable`；其余页面与静态文件带 `Cache-Control: no-cache` 与 ETag（随编码变化的资源为弱 ETag，其余为强 ETag），`If-None-Match` 命中时返回 304
 - 入口页的内联脚本在资源载入失败、入口模块解析失败或 `vite:preloadError` 时，以 `cache: reload` 重新取回本页的 `/assets/` 资源后重载，30 秒内只重试一次
 - `/api` 的 JSON、CSV 与事件流响应同样以 gzip 返回给接受 gzip 的客户端，事件流每个事件写出后随即刷新
 - 管理端从 `/api/events` 接收 `status`、`models`、`accounts`、`log`、`cooldowns` 和 `request` 事件

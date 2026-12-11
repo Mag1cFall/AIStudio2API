@@ -16,13 +16,11 @@ const props = defineProps<{
 const { t } = useI18n()
 const expanded = ref(false)
 
-// strings 返回参数中的字符串列表
 function strings(value: unknown): string[] {
   return Array.isArray(value)
     ? value.filter((item): item is string => typeof item === 'string')
     : []
 }
-// queries 是网页搜索的查询词
 const queries = computed(() => strings(props.call.args?.queries))
 // links 是搜索步骤列出的来源：本轮的依据来源，没有时取搜索结果自带的来源
 const links = computed(() =>
@@ -41,13 +39,11 @@ const pages = computed(() => {
   }[]
   return items.map((item) => ({ url: item.retrieved_url, status: item.url_retrieval_status }))
 })
-// kind 是步骤类别：网页搜索、网页访问，其余服务端工具以输入输出卡片显示
 const kind = computed(() => {
   if (['GOOGLE_SEARCH_WEB', 'GOOGLE_SEARCH_IMAGE'].includes(props.call.toolType ?? ''))
     return 'search'
   return props.call.toolType === 'URL_CONTEXT' ? 'read' : 'other'
 })
-// view 是步骤行的图标、动作与对象：搜索为查询词，访问为网址，其余为工具名与参数
 const view = computed((): { icon: IconName; title: string; summary: string } => {
   if (kind.value === 'search')
     return { icon: 'globe', title: t('pg.searchStep'), summary: queries.value.join(', ') }
@@ -63,7 +59,6 @@ const view = computed((): { icon: IconName; title: string; summary: string } => 
     summary: JSON.stringify(props.call.args ?? {}),
   }
 })
-// state 是步骤状态：结果未到且仍在生成时为运行中
 const state = computed(() =>
   props.response === undefined && props.running ? 'running' : ('ok' as const),
 )

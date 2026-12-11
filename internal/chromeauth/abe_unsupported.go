@@ -4,7 +4,7 @@ package chromeauth
 
 import "fmt"
 
-// Supported 表示本平台能从 Chrome 导入账户
+// Supported 表示当前平台是否支持从本机 Chrome 导入账户（仅 Windows amd64 为 true）
 const Supported = false
 
 func retrieveV20Key(string) ([]byte, error) {

@@ -10,7 +10,6 @@ import (
 	"golang.org/x/sys/windows/registry"
 )
 
-// autostartName 为开机自启动在 Run 与 StartupApproved\Run 中的值名
 const autostartName = "AIStudio2API"
 
 // runKey 为当前用户登录时启动的程序，approvedKey 为任务管理器与系统设置对这些程序的启用状态
@@ -19,7 +18,6 @@ const (
 	approvedKey = `Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run`
 )
 
-// autostartEnabled 返回登录时是否启动当前可执行文件：Run 中的命令指向它，且任务管理器或系统设置没有停用它
 func (s *App) autostartEnabled() (bool, error) {
 	executable, err := os.Executable()
 	if err != nil {
@@ -42,7 +40,7 @@ func (s *App) autostartEnabled() (bool, error) {
 	return err == nil && !startupDisabled(state), err
 }
 
-// setAutostart 开启时在 Run 中写入以 -open-ui=false 启动当前可执行文件的命令，关闭时删除它；两种情况都删除 StartupApproved\Run 中的启用状态
+// setAutostart 写入或移除 Run 项，并清除 StartupApproved\Run 中可能残留的任务管理器停用记录
 func (s *App) setAutostart(enabled bool) error {
 	if approved, err := registry.OpenKey(registry.CURRENT_USER, approvedKey, registry.SET_VALUE); err == nil {
 		err = approved.DeleteValue(autostartName)
@@ -66,7 +64,6 @@ func (s *App) setAutostart(enabled bool) error {
 	return run.SetStringValue(autostartName, `"`+executable+`" -open-ui=false`)
 }
 
-// readValue 打开当前用户的注册表键 path 并以 read 读取其中的值
 func readValue[T any](path string, read func(registry.Key) (T, error)) (T, error) {
 	key, err := registry.OpenKey(registry.CURRENT_USER, path, registry.QUERY_VALUE)
 	if err != nil {
@@ -77,7 +74,6 @@ func readValue[T any](path string, read func(registry.Key) (T, error)) (T, error
 	return read(key)
 }
 
-// ignoreMissing 把键或值不存在视为没有错误
 func ignoreMissing(err error) error {
 	if errors.Is(err, registry.ErrNotExist) {
 		return nil
@@ -85,7 +81,6 @@ func ignoreMissing(err error) error {
 	return err
 }
 
-// commandExecutable 返回命令行中的可执行文件路径，路径带空格时由双引号括起
 func commandExecutable(command string) string {
 	if rest, quoted := strings.CutPrefix(command, `"`); quoted {
 		path, _, _ := strings.Cut(rest, `"`)

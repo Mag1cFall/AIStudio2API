@@ -13,7 +13,6 @@ declare module 'vue-router' {
 // studio 为 API 试用页的路由信息，路径与官网 Playground 相同
 const studio = { studio: true }
 
-// routes 为管理端主页面与 API 试用页
 const routes: RouteRecordRaw[] = [
   { path: '/', name: 'console', component: App },
   { path: '/login', name: 'login', component: App },

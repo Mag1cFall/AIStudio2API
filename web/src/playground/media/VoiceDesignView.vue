@@ -17,14 +17,12 @@ import { useSamplePlayer } from './sample'
 import VoiceReadyView from './VoiceReadyView.vue'
 import { useCustomVoices, type CustomVoice } from './voices'
 
-// VoiceReference 是 Remix 可选的基础声音：目录预置音色或已保存的自定义声音
 export interface VoiceReference {
   id: string
   name: string
   description?: string | undefined
 }
 
-// Take 是一次生成的一个试听版本
 interface Take {
   id: number
   orb: OrbState
@@ -87,13 +85,11 @@ onUnmounted(() => {
   stopSample()
 })
 
-// setReady 切换设计与完成界面，并通知对话框
 function setReady(value: boolean): void {
   ready.value = value
   emit('ready', value)
 }
 
-// selectBase 选定或清除 Remix 的基础声音
 function selectBase(reference?: VoiceReference): void {
   baseId.value = reference?.id ?? ''
   baseName.value = reference?.name ?? ''
@@ -144,7 +140,6 @@ async function generate(): Promise<void> {
   picked.value = created[0]!.id
 }
 
-// improve 把描述改写得更具体
 async function improve(): Promise<void> {
   const text = description.value.trim()
   if (!text || improving.value) return
@@ -159,19 +154,16 @@ async function improve(): Promise<void> {
   }
 }
 
-// surpriseMe 与官网一致依次填入示例描述
 function surpriseMe(): void {
   description.value = examples[surprise.value]!
   surprise.value = (surprise.value + 1) % examples.length
 }
 
-// confirm 选定试听版本，进入完成界面
 function confirm(): void {
   stopSample()
   setReady(true)
 }
 
-// another 与官网一致清空名称与描述，回到设计界面再创建一个声音
 function another(): void {
   setReady(false)
   name.value = randomName()

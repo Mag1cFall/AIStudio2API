@@ -42,10 +42,13 @@ type browserProcess struct {
 	startupLocale  string
 	// cleanShutdown 表示本次退出经由 Worker 正常 shutdown 流程，可安全回写精简持久状态
 	cleanShutdown bool
+	// startupCacheOnly 为真时退出仅写回启动缓存，不写回站点数据
+	startupCacheOnly bool
 	// output 是 Camoufox 最近输出的行，drained 在标准输出与标准错误都读完后关闭
 	output  *browserOutput
 	drained chan struct{}
-	mu      sync.Mutex
+	// mu 保护 cleanShutdown、stopping、exited 与 closed
+	mu sync.Mutex
 	// stopping 表示服务已开始关闭这个进程
 	stopping bool
 	// exited 表示浏览器进程树已确认自行退出或被全部终止
@@ -70,7 +73,7 @@ func (exited *browserExited) Error() string {
 	return fmt.Sprintf("Camoufox 已退出，退出码 %s，最近的输出：\n%s", exited.code, exited.output)
 }
 
-// exitFailure 在 Camoufox 进程 wait 内自行退出时，在同一时限内等输出读完，返回写明退出码与最近输出的 browserExited；进程仍在运行、由服务关闭或 process 为 nil 时返回 nil
+// exitFailure 等待进程在 wait 内自行退出并读完输出后返回 browserExited；进程仍在运行或由服务主动关闭时返回 nil
 func (process *browserProcess) exitFailure(wait time.Duration) error {
 	if process == nil {
 		return nil
@@ -108,7 +111,6 @@ func exitCodeText(state *os.ProcessState) string {
 	return strconv.Itoa(code)
 }
 
-// launchBrowser 启动 Camoufox 并返回原生 WebDriver BiDi 端点
 func launchBrowser(ctx context.Context, options Options, config map[string]any) (*browserProcess, string, error) {
 	if _, err := os.Stat(options.ExecutablePath); err != nil {
 		return nil, "", fmt.Errorf("Camoufox 不可用: %w", err)
@@ -177,7 +179,7 @@ func launchBrowser(ctx context.Context, options Options, config map[string]any) 
 		_ = removeProfile(profile, profileLock)
 		return nil, "", err
 	}
-	// Camoufox 的临时目录指向自身 profile
+	// 将浏览器临时目录重定向至自身 profile，随 profile 一并清理
 	environment = append(environment, "TMP="+profile, "TEMP="+profile, "TMPDIR="+profile)
 	if chromeSystemAccess(options) {
 		// MOZ_REMOTE_ALLOW_SYSTEM_ACCESS 让 WebDriver BiDi 访问浏览器界面层，Worker 由此写入站点交互权限、切换标签页与停止图层绘制
@@ -194,7 +196,7 @@ func launchBrowser(ctx context.Context, options Options, config map[string]any) 
 	if options.Headless {
 		arguments = append(arguments, "-no-remote", "-headless")
 	} else {
-		arguments = append(arguments, "-wait-for-browser")
+		arguments = append(arguments, "-no-remote", "-wait-for-browser")
 	}
 	arguments = append(arguments, "-profile", profile)
 	command := exec.Command(options.ExecutablePath, arguments...)
@@ -294,7 +296,6 @@ func launchBrowser(ctx context.Context, options Options, config map[string]any) 
 	}
 }
 
-// markCleanShutdown 标记本次退出为正常关闭，允许退出后回写账户精简持久化状态
 func (process *browserProcess) markCleanShutdown() {
 	if process == nil {
 		return
@@ -304,7 +305,6 @@ func (process *browserProcess) markCleanShutdown() {
 	process.mu.Unlock()
 }
 
-// terminated 返回浏览器进程树是否已确认自行退出或被全部终止
 func (process *browserProcess) terminated() bool {
 	if process == nil {
 		return true
@@ -323,7 +323,6 @@ func (process *browserProcess) terminated() bool {
 	}
 }
 
-// Close 关闭 Camoufox 并删除隔离 profile
 func (process *browserProcess) Close() error {
 	if process == nil {
 		return nil
@@ -340,6 +339,9 @@ func (process *browserProcess) Close() error {
 	var termErr error
 	select {
 	case <-process.done:
+		waitTreeCtx, cancelTree := context.WithTimeout(context.Background(), 2*time.Second)
+		termErr = waitBrowserTreeExited(waitTreeCtx, process)
+		cancelTree()
 	default:
 		termErr = terminateBrowserProcess(termCtx, process)
 	}
@@ -364,7 +366,9 @@ func (process *browserProcess) Close() error {
 	}
 	if closeErr == nil && process.cacheDirectory != "" && clean {
 		saveStartupCacheFor(process.profile, process.cacheDirectory, process.startupVersion, process.startupLocale)
-		saveAccountProfileState(process.profile, process.cacheDirectory)
+		if !process.startupCacheOnly {
+			saveAccountProfileState(process.profile, process.cacheDirectory)
+		}
 	}
 	closeErr = errors.Join(closeErr, removeProfile(process.profile, process.lock))
 	if exited {
@@ -382,23 +386,19 @@ type browserOutput struct {
 	lines []string
 }
 
-// browserOutputLines 是退出错误中保留的输出行数
 const browserOutputLines = 20
 
 // pageScriptMessage 匹配网页脚本的控制台消息行，它们不进入退出错误
 var pageScriptMessage = regexp.MustCompile(`^JavaScript (warning|error): https?://`)
 
-// missingLibrary 匹配动态链接器报告缺少的共享库名
 var missingLibrary = regexp.MustCompile(`([^\s:]+\.so[^\s:]*): cannot open shared object file`)
 
-// text 返回最近输出的各行
 func (output *browserOutput) text() string {
 	output.mu.Lock()
 	defer output.mu.Unlock()
 	return strings.Join(output.lines, "\n")
 }
 
-// add 记下一行输出，网页脚本的控制台消息不记
 func (output *browserOutput) add(line string) {
 	if pageScriptMessage.MatchString(line) {
 		return
@@ -411,7 +411,8 @@ func (output *browserOutput) add(line string) {
 	}
 }
 
-// exitError 返回 Camoufox 在报告 BiDi 端点前以退出码 code 退出的错误并附上最近的输出；输出报告缺少系统运行库时只写明 executable 缺少的全部系统库，Debian 系发行版另附安装命令
+// exitError 构造 Camoufox 在报告 BiDi 端点前退出的错误并附最近输出
+// 若输出提示缺少共享库，改用 ldd 汇总 executable 缺失的全部系统库，Debian 系另附安装命令
 func (output *browserOutput) exitError(code string, executable string) error {
 	text := output.text()
 	if text == "" {
@@ -433,7 +434,6 @@ func (output *browserOutput) exitError(code string, executable string) error {
 	return fmt.Errorf("Camoufox 缺少系统运行库 %s，安装提供这些库的系统包后重试（退出码 %s）", strings.Join(libraries, ", "), code)
 }
 
-// lddMissing 匹配 ldd 报告找不到的共享库名
 var lddMissing = regexp.MustCompile(`(?m)^\s*(\S+) => not found`)
 
 // missingLibraries 以 ldd 检查 Camoufox 主程序与 dependentlibs.list 列出的随包库，随包库从 Camoufox 目录解析，返回系统缺少的全部共享库
@@ -458,13 +458,12 @@ func missingLibraries(executable string) []string {
 	return libraries
 }
 
-// aptRuntimePackages 是 Debian 与 Ubuntu 上提供 Camoufox 运行库与 Xvfb 的依赖表达式，ALSA 库自 Ubuntu 24.04 与 Debian 13 起由 libasound2t64 提供
+// aptRuntimePackages 是 Debian/Ubuntu 安装 Camoufox 运行库与 Xvfb 的依赖表达式
+// 自 Ubuntu 24.04 与 Debian 13 起 ALSA 库由 libasound2t64 提供
 const aptRuntimePackages = "libgtk-3-0, libasound2t64 | libasound2, libx11-xcb1, xvfb"
 
-// debianRelease 匹配 /etc/os-release 中 Debian 系发行版的 ID 或 ID_LIKE
 var debianRelease = regexp.MustCompile(`(?m)^ID(_LIKE)?=.*\b(debian|ubuntu)\b`)
 
-// runtimeInstallCommand 返回本机安装 Camoufox 运行库与 Xvfb 的命令，不是 Debian 系发行版时返回空串
 func runtimeInstallCommand() string {
 	release, err := os.ReadFile("/etc/os-release")
 	if err != nil || !debianRelease.Match(release) {
@@ -507,25 +506,23 @@ func normalizeBiDiEndpoint(endpoint string) string {
 // windowsScrollbarStyle 为 Firefox 非原生主题中 Windows 10 滚动条样式的取值
 const windowsScrollbarStyle = 4
 
-// windowsAudioChannels 为 Windows 立体声输出设备的 AudioContext 最大声道数
 const windowsAudioChannels = 2
 
-// windowsAudioSampleRate 为 Windows 默认输出设备的 AudioContext 采样率
 const windowsAudioSampleRate = 48000
 
-// windowsChromeHeight 为 Windows 版 Camoufox 窗口中浏览器界面占用的高度
+// windowsChromeHeight 为 Windows 版 Camoufox 顶部浏览器界面的 CSS 像素高度
 const windowsChromeHeight = 85
 
 // windowsBehaviourPrefs 是 Firefox Windows 与 Linux 构建默认不同且可被页面或输入观测的 9 项行为偏好
 var windowsBehaviourPrefs = map[string]any{
-	"layout.word_select.eat_space_to_next_word":             true,
-	"general.autoScroll":                                    true,
-	"middlemouse.paste":                                     false,
-	"middlemouse.scrollbarPosition":                         false,
-	"full-screen-api.transition-duration.enter":             "200 200",
-	"full-screen-api.transition-duration.leave":             "200 200",
-	"ui.scrollToClick":                                      0,
-	"slider.snapMultiplier":                                 6,
+	"layout.word_select.eat_space_to_next_word":              true,
+	"general.autoScroll":                                     true,
+	"middlemouse.paste":                                      false,
+	"middlemouse.scrollbarPosition":                          false,
+	"full-screen-api.transition-duration.enter":              "200 200",
+	"full-screen-api.transition-duration.leave":              "200 200",
+	"ui.scrollToClick":                                       0,
+	"slider.snapMultiplier":                                  6,
 	"layout.scrollbars.click_and_hold_track.continue_to_end": false,
 }
 
@@ -535,7 +532,8 @@ var hostChromeHeight = map[string]int{"darwin": 85, "linux": 86}[runtime.GOOS]
 // windowsWindowPosition 为 Windows 版按 browser.xhtml 的 screenX、screenY 放置主窗口的坐标
 const windowsWindowPosition = 4
 
-// windowsFontconfig 在 profile 中写入只加载 Camoufox 发行包中 Windows 读取的字体分组（fonts/groups.json 的 readBy.win）并带 Windows 字体替换表的 fontconfig 配置并返回其路径
+// windowsFontconfig 在 profile 中生成仅加载 fonts/groups.json readBy.win 分组与 Windows 字体替换表的 fontconfig 配置
+// 返回生成的 fonts.conf 路径供 FONTCONFIG_FILE 使用
 func windowsFontconfig(executablePath string, profile string) (string, error) {
 	directory := filepath.Dir(executablePath)
 	data, err := os.ReadFile(filepath.Join(directory, "fontconfig", "windows", "fonts.conf"))
@@ -588,7 +586,6 @@ var virtualDisplay struct {
 	users   int
 }
 
-// acquireVirtualDisplay 返回共用 Xvfb 的显示名，没有浏览器在用时启动 Xvfb
 func acquireVirtualDisplay() (string, error) {
 	virtualDisplay.Lock()
 	defer virtualDisplay.Unlock()
@@ -603,7 +600,6 @@ func acquireVirtualDisplay() (string, error) {
 	return virtualDisplay.name, nil
 }
 
-// releaseVirtualDisplay 释放一次共用 Xvfb，最后一个浏览器释放时结束 Xvfb
 func releaseVirtualDisplay() {
 	virtualDisplay.Lock()
 	defer virtualDisplay.Unlock()
@@ -658,7 +654,6 @@ func startVirtualDisplay() (*exec.Cmd, string, error) {
 	return command, ":" + strings.TrimSpace(number), nil
 }
 
-// stopVirtualDisplay 结束 Xvfb 并回收进程
 func stopVirtualDisplay(command *exec.Cmd) {
 	_ = command.Process.Kill()
 	_ = command.Wait()
@@ -678,7 +673,6 @@ func browserProxy(value string) (*proxydial.Relay, string, error) {
 	return relay, "socks5://" + relay.Addr().String(), nil
 }
 
-// requestedLocale 返回指纹 locale:language 与 locale:region 组成的界面语言
 func requestedLocale(config map[string]any) string {
 	language, _ := config["locale:language"].(string)
 	if region, _ := config["locale:region"].(string); region != "" {
@@ -687,7 +681,8 @@ func requestedLocale(config map[string]any) string {
 	return language
 }
 
-// chromeSystemAccess 报告该 Camoufox 进程是否需要启用 WebDriver BiDi 浏览器界面层访问：登录窗口与 liveView 不需要，无头或带账户认证文件的 Worker 始终需要
+// chromeSystemAccess 判断该进程是否启用 WebDriver BiDi 浏览器界面层访问
+// 登录窗口与 liveView 不启用；无头或带账户认证文件的 Worker 始终启用
 func chromeSystemAccess(options Options) bool {
 	return !options.liveView && (options.Headless || options.StorageStatePath != "")
 }
@@ -696,6 +691,10 @@ func chromeSystemAccess(options Options) bool {
 func applyLaunchConfig(config map[string]any, hostOS string) {
 	// voices:blockIfNotDefined 为 true 时语音列表只含指纹中的语音，不加入主机语音
 	config["voices:blockIfNotDefined"] = true
+	// 指纹未显式指定触控点数时固定为 0，避免有头模式下透传 Windows 触屏设备的真实 maxTouchPoints
+	if _, ok := config["navigator.maxTouchPoints"]; !ok {
+		config["navigator.maxTouchPoints"] = 0
+	}
 	if hostOS != "windows" {
 		config["input:windowsKeyboard"] = true
 		config["AudioContext:maxChannelCount"] = windowsAudioChannels
@@ -708,7 +707,6 @@ func applyLaunchConfig(config map[string]any, hostOS string) {
 	}
 }
 
-// applyLaunchPreferences 按指纹、无头模式与宿主机平台补全 Firefox 启动首选项
 func applyLaunchPreferences(prefs map[string]any, config map[string]any, options Options, hostOS string) {
 	// intl.locale.requested 选用 Camoufox 内置语言包，界面语言与 Intl 默认区域随指纹语言
 	prefs["intl.locale.requested"] = requestedLocale(config)
@@ -718,9 +716,18 @@ func applyLaunchPreferences(prefs map[string]any, config map[string]any, options
 	}
 	if options.Headless && !options.liveView {
 		prefs["layout.frame_rate"] = interactiveFrameRate
-		// gfx.webrender.enable-subpixel-aa 为 false 时 WebRender 把字形光栅化到单通道图集，不分配 RGBA 字形图集，对页面 Canvas2D 与 DOM 布局不可观测
+		// 禁用亚像素抗锯齿，WebRender 仅分配单通道字形图集而非 RGBA 图集
 		prefs["gfx.webrender.enable-subpixel-aa"] = false
-		// 无头后台 Worker 跳过合成器对不可见帧缓冲的软件像素光栅化与滤镜着色，保留布局、命中检测、60 Hz 动画帧、Canvas2D 与 WebGL
+		// FCP 与 LCP 收口后跳过无头不可见帧缓冲的绘制，保留实时 rAF、布局、动画、Canvas2D 与 WebGL
+		prefs["layout.camoufox.skip_paint"] = true
+		if canShareBrowser(options) {
+			// 保留 Firefox 默认跨站隔离（fission.webContentIsolationStrategy=1），同站按容器共享单个 webIsolated 内容进程并按容器隔离 HSTS
+			prefs["dom.ipc.processPrelaunch.enabled"] = false
+			prefs["dom.ipc.processCount.webIsolated"] = 1
+			prefs["fission.camoufox.share_user_context_process"] = true
+			prefs["security.hsts.isolate_by_user_context"] = true
+		}
+		// 跳过不可见帧缓冲的 WebRender 软件像素光栅化与滤镜着色，保留布局、命中检测、动画帧、Canvas2D 与 WebGL
 		prefs["gfx.webrender.debug.small-screen"] = true
 		prefs["gfx.webrender.debug.disable-opaque-pass"] = true
 		prefs["gfx.webrender.debug.disable-alpha-pass"] = true
@@ -753,25 +760,28 @@ func applyLaunchPreferences(prefs map[string]any, config map[string]any, options
 		maps.Copy(prefs, windowsBehaviourPrefs)
 		maps.Copy(prefs, windowsFontData().Prefs)
 	}
+	if !options.Headless {
+		// webgl.allow-in-parent 为 true 时即使有头模式 GPU 进程回退（远程桌面/隔离桌面/无硬件加速）仍保留 WebGL 上下文与伪造显卡参数
+		prefs["webgl.allow-in-parent"] = true
+	}
 	if hostOS == "darwin" {
 		// gfx.font_loader.delay 为 0 时 Firefox 同步加载本地化与带字重的字体族名
 		prefs["gfx.font_loader.delay"] = 0
 		// ui.key.accelKey 为 17 时快捷键修饰键与 Windows 指纹一致为 Control
 		prefs["ui.key.accelKey"] = 17
 		if !options.Headless {
-			// layers.gpu-process.enabled 为 false 时由注册了随包字体的主进程绘制窗口，webgl.allow-in-parent 让 WebGL 随之在主进程运行
+			// layers.gpu-process.enabled 为 false 时由注册了随包字体的主进程绘制窗口
 			prefs["layers.gpu-process.enabled"] = false
-			prefs["webgl.allow-in-parent"] = true
 		}
 	}
 }
 
 func firefoxPreferences(proxyValue, bypass string) (map[string]any, error) {
 	prefs := map[string]any{
-		"remote.active-protocols":  1,
+		"remote.active-protocols": 1,
 		// remote.prefs.recommended 为 false 时禁止 WebDriver BiDi 自动注入测试偏好
 		"remote.prefs.recommended": false,
-		// browser.tabs.remote.unloadDelayMs 为 0 时切换标签页后立即完成 AsyncTabSwitcher 状态收尾，避免 stopRendering 关闭的 renderLayers 被异步翻回 true
+		// 切换标签页后立即完成 AsyncTabSwitcher 状态收尾，避免已关闭的 renderLayers 被异步翻回 true
 		"browser.tabs.remote.unloadDelayMs": 0,
 		"devtools.chrome.enabled":           false,
 		"devtools.debugger.remote-enabled":  false,
@@ -783,16 +793,16 @@ func firefoxPreferences(proxyValue, bypass string) (map[string]any, error) {
 		// gfx.blacklist.webgpu 为 4 时阻止 WebGPU 暴露宿主真实 GPU，避免与伪造 WebGL 显卡冲突
 		"gfx.blacklist.webgpu": 4,
 		// 恢复真实 Firefox 默认的跨站隔离、BFCache 与输入/脚本安全门限，关闭 Juggler 遗留的测试开关与 window.dump
-		"fission.webContentIsolationStrategy":          1,
-		"browser.sessionhistory.max_total_viewers":     -1,
-		"fission.bfcacheInParent":                     true,
-		// browser.cache.memory.enable 为 false 时复用账户磁盘缓存与 BFCache，减少内存缓存常驻占用，对页面与网络不可观测
-		"browser.cache.memory.enable":                 false,
-		"browser.dom.window.dump.enabled":             false,
-		"focusmanager.testmode":                       false,
-		"geo.provider.testing":                        false,
-		"dom.max_script_run_time":                     10,
-		"dom.input_events.security.minNumTicks":       3,
+		"fission.webContentIsolationStrategy":      1,
+		"browser.sessionhistory.max_total_viewers": -1,
+		"fission.bfcacheInParent":                  true,
+		// 关闭内存缓存以降低常驻占用，由账户磁盘缓存与 BFCache 承接
+		"browser.cache.memory.enable":                  false,
+		"browser.dom.window.dump.enabled":              false,
+		"focusmanager.testmode":                        false,
+		"geo.provider.testing":                         false,
+		"dom.max_script_run_time":                      10,
+		"dom.input_events.security.minNumTicks":        3,
 		"dom.input_events.security.minTimeElapsedInMS": 100,
 		// extensions.webextensions.remote 为 false 时内置扩展在主进程运行，不单独启动扩展进程
 		"extensions.webextensions.remote": false,
@@ -802,7 +812,7 @@ func firefoxPreferences(proxyValue, bypass string) (map[string]any, error) {
 		"network.http.http2.ping-threshold": 58,
 		// media.utility-process.enabled 为 false 时不单独启动媒体 utility 进程
 		"media.utility-process.enabled": false,
-		// javascript.options.mem.nursery.max_kb 为 SpiderMonkey 新生代的上限，对页面与网络不可观测
+		// 限制 SpiderMonkey 新生代上限（KB）
 		"javascript.options.mem.nursery.max_kb": 4096,
 		// gfx.webrender.max-shared-surface-size 为 WebRender 共享渲染目标的边长上限
 		"gfx.webrender.max-shared-surface-size": 512,
@@ -812,7 +822,7 @@ func firefoxPreferences(proxyValue, bypass string) (map[string]any, error) {
 		"browser.opaqueResponseBlocking.javascriptValidator": false,
 		// media.gmp-manager.updateEnabled 为 false 时关闭 GMP 插件自动更新，避免后台请求 aus5 并重复下载 OpenH264 与 Widevine 插件
 		"media.gmp-manager.updateEnabled": false,
-		// browser.tabs.unloadOnLowMemory 为 false 时禁止 TabUnloader 在宿主机低内存下丢弃多标签页 Worker 中的后台 AI Studio 标签页，与 Firefox RecommendedPreferences 一致，对页面与网络不可观测
+		// 禁止 TabUnloader 在低内存下卸载多标签页 Worker 中的后台 AI Studio 标签页
 		"browser.tabs.unloadOnLowMemory": false,
 		// browser.privateWindowSeparation.enabled 为 false 时禁止无头临时 profile 在 Windows 开始菜单写入各语言隐私浏览快捷方式
 		"browser.privateWindowSeparation.enabled": false,
@@ -822,9 +832,9 @@ func firefoxPreferences(proxyValue, bypass string) (map[string]any, error) {
 		"browser.taskbar.lists.enabled": false,
 		// browser.startup.preXulSkeletonUI 为 false 时禁止向宿主注册表与 LocalAppData 写入骨架屏状态与锁文件
 		"browser.startup.preXulSkeletonUI": false,
-		// alerts.useSystemBackend.windows.notificationserver.enabled 为 false 时禁止向 HKCU\Software\Classes 注册 CamoufoxPortableToast 与 COM 激活器
+		// 禁止向 HKCU\Software\Classes 注册 CamoufoxPortableToast 与 COM 激活器
 		"alerts.useSystemBackend.windows.notificationserver.enabled": false,
-		// network.manage-offline-status 为 false 时不随宿主机网卡或 VPN 抖动把浏览器切入离线模式，与 Firefox RecommendedPreferences 一致
+		// 禁止随宿主机网卡或 VPN 抖动把浏览器切入离线模式
 		"network.manage-offline-status": false,
 	}
 	proxyValue = strings.TrimSpace(proxyValue)

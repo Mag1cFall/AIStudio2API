@@ -9,14 +9,12 @@ defineProps<{ title?: string; fadeTitle?: boolean }>()
 const { t } = useI18n()
 
 const column = ref<HTMLElement>()
-// narrow 与 settingsOpen 是运行设置面板的状态，/ 聚焦页面中第一个可用的输入框
 const { narrow, settingsOpen } = useRunSettingsPanel(() => {
   const input = column.value!.querySelector<HTMLTextAreaElement>('textarea:not([disabled])')
   input?.focus()
   return input !== null
 })
 
-// closeSettings 关闭运行设置
 function closeSettings(): void {
   settingsOpen.value = false
 }

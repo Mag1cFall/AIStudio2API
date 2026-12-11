@@ -10,7 +10,6 @@ const maximised = ref(false)
 // --desktop-titlebar 是标题栏高度，贴顶的浮层从它的下沿开始
 document.documentElement.style.setProperty('--desktop-titlebar', '36px')
 
-// updateMaximised 按窗口是否占满可用屏幕区域切换最大化与还原按钮
 function updateMaximised(): void {
   maximised.value =
     window.outerWidth >= window.screen.availWidth && window.outerHeight >= window.screen.availHeight

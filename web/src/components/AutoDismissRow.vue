@@ -32,14 +32,12 @@ function stop(): void {
   animation = undefined
 }
 
-// sync 在悬停、聚焦、页面不可见或所在页面切走时暂停倒计时，其余时候继续
 function sync(): void {
   if (animation === undefined) return
   if (hovered.value || focused.value || !visible.value || !shown.value) animation.pause()
   else animation.play()
 }
 
-// start 从 elapsed 毫秒处开始或恢复倒计时动画
 function start(elapsed: number): void {
   const element = progressBar.value
   stop()
@@ -84,7 +82,6 @@ function onFocusOut(event: FocusEvent): void {
   focused.value = (event.currentTarget as HTMLElement).contains(event.relatedTarget as Node | null)
 }
 
-// onVisibility 记录浏览器标签页是否可见
 function onVisibility(): void {
   visible.value = document.visibilityState === 'visible'
 }

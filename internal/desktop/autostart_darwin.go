@@ -4,7 +4,6 @@ package desktop
 
 import "github.com/wailsapp/wails/v3/pkg/application"
 
-// autostartEnabled 返回是否已注册为登录项
 func (s *App) autostartEnabled() (bool, error) {
 	return s.app.Autostart.IsEnabled()
 }

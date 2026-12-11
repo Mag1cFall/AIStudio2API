@@ -13,10 +13,8 @@ import (
 	"github.com/mattn/go-sqlite3"
 )
 
-// driverName 是每个连接都设置好日志与等待参数的 SQLite 驱动名
 const driverName = "sqlite3_aistudio2api"
 
-// connectPragmas 是每个新连接执行的设置
 const connectPragmas = `PRAGMA busy_timeout = 10000;
 PRAGMA journal_mode = WAL;
 PRAGMA synchronous = NORMAL;
@@ -32,7 +30,8 @@ func init() {
 	}})
 }
 
-// Open 打开或创建数据库，每个连接缓存最近用过的 statements 条预编译语句；新库与非增量收缩的已有库先整理为增量收缩，再按 schema 同步表结构；derived 是内容可由其他表重建的表，返回其中因定义改变而重建为空表的表名
+// Open 打开或创建数据库，每连接缓存最近 statements 条预编译语句，并将库整理为增量收缩模式后同步 schema
+// derived 列出可由其他表重建的衍生表，返回因定义变更而重建为空表的表名列表
 func Open(path string, schema string, statements int, derived ...string) (*sql.DB, []string, error) {
 	db, err := sql.Open(driverName, fmt.Sprintf("file:%s?_stmt_cache_size=%d", filepath.ToSlash(path), statements))
 	if err != nil {
@@ -48,7 +47,6 @@ func Open(path string, schema string, statements int, derived ...string) (*sql.D
 	return db, recreated, nil
 }
 
-// useIncrementalVacuum 在同一连接上把不是增量收缩的库设为增量收缩并整理一次
 func useIncrementalVacuum(db *sql.DB) error {
 	ctx := context.Background()
 	conn, err := db.Conn(ctx)
@@ -72,7 +70,8 @@ func useIncrementalVacuum(db *sql.DB) error {
 	return nil
 }
 
-// applySchema 删去定义与 schema 不同的索引和 derived 中的表，为其余已有表补上缺少的列，执行 schema，再删除 schema 没有定义的表、索引、视图与触发器；返回重建为空表的 derived 表名
+// applySchema 比对内存中的目标 schema 与现有库结构：重建定义变更的索引与 derived 表、
+// 为其余表补齐缺失列并删除 schema 外的对象，返回重建为空表的 derived 表名
 func applySchema(db *sql.DB, schema string, derived []string) ([]string, error) {
 	defined, err := sql.Open(driverName, ":memory:")
 	if err != nil {
@@ -131,7 +130,6 @@ func applySchema(db *sql.DB, schema string, derived []string) ([]string, error) 
 	return recreated, nil
 }
 
-// definitionChanged 判断 db 中对象的建立语句与 defined 中的同名对象不同
 func definitionChanged(defined *sql.DB, db *sql.DB, name string) (bool, error) {
 	var want, have string
 	if err := defined.QueryRow(`SELECT sql FROM sqlite_master WHERE name = ?`, name).Scan(&want); err != nil {
@@ -143,7 +141,6 @@ func definitionChanged(defined *sql.DB, db *sql.DB, name string) (bool, error) {
 	return want != have, nil
 }
 
-// schemaObjects 返回库中除 SQLite 内部对象外的表、索引、视图与触发器的名称与类型
 func schemaObjects(db *sql.DB) (map[string]string, error) {
 	rows, err := db.Query(`SELECT name, type FROM sqlite_master WHERE type IN ('table', 'index', 'view', 'trigger') AND name NOT LIKE 'sqlite_%'`)
 	if err != nil {
@@ -161,7 +158,6 @@ func schemaObjects(db *sql.DB) (map[string]string, error) {
 	return objects, rows.Err()
 }
 
-// addMissingColumns 按 defined 中同名表的列定义为 db 中的表追加缺少的列
 func addMissingColumns(defined *sql.DB, db *sql.DB, table string) error {
 	existing := make(map[string]bool)
 	rows, err := db.Query(`SELECT name FROM pragma_table_info(?)`, table)
@@ -213,7 +209,6 @@ func addMissingColumns(defined *sql.DB, db *sql.DB, table string) error {
 	return nil
 }
 
-// quoteIdentifier 返回双引号括起的 SQL 标识符
 func quoteIdentifier(name string) string {
 	return `"` + strings.ReplaceAll(name, `"`, `""`) + `"`
 }

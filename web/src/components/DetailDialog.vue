@@ -23,7 +23,7 @@ const props = defineProps<{
 const emit = defineEmits<{ close: [] }>()
 const { t } = useI18n()
 const copied = ref(false)
-// opener 是对话框打开时持有焦点的元素，关闭后焦点回到它
+// opener 在打开瞬间同步捕获原焦点元素，关闭后归还焦点
 let opener: Element | null = null
 watch(
   () => props.open,
@@ -34,7 +34,6 @@ watch(
 )
 let copyTimer: number | undefined
 
-// copy 复制完整正文并短暂显示已复制
 async function copy(text: string): Promise<void> {
   if (!(await writeClipboard(text))) return
   copied.value = true

@@ -37,10 +37,8 @@ CREATE INDEX IF NOT EXISTS prompt_media_id ON prompt_media(media_id);
 CREATE TABLE IF NOT EXISTS system_instructions (
  id TEXT PRIMARY KEY, title TEXT NOT NULL, text TEXT NOT NULL);`
 
-// summaryColumns 是对话列表项的列
 const summaryColumns = `id, title, model, description, created, updated, turns, tokens`
 
-// mediaIDPattern 匹配按 SHA-256 命名的媒体 ID
 var mediaIDPattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
 // orphanMediaGrace 是未关联对话的临时媒体在 Reclaim 回收前的保留时长
@@ -51,8 +49,9 @@ const orphanReclaimInterval = time.Hour
 
 // Store 读写对话库与附件媒体目录
 type Store struct {
-	db          *sql.DB
-	mediaDir    string
+	db       *sql.DB
+	mediaDir string
+	// mediaMu 保护 lastReclaim，并串行化 prompt_media 引用变更与媒体目录文件增删
 	mediaMu     sync.Mutex
 	lastReclaim time.Time
 }
@@ -503,7 +502,6 @@ func promptMediaRefs(data []byte) ([]string, error) {
 	return ids, nil
 }
 
-// promptMediaIDs 返回对话当前关联的全部媒体 ID
 func (s *Store) promptMediaIDs(ctx context.Context, promptID string) ([]string, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT media_id FROM prompt_media WHERE prompt_id = ?`, promptID)
 	if err != nil {

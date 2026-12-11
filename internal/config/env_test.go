@@ -161,3 +161,56 @@ func TestEnvKeepEnvironmentKeepsInvalid(t *testing.T) {
 		t.Fatalf("保存后无效记录=%v 媒体输出=%q", kept.Invalid, kept.MediaOutput)
 	}
 }
+
+// TestCamoufoxAdvancedConfigLoadSaveAndInvalid 核对 Camoufox 有头模式与浏览器实例方式的默认省略、保存、规范化与无效值回退
+func TestCamoufoxAdvancedConfigLoadSaveAndInvalid(t *testing.T) {
+	path := writeTestEnv(t, "")
+	cfg := Default()
+	if cfg.CamoufoxHeaded || cfg.CamoufoxBrowserMode != CamoufoxBrowserModeIsolated {
+		t.Fatalf("default = %+v", cfg)
+	}
+	if err := cfg.Save(path); err != nil {
+		t.Fatal(err)
+	}
+	if got := readTestEnv(t, path); got != "" {
+		t.Fatalf("default save wrote %q", got)
+	}
+
+	cfg.WAABackend = WAABackendCamoufox
+	cfg.CamoufoxHeaded = true
+	cfg.CamoufoxBrowserMode = CamoufoxBrowserModeShared
+	if err := cfg.Save(path); err != nil {
+		t.Fatal(err)
+	}
+	got := readTestEnv(t, path)
+	if !strings.Contains(got, "CAMOUFOX_HEADED=true\n") || !strings.Contains(got, "CAMOUFOX_BROWSER_MODE=shared\n") {
+		t.Fatalf(".env = %q", got)
+	}
+	loaded, err := Load(path)
+	if err != nil || !loaded.CamoufoxHeaded || loaded.CamoufoxBrowserMode != CamoufoxBrowserModeShared {
+		t.Fatalf("loaded = %+v err = %v", loaded, err)
+	}
+
+	upperPath := writeTestEnv(t, "CAMOUFOX_HEADED= TRUE \nCAMOUFOX_BROWSER_MODE= Shared \n")
+	upperCfg, err := Load(upperPath)
+	if err != nil || !upperCfg.CamoufoxHeaded || upperCfg.CamoufoxBrowserMode != CamoufoxBrowserModeShared || len(upperCfg.Invalid) != 0 {
+		t.Fatalf("upperCfg = %+v err = %v", upperCfg, err)
+	}
+
+	badPath := writeTestEnv(t, "CAMOUFOX_HEADED=maybe\nCAMOUFOX_BROWSER_MODE=pool\n")
+	badCfg, err := Load(badPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if badCfg.CamoufoxHeaded || badCfg.CamoufoxBrowserMode != CamoufoxBrowserModeIsolated {
+		t.Fatalf("badCfg = %+v", badCfg)
+	}
+	var invalidKeys []string
+	for _, item := range badCfg.Invalid {
+		invalidKeys = append(invalidKeys, item.Key+"="+item.Value)
+	}
+	slices.Sort(invalidKeys)
+	if !slices.Equal(invalidKeys, []string{"CAMOUFOX_BROWSER_MODE=pool", "CAMOUFOX_HEADED=maybe"}) {
+		t.Fatalf("invalid = %v", invalidKeys)
+	}
+}

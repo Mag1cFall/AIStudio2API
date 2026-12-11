@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"encoding/json/jsontext"
 	"fmt"
+	"image"
 	"io"
 	"maps"
 	"net/http"
@@ -87,14 +88,18 @@ type responsesTool struct {
 	Format            json.RawMessage `json:"format,omitempty"`
 	Strict            *bool           `json:"strict,omitempty"`
 	Tools             []responsesTool `json:"tools,omitempty"`
-	// Size、Quality、OutputFormat、OutputCompression 与 InputImageMask 是 image_generation 工具的图片尺寸、质量、输出格式、JPEG 压缩级别与编辑遮罩
+	// 以下字段为 image_generation 工具的参数
 	Size              string              `json:"size,omitempty"`
 	Quality           string              `json:"quality,omitempty"`
 	Background        string              `json:"background,omitempty"`
+	Complexity        string              `json:"complexity,omitempty"`
 	OutputFormat      string              `json:"output_format,omitempty"`
 	OutputCompression *int                `json:"output_compression,omitempty"`
+	FrameCount        *int                `json:"frame_count,omitempty"`
+	FrameDurationMs   *int                `json:"frame_duration_ms,omitempty"`
 	InputImageMask    *responsesImageMask `json:"input_image_mask,omitempty"`
-	// DisplayWidth、DisplayHeight 与 Environment 是 computer_use_preview 工具的屏幕尺寸与运行环境，shell 工具的 environment 为对象
+	// DisplayWidth、DisplayHeight 与 Environment 为 computer_use_preview 的屏幕尺寸与运行环境
+	// Environment 在 shell 工具中为对象，因此保留为 json.RawMessage
 	DisplayWidth  int64           `json:"display_width,omitempty"`
 	DisplayHeight int64           `json:"display_height,omitempty"`
 	Environment   json.RawMessage `json:"environment,omitempty"`
@@ -120,7 +125,6 @@ const (
 	clientToolSearchParameters  = `{"type":"object","properties":{"query":{"type":"string","description":"Search query for deferred tools."},"limit":{"type":"number","description":"Maximum number of tools to return."}},"required":["query"],"additionalProperties":false}`
 )
 
-// imageGenerationTool 返回请求声明的 image_generation 工具
 func imageGenerationTool(tools []responsesTool) *responsesTool {
 	index := slices.IndexFunc(tools, func(tool responsesTool) bool { return tool.Type == "image_generation" })
 	if index < 0 {
@@ -178,7 +182,8 @@ type storedItem struct {
 
 const (
 	responseStateCapacity = 256
-	// responseStateCacheItemLimit 与 responseStateCacheBytes 限制 persist 启用时内存中保留的已落盘节点正文体积，超过时仅留索引、按需从持久层读取
+	// responseStateCacheItemLimit 与 responseStateCacheBytes 限制 persist 启用时已落盘节点正文在内存中的保留体积
+	// 超出上限时仅保留索引，访问时按需从持久层读取
 	responseStateCacheItemLimit = 256 << 10
 	responseStateCacheBytes     = 8 << 20
 )
@@ -212,13 +217,14 @@ type StateNode struct {
 	ParentID string
 }
 
-// SavedState 是写入 StateStore 的一个续接节点
 type SavedState struct {
 	ID       string
 	ParentID string
 	Data     []byte
 }
 
+// responseStateStore 管理 Responses 与 Interactions 的续接节点索引、内存缓存与持久化提交
+// 约束：persist 初始化后只读；mu 保护其余全部字段；持久化写入在锁内经 committed 链排队、释放 mu 后按序提交
 type responseStateStore struct {
 	mu sync.Mutex
 	// states 是正文已载入内存的节点
@@ -244,25 +250,30 @@ func newResponseStateStore(persist StateStore) *responseStateStore {
 	committed := make(chan struct{})
 	close(committed)
 	store := &responseStateStore{
-		states:   make(map[string]responseState, responseStateCapacity),
-		parents:  make(map[string]string, responseStateCapacity),
-		streams:  make(map[string]*streamLog),
-		sizes:    make(map[string]int, responseStateCapacity),
-		versions: make(map[string]uint64, responseStateCapacity),
-		persist:  persist,
+		states:    make(map[string]responseState),
+		parents:   make(map[string]string),
+		streams:   make(map[string]*streamLog),
+		sizes:     make(map[string]int),
+		versions:  make(map[string]uint64),
+		persist:   persist,
 		committed: committed,
 	}
 	if persist == nil {
 		return store
 	}
-	for _, node := range persist.Index() {
+	index := persist.Index()
+	if len(index) > 0 {
+		store.parents = make(map[string]string, len(index))
+		store.order = make([]string, 0, len(index))
+	}
+	for _, node := range index {
 		store.parents[node.ID] = node.ParentID
 		store.order = append(store.order, node.ID)
 	}
 	return store
 }
 
-// recordStreamLocked 把后台流式事件记录独立保存在内存索引中，避免正文释放后丢失流状态
+// recordStreamLocked 在持锁下将后台流式事件记录独立记入 store.streams，防止正文被 cacheLocked 淘汰后丢失流状态
 func (store *responseStateStore) recordStreamLocked(id string, state responseState) {
 	switch {
 	case state.Record != nil && state.Record.Stream != nil:
@@ -272,7 +283,6 @@ func (store *responseStateStore) recordStreamLocked(id string, state responseSta
 	}
 }
 
-// attachStreamLocked 为从持久层读出的节点回填仍在内存中的后台事件记录
 func (store *responseStateStore) attachStreamLocked(id string, state *responseState) {
 	stream := store.streams[id]
 	if stream == nil {
@@ -334,7 +344,7 @@ func (store *responseStateStore) stateLocked(id string) (responseState, bool) {
 	return state, true
 }
 
-// putLocked 保存节点并记录它的续接起点
+// putLocked 写入内存节点、递增版本并移出已落盘缓存计数
 func (store *responseStateStore) putLocked(id string, state responseState) {
 	store.nextVersion++
 	store.versions[id] = store.nextVersion
@@ -347,7 +357,8 @@ func (store *responseStateStore) putLocked(id string, state responseState) {
 	store.recordStreamLocked(id, state)
 }
 
-// persistLocked 编码仍存在且已结束的节点并排队删除已移除的节点，返回按排队顺序提交这次写入的函数，调用方释放 mu 后调用；进行中的后台响应与交互在服务重启后不能继续，只保存终态，落盘后超出内存预算的大节点从 states 释放
+// persistLocked 编码已结束节点并排队本次持久化写入，返回的提交函数须在调用方释放 mu 后执行
+// 进行中的后台响应与交互无法跨重启续跑，仅落盘终态；落盘成功后按内存预算回收节点正文
 func (store *responseStateStore) persistLocked(saved, removed []string) func() {
 	if store.persist == nil {
 		return func() {}
@@ -388,7 +399,6 @@ func (store *responseStateStore) persistLocked(saved, removed []string) func() {
 	}
 }
 
-// finished 返回节点的响应或交互是否已不在进行中
 func (state responseState) finished() bool {
 	var object json.RawMessage
 	switch {
@@ -521,7 +531,7 @@ func (store *responseStateStore) removeLocked(id string) []string {
 	return children
 }
 
-// Response 返回 Responses 接口保存的完整响应对象及其是否以后台模式创建
+// Response 返回保存的 Responses 响应对象、是否后台创建以及是否存在
 func (store *responseStateStore) Response(id string, include []string) (json.RawMessage, bool, bool) {
 	store.mu.Lock()
 	defer store.mu.Unlock()
@@ -554,7 +564,6 @@ func (store *responseStateStore) Stream(id string) (*streamLog, bool) {
 	return state.Record.Stream, true
 }
 
-// Interaction 返回 Interactions 接口保存的交互资源
 func (store *responseStateStore) Interaction(id string) (*interactionRecord, bool) {
 	store.mu.Lock()
 	defer store.mu.Unlock()
@@ -634,7 +643,6 @@ func (store *responseStateStore) ResolveItems(input splitInput) (splitInput, err
 	return splitResponsesInput(encoded), nil
 }
 
-// responsesItemHead 是输入项的类型、角色与 ID
 type responsesItemHead struct {
 	Type string `json:"type"`
 	Role string `json:"role"`
@@ -693,7 +701,6 @@ func splitResponsesInput(raw json.RawMessage) splitInput {
 	return input
 }
 
-// responsesItemHeads 返回各输入项的类型、角色与 ID
 func responsesItemHeads(items []json.RawMessage) []responsesItemHead {
 	heads := make([]responsesItemHead, len(items))
 	for index, item := range items {
@@ -702,7 +709,6 @@ func responsesItemHeads(items []json.RawMessage) []responsesItemHead {
 	return heads
 }
 
-// hasType 返回输入中是否有 kinds 中任一类型的项
 func (input splitInput) hasType(kinds ...string) bool {
 	return slices.ContainsFunc(input.heads, func(head responsesItemHead) bool { return slices.Contains(kinds, head.Type) })
 }
@@ -787,7 +793,7 @@ func (s *server) handleResponses(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	response, err := buildResponsesObject(responseID, created, request, result, outputPrefix(compaction, prepared))
+	response, err := buildResponsesObjectWithContext(r.Context(), responseID, created, request, result, outputPrefix(compaction, prepared))
 	if err != nil {
 		writeOpenAIRequestError(w, err)
 		return
@@ -814,7 +820,8 @@ func responseView(response map[string]any, include []string) map[string]any {
 	return view
 }
 
-// responseIncludeView 返回按 include 输出的项：没有 code_interpreter_call.outputs 时代码执行项的 outputs 为 null，没有 web_search_call.action.sources 时搜索项的 action 不带 sources
+// responseIncludeView 按 include 裁剪输出项的可选字段
+// 未含 code_interpreter_call.outputs 时 outputs 置 null，未含 web_search_call.action.sources 时省略 sources
 func responseIncludeView(item map[string]any, include []string) map[string]any {
 	switch item["type"] {
 	case "code_interpreter_call":
@@ -876,7 +883,8 @@ func (s *server) compactOverThreshold(ctx context.Context, request *responsesReq
 	return item, nil
 }
 
-// prepareResponses 展开 item_reference、转换请求、下载外部媒体并接上 previous_response_id 的上下文；execute 为真时执行输入中批准的 MCP 调用
+// prepareResponses 展开 item_reference、转换请求、内联外部媒体并拼接 previous_response_id 上下文
+// execute 为真时执行输入中已批准的 MCP 调用
 func (s *server) prepareResponses(ctx context.Context, request *responsesRequest, id string, execute bool) (responsesPreparation, error) {
 	input, err := s.responseStates.ResolveItems(splitResponsesInput(request.Input))
 	if err != nil {
@@ -937,19 +945,33 @@ func (s *server) prepareResponses(ctx context.Context, request *responsesRequest
 	if err := inlineRemoteMedia(ctx, generateRequest.Contents); err != nil {
 		return responsesPreparation{}, err
 	}
+	var gifPrompt string
 	if tool := imageGenerationTool(request.Tools); tool != nil {
-		if _, _, err := openAIImageEncoding(tool.OutputFormat, tool.OutputCompression); err != nil {
+		format, _, err := openAIImageEncoding(tool.OutputFormat, tool.OutputCompression)
+		if err != nil {
 			return responsesPreparation{}, fmt.Errorf("image_generation: %w", err)
 		}
+		gifFrames, _, err := openAIGIFOptions(format, tool.FrameCount, tool.FrameDurationMs)
+		if err != nil {
+			return responsesPreparation{}, fmt.Errorf("image_generation: %w", err)
+		}
+		if format == "image/gif" {
+			gifPrompt = gifAnimationInstruction(gifFrames)
+		}
 	}
-	if tool := imageGenerationTool(request.Tools); tool != nil && (tool.Size != "" || tool.Quality != "") {
+	if tool := imageGenerationTool(request.Tools); tool != nil && (tool.Size != "" || tool.Quality != "" || tool.Background != "" || tool.OutputFormat != "" || tool.Complexity != "") {
 		models, err := s.service.Models(ctx)
 		if err != nil {
 			return responsesPreparation{}, err
 		}
 		if model, _ := LookupPublicModel(models, request.Model); model.Capabilities["image_route"] {
-			if generateRequest.Config.ImageConfig, err = openAIImageConfig(tool.Size, tool.Quality, tool.Background, model.CapabilityOptions); err != nil {
-				return responsesPreparation{}, fmt.Errorf("image_generation: %w", err)
+			if tool.Size != "" || tool.Quality != "" || tool.Background != "" || tool.OutputFormat != "" {
+				if generateRequest.Config.ImageConfig, err = openAIImageConfig(tool.Size, tool.Quality, tool.Background, tool.OutputFormat, model); err != nil {
+					return responsesPreparation{}, fmt.Errorf("image_generation: %w", err)
+				}
+			}
+			if tool.Complexity != "" && generateRequest.Config.ReasoningEffort == "" {
+				generateRequest.Config.ReasoningEffort = tool.Complexity
 			}
 		}
 	}
@@ -967,6 +989,10 @@ func (s *server) prepareResponses(ctx context.Context, request *responsesRequest
 			return responsesPreparation{}, fmt.Errorf("image_generation.input_image_mask: %w", err)
 		}
 		generateRequest.Contents = withImageMask(generateRequest.Contents, mask)
+		prepared.generate.Contents = generateRequest.Contents
+	}
+	if gifPrompt != "" {
+		appendUserText(&generateRequest.Contents, gifPrompt)
 		prepared.generate.Contents = generateRequest.Contents
 	}
 	if request.PreviousResponseID == "" {
@@ -1183,7 +1209,8 @@ func responsesContents(input splitInput) ([]aistudio.Content, []string, error) {
 	return responsesContentsWithHistory(input, false)
 }
 
-// responsesContentsWithHistory 转换 Responses 输入项为规范轮次与开头系统指令，hasHistory 为真或已有对话轮次之后的 system 与 developer 消息按出现位置进入当轮提醒
+// responsesContentsWithHistory 把 Responses 输入项转换为规范轮次与开头系统指令
+// hasHistory 为真或已有对话轮次之后的 system 与 developer 消息按出现位置转为当轮提醒
 func responsesContentsWithHistory(input splitInput, hasHistory bool) ([]aistudio.Content, []string, error) {
 	if !input.array {
 		if !rawJSONConfigured(input.raw) {
@@ -1418,7 +1445,8 @@ func agentMessageParts(raw json.RawMessage) ([]aistudio.Part, error) {
 	return parts, nil
 }
 
-// responsesInputConfig 返回 declared 加上输入项中 additional_tools 提供的工具与客户端 tool_search_output 找到的工具，以及最后一个 configuration_update 的推理强度
+// responsesInputConfig 合并 declared、输入项 additional_tools 与客户端 tool_search_output 提供的工具
+// 同时返回最后一个 configuration_update 指定的推理强度
 func responsesInputConfig(declared []responsesTool, input splitInput) ([]responsesTool, string) {
 	tools := slices.Clone(declared)
 	if !input.hasType("additional_tools", "configuration_update", "tool_search_output") {
@@ -1481,7 +1509,6 @@ func addFoundTool(tools []responsesTool, tool responsesTool) []responsesTool {
 	return tools
 }
 
-// responsesItemType 读取输入项的 type 字段
 func responsesItemType(raw json.RawMessage) string {
 	var head struct {
 		Type string `json:"type"`
@@ -1504,7 +1531,8 @@ func responsesHostedItem(kind string, raw json.RawMessage) (aistudio.Content, er
 			if err != nil {
 				return aistudio.Content{}, fmt.Errorf("result: %w", err)
 			}
-			media = append(media, aistudio.Part{InlineData: aistudio.NewBlob(detectMediaType("", data), data)})
+			mimeType, data := normalizeImagePayload(attachmentMIME("", "", data), data)
+			media = append(media, aistudio.Part{InlineData: aistudio.NewBlob(mimeType, data)})
 			delete(item, "result")
 		}
 	case "mcp_approval_response":
@@ -1535,7 +1563,8 @@ func mcpOutputText(raw json.RawMessage) string {
 	return string(raw)
 }
 
-// mcpCallError 在上游 MCP 结果的 isError 为 true 时返回 mcp_call 的 mcp_tool_execution_error，content 为结果的内容数组，否则返回 nil
+// mcpCallError 在上游 MCP 结果 isError 为 true 时返回 mcp_tool_execution_error 对象，否则返回 nil
+// 返回对象的 content 字段取自上游结果内容数组
 func mcpCallError(raw json.RawMessage) map[string]any {
 	var response struct {
 		Result string `json:"call_tool_result_json"`
@@ -1550,7 +1579,6 @@ func mcpCallError(raw json.RawMessage) map[string]any {
 	return map[string]any{"type": "mcp_tool_execution_error", "content": result.Content}
 }
 
-// computerScreenshot 返回 computer_call_output 中 computer_screenshot 的图片 Part
 func computerScreenshot(raw json.RawMessage) ([]aistudio.Part, error) {
 	var output struct {
 		ImageURL string `json:"image_url"`
@@ -1581,7 +1609,8 @@ func (tool responsesTool) strict() bool {
 	return json.Unmarshal(tool.Parameters, &schema) == nil && strictCompatible(schema)
 }
 
-// strictCompatible 表示 Schema 满足 strict 要求：每个对象设 additionalProperties 为 false 并把全部属性列为必填，且不含 strict 不支持的组合关键字
+// strictCompatible 判断 Schema 是否满足 strict 要求
+// 每个对象须设 additionalProperties 为 false 且全部属性必填，并不含 strict 不支持的组合关键字
 func strictCompatible(schema any) bool {
 	value, ok := schema.(map[string]any)
 	if !ok {
@@ -1685,7 +1714,12 @@ func mapResponsesTools(tools []responsesTool, choice json.RawMessage) (aistudio.
 				search.WebSearch, search.ImageSearch = slices.Contains(tool.SearchContentTypes, "text"), slices.Contains(tool.SearchContentTypes, "image")
 			}
 			mapped.GoogleSearch = search
-			mapped.Google = appendUnique(mapped.Google, "google_search")
+			if search.WebSearch || !search.ImageSearch {
+				mapped.Google = appendUnique(mapped.Google, "google_search")
+			}
+			if search.ImageSearch {
+				mapped.Google = appendUnique(mapped.Google, "image_search")
+			}
 		case "code_interpreter":
 			mapped.Google = appendUnique(mapped.Google, "code_execution")
 		case "url_context":
@@ -1743,7 +1777,7 @@ func mapResponsesTools(tools []responsesTool, choice json.RawMessage) (aistudio.
 		mapped = restrictAllowedTools(mapped, allowed)
 	}
 	mapped.ToolConfig = config
-	mapped.ToolConfig.ServerSideInvocations = len(mapped.MCPServers) > 0 || slices.Contains(mapped.Google, "google_search")
+	mapped.ToolConfig.ServerSideInvocations = len(mapped.MCPServers) > 0 || slices.Contains(mapped.Google, "google_search") || slices.Contains(mapped.Google, "image_search")
 	return mapped, nil
 }
 
@@ -1780,7 +1814,12 @@ func responsesMCPServer(tool responsesTool) (aistudio.MCPServer, error) {
 
 // buildResponsesObject 用与流式相同的输出累积构造非流式响应对象，prefix 排在输出首位
 func buildResponsesObject(id string, created int64, request responsesRequest, result generationResult, prefix []map[string]any) (map[string]any, error) {
+	return buildResponsesObjectWithContext(nil, id, created, request, result, prefix)
+}
+
+func buildResponsesObjectWithContext(ctx context.Context, id string, created int64, request responsesRequest, result generationResult, prefix []map[string]any) (map[string]any, error) {
 	writer := newResponsesWriter(nil, id, created, request)
+	writer.output.ctx = ctx
 	writer.prefix = prefix
 	for _, event := range result.events {
 		if err := writer.live(event); err != nil {
@@ -1856,7 +1895,6 @@ func rawJSONValue(raw json.RawMessage, defaultValue any) any {
 	return value
 }
 
-// rawJSONConfigured 判断 JSON 字段是否给出了 null 以外的值
 func rawJSONConfigured(raw json.RawMessage) bool {
 	value := bytes.TrimSpace(raw)
 	return len(value) > 0 && string(value) != "null"
@@ -1906,7 +1944,8 @@ func responseFunctionCall(call aistudio.FunctionCall, tools []responsesTool) map
 	return item
 }
 
-// collaborationPlaintextCalls 是 Codex multi_agent_v2 collaboration 命名空间中以空 encrypted_function_args 标明参数为明文的函数
+// collaborationPlaintextCalls 是 Codex multi_agent_v2 collaboration 命名空间中的明文参数函数
+// 输出这些函数调用时以空 encrypted_function_args 标明参数未加密
 var collaborationPlaintextCalls = []string{"spawn_agent", "send_message", "followup_task"}
 
 // namespacedName 返回命名空间中函数的声明名：默认命名空间 functions 中的函数与顶层函数相同，用原名，其余为 <命名空间>.<名>
@@ -1917,7 +1956,6 @@ func namespacedName(namespace, name string) string {
 	return namespace + "." + name
 }
 
-// responsesNamespace 返回函数所属的命名空间工具名
 func responsesNamespace(tools []responsesTool, name string) string {
 	for _, tool := range tools {
 		if tool.Type != "namespace" {
@@ -1960,6 +1998,7 @@ func responsesUsage(usage *aistudio.Usage) map[string]any {
 
 // responsesOutput 按事件生成顺序累积 Responses 输出项：思考为 reasoning 项，正文为 message 项，代码执行、搜索、图片与函数调用为各自的调用项
 type responsesOutput struct {
+	ctx       context.Context
 	id        string
 	request   responsesRequest
 	tools     []responsesTool
@@ -1978,6 +2017,7 @@ type responsesOutput struct {
 	codes     int
 	images    int
 	searches  int
+	gifFrames []aistudio.Blob
 	citations []aistudio.Citation
 	// mcpCalls 是等待结果的上游 MCP 工具调用
 	mcpCalls map[string]aistudio.ServerToolStep
@@ -1991,7 +2031,8 @@ func (o *responsesOutput) itemID(prefix string) string {
 	return fmt.Sprintf("%s%s_%d", prefix, o.id, len(o.items))
 }
 
-// add 处理一个事件，返回新增的输出项；reasoning 与正文接在同类项之后时并入该项，否则开始新项；搜索调用或搜索结果中出现新查询、读取了新网址时新增一个 web_search_call 项
+// add 处理一个事件并返回本次新增的输出项：reasoning 与正文紧接同类项时并入，否则开新项
+// 搜索调用或搜索结果中出现新查询，或读取到新网址时，新增 web_search_call 项
 func (o *responsesOutput) add(event aistudio.Event) ([]map[string]any, error) {
 	var added []map[string]any
 	push := func(item map[string]any) {
@@ -2045,13 +2086,22 @@ func (o *responsesOutput) add(event aistudio.Event) ([]map[string]any, error) {
 		}
 		media := *event.InlineData
 		if tool := imageGenerationTool(o.request.Tools); tool != nil && strings.HasPrefix(media.MIME, "image/") {
-			size, _ := openAIImageSize(tool.Size)
-			format, compression, _ := openAIImageEncoding(tool.OutputFormat, tool.OutputCompression)
-			converted, _, err := fitImage(media, size, format, compression)
-			if err != nil {
-				return nil, err
+			if strings.EqualFold(tool.OutputFormat, "svg") {
+				if !strings.EqualFold(media.MIME, "image/svg+xml") {
+					break
+				}
+			} else if strings.EqualFold(tool.OutputFormat, "gif") {
+				o.gifFrames = append(o.gifFrames, media)
+				break
+			} else {
+				size, _ := openAIImageSize(tool.Size)
+				format, compression, _ := openAIImageEncoding(tool.OutputFormat, tool.OutputCompression)
+				converted, _, err := fitImage(media, size, format, compression)
+				if err != nil {
+					return nil, err
+				}
+				media = converted
 			}
-			media = converted
 		}
 		item, err := responseImageGenerationItem(o.id, o.images, media)
 		if err != nil {
@@ -2134,7 +2184,8 @@ func (o *responsesOutput) add(event aistudio.Event) ([]map[string]any, error) {
 	return added, nil
 }
 
-// addSearch 为未出现过的查询新增一个 search 动作的 web_search_call 项，grounding 的来源按 URL 去重并入最后一个 search 动作
+// addSearch 为未出现过的查询新增 search 动作的 web_search_call 项，工具调用无查询时仍记入不带 queries 的动作
+// grounding 返回的来源按 URL 去重后并入最后一个 search 动作
 func (o *responsesOutput) addSearch(queries []string, grounding *aistudio.GroundingMetadata, push func(map[string]any)) {
 	var fresh []any
 	for _, query := range queries {
@@ -2143,8 +2194,11 @@ func (o *responsesOutput) addSearch(queries []string, grounding *aistudio.Ground
 			fresh = append(fresh, query)
 		}
 	}
-	if len(fresh) > 0 {
-		o.search = map[string]any{"type": "search", "query": fresh[0], "queries": fresh}
+	if len(fresh) > 0 || grounding == nil && len(queries) == 0 {
+		o.search = map[string]any{"type": "search"}
+		if len(fresh) > 0 {
+			o.search["query"], o.search["queries"] = fresh[0], fresh
+		}
 		push(map[string]any{"id": fmt.Sprintf("ws_%s_%d", o.id, o.searches), "type": "web_search_call", "status": "completed", "action": o.search})
 		o.searches++
 	}
@@ -2163,7 +2217,6 @@ func (o *responsesOutput) addSearch(queries []string, grounding *aistudio.Ground
 	o.search["sources"] = sources
 }
 
-// searchStepQueries 返回网页或图片搜索调用步骤参数中的查询
 func searchStepQueries(step aistudio.ServerToolStep) []string {
 	var args struct {
 		Queries []string `json:"queries"`
@@ -2172,7 +2225,49 @@ func searchStepQueries(step aistudio.ServerToolStep) []string {
 	return args.Queries
 }
 
-// annotate 写入 message 项正文的 url_citation 注释并返回：有区间的引用按全文字节区间归入所在项并换算为字符下标，没有区间的引用只写入最后结束的 message 项
+// flushGIF 在 output_format 为 gif 时把累积的一帧或多帧图片合成为一个 image_generation_call 项
+func (o *responsesOutput) flushGIF() (map[string]any, error) {
+	if len(o.gifFrames) == 0 {
+		return nil, nil
+	}
+	frames := o.gifFrames
+	o.gifFrames = nil
+	tool := imageGenerationTool(o.request.Tools)
+	var size image.Point
+	requestedFrames, delayCS := 9, 20
+	if tool != nil {
+		size, _ = openAIImageSize(tool.Size)
+		requestedFrames, delayCS, _ = openAIGIFOptions("image/gif", tool.FrameCount, tool.FrameDurationMs)
+	}
+	if len(frames) < requestedFrames {
+		recordShortGIFFrames(o.ctx, requestedFrames, len(frames))
+	}
+	anim, _, err := encodeAnimatedGIF(frames, size, delayCS)
+	if err != nil {
+		return nil, err
+	}
+	item, err := responseImageGenerationItem(o.id, o.images, anim)
+	if err != nil {
+		return nil, err
+	}
+	o.images++
+	o.items = append(o.items, item)
+	return item, nil
+}
+
+// appendUserText 把附加指令写到最后一个 user 轮次末尾，不存在 user 轮次时追加一个 user 轮次
+func appendUserText(contents *[]aistudio.Content, text string) {
+	for i := len(*contents) - 1; i >= 0; i-- {
+		if (*contents)[i].Role == aistudio.RoleUser {
+			(*contents)[i].Parts = append((*contents)[i].Parts, aistudio.Part{Text: text})
+			return
+		}
+	}
+	*contents = append(*contents, aistudio.Content{Role: aistudio.RoleUser, Parts: []aistudio.Part{{Text: text}}})
+}
+
+// annotate 写入并返回 message 项正文的 url_citation 注释
+// 有区间的引用按全文字节区间归属并换算为字符下标，无区间的引用仅写入最后结束的 message 项
 func (o *responsesOutput) annotate(message map[string]any, final bool) []any {
 	part := message["content"].([]any)[0].(map[string]any)
 	text := part["text"].(string)
@@ -2193,7 +2288,9 @@ func (o *responsesOutput) annotate(message map[string]any, final bool) []any {
 	return annotations
 }
 
-// responsesStreamWriter 把规范事件写成 Responses 流；w 为空时只累积输出项，非流式响应由它生成与流式相同的 output
+// responsesStreamWriter 把规范事件写成 Responses 流；w 为 nil 时只累积输出项供非流式响应复用
+// 约束：除 sequence 可由心跳协程在 progressFrame 中递增外，其余字段仅由单写出协程访问
+// 经 streamKeepalive 写出时由其 mu 保证帧顺序与 sequence_number 一致
 type responsesStreamWriter struct {
 	w        http.ResponseWriter
 	sequence atomic.Int64
@@ -2206,10 +2303,10 @@ type responsesStreamWriter struct {
 	// searches 是请求 include 来源、来源尚未到达的 search 动作 web_search_call 项，收到 grounding 或生成结束时完成
 	searches []map[string]any
 	// prefix 是生成前得到的 compaction 项与批准后执行的 mcp_call 项，排在输出首位
-	prefix []map[string]any
+	prefix  []map[string]any
+	scratch []byte
 }
 
-// outputPrefix 返回排在输出首位的 compaction 项与批准后执行的 mcp_call 项
 func outputPrefix(compaction map[string]any, prepared responsesPreparation) []map[string]any {
 	if compaction == nil {
 		return prepared.approved
@@ -2217,7 +2314,6 @@ func outputPrefix(compaction map[string]any, prepared responsesPreparation) []ma
 	return append([]map[string]any{compaction}, prepared.approved...)
 }
 
-// newResponsesWriter 返回 Responses 输出写出器
 func newResponsesWriter(w http.ResponseWriter, id string, created int64, request responsesRequest) *responsesStreamWriter {
 	tools := request.effectiveTools
 	if tools == nil {
@@ -2239,6 +2335,7 @@ func (s *server) streamResponses(w http.ResponseWriter, r *http.Request, request
 		return
 	}
 	writer := newResponsesWriter(stream, id, created, request)
+	writer.output.ctx = r.Context()
 	if err := writer.emit("response.created", map[string]any{"response": responseShell(id, created, "in_progress", request)}); err != nil {
 		return
 	}
@@ -2331,14 +2428,30 @@ func (writer *responsesStreamWriter) write(build func(sequence int64) ([]byte, e
 	return writeSSEFrame(writer.w, frame)
 }
 
-// textDelta 写出正文的 response.output_text.delta 事件
 func (writer *responsesStreamWriter) textDelta(text string) error {
 	return writer.deltaEvent("response.output_text.delta", writer.output.message, `,"content_index":0,"delta":`, text, `,"logprobs":[]`)
 }
 
-// reasoningDelta 写出思考摘要的 response.reasoning_summary_text.delta 事件
 func (writer *responsesStreamWriter) reasoningDelta(text string) error {
 	return writer.deltaEvent("response.reasoning_summary_text.delta", writer.output.reasoning, `,"summary_index":0,"delta":`, text, "")
+}
+
+// buildDeltaFrame 在 writer.scratch 上就地拼出增量 SSE 帧，返回切片在下一次调用前有效
+func (writer *responsesStreamWriter) buildDeltaFrame(eventType, itemID string, outputIndex int64, field, text, tail string, sequence int64) []byte {
+	frame := writer.scratch[:0]
+	frame = append(frame, "event: "...)
+	frame = append(frame, eventType...)
+	frame = append(frame, "\ndata: {\"type\":\""...)
+	frame = append(frame, eventType...)
+	frame = append(frame, `","item_id":`...)
+	frame = appendJSONString(frame, itemID)
+	frame = strconv.AppendInt(append(frame, `,"output_index":`...), outputIndex, 10)
+	frame = appendJSONString(append(frame, field...), text)
+	frame = strconv.AppendInt(append(frame, `,"sequence_number":`...), sequence, 10)
+	frame = append(frame, tail...)
+	frame = append(frame, "}\n\n"...)
+	writer.scratch = frame
+	return frame
 }
 
 // deltaEvent 写出 item 的文本增量事件，字节与按官方字段顺序编码的同一事件相同；field 为 sequence_number 之前的字段，tail 为其后的字段
@@ -2347,22 +2460,17 @@ func (writer *responsesStreamWriter) deltaEvent(eventType string, item map[strin
 		writer.sequence.Add(1)
 		return nil
 	}
+	itemID := item["id"].(string)
+	outputIndex := int64(writer.index(item))
 	return writer.write(func(sequence int64) ([]byte, error) {
-		frame := sseFrameStart(eventType, 192+len(text))
-		frame = appendJSONString(append(append(append(frame, `{"type":"`...), eventType...), `","item_id":`...), item["id"].(string))
-		frame = strconv.AppendInt(append(frame, `,"output_index":`...), int64(writer.index(item)), 10)
-		frame = appendJSONString(append(frame, field...), text)
-		frame = strconv.AppendInt(append(frame, `,"sequence_number":`...), sequence, 10)
-		return append(append(frame, tail...), "}\n\n"...), nil
+		return writer.buildDeltaFrame(eventType, itemID, outputIndex, field, text, tail, sequence), nil
 	})
 }
 
-// index 返回输出项在响应 output 中的位置
 func (writer *responsesStreamWriter) index(item map[string]any) int {
 	return len(writer.prefix) + slices.IndexFunc(writer.output.items, func(candidate map[string]any) bool { return candidate["id"] == item["id"] })
 }
 
-// items 返回已累积的输出项，prefix 排在首位
 func (writer *responsesStreamWriter) items() []any {
 	output := make([]any, 0, len(writer.prefix)+len(writer.output.items))
 	for _, item := range writer.prefix {
@@ -2410,7 +2518,8 @@ func (writer *responsesStreamWriter) live(event aistudio.Event) error {
 	return nil
 }
 
-// added 完成仍打开的项后写出新输出项的 added 事件；调用项与只带签名的 reasoning 项随即写出内容与 done 事件
+// added 先关闭此前打开的项再写出新项的 added 事件
+// 非流式调用项与仅带签名的 reasoning 项立即写完至 done，代码执行项与待补来源的搜索项保持打开
 func (writer *responsesStreamWriter) added(item map[string]any) error {
 	if err := writer.complete(false); err != nil {
 		return err
@@ -2501,7 +2610,6 @@ func (writer *responsesStreamWriter) added(item map[string]any) error {
 	return writer.toolCall(item, index)
 }
 
-// mcpCall 写出 mcp_call 项的 added、参数、进行中与结束状态和 done 事件
 func (writer *responsesStreamWriter) mcpCall(item map[string]any, index int) error {
 	pending := maps.Clone(item)
 	pending["status"], pending["arguments"], pending["output"], pending["error"] = "in_progress", "", nil, nil
@@ -2524,7 +2632,6 @@ func (writer *responsesStreamWriter) mcpCall(item map[string]any, index int) err
 	return writer.emit("response.output_item.done", map[string]any{"output_index": index, "item": item})
 }
 
-// toolCall 写出函数调用项的 added、参数增量与 done 事件
 func (writer *responsesStreamWriter) toolCall(completed map[string]any, index int) error {
 	id := completed["id"]
 	item := maps.Clone(completed)
@@ -2565,7 +2672,8 @@ func (writer *responsesStreamWriter) toolCall(completed map[string]any, index in
 	return writer.emit("response.output_item.done", map[string]any{"output_index": index, "item": completed})
 }
 
-// complete 结束仍打开的 reasoning 与 message 项；final 为真时表示响应结束，同时结束没有执行结果的代码执行项
+// complete 结束仍打开的 reasoning 与 message 项
+// final 为真时同时合出缓存的 GIF 图片项、结束待补来源的搜索项与未收到结果的代码执行项
 func (writer *responsesStreamWriter) complete(final bool) error {
 	open := writer.open
 	writer.open = nil
@@ -2610,6 +2718,13 @@ func (writer *responsesStreamWriter) complete(final bool) error {
 	if !final {
 		return nil
 	}
+	if item, err := writer.output.flushGIF(); err != nil {
+		return err
+	} else if item != nil {
+		if err := writer.added(item); err != nil {
+			return err
+		}
+	}
 	if err := writer.finishSearches(); err != nil {
 		return err
 	}
@@ -2621,7 +2736,6 @@ func (writer *responsesStreamWriter) complete(final bool) error {
 	return nil
 }
 
-// finishSearches 完成等待来源的搜索项
 func (writer *responsesStreamWriter) finishSearches() error {
 	searches := writer.searches
 	writer.searches = nil
@@ -2643,7 +2757,6 @@ func (writer *responsesStreamWriter) finishSearch(item map[string]any, index int
 	return writer.emit("response.output_item.done", map[string]any{"output_index": index, "item": item})
 }
 
-// response 返回携带已累积输出项的完整响应对象
 func (writer *responsesStreamWriter) response(result generationResult) map[string]any {
 	status := "completed"
 	incompleteReason := ""
@@ -2677,7 +2790,6 @@ func (writer *responsesStreamWriter) response(result generationResult) map[strin
 	return response
 }
 
-// terminal 发送携带完整响应对象的终止事件
 func (writer *responsesStreamWriter) terminal(response map[string]any) error {
 	eventType := "response.completed"
 	if response["status"] == "incomplete" {
@@ -2686,7 +2798,6 @@ func (writer *responsesStreamWriter) terminal(response map[string]any) error {
 	return writer.emit(eventType, map[string]any{"response": response})
 }
 
-// failed 发送 response.failed：output 为已写出的输出项，error 按 responsesError
 func (writer *responsesStreamWriter) failed(err error) error {
 	response := responseShell(writer.id, writer.created, "failed", writer.request)
 	response["output"] = writer.items()

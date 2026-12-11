@@ -6,7 +6,6 @@ import AccountFilterMenu from './AccountFilterMenu.vue'
 import AppendRows from './AppendRows.vue'
 import UiSelect from './UiSelect.vue'
 
-// Row 是一行模型与它可用的账户 ID
 interface Row {
   model: string
   ids: string[]
@@ -32,7 +31,6 @@ function parse(value: string): Row[] {
   }))
 }
 
-// serialize 只写回已选模型且已选账户的行
 function serialize(rows: Row[]): string {
   return rows
     .filter((row) => row.model !== '' && row.ids.length > 0)
@@ -56,13 +54,11 @@ function modelChoices(index: number): string[] {
   return current === '' || choices.includes(current) ? choices : [current, ...choices]
 }
 
-// update 修改一行的模型或账户并写回
 function update(index: number, change: Partial<Row>): void {
   Object.assign(rows.value[index]!, change)
   emit('change', serialize(rows.value))
 }
 
-// remove 删除一行并写回
 function remove(index: number): void {
   rows.value.splice(index, 1)
   emit('change', serialize(rows.value))

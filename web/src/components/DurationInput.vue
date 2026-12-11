@@ -25,13 +25,12 @@ function seconds(value: string): number {
   )
 }
 
-// formatAmount 把秒数按当前单位格式化为编辑框文字，换算不出整数时保留精确小数不改写原值
+// formatAmount 按当前单位格式化秒数；换算非整数时保留最多 4 位小数，不改写已保存时长
 function formatAmount(totalSeconds: number, currentUnit: 'm' | 's'): string {
   const value = totalSeconds / units[currentUnit]!
   return Number.isInteger(value) ? String(value) : String(Number(value.toFixed(4)))
 }
 
-// unit 是编辑时使用的单位，初始为整分钟时用分钟，否则用秒
 const unit = ref<'m' | 's'>(seconds(model.value) > 0 && seconds(model.value) % 60 === 0 ? 'm' : 's')
 // draft 是输入框当前文字，允许暂时清空或键入非法值而不破坏已保存时长
 const draft = ref(formatAmount(seconds(model.value), unit.value))
@@ -51,7 +50,7 @@ watch(
   },
 )
 
-// onInput 在键入合法正数时立即写回 Go 时长，空值与非正数不写入
+// onInput 仅在合法正数时写回 Go 时长，小数分钟折算为整秒
 function onInput(raw: string): void {
   draft.value = raw
   if (raw.trim() === '') return
@@ -65,7 +64,6 @@ function onInput(raw: string): void {
   model.value = `${parsed}${unit.value}`
 }
 
-// onBlur 在失焦时把空值或非正数恢复为当前合法时长
 function onBlur(): void {
   draft.value = formatAmount(seconds(model.value), unit.value)
 }

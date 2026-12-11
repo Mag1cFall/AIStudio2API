@@ -13,9 +13,11 @@ import (
 	"github.com/Mag1cFall/AIStudio2API/internal/camoufoxnative"
 )
 
-// AssistantStreamDecoder 把写代码助手 StreamRunAgentTask 或旧版 StreamCodeAssistantOfflineGeneration 的步骤快照解码为增量事件
+// AssistantStreamDecoder 按 docs/build.md「任务流」把写代码助手的步骤快照流解码为增量事件
+// 单流独占，非并发安全
 type AssistantStreamDecoder struct {
-	// Legacy 为真时解码旧版 StreamCodeAssistantOfflineGeneration 帧（步骤在 msg[2]）；为假时解码 agency StreamRunAgentTask 帧（步骤在 msg[0]）
+	// Legacy 为 true 时解码 StreamCodeAssistantOfflineGeneration（步骤在 msg[2]）；
+	// 为 false 时解码 agency StreamRunAgentTask（步骤在 msg[0]）
 	Legacy bool
 	// Functions 是请求声明的函数名，不为空时正文中的调用代码块解码为函数调用
 	Functions []string
@@ -38,7 +40,8 @@ type AssistantStreamDecoder struct {
 	searches []string
 	// held 是扣下的正文：可能的代码块围栏开头，或尚未结束的调用候选代码块
 	held string
-	// block 表示 held 以调用候选代码块开头，other 表示正处在其他代码块内，otherFence 为其开围栏反引号数，lineCols 追踪当前正文距最近换行的缩进列数（>3 表示不在行首）
+	// block 表示 held 以调用候选代码块开头；other 表示正处在其他代码块内，otherFence 为其开围栏反引号数
+	// lineCols 追踪当前正文距最近换行的缩进列数（>3 表示不在行首）
 	block      bool
 	other      bool
 	otherFence int
@@ -50,7 +53,7 @@ type AssistantStreamDecoder struct {
 	lastStep    int64
 	wroteText   bool
 	finished    bool
-	// answered 仅用于旧版 StreamCodeAssistantOfflineGeneration：表示最近解码的步骤是已完成、含正文且没有工具动作的模型步骤，即本轮回复结束
+	// answered 仅用于 legacy StreamCodeAssistantOfflineGeneration：表示最近解码的步骤已完成、含正文且无工具动作，即本轮回复结束
 	answered bool
 	// stopped 表示不再读取本任务后续步骤：函数调用之后模型继续输出正文、上游后续步骤失败，或模型调用了被禁止的工作区工具、交回的提问缺少调用块
 	stopped bool
@@ -60,7 +63,7 @@ type AssistantStreamDecoder struct {
 
 // DecodeAssistantStream 解码 StreamRunAgentTask 或 StreamCodeAssistantOfflineGeneration 的响应并把事件交给 emit
 // 响应带 hasMore 或消息列表在回复完成前正常结束时经 Reopen 重连任务流继续读取
-// 停止读取与以已有内容结束本轮的条件见 docs/build.md 的“任务流”一节
+// 停止读取与以已有内容结束本轮的条件见 docs/build.md「任务流」
 func DecodeAssistantStream(source io.Reader, decoder *AssistantStreamDecoder, emit func(Event) error) error {
 	err := decodeAssistantMessages(source, decoder, emit)
 	for reopened := 0; err == nil && !decoder.stopped && decoder.pendingErr == nil && decoder.Reopen != nil; reopened++ {
@@ -94,7 +97,6 @@ func DecodeAssistantStream(source io.Reader, decoder *AssistantStreamDecoder, em
 	return nil
 }
 
-// streamMethod 返回当前解码器对应的上游流式 RPC 名称
 func (d *AssistantStreamDecoder) streamMethod() string {
 	if d.Legacy {
 		return assistantLegacyStreamMethod
@@ -157,7 +159,6 @@ func decodeAssistantMessages(source io.Reader, decoder *AssistantStreamDecoder, 
 	return reader.failure(method, index, nil)
 }
 
-// notifyMeta 把当前已收到的 trajectory、游标、交互 ID 与取消步骤号通知调用方
 func (d *AssistantStreamDecoder) notifyMeta() {
 	if d.OnMeta != nil {
 		d.OnMeta(d.trajectory, d.cursor, d.interactionID, d.cancelStep)
@@ -266,6 +267,9 @@ func (d *AssistantStreamDecoder) Decode(raw json.RawMessage, path string) ([]Eve
 	return events, nil
 }
 
+// decodeStep 按 docs/build.md「任务流」解码单个步骤快照
+// 槽位（field N 对应 N-1）：[0]=对话轮、[5]=失败原因、[9]=工具动作、[11]=步骤序号、[12]=状态(1..4)、[15]=用量
+// 状态：1 完成、2 进行中、3 出错后继续、4 失败；agency 首个用户步骤记下 number-1 作取消步骤号
 func (d *AssistantStreamDecoder) decodeStep(raw json.RawMessage, path string, evidence json.RawMessage) ([]Event, error) {
 	method := d.streamMethod()
 	d.answered = false
@@ -399,8 +403,9 @@ func (d *AssistantStreamDecoder) decodeStep(raw json.RawMessage, path string, ev
 	return events, nil
 }
 
-// decodeAssistantFailure 解码错误步骤 field 6：field 1 为错误文字，field 2 为详情（1 消息、2 调试信息、3 内部错误详情、4 通用额度、5 每用户额度、6 错误原因码、7 键值元数据）；
-// 账户验证门控（ACCOUNT_VERIFICATION_REQUIRED 或官网验证提示）映射为 HTTP 403、协议错误码 7，带额度标记或额度提示文案时为 HTTP 429 与协议错误码 8，否则为 HTTP 502；第二个返回值表示是否带有详情
+// decodeAssistantFailure 按 docs/build.md「写代码助手错误处理」解码错误步骤 field 6
+// field 1 为错误文字，field 2 详情依次为消息/调试/内部详情/通用额度/每用户额度/原因码/键值元数据
+// 验证门控映射为 HTTP 403(code 7)，额度错误为 429(code 8)，其余为 502；第二返回值表示是否含详情
 func decodeAssistantFailure(method string, raw json.RawMessage, path string, evidence json.RawMessage) (*RPCError, bool, error) {
 	values, err := rawArray(raw, path, evidence)
 	if err != nil {
@@ -571,7 +576,8 @@ func closingFenceLine(line string, minTicks int) bool {
 	return ticks >= minTicks && strings.TrimSpace(rest[ticks:]) == ""
 }
 
-// text 返回正文增量的事件；声明了函数时扣下调用候选代码块，代码块结束后解码，紧随其后仅隔空白的续写调用代码块一并解码，其余正文与模型自写的 function_results 代码块不输出并立即截断
+// text 处理正文增量；声明函数时扣下调用候选代码块并在闭合后解码，紧随其后仅隔空白的续写调用块一并解码
+// 调用之后出现其他非空白正文或模型自写 function_results 时丢弃并立即截断
 func (d *AssistantStreamDecoder) text(delta string) []Event {
 	if len(d.Functions) == 0 {
 		return []Event{{Kind: EventText, Text: delta}}
@@ -753,7 +759,8 @@ func (d *AssistantStreamDecoder) postCallText(delta string) []Event {
 	return events
 }
 
-// callBlock 解码一个调用候选代码块：调用解码为函数调用，function_results 代码块丢弃，无法解码的 function_calls 代码块记为格式错误的函数调用，其余代码块按正文输出
+// callBlock 解码单个调用候选代码块：合法调用转为函数调用，function_results 丢弃，
+// 无法解码的 function_calls 记为 malformed_function_call，其余按正文输出
 func (d *AssistantStreamDecoder) callBlock(block string) []Event {
 	opening := strings.IndexByte(block, '\n')
 	info := strings.TrimSpace(block[len(assistantFence):opening])
@@ -772,7 +779,8 @@ func (d *AssistantStreamDecoder) callBlock(block string) []Event {
 	return []Event{{Kind: EventText, Text: block}}
 }
 
-// assistantCalls 把代码块中的第一个 JSON 值解码为函数调用事件：无法解码时修正字符串中的不合法转义与原始控制字符后再解码，值为调用数组或单个调用对象，anyName 为假时调用的函数必须已声明，不是调用时返回 false
+// assistantCalls 把代码块中首个 JSON 值解码为函数调用（先原样解析，失败后经 repairJSONStrings 修复再试）
+// 接受调用数组或单个对象；anyName 为 false 时函数须已声明，非合法调用返回 false
 func assistantCalls(body string, anyName bool, functions []string) ([]Event, bool) {
 	var value json.RawMessage
 	if json.NewDecoder(strings.NewReader(body)).Decode(&value) != nil && json.NewDecoder(strings.NewReader(repairJSONStrings(body))).Decode(&value) != nil {
@@ -836,7 +844,8 @@ func normalizeAssistantArguments(raw json.RawMessage) (json.RawMessage, bool) {
 	return nil, false
 }
 
-// repairJSONStrings 修正 JSON 字符串中模型写出的内容并去掉 } 或 ] 之前的尾随逗号：不合法的转义（如按 Python 写出的 \x27、Windows 路径中 \u 之后不是十六进制的部分）写为字面反斜杠，原始控制字符（如多行代码中的换行）写为转义
+// repairJSONStrings 修复模型写出 JSON 字符串中的非法转义与原始控制字符，并移除 } 或 ] 前的尾随逗号
+// 非法转义（如 \x27、非 4 位十六进制的 \u 路径）改为字面反斜杠，控制字符转为 \u00xx
 func repairJSONStrings(body string) string {
 	var repaired strings.Builder
 	quoted := false
@@ -885,7 +894,8 @@ func validJSONEscape(rest string) bool {
 	return rest != "" && strings.IndexByte(`"\/bfnrt`, rest[0]) >= 0
 }
 
-// decodeQuestion 解码 ask_question 工具动作 field 22 [标题, null, 说明, [[参数名, 值]...]]：没有输出函数调用时把各问题与选项输出为正文，交回函数调用的提问不输出
+// decodeQuestion 解码 ask_question 工具动作 field 22 [标题, null, 说明, [[参数名, 值]...]]
+// 尚未输出函数调用时把问题与选项输出为正文；用于交回函数调用的固定提问不输出
 func (d *AssistantStreamDecoder) decodeQuestion(action []json.RawMessage, path string, evidence json.RawMessage) ([]Event, bool, error) {
 	toolRaw := rawAt(action, 21)
 	if isJSONNull(toolRaw) || d.called {
@@ -1037,6 +1047,7 @@ func (d *AssistantStreamDecoder) End() ([]Event, error) {
 		events = []Event{{Kind: EventText, Text: d.held}}
 	}
 	events = append(events, d.recorded()...)
+	// 1 为 stop，10 为 malformed_function_call
 	finish := decodeFinishReason(1)
 	if !d.called && (d.malformed || d.invalidTool) {
 		finish = decodeFinishReason(10)

@@ -23,44 +23,36 @@ const emit = defineEmits<{ change: [ids: string[]] }>()
 
 const { t } = useI18n()
 
-// byID 是账户 ID 到账户的映射
 const byID = computed(() => new Map(props.accounts.map((account) => [account.id, account])))
 
-// label 返回账户 ID 对应的显示名称
 function label(id: string): string {
   return byID.value.get(id)?.label ?? id
 }
 
-// tier 返回账户已知的权益等级，未知时为空串
 function tier(id: string): string {
   const value = byID.value.get(id)?.benefit_tier ?? ''
   return value === 'Unknown' ? '' : value
 }
 
-// note 返回账户备注
 function note(id: string): string {
   return byID.value.get(id)?.note ?? ''
 }
 
-// keywords 是搜索时匹配的账户名称、权益与备注
 function keywords(id: string): string {
   return [label(id), tier(id), note(id)].join(' ')
 }
 
-// triggerLabel 是按钮文字：未选时为全部账户，选中时为第一个账户
 const triggerLabel = computed(() =>
   props.selected.length === 0
     ? (props.noneLabel ?? t('settings.keyAccountsAll'))
     : label(props.selected[0]!),
 )
 
-// triggerBadge 是按钮上其余已选账户的数目，只选一个时不显示
 const triggerBadge = computed(() =>
   props.selected.length > 1 ? `+${props.selected.length - 1}` : '',
 )
 </script>
 
-<!-- AccountFilterMenu 是多选账户的下拉，选项显示账户名称、权益与备注，可按三者搜索 -->
 <template>
   <FilterMenu
     v-bind="$attrs"

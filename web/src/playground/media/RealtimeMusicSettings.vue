@@ -9,7 +9,6 @@ const { t } = useI18n()
 const music = useRealtimeMusic()
 const { state } = music
 
-// SliderField 是一个滑块参数：字段、范围、步长、说明与是否可留空
 interface SliderField {
   key: 'temperature' | 'topK' | 'guidance' | 'bpm' | 'density' | 'brightness'
   label: TranslationKey
@@ -72,20 +71,17 @@ const toggles: { key: 'muteBass' | 'muteDrums' | 'onlyBassAndDrums'; label: Tran
   { key: 'onlyBassAndDrums', label: 'pg.musicOnlyBassAndDrums' },
 ]
 
-// setValue 写入参数并发送
 function setValue<K extends keyof MusicConfig>(key: K, value: MusicConfig[K]): void {
   state.config[key] = value
   music.configChanged()
 }
 
-// setNumber 从数值输入框写入参数，可留空的参数清空时不发送
 function setNumber(field: SliderField | { key: 'seed'; optional: true }, event: Event): void {
   const raw = (event.target as HTMLInputElement).value.trim()
   if (raw === '' && field.optional) setValue(field.key, null)
   else if (raw !== '' && Number.isFinite(Number(raw))) setValue(field.key, Number(raw))
 }
 
-// scaleLabel 把调式枚举写为可读文字
 function scaleLabel(value: string): string {
   return value
     .split('_')

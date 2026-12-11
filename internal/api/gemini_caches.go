@@ -17,7 +17,7 @@ import (
 // geminiCacheTTL 是未指定 ttl 与 expireTime 时显式缓存的存活时间
 const geminiCacheTTL = time.Hour
 
-// geminiCache 是一个显式缓存资源：缓存的系统指令、内容与工具，以及资源元数据
+// geminiCache 保存单个显式缓存的元数据、token 统计与创建后只读的请求前缀
 type geminiCache struct {
 	name        string
 	model       string
@@ -33,7 +33,8 @@ type geminiCache struct {
 	request aistudio.GenerateRequest
 }
 
-// geminiCaches 按资源名保存显式缓存，过期缓存在访问与创建时删除
+// geminiCaches 按资源名保存显式缓存，过期条目在访问、列表与创建时惰性清理
+// items 及各条目的可变字段（expires、displayName、updated）均由 mu 保护
 type geminiCaches struct {
 	mu    sync.Mutex
 	items map[string]*geminiCache
@@ -94,7 +95,7 @@ func (caches *geminiCaches) get(name string) (*geminiCache, bool) {
 	return &snapshot, true
 }
 
-// getLocked 在持锁时查找未过期的缓存
+// getLocked 查找未过期缓存并删除已过期条目，调用方须持有 mu
 func (caches *geminiCaches) getLocked(name string) (*geminiCache, bool) {
 	name = geminiCacheName(name)
 	cache, ok := caches.items[name]
@@ -128,7 +129,6 @@ func (caches *geminiCaches) list() []geminiCacheMetadata {
 	return objects
 }
 
-// metadata 返回未过期缓存的元数据快照
 func (caches *geminiCaches) metadata(name string) (geminiCacheMetadata, bool) {
 	caches.mu.Lock()
 	defer caches.mu.Unlock()
@@ -139,7 +139,7 @@ func (caches *geminiCaches) metadata(name string) (geminiCacheMetadata, bool) {
 	return cache.object(), true
 }
 
-// update 更新未过期缓存的过期时间并返回元数据快照
+// update 持锁对未过期缓存执行 apply、刷新 updated 并返回最新元数据
 func (caches *geminiCaches) update(name string, now time.Time, apply func(*geminiCache)) (geminiCacheMetadata, bool) {
 	caches.mu.Lock()
 	defer caches.mu.Unlock()
@@ -152,7 +152,6 @@ func (caches *geminiCaches) update(name string, now time.Time, apply func(*gemin
 	return cache.object(), true
 }
 
-// delete 删除未过期缓存并返回是否存在
 func (caches *geminiCaches) delete(name string) bool {
 	caches.mu.Lock()
 	defer caches.mu.Unlock()
@@ -163,7 +162,7 @@ func (caches *geminiCaches) delete(name string) bool {
 	return ok
 }
 
-// removeExpiredLocked 删除在 now 之前过期的缓存
+// removeExpiredLocked 删除过期时间不晚于 now 的缓存，调用方须持有 mu
 func (caches *geminiCaches) removeExpiredLocked(now time.Time) {
 	maps.DeleteFunc(caches.items, func(_ string, cache *geminiCache) bool { return !now.Before(cache.expires) })
 }
@@ -179,18 +178,15 @@ type geminiCacheMetadata struct {
 	UsageMetadata geminiCacheUsage `json:"usageMetadata"`
 }
 
-// geminiCacheUsage 是缓存的 token 总数
 type geminiCacheUsage struct {
 	TotalTokenCount int64 `json:"totalTokenCount"`
 }
 
-// geminiCacheList 是 CachedContent 分页响应
 type geminiCacheList struct {
 	CachedContents []geminiCacheMetadata `json:"cachedContents"`
 	NextPageToken  string                `json:"nextPageToken,omitempty"`
 }
 
-// object 返回 CachedContent 资源的元数据
 func (cache *geminiCache) object() geminiCacheMetadata {
 	return geminiCacheMetadata{
 		Name: cache.name, Model: "models/" + cache.model,
@@ -264,7 +260,7 @@ func (cache *geminiCache) requestTokens(count aistudio.TokenCount) aistudio.Toke
 	return count
 }
 
-// usage 返回计入缓存部分的用量副本：缓存的 token 数不少于上游缓存命中时以缓存的 token 数与模态细分作为缓存用量，cache 或 usage 为空时原样返回
+// usage 合并显式缓存用量：当 cache.tokens >= usage.CachedTokens 时以缓存的 token 数与模态细分覆盖缓存用量
 func (cache *geminiCache) usage(usage *aistudio.Usage) *aistudio.Usage {
 	if cache == nil || usage == nil || cache.tokens < usage.CachedTokens {
 		return usage
@@ -361,7 +357,6 @@ func (s *server) handleGeminiCacheList(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, geminiCacheList{CachedContents: page, NextPageToken: next})
 }
 
-// handleGeminiCacheGet 返回缓存资源的元数据
 func (s *server) handleGeminiCacheGet(w http.ResponseWriter, r *http.Request) {
 	object, ok := s.caches.metadata(r.PathValue("cache"))
 	if !ok {
@@ -422,7 +417,6 @@ func (s *server) handleGeminiCacheUpdate(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, http.StatusOK, object)
 }
 
-// handleGeminiCacheDelete 删除缓存
 func (s *server) handleGeminiCacheDelete(w http.ResponseWriter, r *http.Request) {
 	if !s.caches.delete(r.PathValue("cache")) {
 		writeGeminiCacheNotFound(w)

@@ -20,7 +20,8 @@ type geminiPredictRequest struct {
 	} `json:"parameters"`
 }
 
-// handleGeminiPredict 把 Imagen predict 请求的每个 instance 转为 GenerateImage，响应为按 instances 顺序排列的 predictions 中的 base64 图片
+// handleGeminiPredict 将每个 instance 转为 GenerateImage 并按顺序输出 predictions
+// 图片项输出 bytesBase64Encoded 与 mimeType，被拦截且启用 includeRaiReason 时输出 raiFilteredReason
 func (s *server) handleGeminiPredict(w http.ResponseWriter, r *http.Request, model string) {
 	service, ok := s.service.(aistudio.ImageService)
 	if !ok {

@@ -76,18 +76,15 @@ function modelChannels(value: string): Map<string, string> {
   return channels
 }
 
-// channelChoices 是详情中可选的通道：全部通道与每个已启用通道
 const channelChoices = computed<('' | UpstreamChannel)[]>(() => [
   '',
   ...(props.config?.upstream_channels ?? []),
 ])
 
-// modelChannel 返回模型限定的通道，未限定时为空
 function modelChannel(model: Model): string {
   return modelChannels(props.config?.model_channels ?? '').get(model.id) ?? ''
 }
 
-// setModelChannel 保存模型限定的通道，空值表示使用全部已启用通道
 async function setModelChannel(model: Model, channel: string): Promise<void> {
   if ((latestConfig ?? props.config) === null || modelChannel(model) === channel) return
   savingDetail.value = true
@@ -103,19 +100,16 @@ async function setModelChannel(model: Model, channel: string): Promise<void> {
   }
 }
 
-// modelAccountBindings 解析 MODEL_ACCOUNTS 为模型到可用账户 ID 的映射
 function modelAccountBindings(value: string): Map<string, string[]> {
   return new Map(
     [...parseAccountBindings(value)].map(([model, ids]) => [model.replace(/^models\//, ''), ids]),
   )
 }
 
-// modelAccounts 返回模型可用的账户 ID，未绑定时为空
 function modelAccounts(model: Model): string[] {
   return modelAccountBindings(props.config?.model_accounts ?? '').get(model.id) ?? []
 }
 
-// setModelAccounts 保存模型可用的账户，空列表表示可用全部账户
 async function setModelAccounts(model: Model, ids: string[]): Promise<void> {
   if ((latestConfig ?? props.config) === null) return
   savingDetail.value = true
@@ -133,12 +127,10 @@ async function setModelAccounts(model: Model, ids: string[]): Promise<void> {
   }
 }
 
-// buildOff 判断模型是 -build 模型且 Build 对话模型已在设置中关闭
 function buildOff(model: Model): boolean {
   return buildChatModel(model) && props.config?.build_chat_models !== true
 }
 
-// shownInApi 返回模型在公开 API 中的当前显示状态，保存期间优先显示乐观切换后的值
 function shownInApi(model: Model): boolean {
   return pendingShown.get(model.id) ?? apiVisible(model, props.config)
 }
@@ -149,7 +141,6 @@ function apiState(model: Model): 'shown' | 'hidden' | '' {
   return shownInApi(model) ? 'shown' : 'hidden'
 }
 
-// hiddenCount 是在公开 API 中被隐藏的模型数
 const hiddenCount = computed(
   () => props.models.filter((model) => apiState(model) === 'hidden').length,
 )
@@ -199,7 +190,6 @@ function enqueueConfigSave(
   return task
 }
 
-// clearFilters 清空搜索关键词与模型筛选条件
 function clearFilters(): void {
   query.value = ''
   selectedMethod.value = ''
@@ -261,7 +251,6 @@ function fillList(): void {
   })
 }
 
-// onListScroll 在滚近列表底部时按需追加下一批模型行
 function onListScroll(event: Event): void {
   if (hasFilter.value || shownRows.value >= filteredModels.value.length) return
   const el = event.currentTarget as HTMLElement
@@ -286,13 +275,11 @@ watch(filteredModels, fillList)
 onActivated(fillList)
 onBeforeUnmount(() => listResize?.disconnect())
 
-// hiddenHelp 返回在 AI Studio 官网中隐藏的模型的说明，其他模型为 null
 function hiddenHelp(model: Model): TranslationKey | null {
   if (model.methods.includes('createDecision')) return 'models.decisionHiddenHelp'
   return model.hidden ? 'models.hiddenHelp' : null
 }
 
-// unavailableLabel 与 unavailableHelp 是本服务调用不了的模型的标注与悬停说明
 const unavailableLabel = {
   paid_api_key: 'models.paidKeyOnly',
   no_methods: 'models.noMethods',
@@ -321,7 +308,6 @@ const optionKeys: [string, TranslationKey][] = [
   ['video_frame_rates', 'pg.frameRate'],
 ]
 
-// videoTaskKeys 是视频任务取值的界面名称
 const videoTaskKeys: Partial<Record<string, TranslationKey>> = {
   text_to_video: 'pg.videoTaskText',
   image_to_video: 'pg.videoTaskImage',
@@ -330,7 +316,6 @@ const videoTaskKeys: Partial<Record<string, TranslationKey>> = {
   extend: 'pg.videoTaskExtend',
 }
 
-// optionValues 返回能力选项按界面语言显示的取值：语言代码显示为语言名，视频时长显示为秒数范围
 function optionValues(name: string, values: string[]): string {
   if (name === 'languages') {
     const names = new Intl.DisplayNames([locale.value], { type: 'language' })
@@ -349,7 +334,6 @@ function optionValues(name: string, values: string[]): string {
   return values.join(' / ')
 }
 
-// capabilityOptions 返回模型目录中有界面名称的能力选项
 function capabilityOptions(model: Model): { label: string; values: string }[] {
   return optionKeys.flatMap(([name, key]) => {
     const values = model.capability_options?.[name]
@@ -357,7 +341,6 @@ function capabilityOptions(model: Model): { label: string; values: string }[] {
   })
 }
 
-// dateFormat 与 monthFormat 是详情中发布日期与知识截止月份的格式
 const dateFormat = computed(
   () => new Intl.DateTimeFormat(locale.value, { year: 'numeric', month: 'short', day: 'numeric' }),
 )
@@ -365,7 +348,6 @@ const monthFormat = computed(
   () => new Intl.DateTimeFormat(locale.value, { year: 'numeric', month: 'short' }),
 )
 
-// modelSummary 返回官网模型卡片的简介，没有简介时为与名称不同的目录描述
 function modelSummary(model: Model): string {
   if (model.details?.summary) return model.details.summary
   return model.description !== model.name ? (model.description ?? '') : ''

@@ -15,7 +15,7 @@ import (
 const (
 	// compactionRecentTokens 是压缩项原样保留的最近条目 token 预算
 	compactionRecentTokens = 20000
-	// compactionRetainedTokens 是 V1 输出保留 user 消息的 token 预算
+	// compactionRetainedTokens 是压缩时原样保留历史 user 消息的 token 预算
 	compactionRetainedTokens = 64000
 	// compactionImageTokens 是预算中每张图片的估算 token 数
 	compactionImageTokens = 765
@@ -113,7 +113,7 @@ Format (omit inapplicable sections):
 // compactionSummaryContext 是摘要还原为 user 消息时的文本模板
 const compactionSummaryContext = "Prior model work/tool state available.\nMUST build on prior work; NEVER duplicate prior work.\n\n<summary>\n%s\n</summary>"
 
-// compactionUserPrefixes 是客户端注入的上下文 user 消息前缀，V1 保留 user 消息时跳过
+// compactionUserPrefixes 是客户端注入的上下文 user 消息前缀，保留历史 user 消息时跳过
 var compactionUserPrefixes = []string{"<environment_context>", "<user_instructions>", "<additional_context>", "<skills", "<token_budget>", "<model_switch>"}
 
 // compactionPayload 是 compaction 项 encrypted_content 中的明文 JSON：前文摘要与最近条目原文
@@ -177,13 +177,11 @@ func (window compactionWindow) items() []json.RawMessage {
 	return slices.Concat(items, window.recent, window.after)
 }
 
-// userTextMessage 返回只含一段文本的 user 消息条目
 func userTextMessage(text string) json.RawMessage {
 	raw, _ := json.Marshal(map[string]any{"type": "message", "role": "user", "content": []map[string]string{{"type": "input_text", "text": text}}})
 	return raw
 }
 
-// userMessageText 返回 user 消息条目的全部文本
 func userMessageText(raw json.RawMessage) (string, bool) {
 	var message struct {
 		Type    string          `json:"type"`
@@ -348,7 +346,6 @@ func (s *server) compactResponses(ctx context.Context, request responsesRequest,
 	return item, retainedUserMessages(compacted), instructions, usage, nil
 }
 
-// instructionItem 判断条目是否为 developer 或 system 消息
 func instructionItem(item json.RawMessage) bool {
 	return compactionItemSide(item) == "instruction"
 }
@@ -442,12 +439,12 @@ func (s *server) handleResponsesCompact(w http.ResponseWriter, r *http.Request) 
 	writeJSON(w, http.StatusOK, officialOrder("responses", response))
 }
 
-// responsesCompactionTrigger 返回输入是否以 compaction_trigger 项结尾
 func responsesCompactionTrigger(input splitInput) bool {
 	return len(input.heads) > 0 && input.heads[len(input.heads)-1].Type == "compaction_trigger"
 }
 
-// handleCompactionTrigger 返回只含一个 compaction 项的响应，流式时依次发送 created、in_progress、compaction 项的 added 与 done、completed 事件
+// handleCompactionTrigger 返回只含一个 compaction 项的响应
+// 流式时依次发送 created、in_progress、compaction 项的 added 与 done、completed 事件
 func (s *server) handleCompactionTrigger(w http.ResponseWriter, r *http.Request, request responsesRequest, prepared responsesPreparation, id string) {
 	created := time.Now().Unix()
 	var writer *responsesStreamWriter

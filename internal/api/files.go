@@ -6,9 +6,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"image"
-	"image/draw"
-	"image/jpeg"
 	"io"
 	"mime"
 	"mime/multipart"
@@ -39,6 +36,7 @@ type openAIFileFieldsResult struct {
 	err   error
 }
 
+// completionReader 在底层读取首次返回非 nil 错误（含 io.EOF）时向 done 发送一次信号，供上传流程继续解析文件段之后的表单字段
 type completionReader struct {
 	reader io.Reader
 	done   chan error
@@ -200,7 +198,6 @@ func uploadOpenAIFile(
 	return result.ref, result.err
 }
 
-// defaultFilePurpose 为省略 purpose 时的文件用途
 const defaultFilePurpose = "user_data"
 
 // openAIFileFields 是上传表单中文件之外的 purpose 与 expires_after 字段，同名字段以先出现的为准
@@ -210,7 +207,6 @@ type openAIFileFields struct {
 	seconds string
 }
 
-// add 记录一个表单字段
 func (fields *openAIFileFields) add(name string, value string) {
 	value = strings.TrimSpace(value)
 	switch name {
@@ -223,10 +219,10 @@ func (fields *openAIFileFields) add(name string, value string) {
 	}
 }
 
-// openAIBatchFileRetention 是 purpose 为 batch 且没有 expires_after 的文件的保留时长
 const openAIBatchFileRetention = 30 * 24 * time.Hour
 
-// upload 返回文件的用途与有效期：省略 purpose 时为 user_data，expires_after 的秒数在 3600 至 2592000 之间，purpose 为 batch 且没有 expires_after 时保留 30 天，其余文件不过期
+// upload 校验并返回文件的用途与有效期；省略 purpose 时默认 user_data
+// expires_after[seconds] 须在 3600..2592000 之间；未指定 expires_after 时 batch 保留 30 天，其余不过期
 func (fields openAIFileFields) upload() (aistudio.UploadFields, error) {
 	result := aistudio.UploadFields{Purpose: cmp.Or(fields.purpose, defaultFilePurpose)}
 	if fields.anchor == "" && fields.seconds == "" {
@@ -275,7 +271,6 @@ func readOpenAIFileFields(reader *multipart.Reader, fields *openAIFileFields) er
 	}
 }
 
-// handleFileGet 返回上传文件的元数据
 func (s *server) handleFileGet(w http.ResponseWriter, r *http.Request) {
 	service, ok := s.service.(aistudio.FileService)
 	if !ok {
@@ -290,7 +285,6 @@ func (s *server) handleFileGet(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, officialOrder(fileProtocol(r), fileResponse(r, metadata)))
 }
 
-// handleFileContent 返回上传文件内容
 func (s *server) handleFileContent(w http.ResponseWriter, r *http.Request) {
 	service, ok := s.service.(aistudio.FileService)
 	if !ok {
@@ -330,7 +324,6 @@ func writeMediaStream(w http.ResponseWriter, r *http.Request, body io.ReadCloser
 	}
 }
 
-// handleFileDelete 删除上传文件
 func (s *server) handleFileDelete(w http.ResponseWriter, r *http.Request) {
 	service, ok := s.service.(aistudio.FileService)
 	if !ok {
@@ -388,7 +381,8 @@ func (s *server) handleFileList(w http.ResponseWriter, r *http.Request) {
 // anthropicFilePagePrefix 是 Files API next_page 游标的前缀，游标其余部分为上一页最后一个文件的 ID
 const anthropicFilePagePrefix = "page_"
 
-// writeAnthropicFileList 按 Files API 的 ids、scope_id、limit 与 page 游标返回一页文件，响应带 next_page、first_id、last_id 与 has_more
+// writeAnthropicFileList 按 Anthropic Files API 返回一页文件，响应带 next_page、first_id、last_id 与 has_more
+// 指定 scope_id 时返回空页；指定 ids 时按 ID 精确过滤而不分页
 func writeAnthropicFileList(w http.ResponseWriter, r *http.Request, files []aistudio.FileMetadata) {
 	query := r.URL.Query()
 	if query.Get("scope_id") != "" {
@@ -434,27 +428,15 @@ func multipartStreamMIME(file io.Reader, value string, filename string) (string,
 	}
 	stream := io.MultiReader(bytes.NewReader(probe[:count]), file)
 	mediaType := attachmentMIME(declaredMediaType(value), filename, probe[:count])
-	if mediaType != "image/gif" {
-		return mediaType, stream, nil
+	if needsImageTranscode(mediaType, probe[:count]) {
+		data, err := io.ReadAll(stream)
+		if err != nil {
+			return "", nil, err
+		}
+		mediaType, data = normalizeImagePayload(mediaType, data)
+		return mediaType, bytes.NewReader(data), nil
 	}
-	data, err := io.ReadAll(stream)
-	if err != nil {
-		return "", nil, err
-	}
-	if frame, config, ok := decodeGIFFrame(data); ok {
-		data, mediaType = gifJPEG(frame, config), "image/jpeg"
-	}
-	return mediaType, bytes.NewReader(data), nil
-}
-
-// gifJPEG 与官网上传 GIF 时一样把首帧画在同尺寸白底上，编码为质量 92 的 JPEG
-func gifJPEG(frame *image.Paletted, config image.Config) []byte {
-	canvas := image.NewRGBA(image.Rect(0, 0, config.Width, config.Height))
-	draw.Draw(canvas, canvas.Bounds(), image.White, image.Point{}, draw.Src)
-	draw.Draw(canvas, frame.Bounds(), frame, frame.Bounds().Min, draw.Over)
-	var buf bytes.Buffer
-	_ = jpeg.Encode(&buf, canvas, &jpeg.Options{Quality: 92})
-	return buf.Bytes()
+	return mediaType, stream, nil
 }
 
 func multipartFileMIME(file io.ReadSeeker, value string, filename string) (string, error) {
@@ -481,14 +463,25 @@ func declaredMediaType(value string) string {
 	return mediaType
 }
 
-// attachmentMIME 返回附件发往上游的 MIME：类型缺失、不含子类型或为通用二进制时按内容前缀与文件名识别，内容为文本而类型不是 text/*、application/json 与 application/x-ipynb+json 时为 text/plain
+// attachmentMIME 确定附件发往上游的 MIME 类型
+// 声明缺失、通用二进制、image/* 或非文本 text/* 优先按魔数识别图片并规范别名；仍为空时按文件名与前缀探测
+// 内容为 UTF-8 文本且类型非 text/*、PDF、JSON 或 ipynb 时改写为 text/plain
 func attachmentMIME(mimeType string, name string, prefix []byte) string {
 	mediaType := declaredMediaType(mimeType)
+	if mediaType == "" || mediaType == "binary/octet-stream" || strings.HasPrefix(mediaType, "image/") ||
+		(strings.HasPrefix(mediaType, "text/") && !textContent(prefix)) {
+		if detected := detectBinaryImageMIME(prefix, mediaType, name); detected != "" {
+			return detected
+		}
+	}
+	if canonical := canonicalImageMIME(mediaType); canonical != mediaType {
+		mimeType, mediaType = canonical, canonical
+	}
 	if mediaType == "" {
 		mimeType = detectMediaType(name, prefix)
 		mediaType = mimeType
 	}
-	if !strings.HasPrefix(mediaType, "text/") && mediaType != "application/json" && mediaType != "application/x-ipynb+json" && textContent(prefix) {
+	if !strings.HasPrefix(mediaType, "text/") && mediaType != "application/pdf" && mediaType != "application/json" && mediaType != "application/x-ipynb+json" && textContent(prefix) {
 		return "text/plain"
 	}
 	return mimeType
@@ -497,17 +490,34 @@ func attachmentMIME(mimeType string, name string, prefix []byte) string {
 // textContent 表示内容开头 512 字节为不含二进制控制字符的 UTF-8 文本，截断处不完整的字符不计
 func textContent(data []byte) bool {
 	head := data[:min(len(data), 512)]
+	if len(head) == 0 {
+		return false
+	}
 	valid := utf8.Valid(head)
 	for cut := 1; !valid && len(head) == 512 && cut < utf8.UTFMax; cut++ {
-		valid = utf8.Valid(head[:len(head)-cut])
+		if utf8.Valid(head[:len(head)-cut]) {
+			head = head[:len(head)-cut]
+			valid = true
+		}
 	}
-	return valid && strings.HasPrefix(http.DetectContentType(head), "text/")
+	if !valid {
+		return false
+	}
+	for _, b := range head {
+		if (b < 0x20 && b != '\t' && b != '\n' && b != '\r' && b != '\f') || b == 0x7f {
+			return false
+		}
+	}
+	return true
 }
 
 // audioExtensionTypes 为 OpenAI 转录接受的文件扩展名对应的 MIME
 var audioExtensionTypes = map[string]string{
-	".flac": "audio/flac", ".m4a": "audio/mp4", ".mp3": "audio/mpeg", ".mp4": "video/mp4", ".mpeg": "audio/mpeg",
-	".mpga": "audio/mpeg", ".ogg": "audio/ogg", ".wav": "audio/wav", ".webm": "audio/webm",
+	".aac": "audio/aac", ".aif": "audio/aiff", ".aiff": "audio/aiff", ".flac": "audio/flac",
+	".l16": "audio/l16", ".m4a": "audio/mp4", ".mp3": "audio/mpeg", ".mp4": "video/mp4",
+	".mpeg": "audio/mpeg", ".mpg": "audio/mpeg", ".mpga": "audio/mpeg", ".oga": "audio/ogg",
+	".ogg": "audio/ogg", ".opus": "audio/opus", ".pcm": "audio/l16", ".wav": "audio/wav",
+	".webm": "audio/webm",
 }
 
 func openAIFileResponse(metadata aistudio.FileMetadata) openAIFileObject {
@@ -522,12 +532,10 @@ func openAIFileResponse(metadata aistudio.FileMetadata) openAIFileObject {
 	return object
 }
 
-// anthropicFilesRequest 判断文件请求是否来自 Anthropic Files API 客户端
 func anthropicFilesRequest(r *http.Request) bool {
 	return r.Header.Get("Anthropic-Version") != "" || strings.Contains(r.Header.Get("Anthropic-Beta"), "files-api-")
 }
 
-// fileResponse 按请求协议返回 Anthropic 文件元数据或 OpenAI 文件对象
 func fileResponse(r *http.Request, metadata aistudio.FileMetadata) any {
 	if !anthropicFilesRequest(r) {
 		return openAIFileResponse(metadata)
@@ -538,7 +546,6 @@ func fileResponse(r *http.Request, metadata aistudio.FileMetadata) any {
 	}
 }
 
-// fileProtocol 返回文件请求所属协议的字段顺序名
 func fileProtocol(r *http.Request) string {
 	if anthropicFilesRequest(r) {
 		return "anthropic"
@@ -546,7 +553,6 @@ func fileProtocol(r *http.Request) string {
 	return "openai"
 }
 
-// writeFileError 按文件请求的协议写入错误
 func writeFileError(w http.ResponseWriter, r *http.Request, status int, code string, message string) {
 	if anthropicFilesRequest(r) {
 		writeAnthropicError(w, status, anthropicStatusErrorType(status), message)
@@ -555,7 +561,6 @@ func writeFileError(w http.ResponseWriter, r *http.Request, status int, code str
 	writeOpenAIError(w, status, code, message)
 }
 
-// writeFileRequestError 写入文件服务错误，文件不存在时返回 404
 func writeFileRequestError(w http.ResponseWriter, r *http.Request, err error) {
 	if !shouldWriteRequestError(r, err) {
 		return
@@ -573,7 +578,6 @@ func writeFileFailure(w http.ResponseWriter, r *http.Request, err error) {
 	setAccessLogResponseError(w, err.Error())
 }
 
-// writeFileParseError 写入 multipart 请求体解析错误，超过大小上限时返回 413
 func writeFileParseError(w http.ResponseWriter, r *http.Request, err error) {
 	var maxBytes *http.MaxBytesError
 	if errors.As(err, &maxBytes) {
@@ -583,12 +587,10 @@ func writeFileParseError(w http.ResponseWriter, r *http.Request, err error) {
 	writeFileError(w, r, http.StatusBadRequest, "invalid_request", err.Error())
 }
 
-// listLimits 是列表接口 limit 的默认值与取值范围
 type listLimits struct {
 	fallback, min, max int
 }
 
-// listLimit 读取 limit 查询参数，缺失时使用默认值
 func listLimit(query url.Values, limits listLimits) (int, error) {
 	raw := query.Get("limit")
 	if raw == "" {

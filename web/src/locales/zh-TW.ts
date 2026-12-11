@@ -1,6 +1,5 @@
 import type { TranslationKey } from './zh-CN'
 
-// messages 是界面文案与管理接口错误码文案
 export const messages: Record<TranslationKey, string> = {
   'auth.username': '使用者名稱',
   'auth.password': '密碼',
@@ -219,6 +218,21 @@ export const messages: Record<TranslationKey, string> = {
   'accounts.selectedCount': '已選 {count} 個',
   'accounts.totalCount': '{count} 個帳號',
   'accounts.totalCountOne': '1 個帳號',
+  'accounts.sort': '排序',
+  'accounts.sortName': '名稱',
+  'accounts.sortAdded': '加入時間',
+  'accounts.sortState': '狀態',
+  'accounts.sortTier': '等級',
+  'accounts.sortClickAgain': '再按一次：{direction}',
+  'accounts.sortNameAsc': 'A → Z',
+  'accounts.sortNameDesc': 'Z → A',
+  'accounts.sortAddedAsc': '最早加入在前',
+  'accounts.sortAddedDesc': '最新加入在前',
+  'accounts.sortStateAsc': '需處理的在前',
+  'accounts.sortStateDesc': '就緒的在前',
+  'accounts.sortTierAsc': 'Ultra 在前',
+  'accounts.sortTierDesc': 'Free 在前',
+  'accounts.addedDate': '{date} 加入',
   'accounts.bulk': '批次操作',
   'accounts.bulkEnabled': '已啟用 {count} 個帳號，{failed} 個失敗',
   'accounts.bulkDisabled': '已停用 {count} 個帳號，{failed} 個失敗',
@@ -307,6 +321,12 @@ export const messages: Record<TranslationKey, string> = {
   'logs.reply': '回覆',
   'logs.outputTotal': '輸出合計',
   'logs.averageSpeed': '平均速度',
+  'logs.speedWarn.buffered':
+    '上游先產生了大部分內容再集中回傳，這個數依整次請求耗時計算，比實際輸出速度低',
+  'logs.speedWarn.stalled':
+    '首個 Token 後輸出途中出現較長停頓，這個數包含停頓時間，比實際輸出速度低',
+  'logs.speedNote.whole_request':
+    '依從向上游發出請求到最後一塊到達的整段時間計算，包含首個 Token 前的處理時間，比實際輸出速度低',
   'logs.firstToken': '首個 Token',
   'logs.firstTokenShort': '首個 Token',
   'logs.details': '詳細資料',
@@ -554,12 +574,26 @@ export const messages: Record<TranslationKey, string> = {
   'settings.waaBackendSpiderMonkey': 'SpiderMonkey',
   'settings.waaBackendHelp':
     'WAA 是 AI Studio 官網每次生成前執行的驗證程式；SpiderMonkey 在服務程序內執行它，不需要 Camoufox，每個帳號約占 150 MB 記憶體；Camoufox 為每個帳號在背景開啟一個官網頁面執行它，每個帳號約占 0.5 GB 記憶體，首次使用時下載 Camoufox。兩種方式登入帳號都要用瀏覽器',
+  'settings.section.advanced': '進階',
+  'settings.camoufoxOnlyHint': '在「執行與通道」中將 WAA 後端選為 Camoufox 後可用',
+  'settings.camoufoxHeaded': '有頭模式',
+  'settings.camoufoxHeadedHelp':
+    '開啟後，每個使用中的帳號各開啟一個瀏覽器視窗，可即時看到 AI Studio 頁面與對話過程，用來排查問題；關閉視窗會中斷該帳號正在處理的請求。開啟期間服務會使用系統剪貼簿貼上提示詞，你複製的內容可能被覆寫；視窗最小化時瀏覽器會放慢頁面，請求會慢幾秒。關閉此項時以無頭方式在背景執行',
+  'settings.camoufoxHeadedNoDisplay':
+    '這台裝置沒有圖形介面（例如無桌面的 Linux 或 Docker），開啟後仍以無頭方式執行',
+  'settings.camoufoxBrowserMode': '瀏覽器執行個體方式',
+  'settings.camoufoxBrowserModeHelp':
+    '「每個帳號一個瀏覽器」（預設）為每個帳號單獨開啟一個瀏覽器；「多個帳號共用一個瀏覽器」讓各帳號在同一個瀏覽器中彼此隔離執行，3 個以上帳號時啟動更快、記憶體用量更低。多個請求同時進行時，回應比每個帳號一個瀏覽器更慢；只有 1 到 2 個帳號時，每個帳號一個瀏覽器較省',
+  'settings.camoufoxBrowserModeIsolated': '每個帳號一個瀏覽器',
+  'settings.camoufoxBrowserModeShared': '多個帳號共用一個瀏覽器',
+  'settings.camoufoxBrowserModeHeadedNote':
+    '有頭模式開啟時，每個帳號都使用自己的瀏覽器，此項暫不生效',
   'settings.helpFor': '{label}的說明',
   'settings.section.runtime': '執行與通道',
   'settings.section.models': '模型與協定',
   'settings.workerCapacity': 'Worker 容量',
   'settings.workerCapacityHelp':
-    '滑桿兩端為常駐 Worker 數與尖峰 Worker 上限：常駐數是服務啟動後預熱的帳號數，尖峰是高峰期最多同時執行的 Worker 數。Camoufox 同時啟動數是同時冷啟動的 Worker 數，每個帳號的同時請求數是一個帳號同時執行的請求數',
+    '滑桿兩端為常駐 Worker 數與尖峰 Worker 上限：常駐數是服務啟動後預熱並保持運行的帳號數（設為 0 時不預熱，收到請求後按需啟動並在閒置逾時後關閉），尖峰是高峰期最多同時執行的 Worker 數。Camoufox 同時啟動數是同時冷啟動的 Worker 數，每個帳號的同時請求數是一個帳號同時執行的請求數',
   'settings.capacitySummary': '最多同時處理 {requests} 個請求，共 {accounts} 個帳號',
   'settings.capacitySummaryOne': '最多同時處理 {requests} 個請求，共 1 個帳號',
   'settings.accountOrderDrag': '拖曳 {account} 調整順序',

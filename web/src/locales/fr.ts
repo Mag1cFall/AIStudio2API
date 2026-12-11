@@ -1,6 +1,5 @@
 import type { TranslationKey } from './zh-CN'
 
-// messages 是界面文案与管理接口错误码文案
 export const messages: Record<TranslationKey, string> = {
   'auth.username': 'Nom d’utilisateur',
   'auth.password': 'Mot de passe',
@@ -236,6 +235,21 @@ export const messages: Record<TranslationKey, string> = {
   'accounts.selectedCount': '{count} sélectionnés',
   'accounts.totalCount': '{count} comptes',
   'accounts.totalCountOne': '1 compte',
+  'accounts.sort': 'Trier',
+  'accounts.sortName': 'Nom',
+  'accounts.sortAdded': 'Ajout',
+  'accounts.sortState': 'Statut',
+  'accounts.sortTier': 'Forfait',
+  'accounts.sortClickAgain': 'Cliquer à nouveau : {direction}',
+  'accounts.sortNameAsc': 'A → Z',
+  'accounts.sortNameDesc': 'Z → A',
+  'accounts.sortAddedAsc': 'Plus anciens en premier',
+  'accounts.sortAddedDesc': 'Plus récents en premier',
+  'accounts.sortStateAsc': 'Action requise en premier',
+  'accounts.sortStateDesc': 'Prêts en premier',
+  'accounts.sortTierAsc': 'Ultra en premier',
+  'accounts.sortTierDesc': 'Free en premier',
+  'accounts.addedDate': 'Ajouté le {date}',
   'accounts.bulk': 'Actions groupées',
   'accounts.bulkEnabled': '{count} comptes activés, {failed} en échec',
   'accounts.bulkDisabled': '{count} comptes désactivés, {failed} en échec',
@@ -330,6 +344,12 @@ export const messages: Record<TranslationKey, string> = {
   'logs.reply': 'Réponse',
   'logs.outputTotal': 'Total',
   'logs.averageSpeed': 'Vitesse moy.',
+  'logs.speedWarn.buffered':
+    'Le serveur amont a généré la majeure partie de la sortie avant de la renvoyer en bloc ; calculé sur la durée totale de la requête, donc inférieur à la vitesse réelle',
+  'logs.speedWarn.stalled':
+    'Une longue pause s’est produite en cours de flux après le premier jeton ; inclut le temps de pause, donc inférieur à la vitesse réelle',
+  'logs.speedNote.whole_request':
+    'Calculé sur toute la durée de l’envoi vers l’amont jusqu’au dernier bloc, temps de traitement avant le premier jeton inclus, donc inférieur à la vitesse réelle',
   'logs.firstToken': '1er jeton',
   'logs.firstTokenShort': '1er jeton',
   'logs.details': 'Détails',
@@ -582,12 +602,27 @@ export const messages: Record<TranslationKey, string> = {
   'settings.waaBackendSpiderMonkey': 'SpiderMonkey',
   'settings.waaBackendHelp':
     'WAA est le programme de vérification qu’AI Studio exécute avant chaque génération. SpiderMonkey l’exécute dans le processus du service, sans Camoufox, avec environ 150 Mo de mémoire par compte ; Camoufox l’exécute dans une page AI Studio ouverte en arrière-plan pour chaque compte, utilise environ 0,5 Go par compte et se télécharge à la première utilisation. La connexion des comptes passe toujours par un navigateur',
+  'settings.section.advanced': 'Avancé',
+  'settings.camoufoxOnlyHint':
+    'Disponible lorsque le moteur WAA est réglé sur Camoufox dans « Exécution et canaux »',
+  'settings.camoufoxHeaded': 'Fenêtre de navigateur visible',
+  'settings.camoufoxHeadedHelp':
+    'Activé, chaque compte utilisé ouvre sa propre fenêtre de navigateur pour suivre en direct les pages AI Studio et les conversations afin de diagnostiquer les problèmes ; fermer une fenêtre interrompt la requête en cours de ce compte. Tant que cette option est activée, le service utilise le presse-papiers système pour coller les prompts, ce qui peut écraser le contenu que vous copiez ; réduire une fenêtre amène le navigateur à ralentir la page, ce qui rallonge les requêtes de quelques secondes. Désactivé, les navigateurs tournent en mode headless en arrière-plan',
+  'settings.camoufoxHeadedNoDisplay':
+    'Cet appareil n’a pas d’affichage graphique (par exemple Linux sans bureau ou Docker) ; les navigateurs continuent de tourner en mode headless',
+  'settings.camoufoxBrowserMode': 'Instances de navigateur',
+  'settings.camoufoxBrowserModeHelp':
+    '« Un par compte » (par défaut) ouvre un navigateur distinct pour chaque compte. « Un navigateur partagé » exécute les comptes isolés les uns des autres dans un même navigateur : à partir de 3 comptes, le démarrage est plus rapide et la mémoire utilisée plus faible, mais lorsque plusieurs requêtes s’exécutent en même temps, les réponses sont plus lentes qu’avec « Un par compte ». Avec 1 ou 2 comptes, « Un par compte » est plus léger',
+  'settings.camoufoxBrowserModeIsolated': 'Un par compte',
+  'settings.camoufoxBrowserModeShared': 'Un navigateur partagé',
+  'settings.camoufoxBrowserModeHeadedNote':
+    'En mode headed, chaque compte utilise son propre navigateur ; ce réglage est sans effet',
   'settings.helpFor': 'À propos de {label}',
   'settings.section.runtime': 'Exécution et canaux',
   'settings.section.models': 'Modèles et protocoles',
   'settings.workerCapacity': 'Capacité des Workers',
   'settings.workerCapacityHelp':
-    'Les extrémités du curseur fixent les Workers préchargés et la limite de pointe : les Workers préchargés sont les comptes chargés au démarrage, la limite de pointe est le nombre maximal de Workers simultanés. La simultanéité de démarrage Camoufox indique combien de Workers démarrent à froid ensemble ; la simultanéité par compte, combien de requêtes un compte exécute à la fois',
+    'Les extrémités du curseur fixent les Workers préchargés et la limite de pointe : les Workers préchargés sont les comptes chargés au démarrage et maintenus actifs (0 désactive le préchargement : les comptes démarrent à la demande lors des requêtes puis se ferment après inactivité), la limite de pointe est le nombre maximal de Workers simultanés. La simultanéité de démarrage Camoufox indique combien de Workers démarrent à froid ensemble ; la simultanéité par compte, combien de requêtes un compte exécute à la fois',
   'settings.capacitySummary': "Jusqu'à {requests} requêtes simultanées sur {accounts} comptes",
   'settings.capacitySummaryOne': "Jusqu'à {requests} requêtes simultanées sur 1 compte",
   'settings.accountOrderDrag': 'Faire glisser {account} pour réordonner',

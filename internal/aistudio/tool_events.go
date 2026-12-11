@@ -6,6 +6,7 @@ import (
 	"slices"
 )
 
+// decodeExecutableCode 解码 ExecutableCode：[0] 语言枚举（0=UNSPECIFIED，1=PYTHON），[1] 代码正文
 func decodeExecutableCode(raw json.RawMessage, path string, evidence json.RawMessage) (ExecutableCode, error) {
 	values, err := rawArray(raw, path, evidence)
 	if err != nil {
@@ -29,6 +30,7 @@ func decodeExecutableCode(raw json.RawMessage, path string, evidence json.RawMes
 	return ExecutableCode{Language: language, Code: code}, nil
 }
 
+// decodeCodeExecutionResult 解码 CodeExecutionResult：[0] 结果枚举（0..3），[1] 可选输出正文
 func decodeCodeExecutionResult(raw json.RawMessage, path string, evidence json.RawMessage) (CodeExecutionResult, error) {
 	values, err := rawArray(raw, path, evidence)
 	if err != nil {
@@ -60,6 +62,9 @@ func decodeCodeExecutionResult(raw json.RawMessage, path string, evidence json.R
 	return result, nil
 }
 
+// decodeGroundingMetadata 按 docs/protocol.md「Grounding 与引用」解码 GroundingMetadata
+// 槽位：[0] SearchEntryPoint、[1] Chunks、[2] Supports、[3][1] DynamicRetrievalScore、
+// [4] WebSearchQueries、[5] ImageSearchQueries、[6] MapsWidgetContextToken
 func decodeGroundingMetadata(raw json.RawMessage, path string, evidence json.RawMessage) (GroundingMetadata, error) {
 	values, err := rawArray(raw, path, evidence)
 	if err != nil {
@@ -166,6 +171,8 @@ func decodeGroundingChunks(raw json.RawMessage, path string, evidence json.RawMe
 	return chunks, nil
 }
 
+// decodeGroundingChunk 解码 oneof 来源槽位（[0]=web、[1]=image、[2]=maps，互斥）
+// web/maps 子字段依次为 [URI, Title, Text, PlaceID]，image 为 [URI, Domain]
 func decodeGroundingChunk(raw json.RawMessage, path string, evidence json.RawMessage) (GroundingChunk, error) {
 	values, err := rawArray(raw, path, evidence)
 	if err != nil {
@@ -206,6 +213,7 @@ func decodeGroundingChunk(raw json.RawMessage, path string, evidence json.RawMes
 	return chunk, nil
 }
 
+// decodeGroundingSupports 解码支持引用列表，单条为 [0]=Segment、[1]=ChunkIndices、[2]=ConfidenceScores
 func decodeGroundingSupports(raw json.RawMessage, path string, evidence json.RawMessage) ([]GroundingSupport, error) {
 	values, err := rawArray(raw, path, evidence)
 	if err != nil {
@@ -258,6 +266,7 @@ func decodeGroundingSupports(raw json.RawMessage, path string, evidence json.Raw
 	return supports, nil
 }
 
+// decodeGroundingSegment 解码定位片段：[0]=PartIndex、[1]=StartIndex、[2]=EndIndex、[3]=Text
 func decodeGroundingSegment(raw json.RawMessage, path string, evidence json.RawMessage) (GroundingSegment, error) {
 	values, err := rawArray(raw, path, evidence)
 	if err != nil {

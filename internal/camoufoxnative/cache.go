@@ -12,22 +12,22 @@ import (
 	"github.com/gofrs/flock"
 )
 
-// accountCacheDirectoryName 为账户目录下保存 Camoufox HTTP 磁盘缓存的子目录
 const accountCacheDirectoryName = "camoufox-cache"
 
-// legacyCloakProfileDirectoryName 为旧版遗留的浏览器 profile 目录名，启动或清理缓存时删除
 const legacyCloakProfileDirectoryName = "cloak-profile"
 
-// accountCacheCapacityKB 为单个账户 HTTP 磁盘缓存的容量上限
 const accountCacheCapacityKB = 32768
 
-// retiringCaches 是在后台关闭中的 Worker 仍占用的账户 HTTP 磁盘缓存目录
+// retiringCaches 记录正在后台关闭中的 Worker 仍占用的账户缓存目录
 var retiringCaches sync.Map
 
-// cacheLockPoll 是等后台关闭中的 Worker 释放账户缓存时重试上锁的间隔
+// cacheLockPoll 为等待后台关闭中的 Worker 释放缓存锁的轮询间隔
 const cacheLockPoll = 50 * time.Millisecond
 
-// lockAccountCache 独占账户 HTTP 磁盘缓存目录，同账户另一个 runtime 占用时返回空目录；目录由在后台关闭中的 Worker 占用时返回该目录与尚未上锁的锁，pending 为 true，调用方在浏览器载入页面前等它上锁
+// lockAccountCache 尝试独占账户浏览器缓存目录
+//   - 获取成功：返回目录、已加锁的 flock 与 pending=false
+//   - 目录正由后台关闭中的 Worker 占用：返回目录、未加锁的 flock 与 pending=true，调用方须在载入页面前等锁
+//   - 被同账户其他实例占用：返回空目录与 nil
 func lockAccountCache(storageStatePath string) (string, *flock.Flock, bool, error) {
 	directory := filepath.Join(filepath.Dir(storageStatePath), accountCacheDirectoryName)
 	if err := os.MkdirAll(directory, 0o700); err != nil {
@@ -49,7 +49,6 @@ func lockAccountCache(storageStatePath string) (string, *flock.Flock, bool, erro
 	return "", nil, false, nil
 }
 
-// removeLegacyCloakProfile 删除账户目录下旧版遗留的 cloak-profile 目录，保留 .waa-interpreters 等其余文件
 func removeLegacyCloakProfile(storageStatePath string) {
 	if storageStatePath == "" {
 		return
@@ -57,7 +56,7 @@ func removeLegacyCloakProfile(storageStatePath string) {
 	_ = os.RemoveAll(filepath.Join(filepath.Dir(storageStatePath), legacyCloakProfileDirectoryName))
 }
 
-// RemoveAccountCache 删除账户目录下的 Camoufox HTTP 磁盘缓存、启动缓存与旧版 cloak-profile，缓存正被另一个浏览器使用时保留
+// RemoveAccountCache 删除账户目录下的 Camoufox 缓存目录与遗留 cloak-profile，目录正被其他浏览器占用时跳过
 func RemoveAccountCache(storageStatePath string) error {
 	removeLegacyCloakProfile(storageStatePath)
 	directory := filepath.Join(filepath.Dir(storageStatePath), accountCacheDirectoryName)
@@ -94,7 +93,6 @@ func RemoveAccountCache(storageStatePath string) error {
 	return nil
 }
 
-// releaseAccountCache 在浏览器进程退出后释放账户 HTTP 磁盘缓存目录
 func releaseAccountCache(lock *flock.Flock) error {
 	if lock == nil {
 		return nil
@@ -105,13 +103,12 @@ func releaseAccountCache(lock *flock.Flock) error {
 	return nil
 }
 
-// cachePreferences 返回把 HTTP 磁盘缓存放到指定目录的 Firefox 偏好
 func cachePreferences(directory string) map[string]any {
 	return map[string]any{
 		"browser.cache.disk.parent_directory":   directory,
 		"browser.cache.disk.smart_size.enabled": false,
 		"browser.cache.disk.capacity":           accountCacheCapacityKB,
-		// browser.cache.jsbc_compression_level 为写入缓存的 JS 字节码的 zlib 压缩级别
+		// JS 字节码缓存的 zlib 压缩级别，1 表示最快压缩
 		"browser.cache.jsbc_compression_level": 1,
 	}
 }

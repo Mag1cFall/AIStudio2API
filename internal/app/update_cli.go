@@ -19,14 +19,12 @@ func platformUpdateMode() string {
 	return "binary"
 }
 
-// install 下载当前系统与架构的发行包并原地替换可执行文件
+// install 经 resolveUpdateStream 取得目标可执行文件并原地替换
+// 清单可用时优先差分补丁或 .zst 整包，清单缺项时回落传统压缩包
 func (u *selfUpdater) install(ctx context.Context, release *githubRelease) error {
 	name, binary := releasePackage(release.TagName)
-	archive, err := u.download(ctx, release, name)
-	if err != nil {
-		return err
-	}
-	executable, _, err := openArchiveExecutable(archive, name, binary)
+	targetKey := runtime.GOOS + "-" + runtime.GOARCH
+	executable, _, err := u.resolveUpdateStream(ctx, release, targetKey, u.executable, name, binary)
 	if err != nil {
 		return err
 	}
@@ -36,7 +34,9 @@ func (u *selfUpdater) install(ctx context.Context, release *githubRelease) error
 	return replaceExecutable(u.executable, executable)
 }
 
-// replaceExecutable 以原子改名方式替换 targetPath：先解析符号链接定位真实可执行文件，再从 src 流式写出 .<文件名>.new，把原文件移为 .<文件名>.old 并换入新文件，失败时尝试回滚；Windows 无法删除运行中的旧文件时将其设为隐藏
+// replaceExecutable 以同目录原子改名方式替换 targetPath（默认权限 0o755，目标存在时沿用原权限）：
+// 先解析符号链接定位真实文件，写出 .<名>.new 后将原文件移为 .<名>.old 再换入新文件，失败时尝试回滚
+// Windows 无法删除运行中的旧文件时将其设为隐藏，留待下次启动清理
 func replaceExecutable(targetPath string, src io.Reader) error {
 	if resolved, err := filepath.EvalSymlinks(targetPath); err == nil {
 		targetPath = resolved

@@ -62,13 +62,10 @@ const root = useTemplateRef<HTMLElement>('root')
 const body = useTemplateRef<HTMLElement>('body')
 const main = useTemplateRef<HTMLElement>('main')
 const reason = useTemplateRef<HTMLElement>('reason')
-// hasBlock 判断日志是否带有另起一行的错误或原因字段
 const hasBlock = computed(() => props.entry.fields?.some(isBlockField) ?? false)
-// blockCount 是错误或原因等长字段的数量
 const blockCount = computed(() => props.entry.fields?.filter(isBlockField).length ?? 0)
 // clamped 是消息当前是否折叠，收起过渡结束后才折叠；带原因与无原因的行收起时都最多两行
 const clamped = useClampToggle(body, open, 2)
-// duration 是日志的耗时，显示在行尾
 const duration = computed(() => {
   const ms = logDuration(props.entry)
   return ms === undefined ? '' : formatLogDuration(ms, locale.value)

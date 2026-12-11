@@ -17,7 +17,6 @@ import { assignColors, otherColor, successRate } from './model'
 const props = defineProps<{
   report: UsageReport
   stack: UsageDimension
-  // dimensions 是可选的堆叠维度
   dimensions: UsageDimension[]
 }>()
 const emit = defineEmits<{ 'update:stack': [value: UsageDimension] }>()
@@ -26,7 +25,7 @@ const { t } = useI18n()
 const { theme: uiTheme } = useTheme()
 const { compact, integer, duration, percent, bucketLabel, dimensionLabel } = useUsageFormat()
 const root = useTemplateRef<HTMLElement>('root')
-// visible 标记已进入视口的图表绘图区
+// visible 标记已进入视口的图表，未入屏前延迟挂载 SVG
 const visible = reactive({ traffic: false, outcomes: false, latency: false })
 let observer: IntersectionObserver
 
@@ -49,32 +48,27 @@ const metric = ref<'requests' | 'tokens'>(
 watch(metric, (value) => writePreference('usage.trafficMetric', value))
 
 type ChartKey = 'traffic' | 'outcomes' | 'latency'
-// hidden 是各图在图例中关闭的序列名
 const hidden = reactive<Record<ChartKey, string[]>>({
   traffic: [],
   outcomes: [],
   latency: [],
 })
-// focused 是图例悬停高亮的序列名
 const focused = reactive<Record<ChartKey, string | null>>({
   traffic: null,
   outcomes: null,
   latency: null,
 })
 
-// legendItems 返回页面图例的条目
 function legendItems(spec: ChartSpec): { name: string; color: string }[] {
   return spec.series.map((item) => ({ name: item.name, color: item.color }))
 }
 
-// toggle 切换一个序列的显示
 function toggle(key: ChartKey, name: string): void {
   hidden[key] = hidden[key].includes(name)
     ? hidden[key].filter((item) => item !== name)
     : [...hidden[key], name]
 }
 
-// focus 在悬停图例时突出对应序列，离开时恢复
 function focus(key: ChartKey, name: string | null): void {
   focused[key] = name
 }
@@ -106,7 +100,6 @@ const labels = computed(() => {
 // barData 把柱状序列的零值写成 null，零高的柱不生成图形元素，提示框仍按 0 显示
 const barData = (values: number[]): (number | null)[] => values.map((value) => value || null)
 
-// buildTooltip 生成坐标轴提示框数据，可按数值降序并追加合计
 function buildTooltip(
   index: number,
   visibleSeries: ChartSeries[],

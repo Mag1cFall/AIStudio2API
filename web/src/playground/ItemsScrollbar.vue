@@ -32,14 +32,12 @@ let cachedButtons: HTMLButtonElement[] | null = null
 let cachedCenters: number[] | null = null
 let cachedRailHeight = -1
 
-// invalidateRail 在轮次增减或轨道尺寸变化时清空导航点几何缓存
 function invalidateRail(): void {
   cachedButtons = null
   cachedCenters = null
   cachedRailHeight = -1
 }
 
-// buttons 按显示顺序返回导航点按钮
 function buttons(): HTMLButtonElement[] {
   if (cachedButtons !== null) return cachedButtons
   cachedButtons = [
@@ -48,7 +46,6 @@ function buttons(): HTMLButtonElement[] {
   return cachedButtons
 }
 
-// ensureCenters 计算并缓存各导航点相对轨道顶部的中心纵坐标
 function ensureCenters(rail: HTMLElement): number[] {
   const height = rail.clientHeight
   if (
@@ -67,19 +64,17 @@ function ensureCenters(rail: HTMLElement): number[] {
   return cachedCenters
 }
 
-// turnElement 返回导航点对应的轮次元素
 function turnElement(id: string): HTMLElement | null {
   return document.getElementById(`turn-${id}`)
 }
 
-// center 返回指定下标导航点相对轨道顶部的中心纵坐标
 function center(index: number): number | undefined {
   const rail = track.value
   if (rail === undefined) return undefined
   return ensureCenters(rail)[index]
 }
 
-// updateActive selects the topmost visible turn or the closest turn above the viewport.
+// updateActive 选中视口内最靠上的轮次，若均在视口上方则取最接近视口顶部的轮次
 function updateActive(): void {
   const scroller = props.scroller
   const items = props.items
@@ -109,7 +104,7 @@ function updateActive(): void {
   }
 }
 
-// updateHandle sizes and positions the thumb along the track.
+// updateHandle 按视口占比计算滑块高度（最低 80px、变动 <2px 忽略），并沿轨道对齐当前激活点
 function updateHandle(): void {
   const scroller = props.scroller
   const rail = track.value
@@ -162,7 +157,7 @@ function updateHandle(): void {
   handleTop.value = Math.max(first, Math.min(snapped, first + range))
 }
 
-// refreshFades updates the top and bottom edge fade flags of the rail container.
+// refreshFades 更新轨道容器顶部与底部的渐隐状态
 function refreshFades(element: HTMLElement): void {
   const isScrollable = element.scrollHeight > element.clientHeight
   atTop.value = !isScrollable || element.scrollTop === 0
@@ -170,7 +165,7 @@ function refreshFades(element: HTMLElement): void {
     !isScrollable || element.scrollHeight - element.scrollTop - element.clientHeight < 1
 }
 
-// syncHostScroll keeps the active handle inside the visible rail window outside the 60px fade masks.
+// syncHostScroll 滚动导航容器，使当前滑块保持在上下 60px 渐隐遮罩之外的可见区内
 function syncHostScroll(force = false): void {
   const element = host.value
   if (element === undefined || dragging.value || handleHeight.value <= 0) return
@@ -190,14 +185,14 @@ function syncHostScroll(force = false): void {
     element.scrollTop = Math.min(maxHost, handleBottom - (viewHeight - margin))
 }
 
-// update refreshes active item, handle geometry, and edge fade state.
+// update 刷新当前轮次、滑块位置与轨道边缘渐隐
 function update(): void {
   updateActive()
   updateHandle()
   if (host.value !== undefined) refreshFades(host.value)
 }
 
-// sync refreshes active item, handle geometry, rail scroll position, and edge fade state.
+// sync 刷新当前轮次、滑块位置、轨道自身滚动与边缘渐隐
 function sync(force = false): void {
   updateActive()
   updateHandle()
@@ -205,7 +200,7 @@ function sync(force = false): void {
   if (host.value !== undefined) refreshFades(host.value)
 }
 
-// jump scrolls to the turn associated with the dot without locking jumping on no-op scrolls.
+// jump 平滑滚到对应轮次；已在目标位置（偏差 <1px）时不置 jumping，避免收不到 scrollend 而卡锁
 function jump(id: string): void {
   const scroller = props.scroller
   const element = turnElement(id)
@@ -249,7 +244,7 @@ function jump(id: string): void {
   scroller.focus({ preventScroll: true })
 }
 
-// drag maps the pointer Y coordinate between the first and last dot onto the scroll range.
+// drag 将指针纵坐标在首末导航点（单点时为轨道底）之间的比例映射到对话滚动范围
 function drag(clientY: number): void {
   const scroller = props.scroller
   const rail = track.value
@@ -269,7 +264,6 @@ function drag(clientY: number): void {
   updateActive()
 }
 
-// startDrag 按下滑块开始拖动
 function startDrag(event: MouseEvent | TouchEvent): void {
   if (event instanceof MouseEvent && event.button !== 0) return
   event.preventDefault()
@@ -279,21 +273,18 @@ function startDrag(event: MouseEvent | TouchEvent): void {
   document.body.style.cursor = 'grabbing'
 }
 
-// onPointerMove 拖动滑块时跟随指针
 function onPointerMove(event: MouseEvent | TouchEvent): void {
   if (!dragging.value) return
   event.preventDefault()
   drag(event instanceof MouseEvent ? event.clientY : event.touches[0]!.clientY)
 }
 
-// stopDrag 松开指针结束拖动
 function stopDrag(): void {
   if (!dragging.value) return
   dragging.value = false
   document.body.style.cursor = ''
 }
 
-// focusItem 聚焦一个导航点，并让它留在导航可见区域内
 function focusItem(index: number): void {
   const button = buttons()[index]
   const element = host.value
@@ -305,7 +296,6 @@ function focusItem(index: number): void {
   else if (rect.bottom > box.bottom - 60) element.scrollTop += rect.bottom - (box.bottom - 60)
 }
 
-// focusActive 聚焦当前轮次的导航点
 function focusActive(): void {
   update()
   const index = Math.max(
@@ -315,7 +305,6 @@ function focusActive(): void {
   focusItem(index)
 }
 
-// onKeydown 方向键在导航点之间移动，回车或空格跳转，Esc 回到对话
 function onKeydown(event: KeyboardEvent): void {
   const index = buttons().indexOf(document.activeElement as HTMLButtonElement)
   if (event.key === 'Escape') {
@@ -335,7 +324,6 @@ function onKeydown(event: KeyboardEvent): void {
   }
 }
 
-// onFocusIn 焦点进入导航本身时转到当前轮次的点
 function onFocusIn(event: FocusEvent): void {
   if (event.target === host.value) focusActive()
 }
