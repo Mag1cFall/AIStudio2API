@@ -17,7 +17,6 @@ const { presets, selected, title, saved, saveError, currentPreset, remember, cho
       session.settings.systemInstruction = value
     },
   )
-// statusText 是面板标题栏显示的保存状态与系统指令占用的 token 数
 const statusText = computed(() => {
   const status = saveError.value
     ? t('pg.saveFailed')

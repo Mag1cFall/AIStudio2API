@@ -10,7 +10,7 @@ import (
 
 func responsesUsesWebSearch(tools []responsesTool) bool {
 	for _, tool := range tools {
-		if strings.HasPrefix(tool.Type, "web_search") {
+		if strings.HasPrefix(tool.Type, "web_search") || tool.Type == "image_search" {
 			return true
 		}
 	}

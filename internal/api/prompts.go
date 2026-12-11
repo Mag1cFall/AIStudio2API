@@ -16,16 +16,12 @@ import (
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
 )
 
-// ErrPromptNotFound 表示对话不存在
 var ErrPromptNotFound = errors.New("prompt not found")
 
-// ErrInvalidPageToken 表示对话列表的翻页令牌无法解析
 var ErrInvalidPageToken = errors.New("invalid page_token")
 
-// promptIDPattern 是对话 ID 的取值范围
 var promptIDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 
-// PromptSummary 是对话列表中的一项
 type PromptSummary struct {
 	ID          string    `json:"id"`
 	Title       string    `json:"title"`
@@ -45,7 +41,6 @@ type Prompt struct {
 	Data json.RawMessage `json:"data"`
 }
 
-// SystemInstructionPreset 是一条保存的系统指令预设
 type SystemInstructionPreset struct {
 	ID    string `json:"id"`
 	Title string `json:"title"`
@@ -82,7 +77,6 @@ func (s *server) registerPrompts(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/prompts/title", s.handleGenerateTitle)
 }
 
-// handleGenerateTitle 按本次运行的模型、提示词与回答经 GenerateTitle 生成对话标题
 func (s *server) handleGenerateTitle(w http.ResponseWriter, r *http.Request) {
 	service, ok := s.service.(aistudio.TitleService)
 	if !ok {
@@ -174,7 +168,6 @@ func (s *server) handleSavePrompt(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, saved)
 }
 
-// handleRenamePrompt 只改写对话的标题与描述
 func (s *server) handleRenamePrompt(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Title       string `json:"title"`
@@ -192,7 +185,6 @@ func (s *server) handleRenamePrompt(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, saved)
 }
 
-// handleCopyPrompt 在对话库中把对话复制为 ID 与标题由请求给出的新对话
 func (s *server) handleCopyPrompt(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		ID    string `json:"id"`
@@ -276,7 +268,6 @@ func (s *server) handlePromptMedia(w http.ResponseWriter, r *http.Request) {
 	http.ServeContent(w, r, id, info.ModTime(), file)
 }
 
-// handleSystemInstructions 返回保存在对话库中的系统指令预设列表
 func (s *server) handleSystemInstructions(w http.ResponseWriter, r *http.Request) {
 	presets, err := s.config.Prompts.SystemInstructions(r.Context())
 	if err != nil {
@@ -288,7 +279,6 @@ func (s *server) handleSystemInstructions(w http.ResponseWriter, r *http.Request
 	}{presets})
 }
 
-// handleSaveSystemInstruction 新增或改写路径 ID 对应的系统指令预设
 func (s *server) handleSaveSystemInstruction(w http.ResponseWriter, r *http.Request) {
 	var preset SystemInstructionPreset
 	if err := decodeJSON(r, &preset); err != nil {
@@ -303,7 +293,6 @@ func (s *server) handleSaveSystemInstruction(w http.ResponseWriter, r *http.Requ
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// handleDeleteSystemInstruction 删除路径 ID 对应的系统指令预设
 func (s *server) handleDeleteSystemInstruction(w http.ResponseWriter, r *http.Request) {
 	if err := s.config.Prompts.DeleteSystemInstruction(r.Context(), r.PathValue("id")); err != nil {
 		writeAdminError(w, http.StatusInternalServerError, "prompt_store_failed", err.Error())
@@ -312,7 +301,6 @@ func (s *server) handleDeleteSystemInstruction(w http.ResponseWriter, r *http.Re
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// writePromptError 把对话库错误写为管理端错误
 func writePromptError(w http.ResponseWriter, err error) {
 	if errors.Is(err, ErrPromptNotFound) {
 		writeAdminError(w, http.StatusNotFound, "prompt_not_found", "Prompt not found")

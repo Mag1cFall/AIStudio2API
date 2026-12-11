@@ -15,25 +15,20 @@ import (
 	"github.com/gorilla/websocket"
 )
 
-// bidiSessionEndTimeout 是关闭 BiDi 会话的最长时间
 var bidiSessionEndTimeout = 3 * time.Second
 
 const (
-	// bidiDefaultUserContext 是 Firefox 普通窗口使用的默认用户上下文
-	bidiDefaultUserContext = "default"
-	// bidiCookiePartitionOrigin 是读取 AI Studio 相关 Cookie 时传给 storage.getCookies 的存储分区来源
+	bidiDefaultUserContext    = "default"
 	bidiCookiePartitionOrigin = "https://aistudio.google.com"
-	// bidiProductFallback 是 BiDi 会话没有回报产品名时显示的浏览器名
-	bidiProductFallback = "Firefox (WebDriver BiDi)"
+	bidiProductFallback       = "Firefox (WebDriver BiDi)"
 )
 
-// bidiBytesValue 是 WebDriver BiDi 协议的 BytesValue，type 为 string 时 Value 为明文，为 base64 时是标准 base64
+// bidiBytesValue 是 WebDriver BiDi 的 BytesValue：type 为 "string" 时为明文，为 "base64" 时为标准 base64
 type bidiBytesValue struct {
 	Type  string `json:"type"`
 	Value string `json:"value"`
 }
 
-// bidiCookie 是 WebDriver BiDi storage.getCookies 返回的 Cookie
 type bidiCookie struct {
 	Name     string         `json:"name"`
 	Value    bidiBytesValue `json:"value"`
@@ -45,7 +40,8 @@ type bidiCookie struct {
 	Expiry   *float64       `json:"expiry"`
 }
 
-// readBiDiBrowser 经 Firefox WebDriver BiDi 读取默认上下文下 AI Studio 存储分区的 Cookie，返回产品名与 storage state Cookie 数组 JSON
+// readBiDiBrowser 经 WebDriver BiDi 读取默认用户上下文下 AI Studio 存储分区的 Cookie
+// 返回规范化后的浏览器产品名与 StorageState Cookie 数组 JSON，退出时脱离 ctx 取消状态发送 session.end 释放会话
 func readBiDiBrowser(ctx context.Context, address string) (BrowserCookies, error) {
 	endpoint, err := bidiSessionEndpoint(address)
 	if err != nil {
@@ -114,7 +110,6 @@ func readBiDiBrowser(ctx context.Context, address string) (BrowserCookies, error
 	}, nil
 }
 
-// bidiReply 是读取协程交付的一条命令响应或读取错误
 type bidiReply struct {
 	id      int
 	result  json.RawMessage
@@ -123,7 +118,8 @@ type bidiReply struct {
 	readErr error
 }
 
-// bidiSession 在一条 WebDriver BiDi WebSocket 上依次发送命令，独立读取协程保证取消上下文后连接仍可发送 session.end
+// bidiSession 在单条 WebDriver BiDi WebSocket 上串行收发命令（非并发安全）
+// 由独立读协程收包，使 call 在 ctx 取消返回后仍可复用连接发送 session.end
 type bidiSession struct {
 	conn    *websocket.Conn
 	id      int
@@ -131,7 +127,6 @@ type bidiSession struct {
 	done    chan struct{}
 }
 
-// newBiDiSession 创建 BiDi 会话并启动响应读取协程
 func newBiDiSession(conn *websocket.Conn) *bidiSession {
 	session := &bidiSession{
 		conn:    conn,
@@ -142,7 +137,6 @@ func newBiDiSession(conn *websocket.Conn) *bidiSession {
 	return session
 }
 
-// readLoop 持续读取连接响应并投递到 replies，连接关闭或出错时退出
 func (session *bidiSession) readLoop() {
 	defer close(session.done)
 	defer close(session.replies)
@@ -169,7 +163,6 @@ func (session *bidiSession) readLoop() {
 	}
 }
 
-// close 关闭底层连接并等待读取协程退出
 func (session *bidiSession) close() {
 	_ = session.conn.Close()
 	for range session.replies {
@@ -177,7 +170,7 @@ func (session *bidiSession) close() {
 	<-session.done
 }
 
-// call 发送一条 BiDi 命令并等待同一 id 的响应，非匹配 id 的消息忽略，ctx 取消时立即返回而不关闭连接
+// call 发送一条 BiDi 命令并等待同 id 响应，忽略乱序消息；ctx 取消时立即返回并保留连接供后续 session.end 使用
 func (session *bidiSession) call(ctx context.Context, method string, params map[string]any) (json.RawMessage, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -222,7 +215,7 @@ func (session *bidiSession) call(ctx context.Context, method string, params map[
 	}
 }
 
-// bidiSessionEndpoint 把 host:port、HTTP 调试地址或 BiDi WebSocket 地址解析为 /session 的 WebSocket 地址
+// bidiSessionEndpoint 将 host:port、HTTP 或 WebSocket 调试地址规范为 BiDi WebSocket 端点（HTTP 或空路径默认补 /session）
 func bidiSessionEndpoint(address string) (string, error) {
 	address = strings.TrimSpace(address)
 	if strings.HasPrefix(address, "ws://") || strings.HasPrefix(address, "wss://") {
@@ -246,7 +239,8 @@ func bidiSessionEndpoint(address string) (string, error) {
 	return scheme + "://" + parsed.Host + "/session", nil
 }
 
-// bidiCookiesToExport 把 BiDi Cookie 转为 StateCookie 列表，跳过缺少名称或域的条目，同键保留先出现的未分区项
+// bidiCookiesToExport 将 BiDi Cookie 转为 StateCookie 列表
+// 跳过缺少名称或域的条目，仅按 (lower(domain), path, name) 先到先得去重（未区分存储分区）
 func bidiCookiesToExport(items []bidiCookie) ([]aistudio.StateCookie, error) {
 	cookies := make([]aistudio.StateCookie, 0, len(items))
 	seen := make(map[[3]string]struct{}, len(items))
@@ -283,7 +277,6 @@ func bidiCookiesToExport(items []bidiCookie) ([]aistudio.StateCookie, error) {
 	return cookies, nil
 }
 
-// bidiProductName 把会话回报的浏览器名与版本拼成产品名，缺省时返回固定的 Firefox BiDi 名称
 func bidiProductName(name, version string) string {
 	name = strings.TrimSpace(name)
 	version = strings.TrimSpace(version)

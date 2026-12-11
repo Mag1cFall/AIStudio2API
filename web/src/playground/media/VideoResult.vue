@@ -4,29 +4,24 @@ import { useI18n } from '@/i18n'
 import UiIcon from '@/playground/ui/UiIcon.vue'
 import MediaViewDialog from './MediaViewDialog.vue'
 
-// src 是视频地址
 const props = defineProps<{ src: string }>()
 const { t } = useI18n()
 const element = ref<HTMLVideoElement>()
 const playing = ref(false)
 const largeView = ref(false)
-// portrait 为视频是否竖屏，加载后按视频实际宽高确定
 const portrait = ref(false)
 
-// toggle 播放或暂停
 function toggle(): void {
   const video = element.value!
   if (video.paused) void video.play()
   else video.pause()
 }
 
-// openLargeView 暂停预览并在对话框中打开大图查看
 function openLargeView(): void {
   element.value!.pause()
   largeView.value = true
 }
 
-// save 下载视频文件
 function save(): void {
   const link = document.createElement('a')
   link.href = props.src

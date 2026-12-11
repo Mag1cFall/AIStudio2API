@@ -1,6 +1,5 @@
 import type { TranslationKey } from './zh-CN'
 
-// messages 是界面文案与管理接口错误码文案
 export const messages: Record<TranslationKey, string> = {
   'auth.username': 'Username',
   'auth.password': 'Password',
@@ -231,6 +230,21 @@ export const messages: Record<TranslationKey, string> = {
   'accounts.selectedCount': '{count} selected',
   'accounts.totalCount': '{count} accounts',
   'accounts.totalCountOne': '1 account',
+  'accounts.sort': 'Sort',
+  'accounts.sortName': 'Name',
+  'accounts.sortAdded': 'Added',
+  'accounts.sortState': 'Status',
+  'accounts.sortTier': 'Tier',
+  'accounts.sortClickAgain': 'Click again: {direction}',
+  'accounts.sortNameAsc': 'A → Z',
+  'accounts.sortNameDesc': 'Z → A',
+  'accounts.sortAddedAsc': 'Oldest first',
+  'accounts.sortAddedDesc': 'Newest first',
+  'accounts.sortStateAsc': 'Needs attention first',
+  'accounts.sortStateDesc': 'Ready first',
+  'accounts.sortTierAsc': 'Ultra first',
+  'accounts.sortTierDesc': 'Free first',
+  'accounts.addedDate': 'Added {date}',
   'accounts.bulk': 'Bulk actions',
   'accounts.bulkEnabled': 'Enabled {count} accounts, {failed} failed',
   'accounts.bulkDisabled': 'Disabled {count} accounts, {failed} failed',
@@ -322,6 +336,12 @@ export const messages: Record<TranslationKey, string> = {
   'logs.reply': 'Reply',
   'logs.outputTotal': 'Output',
   'logs.averageSpeed': 'Avg speed',
+  'logs.speedWarn.buffered':
+    'Upstream generated most of the output before returning it in a burst; computed over total request duration, so it is lower than actual output speed',
+  'logs.speedWarn.stalled':
+    'A long pause occurred mid-stream after the first token; includes stall time, so it is lower than actual output speed',
+  'logs.speedNote.whole_request':
+    'Computed from when the request was sent upstream to the last chunk, including time before the first token, so it is lower than actual output speed',
   'logs.firstToken': 'First token',
   'logs.firstTokenShort': 'First token',
   'logs.details': 'Details',
@@ -574,12 +594,27 @@ export const messages: Record<TranslationKey, string> = {
   'settings.waaBackendSpiderMonkey': 'SpiderMonkey',
   'settings.waaBackendHelp':
     'WAA is the verification program AI Studio runs before each generation. SpiderMonkey runs it inside the service without Camoufox, using about 150 MB of memory per account; Camoufox runs it in an AI Studio page opened in the background for each account, using about 0.5 GB per account, and is downloaded on first use. Account sign-in uses a browser either way',
+  'settings.section.advanced': 'Advanced',
+  'settings.camoufoxOnlyHint':
+    'Available when the WAA backend under Runtime & channels is set to Camoufox',
+  'settings.camoufoxHeaded': 'Visible browser window',
+  'settings.camoufoxHeadedHelp':
+    'When on, each active account opens a headed browser window so you can watch AI Studio pages and conversations live to troubleshoot; closing a window interrupts the request that account is handling. While enabled, the service uses the system clipboard to paste prompts, so content you copy may be overwritten; minimizing a window causes the browser to throttle the page and adds a few seconds to requests. When off, browsers run headless in the background',
+  'settings.camoufoxHeadedNoDisplay':
+    'This device has no graphical display (such as Linux without a desktop, or Docker); browsers still run headless when this is on',
+  'settings.camoufoxBrowserMode': 'Browser instances',
+  'settings.camoufoxBrowserModeHelp':
+    '"One per account" (default) opens a separate browser for each account. "Share one browser" runs accounts isolated from each other in one browser, starting faster and using less memory with 3 or more accounts, but responses are slower than "One per account" when multiple requests run at the same time. With 1 or 2 accounts, "One per account" is lighter',
+  'settings.camoufoxBrowserModeIsolated': 'One per account',
+  'settings.camoufoxBrowserModeShared': 'Share one browser',
+  'settings.camoufoxBrowserModeHeadedNote':
+    'In headed mode, each account uses its own browser; this setting does not apply',
   'settings.helpFor': 'About {label}',
   'settings.section.runtime': 'Runtime & channels',
   'settings.section.models': 'Models & protocols',
   'settings.workerCapacity': 'Worker capacity',
   'settings.workerCapacityHelp':
-    'The slider ends set warm Workers and the peak limit: warm Workers are the accounts preloaded at startup, the peak limit is the most Workers running at once. Camoufox startup concurrency is how many Workers cold-start together; per-account concurrency is how many requests one account runs at once',
+    'The slider ends set warm Workers and the peak limit: warm Workers are the accounts preloaded and kept running (0 skips preloading, starts accounts on demand for requests, and closes them after idle timeout), and the peak limit is the most Workers running at once. Camoufox startup concurrency is how many Workers cold-start together; per-account concurrency is how many requests one account runs at once',
   'settings.capacitySummary': 'Up to {requests} concurrent requests across {accounts} accounts',
   'settings.capacitySummaryOne': 'Up to {requests} concurrent requests on 1 account',
   'settings.accountOrderDrag': 'Drag {account} to reorder',

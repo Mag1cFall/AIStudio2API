@@ -12,7 +12,6 @@ const stateKeys: Record<string, TranslationKey> = {
   cancelled: 'usage.state.cancelled',
 }
 
-// Formats 是一种界面语言下用量页的全部数字与时间格式器
 interface Formats {
   compact: Intl.NumberFormat
   integer: Intl.NumberFormat
@@ -34,7 +33,6 @@ export const usageClock: InjectionKey<Readonly<Ref<number>>> = Symbol('usageCloc
 // cache 按界面语言保存格式器，用量页各组件共用
 const cache = new Map<string, Formats>()
 
-// formatsFor 返回界面语言的格式器，每种语言只创建一次
 function formatsFor(locale: string): Formats {
   const cached = cache.get(locale)
   if (cached !== undefined) return cached
@@ -75,29 +73,22 @@ function formatsFor(locale: string): Formats {
   return formats
 }
 
-// useUsageFormat 提供随界面语言变化的数字、耗时、时间与维度取值格式
 export function useUsageFormat() {
   const { t, locale } = useI18n()
   const formats = computed(() => formatsFor(locale.value))
 
-  // compact 以紧凑格式显示数量
   const compact = (value: number): string => formats.value.compact.format(value)
 
-  // integer 以千分位显示整数
   const integer = (value: number): string => formats.value.integer.format(value)
 
-  // usd 以千分位与两位小数显示美元金额，不足 1 美分的正数显示为 < $0.01
   const usd = (value: number): string =>
     value > 0 && value < 0.01 ? '< $0.01' : `$${formats.value.usd.format(value)}`
 
-  // decimal 按界面语言以一位小数显示数值
   const decimal = (value: number): string => formats.value.decimal.format(value)
 
-  // percent 显示比例，空值显示破折号，digits 为 0 或 1 位小数
   const percent = (value: number | null, digits: 0 | 1 = 1): string =>
     value === null ? '—' : `${formats.value.percent[digits].format(value * 100)}%`
 
-  // duration 按界面语言把毫秒显示为毫秒或秒，一分钟以上为整数秒
   const duration = (milliseconds: number): string => {
     if (milliseconds <= 0) return '—'
     if (milliseconds < 1000) return formats.value.millisecond.format(Math.round(milliseconds))
@@ -106,14 +97,11 @@ export function useUsageFormat() {
     )
   }
 
-  // dateTime 显示带月日的本地时间，seconds 为真时显示秒
   const dateTime = (value: string | Date, seconds = false): string =>
     formats.value[seconds ? 'seconds' : 'minutes'].format(new Date(value))
 
-  // clock 显示本地时分秒
   const clock = (value: string | Date): string => formats.value.clock.format(new Date(value))
 
-  // ago 显示距今的相对时间
   const ago = (value: string, now: number): string => {
     const seconds = Math.max(0, Math.round((now - new Date(value).getTime()) / 1000))
     if (seconds < 10) return t('usage.justNow')
@@ -125,7 +113,6 @@ export function useUsageFormat() {
     return t('usage.daysAgo').replace('{n}', String(Math.floor(seconds / 86_400)))
   }
 
-  // bucketLabel 按分桶粒度格式化横轴时间，跨天的分钟或小时分桶带上日期
   const bucketLabel = (at: string, bucketSeconds: number, multiDay: boolean): string => {
     const date = new Date(at)
     const day = formats.value.day.format(date)
@@ -134,7 +121,6 @@ export function useUsageFormat() {
     return multiDay ? `${day} ${time}` : time
   }
 
-  // dimensionLabel 返回维度取值的显示名
   const dimensionLabel = (dimension: UsageDimension | 'status', key: string): string => {
     if (key === '') return t(`usage.none.${dimension}`)
     if (dimension === 'channel' && (key === 'build' || key === 'playground' || key === 'assistant'))
@@ -159,7 +145,6 @@ export function useUsageFormat() {
   }
 }
 
-// formatBytes 以 KiB 或 B 显示字节数
 export function formatBytes(value: number): string {
   return value >= 1024 ? `${(value / 1024).toFixed(1)} KiB` : `${value} B`
 }

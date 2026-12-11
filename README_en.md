@@ -99,7 +99,7 @@ The three projects connect to AI Studio, the Gemini web app and Antigravity, and
 - **Anti-Fingerprinting**: Each account keeps a stable Firefox fingerprint and network exit, and the official WAA runs in the Firefox page environment of SpiderMonkey or in a Camoufox page
 - **GUI Launcher**: Manage accounts, service controls, live logs, models, requests, usage statistics (broken down by API key once several keys are in use), account pool quota by model and by account, and configuration in the web UI, with dark and light color themes and seven languages: 简体中文, 繁體中文, English, 日本語, 한국어, Français, and Deutsch
 - **Desktop App**: Windows, macOS, and Linux desktop apps show the management UI in a window and keep running in the system tray after the window is closed
-- **Online Update**: The Version page shows the latest release and its notes; the desktop apps and the Linux and macOS command-line builds download and restart into the new version in one click, and a Linux deb install asks for administrator authentication; if the new version has not started within a minute, the admin page open in a browser says to reopen the app and where the logs are
+- **Online Update**: The Version page shows the latest release and its notes; the desktop apps and the Linux and macOS command-line builds download and restart into the new version in one click (preferring a version-matched binary delta patch, falling back to the compressed full package when a delta does not match, or the traditional release archive when no update manifest is present), and a Linux deb install asks for administrator authentication; if the new version has not started within a minute, the admin page open in a browser says to reopen the app and where the logs are
 - **Modular Architecture**: Go handles protocols, scheduling, APIs, and management; SpiderMonkey or Camoufox hosts WAA, and Camoufox hosts isolated login
 
 ## System Requirements
@@ -143,7 +143,7 @@ npm ci
 npm run build
 cd ..
 mkdir spidermonkey
-curl.exe -L -o spidermonkey\windows.tar.gz https://github.com/Mag1cFall/firefox/releases/download/v159.0-aistudio2api.4/spidermonkey-v159.0-aistudio2api.4-windows-amd64.tar.gz
+curl.exe -L -o spidermonkey\windows.tar.gz https://github.com/Mag1cFall/firefox/releases/download/v159.0-aistudio2api.7/spidermonkey-v159.0-aistudio2api.7-windows-amd64.tar.gz
 tar -xzf spidermonkey\windows.tar.gz -C spidermonkey
 mkdir libwebp
 curl.exe -L -o libwebp\libwebp.tar.gz https://github.com/Mag1cFall/libwebp/releases/download/v1.6.0-aistudio2api.1/libwebp-v1.6.0-aistudio2api.1-windows-amd64.tar.gz
@@ -162,7 +162,7 @@ With `WAA_BACKEND=camoufox`, the program downloads Camoufox for the current plat
 
 - The download goes through the first proxy in `PROXY`, or the system proxy when it is unset
 - When the download is interrupted or receives no data for 30 seconds, the console shows the reason and offers a retry, which resumes from the downloaded part
-- `CAMOUFOX_PATH` selects an existing executable of the same version; for a different version the console names the required version. On Linux and macOS, if the directory lacks the Windows fingerprint fonts, startup automatically downloads or reuses `runtime/camoufox-win-fonts/` to populate them
+- `CAMOUFOX_PATH` selects an existing executable of the same version; for a different version the console names the required version. On Linux and macOS, the Windows fingerprint font pack (`runtime/camoufox-win-fonts/`) is downloaded or reused on the first Camoufox sign-in, verification, or `WAA_BACKEND=camoufox` startup
 
 ### Method 2: macOS and Linux Desktop App
 
@@ -215,7 +215,7 @@ cd ..
 arch=$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')
 platform=$([ "$(uname -s)" = Darwin ] && echo darwin || echo linux)
 mkdir -p spidermonkey
-curl -L https://github.com/Mag1cFall/firefox/releases/download/v159.0-aistudio2api.4/spidermonkey-v159.0-aistudio2api.4-$platform-$arch.tar.gz | tar -xz -C spidermonkey
+curl -L https://github.com/Mag1cFall/firefox/releases/download/v159.0-aistudio2api.7/spidermonkey-v159.0-aistudio2api.7-$platform-$arch.tar.gz | tar -xz -C spidermonkey
 mkdir -p libwebp
 curl -L https://github.com/Mag1cFall/libwebp/releases/download/v1.6.0-aistudio2api.1/libwebp-v1.6.0-aistudio2api.1-$platform-$arch.tar.gz | tar -xz -C libwebp
 export CGO_CPPFLAGS="-I$PWD/spidermonkey/include -I$PWD/libwebp/include" CGO_LDFLAGS="-L$PWD/spidermonkey/lib -L$PWD/libwebp/lib"
@@ -290,7 +290,7 @@ Add more accounts on the same page; [Account Management](#account-management) co
 When settings take effect:
 
 - On the next request as soon as they are saved: almost all settings (including `PROXY_API_KEY`, console login, default proxy and proxy pool, upstream channels, hidden model discovery, timeouts, first-event hedge, account switching policy, request rewrites, and logging); requests already in progress keep the settings they started with, and proxy changes drain and rebind affected account workers once their in-flight requests finish
-- After restarting the generation service: `WAA_BACKEND` and `AISTUDIO_AUTH_STATES` (when the generation service is running, Settings offers a button to restart it)
+- After restarting the generation service: `WAA_BACKEND`, `CAMOUFOX_HEADED`, `CAMOUFOX_BROWSER_MODE`, and `AISTUDIO_AUTH_STATES` (when the generation service is running, Settings offers a button to restart it)
 - After restarting the management process: `LISTEN_ADDR` and `PREVIEW_LISTEN_ADDR`
 - On the next program start: `AUTO_START`
 
@@ -452,7 +452,7 @@ Attachment fields and encoding:
 
 - Gemini attachments and video image inputs accept `inlineData` / `inline_data`, `fileData` / `file_data`, `mimeType` / `mime_type`, and `fileUri` / `file_uri`
 - Base64 media data supports standard and URL-safe alphabets, padded and unpadded forms, and the `data:<MIME>;base64,` prefix; Markdown images in OpenAI assistant history also support URL-safe Base64 and CR/LF line breaks
-- Inline GIFs and GIFs uploaded through video multipart requests are converted to PNG using the first frame, preserving the logical canvas, frame position, and transparency; GIFs uploaded through the Files API are converted to JPEG on a white background using the first frame
+- Inline GIFs, GIFs uploaded through video multipart requests, and GIFs uploaded through the Files API all take the first frame, draw it onto a white background at the original dimensions, and encode it as quality-92 JPEG
 
 ### TTS Speech Generation
 
@@ -530,11 +530,11 @@ curl http://127.0.0.1:2048/v1/images/generations \
   }'
 ```
 
-- `size` is the output width and height, such as `2560x1440`: the service generates at the closest aspect ratio and the smallest resolution that covers the size, then scales the image to it
+- `size` is the output width and height, such as `768x512` or `2560x1440`: models supporting custom pixel dimensions receive `WIDTHxHEIGHT` directly when both sides are multiples of 64 (256–4096) and not superseded by a higher `quality`; otherwise the service generates at the closest aspect ratio and covering resolution, then scales
 - When `size` is `auto` or omitted, `quality` `low`, `medium`, and `high` generate at 1K, 2K, and 4K; when both are omitted, the model's default resolution is used (2K for Nano Banana 3)
 - `background` is `auto`, `opaque`, or `transparent`, for models that support choosing a background such as Nano Banana 3; use a transparent background with `png` or `webp` output
-- `output_format` is `png` (default), `jpeg`, or `webp`
-- `/v1/images/edits` and the Responses `image_generation` tool take the same fields, and the native Gemini API uses `imageConfig.aspectRatio`, `imageConfig.imageSize` (`512` to `8K`, or `auto` to let the model decide), `imageConfig.background`, and `responseFormat.image.mimeType` (`IMAGE_JPEG`, `IMAGE_PNG`)
+- `output_format` is `png` (default), `jpeg`, `webp`, `gif` (animated GIF with `frame_count` and `frame_duration_ms`, defaulting to `1K` when `size` and `quality` are omitted, falling back to single-frame GIF when the model returns one image), or `svg` (layered SVG vector output), and `complexity` sets the planning reasoning effort
+- `/v1/images/edits` and the Responses `image_generation` tool take the same fields, and the native Gemini API uses `imageConfig` (`aspectRatio`, `imageSize`, `background`, `task`, `imageOutputOptions`) and `responseFormat.image.mimeType` (`IMAGE_JPEG`, `IMAGE_PNG`)
 
 ### Video Generation
 
@@ -601,10 +601,12 @@ The model catalog follows AI Studio updates; clients read the current values fro
 | `gemini-3-pro-image` | Nano Banana Pro | Image | 131072 | 32768 |
 | `gemini-3.8-flash-tts` | Gemini 3.8 Flash TTS | Speech | 8192 | 16384 |
 | `gemini-3.8-flash-lite-tts` | Gemini 3.8 Flash Lite TTS | Speech | 8192 | 16384 |
+| `gemini-transcribe-1` | Gemini Transcribe 1 | Transcription | 1048576 | 262144 |
 | `gemini-3.5-transcribe` | Gemini 3.5 Transcribe | Transcription | 98304 | 32768 |
 | `lyria-3.5` | Lyria 3.5 | Music | 1048576 | 65536 |
 | `lyria-3-pro-preview` | Lyria 3 Pro Preview | Music | 1048576 | 65536 |
 | `gemini-3.8-live` | Gemini 3.8 Live | Live | 131072 | 65536 |
+| `gemini-transcribe-live-1` | Gemini Transcribe Live 1 | Live transcription | 32768 | 8192 |
 | `gemini-3.5-live-translate-preview` | Gemini 3.5 Live Translate Preview | Live translation | 16384 | 32768 |
 
 The catalog also includes `-latest` aliases, Robotics-ER, the Gemini 3 series, earlier image, TTS, and Live models, `-search` variants of text and image models with Google Search turned on, and the Build channel's `-build` models. Models open only to paid API keys (such as Genie 4, `genie-4`) cannot be called by this service; the admin model catalog marks them "Paid API key only" and the public catalog does not list them.
@@ -687,11 +689,11 @@ Process environment variables override the same keys in `.env`, and those settin
 | `PROXY` | empty | HTTP, HTTPS, or SOCKS5 proxy used by Chrome import, login, and accounts without an override; separate several proxies with commas to form a proxy pool; the system proxy is used when empty |
 | `INIT_TIMEOUT` | `2m` | Per-account WAA initialization timeout |
 | `REQUEST_TIMEOUT` | `30m` | Longest time upstream may send no data, counted from the start of the request until the first data too; requests that upstream is still streaming have no total time limit |
-| `WARM_WORKER_LIMIT` | `10`, `5` with Camoufox | Number of resident prewarmed accounts |
+| `WARM_WORKER_LIMIT` | `10`, `5` with Camoufox | Number of resident prewarmed accounts; `0` starts workers on demand on the first request |
 | `MAX_ACTIVE_WORKERS` | `20`, `10` with Camoufox | Maximum workers active during peak load |
-| `WARM_STARTUP_CONCURRENCY` | `5` | Camoufox workers cold-started concurrently during on-demand scaling; prewarming starts workers one at a time; unlimited with `WAA_BACKEND=spidermonkey` |
+| `WARM_STARTUP_CONCURRENCY` | `5` | Camoufox workers started concurrently during prewarming and on-demand scaling (local preparation runs in parallel, page navigation is staggered per egress and parallel across egresses); unlimited with `WAA_BACKEND=spidermonkey` |
 | `PER_ACCOUNT_CONCURRENCY` | `2` | Concurrent requests allowed per account |
-| `ROUTING_STRATEGY` | `round-robin` | `round-robin` rotates accounts; `fill-first` reuses the first available account |
+| `ROUTING_STRATEGY` | `round-robin` | `round-robin` rotates across available accounts by least-recently-used (attachments do not pin an account); `fill-first` reuses accounts in order |
 | `ACCOUNT_ORDER` | empty | Accounts `fill-first` uses in order, comma-separated; unlisted accounts follow in ID order. Also adjustable on the Settings page |
 | `MAX_ACCOUNT_SWITCHES` | `3` | How many times a request moves to another account after a non-quota upstream error such as 403 or 5xx; `0` disables switching |
 | `ACCOUNT_SWITCH_INTERVAL` | `off` | Minimum wait in seconds from a failed account attempt before the next account sends any request to Google; `off` disables waiting |
@@ -723,6 +725,8 @@ Process environment variables override the same keys in `.env`, and those settin
 | `FIRST_EVENT_HEDGE_MODELS` | `gemini-4-argon` | Comma-separated model IDs that get backup requests; backup requests also count against account quota |
 | `FIRST_EVENT_TIMEOUT` | `off` | Longest time a single attempt waits for its first upstream event after taking an account before cancelling and switching accounts; `off` or a positive integer in seconds |
 | `WAA_BACKEND` | `spidermonkey` | Where WAA runs: `spidermonkey` or `camoufox` |
+| `CAMOUFOX_HEADED` | `false` | Camoufox backend only: `true` opens real visible browser windows for workers to inspect pages live and troubleshoot; falls back to headless with a log notice when no graphical display is available (headless Linux or Docker) |
+| `CAMOUFOX_BROWSER_MODE` | `isolated` | Camoufox backend only: `isolated` runs one browser per account (default); `shared` runs multiple accounts isolated in one shared browser (faster startup and lower memory with 3+ accounts, slower responses when multiple requests run at the same time); always runs `isolated` while `CAMOUFOX_HEADED=true` |
 | `MEDIA_OUTPUT` | `inline` | How Chat Completions and Messages include generated images and audio: `inline` or `url` |
 | `MEDIA_BASE_URL` | empty | Service address used in media URLs, such as `https://ai.example.com`; empty uses the address of each request and follows `X-Forwarded-Proto` behind a reverse proxy |
 
@@ -757,7 +761,7 @@ Notes:
 
 The service loads every account from `AISTUDIO_AUTH_STATES`. Four settings control capacity, and saving them in the console applies them to scheduling right away:
 
-- `WARM_WORKER_LIMIT`: the resident warm pool; raising it prewarms more
+- `WARM_WORKER_LIMIT`: the resident warm pool (`0` starts workers on demand); raising it prewarms more
 - `MAX_ACTIVE_WORKERS`: the peak worker count; lowering it closes the extra idle workers
 - `WARM_STARTUP_CONCURRENCY`: how many Camoufox workers cold-start at once
 - `PER_ACCOUNT_CONCURRENCY`: request slots per account

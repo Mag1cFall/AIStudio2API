@@ -14,7 +14,6 @@ let stream: MediaStream | undefined
 // disposed 表示组件已卸载，授权返回后不再打开预览
 let disposed = false
 
-// start 打开摄像头预览，没有权限时提示
 async function start(): Promise<void> {
   let next: MediaStream
   try {
@@ -33,7 +32,6 @@ async function start(): Promise<void> {
   video.value!.srcObject = stream
 }
 
-// capture 拍下当前画面为 JPEG 并关闭预览
 async function capture(): Promise<void> {
   const element = video.value!
   const canvas = document.createElement('canvas')
@@ -47,7 +45,6 @@ async function capture(): Promise<void> {
   open.value = false
 }
 
-// stopStream 关闭摄像头
 function stopStream(): void {
   stream?.getTracks().forEach((track) => track.stop())
   stream = undefined

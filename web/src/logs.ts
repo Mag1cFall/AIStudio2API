@@ -8,7 +8,6 @@ export interface LogRow {
   stage?: LogStage
 }
 
-// LogStageState 是分阶段运行日志的进行状态
 export type LogStageState = 'running' | 'completed' | 'failed' | 'cancelled'
 
 // LogStage 是同一来源分阶段运行日志合并后的进度，steps 为 0 表示阶段没有编号的步骤
@@ -19,14 +18,12 @@ interface LogStage {
   state: LogStageState
 }
 
-// StageRow 是带阶段进度的日志行
 type StageRow = LogRow & { stage: LogStage }
 
 // entryKeys 为非请求日志分配不随数组截断变化的行标识
 const entryKeys = new WeakMap<AdminLog, string>()
 let nextEntryKey = 0
 
-// entryKey 返回日志对象的稳定行标识
 function entryKey(entry: AdminLog): string {
   let key = entryKeys.get(entry)
   if (key === undefined) {
@@ -94,12 +91,10 @@ export function prettyBody(text: string): string {
   }
 }
 
-// byteLength 返回文本的 UTF-8 字节数
 export function byteLength(text: string): number {
   return new TextEncoder().encode(text).length
 }
 
-// logField 返回日志中指定字段的取值
 export function logField(entry: AdminLog, key: string): string | undefined {
   return entry.fields?.find((field) => field.key === key)?.value
 }
@@ -212,10 +207,8 @@ export function isBlockField(field: LogField): boolean {
   return blockFieldKeys.has(field.key)
 }
 
-// levelRanks 是日志级别的严重程度
 const levelRanks: Record<AdminLog['level'], number> = { INFO: 1, WARN: 2, ERROR: 3 }
 
-// severerLevel 返回两个日志级别中更严重的一个
 function severerLevel(current: AdminLog['level'], next: AdminLog['level']): AdminLog['level'] {
   return levelRanks[next] > levelRanks[current] ? next : current
 }

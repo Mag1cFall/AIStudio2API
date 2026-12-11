@@ -9,7 +9,7 @@ import (
 	"github.com/Mag1cFall/AIStudio2API/internal/api"
 )
 
-// Embed 跟踪 Build 通道 embedding 使用的账户、通道与输入 token
+// Embed 调度 Build 通道账户执行 embedding，登记活动请求、访问日志与 WAA 恢复回调（见 docs/protocol.md「Embeddings」）
 func (service *trackedService) Embed(ctx context.Context, request aistudio.EmbeddingRequest) (aistudio.EmbeddingResult, error) {
 	request.Model = service.mappedModel(request.Model)
 	api.SetAccessLogTarget(ctx, request.Model, "")
@@ -99,7 +99,7 @@ func (service *trackedService) embeddingCandidates(ctx context.Context, modelID 
 	return candidates, nil
 }
 
-// Embed 由当前生成服务执行 embedding
+// Embed 持 manager.mu 读锁将 embedding 请求转发给当前生成服务
 func (manager *runtimeManager) Embed(ctx context.Context, request aistudio.EmbeddingRequest) (aistudio.EmbeddingResult, error) {
 	manager.mu.RLock()
 	defer manager.mu.RUnlock()

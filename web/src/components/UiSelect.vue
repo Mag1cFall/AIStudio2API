@@ -8,7 +8,6 @@ interface SelectOption {
   title: string
 }
 
-// vnodeText 拼接 option 子节点中的文本
 function vnodeText(children: unknown): string {
   if (typeof children === 'string') return children
   if (Array.isArray(children))
@@ -63,7 +62,6 @@ export function keepSelected<T extends string>(values: T[], selected: string, al
     : [...values, selected as T]
 }
 
-// selectTriggerClass 是下拉框触发器的公共样式
 export const selectTriggerClass =
   'group flex items-center justify-between gap-2 text-left transition-colors hover:border-gray-600 data-[state=open]:border-blue-500 disabled:opacity-60'
 

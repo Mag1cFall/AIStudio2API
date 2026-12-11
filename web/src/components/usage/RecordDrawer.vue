@@ -85,7 +85,6 @@ const summary = computed(() => {
 
 let copyTimer: number | undefined
 
-// copy 复制文本并短暂显示已复制
 async function copy(kind: string, text: string): Promise<void> {
   if (!(await copyText(text))) return
   copied.value = kind

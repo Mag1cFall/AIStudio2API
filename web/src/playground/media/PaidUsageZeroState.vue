@@ -4,7 +4,6 @@ import { useI18n } from '@/i18n'
 import type { IconName } from '@/playground/ui/icons'
 import UiIcon from '@/playground/ui/UiIcon.vue'
 
-// Suggestion 是空态中的一张示例卡片：image 为卡片图
 export interface Suggestion {
   image: string
   label: string
@@ -20,18 +19,15 @@ defineProps<{
 const emit = defineEmits<{ select: [item: Suggestion] }>()
 const { t } = useI18n()
 
-// gallery 为示例卡片的容器，内容超出时显示左右滚动按钮
 const gallery = ref<HTMLElement>()
 const scroll = reactive({ left: false, right: false })
 
-// updateScroll 按滚动位置决定是否显示左右滚动按钮
 function updateScroll(): void {
   const node = gallery.value!
   scroll.left = node.scrollLeft > 0
   scroll.right = node.scrollLeft + node.clientWidth < node.scrollWidth - 1
 }
 
-// scrollGallery 向左或向右滚动一张卡片
 function scrollGallery(direction: 1 | -1): void {
   gallery.value!.scrollBy({ left: direction * 178, behavior: 'smooth' })
 }

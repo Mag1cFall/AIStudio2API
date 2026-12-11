@@ -7,10 +7,8 @@ import (
 	whatwgurl "github.com/nationallibraryofnorway/whatwg-url/url"
 )
 
-// urlParser 按 WHATWG URL 标准解析地址
 var urlParser = whatwgurl.NewParser()
 
-// urlRecord 返回 URL 接口各属性的取值
 func urlRecord(address *whatwgurl.Url) map[string]any {
 	return map[string]any{
 		"href": address.Href(false), "origin": urlOrigin(address), "protocol": address.Protocol(),
@@ -20,7 +18,7 @@ func urlRecord(address *whatwgurl.Url) map[string]any {
 	}
 }
 
-// urlOrigin 按 WHATWG URL 标准返回地址的源，不透明源为 null
+// urlOrigin 按 WHATWG URL 标准返回地址的源，不透明源返回 "null"
 func urlOrigin(address *whatwgurl.Url) string {
 	switch address.Scheme() {
 	case "http", "https", "ws", "wss", "ftp":
@@ -82,7 +80,6 @@ func updateURL(href, field, value string) map[string]any {
 	return urlRecord(address)
 }
 
-// randomUUID 返回版本 4 的随机 UUID
 func randomUUID() string {
 	var value [16]byte
 	_, _ = cryptorand.Read(value[:])

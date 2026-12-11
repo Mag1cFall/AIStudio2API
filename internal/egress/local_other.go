@@ -9,7 +9,6 @@ import (
 	"time"
 )
 
-// localLocale 返回当前用户的系统语言
 func localLocale() string {
 	for _, name := range []string{"LC_ALL", "LC_MESSAGES", "LANG"} {
 		if locale := normalizeSystemLocale(os.Getenv(name)); locale != "" {
@@ -19,7 +18,6 @@ func localLocale() string {
 	return fallbackLocale
 }
 
-// localTimezone 返回当前用户的 IANA 时区
 func localTimezone() string {
 	if zone := normalizeSystemTimezone(os.Getenv("TZ")); zone != "" {
 		return zone
@@ -50,7 +48,6 @@ func normalizeSystemLocale(value string) string {
 	return strings.ReplaceAll(value, "_", "-")
 }
 
-// normalizeSystemTimezone 返回能加载的 IANA 时区名，不能加载时返回空串
 func normalizeSystemTimezone(value string) string {
 	value = strings.TrimSpace(strings.TrimPrefix(value, ":"))
 	if value == "" || value == "Local" {
@@ -62,7 +59,6 @@ func normalizeSystemTimezone(value string) string {
 	return value
 }
 
-// timezoneFromZoneinfoPath 从 zoneinfo 文件路径取出 IANA 时区名
 func timezoneFromZoneinfoPath(value string) string {
 	const marker = "/zoneinfo/"
 	index := strings.LastIndex(filepath.ToSlash(value), marker)

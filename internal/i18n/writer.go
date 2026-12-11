@@ -18,10 +18,8 @@ var (
 	Stderr = Writer(os.Stderr, Console)
 )
 
-// jsonString 匹配 JSON 日志行中的字符串字面量
 var jsonString = regexp.MustCompile(`"(?:[^"\\]|\\.)*"`)
 
-// writer 把每次写入的文字翻译为 locale 后写到 out
 type writer struct {
 	out    io.Writer
 	locale string
@@ -55,7 +53,6 @@ func (current writer) Write(data []byte) (int, error) {
 	return len(data), nil
 }
 
-// jsonValue 翻译一个 JSON 字符串字面量并按不转义 HTML 的方式重新编码
 func (current writer) jsonValue(literal string) string {
 	var value string
 	json.Unmarshal([]byte(literal), &value)

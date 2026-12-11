@@ -9,7 +9,6 @@ const props = defineProps<{
   disabled?: boolean
   label: string
 }>()
-// fill 是当前值在滑轨上所占的比例，滑轨左段按它着色
 const fill = computed(
   () =>
     `${Math.min(100, Math.max(0, ((model.value - props.min) / (props.max - props.min)) * 100))}%`,
@@ -31,7 +30,8 @@ const fill = computed(
 </template>
 
 <style scoped>
-/* --slider-primary 与 --slider-surface-variant 为官网 mat-slider 所用的 --mat-sys-primary 与 --mat-sys-surface-variant */
+/* --slider-primary 与 --slider-surface-variant 对应官网 mat-slider 的
+ * --mat-sys-primary 与 --mat-sys-surface-variant */
 .ms-slider-input {
   --slider-primary: #777779;
   --slider-surface-variant: #e2e2e6;

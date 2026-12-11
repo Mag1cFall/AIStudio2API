@@ -11,7 +11,6 @@ import { renderMermaid } from './mermaid'
 const props = defineProps<{ code: string }>()
 const { t } = useI18n()
 const { theme } = useTheme()
-// diagram 是渲染完成的图的 data URL，渲染失败或未完成时为空
 const diagram = ref('')
 const showCode = ref(false)
 const expanded = ref(true)
@@ -30,7 +29,6 @@ const darkColors = {
   border: '#424242',
 }
 
-// render 在 Worker 中用 beautiful-mermaid 把源码渲染为与官网相同的 SVG 图片
 async function render(): Promise<void> {
   const current = ++version
   const svg = await renderMermaid({
@@ -60,9 +58,6 @@ const fullscreenLabel = computed(() =>
   fullscreen.value ? t('pg.exitFullscreen') : t('pg.diagramFullscreen'),
 )
 
-// copy 把图的源码复制到剪贴板
-
-// onKeydown 全屏时按 Esc 退出
 function onKeydown(event: KeyboardEvent): void {
   if (event.key === 'Escape') fullscreen.value = false
 }

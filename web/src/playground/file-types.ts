@@ -1,4 +1,4 @@
-// extensionMIME 与官网一致：浏览器没有给出类型的文件按扩展名取的 MIME
+// extensionMIME 浏览器没有给出类型时按扩展名取的 MIME，包含官网扩展名表与后端支持的图片格式
 const extensionMIME: Record<string, string> = {
   csv: 'text/csv',
   txt: 'text/plain',
@@ -6,7 +6,41 @@ const extensionMIME: Record<string, string> = {
   htm: 'text/html',
   css: 'text/css',
   xml: 'text/xml',
+  apng: 'image/png',
+  arw: 'image/x-sony-arw',
+  avif: 'image/avif',
+  bmp: 'image/bmp',
+  cr2: 'image/x-canon-cr2',
+  cr3: 'image/x-canon-cr3',
+  dng: 'image/x-adobe-dng',
+  gif: 'image/gif',
+  heic: 'image/heic',
+  heif: 'image/heif',
+  ico: 'image/x-icon',
+  j2k: 'image/jp2',
+  jp2: 'image/jp2',
+  jpeg: 'image/jpeg',
+  jpg: 'image/jpeg',
+  jxl: 'image/jxl',
+  mpo: 'image/jpeg',
+  nef: 'image/x-nikon-nef',
+  orf: 'image/x-olympus-orf',
+  pbm: 'image/x-portable-pixmap',
+  pef: 'image/x-pentax-pef',
+  pgm: 'image/x-portable-pixmap',
+  png: 'image/png',
+  pnm: 'image/x-portable-pixmap',
+  ppm: 'image/x-portable-pixmap',
+  psb: 'image/vnd.adobe.photoshop',
+  psd: 'image/vnd.adobe.photoshop',
+  raf: 'image/x-fuji-raf',
+  rw2: 'image/x-panasonic-rw2',
+  srw: 'image/x-samsung-srw',
   svg: 'image/svg+xml',
+  tga: 'image/x-tga',
+  tif: 'image/tiff',
+  tiff: 'image/tiff',
+  webp: 'image/webp',
   rtf: 'text/rtf',
   pdf: 'application/pdf',
   hwp: 'application/hwp',
@@ -54,12 +88,22 @@ const textExtensions = new Set(
   ),
 )
 
-// fileMIME 与官网 _.Bo 一致：取浏览器给出的类型，没有时按扩展名取，代码与文本文件为 text/plain，其余为 application/octet-stream
+// imageAccept 供图片选择框使用的 accept 值，包含 image/* 与 extensionMIME 中的图片扩展名
+export const imageAccept = [
+  'image/*',
+  ...Object.entries(extensionMIME)
+    .filter(([, mime]) => mime.startsWith('image/'))
+    .map(([ext]) => `.${ext}`),
+].join(',')
+
+// fileMIME 取浏览器给出的类型，浏览器给出非 image/* 但扩展名表为 image/* 时优先扩展名表，没有类型时按扩展名表或文本扩展名判断
 export function fileMIME(file: File): string {
   const extension = file.name.split('.').pop()!.toLowerCase()
+  const byExtension = extensionMIME[extension]
+  if (byExtension?.startsWith('image/') && !file.type.startsWith('image/')) return byExtension
   return (
     file.type ||
-    extensionMIME[extension] ||
+    byExtension ||
     (textExtensions.has(extension) ? 'text/plain' : 'application/octet-stream')
   )
 }

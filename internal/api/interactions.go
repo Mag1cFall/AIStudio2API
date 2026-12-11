@@ -16,7 +16,7 @@ import (
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
 )
 
-// handleInteraction 将公开 Interactions 请求接入规范生成流程
+// handleInteraction 处理 Interactions 创建请求，支持流式、非流式、后台执行及前序交互续接
 func (s *server) handleInteraction(w http.ResponseWriter, r *http.Request) {
 	var request interactionRequest
 	if err := decodeJSON(r, &request); err != nil {
@@ -206,7 +206,8 @@ func (s *server) handleInteraction(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// endBackgroundInteraction 在后台交互结束时把仍为 in_progress 的记录保存为终态：被取消时为 cancelled，其他情况为 failed；带 webhook_config 时发送终态事件，failure 为后台请求失败时写出的 Gemini 错误
+// endBackgroundInteraction 在后台交互退出时兜底落盘终态，配置 webhook_config 时投递终态事件
+// 仍为 in_progress 的记录在上下文取消时记为 cancelled、其余记为 failed，failure 为失败时写出的 Gemini 错误正文
 func (s *server) endBackgroundInteraction(ctx context.Context, request interactionRequest, generate aistudio.GenerateRequest, previous responseHistory, current []aistudio.Content, created string, failure *bytes.Buffer) {
 	record, ok := s.responseStates.Interaction(generate.ID)
 	if !ok {
@@ -238,19 +239,17 @@ func (w discardResponseWriter) Header() http.Header            { return w.header
 func (w discardResponseWriter) Write(data []byte) (int, error) { return w.body.Write(data) }
 func (w discardResponseWriter) WriteHeader(int)                {}
 
-// convertedImageEvents 将编码不是 mimeType 的图片输出转码为 mimeType
+// convertedImageEvents 将图片输出按 mimeType 转码，SVG 与已匹配格式的原样返回
 func convertedImageEvents(ctx context.Context, events <-chan aistudio.Event, mimeType string) <-chan aistudio.Event {
 	converted := make(chan aistudio.Event)
+	format := outputImageFormat{MIME: mimeType}
 	go func() {
 		defer close(converted)
 		for event := range events {
-			if media := event.InlineData; event.Kind == aistudio.EventMedia && media != nil && strings.HasPrefix(media.MIME, "image/") {
-				converted, err := convertImage(*media, mimeType)
-				if err != nil {
-					event = aistudio.Event{Kind: aistudio.EventError, Err: err}
-				} else {
-					event.InlineData = &converted
-				}
+			if convertedEvent, err := convertImageEvent(event, format); err != nil {
+				event = aistudio.Event{Kind: aistudio.EventError, Err: err}
+			} else {
+				event = convertedEvent
 			}
 			select {
 			case converted <- event:
@@ -271,7 +270,7 @@ func validateInteractionResult(audioExpected bool, result generationResult) erro
 	return err
 }
 
-// resolveInteractionResults 从完整调用历史补齐函数结果名称
+// resolveInteractionResults 校验函数结果与前序调用匹配，并补齐缺失的函数名
 func resolveInteractionResults(contents []aistudio.Content) error {
 	calls := make(map[string]string)
 	for _, content := range contents {
@@ -357,7 +356,6 @@ func interactionGroundingToolCount(events []aistudio.Event) []map[string]any {
 	return counts
 }
 
-// interactionModalityTokens 把 Gemini 模态细分转换为 Interactions 的 {modality,tokens}
 func interactionModalityTokens(counts []aistudio.ModalityTokenCount) []map[string]any {
 	items := make([]map[string]any, 0, len(counts))
 	for _, count := range counts {

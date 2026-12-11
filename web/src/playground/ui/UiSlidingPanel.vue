@@ -13,7 +13,6 @@ import { reducedMotion } from '@/motion'
 import UiIcon from './UiIcon.vue'
 
 const open = defineModel<boolean>('open', { required: true })
-// back 表示标题前显示返回按钮，点按时发出 back
 const props = withDefaults(defineProps<{ title: string; width?: string; back?: boolean }>(), {
   width: '550px',
   back: false,
@@ -35,7 +34,6 @@ let resizeSeq = 0
 let resizeAnims: Animation[] = []
 let exitResetTimer = 0
 
-// cancelResize 结束进行中的宽度合成动画并同步目标宽度
 function cancelResize(): void {
   window.clearTimeout(exitResetTimer)
   resizeSeq++
@@ -158,7 +156,6 @@ watch(
 
 onBeforeUnmount(cancelResize)
 
-// focusInitial 打开面板时把焦点交给内容中带 autofocus 的元素，没有时保留默认的首个可聚焦元素
 function focusInitial(event: Event): void {
   const field = (event.target as HTMLElement).querySelector<HTMLElement>('[autofocus]')
   if (!field) return

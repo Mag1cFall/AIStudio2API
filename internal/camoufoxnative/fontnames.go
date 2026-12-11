@@ -12,10 +12,10 @@ import (
 	"unicode/utf16"
 )
 
-// substituteFontsMu 串行化字体目录的替换名写入
+// substituteFontsMu 保护 substituteFontDirectories 并串行化字体文件的重写
 var substituteFontsMu sync.Mutex
 
-// substituteFontDirectories 为本进程已补入替换名的字体目录
+// substituteFontDirectories 记录本进程已完成替换名补齐的字体目录
 var substituteFontDirectories = map[string]bool{}
 
 // substitutePostScriptSuffix 为补入替换名的字体 PostScript 名后缀，使其不与 macOS 系统中的同名字体重名
@@ -115,7 +115,7 @@ func parseFontNames(table []byte) ([]fontNameRecord, []byte) {
 	return records, table[binary.BigEndian.Uint16(table[4:]):]
 }
 
-// fontFamilyNames 返回 Windows 平台英文字体族名与全部 Windows 平台字体族名
+// fontFamilyNames 提取 Windows Unicode 平台（3/1）的字体族名（nameID=1），返回 en-US（0x0409）主名与全部族名
 func fontFamilyNames(table []byte) (string, []string) {
 	records, storage := parseFontNames(table)
 	var family string
@@ -138,7 +138,8 @@ func fontFamilyNames(table []byte) (string, []string) {
 	return family, names
 }
 
-// rewriteFontNames 为字体文件补入 Windows 平台字体族名记录，语言取未使用的自定义语言 ID，PostScript 名加 substitutePostScriptSuffix，并更新校验和
+// rewriteFontNames 重写 sfnt 字体文件的 name 表并更新各表与 head.checkSumAdjustment（0xB1B0AFBA - 全文件校验和）
+// 为 PostScript 名（nameID=6）追加 substitutePostScriptSuffix，并用 0x0200 起的未使用语言 ID 追加 Windows 族名（3/1/1）
 func rewriteFontNames(path string, names []string) error {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -242,7 +243,6 @@ func rewriteFontNames(path string, names []string) error {
 	return nil
 }
 
-// utf16BigEndian 返回 name 表中 Unicode 与 Windows 平台使用的 UTF-16BE 编码
 func utf16BigEndian(text string) []byte {
 	var encoded []byte
 	for _, unit := range utf16.Encode([]rune(text)) {

@@ -1,7 +1,6 @@
 package api
 
 import (
-	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
@@ -27,7 +26,8 @@ type mediaOutput struct {
 	store *mediaStore
 }
 
-// mediaStore 是按内容命名保存生成媒体的目录，总量超过 limit 字节时删除最久未使用的文件
+// mediaStore 按内容 SHA-256 命名保存生成媒体，总大小超过 limit 字节时按修改时间从旧到新回收
+// mu 仅串行化 trim 目录扫描与删除，文件写入与时间戳刷新直接操作文件系统
 type mediaStore struct {
 	dir   string
 	limit int64
@@ -71,7 +71,6 @@ func (store *mediaStore) touch(name string) {
 	}
 }
 
-// trim 在目录总量超过上限时按使用时间从旧到新删除文件，直到总量不超过上限
 func (store *mediaStore) trim() error {
 	store.mu.Lock()
 	defer store.mu.Unlock()
@@ -113,18 +112,18 @@ func (store *mediaStore) trim() error {
 	return removeErr
 }
 
-// mediaExtensions 是常见媒体类型的文件扩展名
 var mediaExtensions = map[string]string{
-	"image/jpeg": ".jpg",
-	"image/png":  ".png",
-	"image/webp": ".webp",
-	"audio/mpeg": ".mp3",
-	"audio/wav":  ".wav",
-	"video/mp4":  ".mp4",
+	"image/jpeg":    ".jpg",
+	"image/png":     ".png",
+	"image/webp":    ".webp",
+	"image/gif":     ".gif",
+	"image/svg+xml": ".svg",
+	"audio/mpeg":    ".mp3",
+	"audio/wav":     ".wav",
+	"video/mp4":     ".mp4",
 }
 
-// mediaTypes 是保存的图片文件扩展名对应的媒体类型
-var mediaTypes = map[string]string{".jpg": "image/jpeg", ".png": "image/png", ".webp": "image/webp"}
+var mediaTypes = map[string]string{".jpg": "image/jpeg", ".png": "image/png", ".webp": "image/webp", ".gif": "image/gif", ".svg": "image/svg+xml"}
 
 // mediaOutputFor 按当前设置与请求地址返回本次请求的媒体输出方式
 func (s *server) mediaOutputFor(r *http.Request) mediaOutput {
@@ -141,15 +140,13 @@ func (s *server) mediaOutputFor(r *http.Request) mediaOutput {
 	return mediaOutput{base: strings.TrimRight(base, "/"), store: s.media}
 }
 
-// save 在 URL 模式下把带内容的媒体写入媒体目录
 func (output mediaOutput) save(media aistudio.Blob) error {
-	if output.base == "" || len(media.Data) == 0 {
+	if output.base == "" || media.Empty() {
 		return nil
 	}
-	return output.store.save(mediaFileName(media), media.Data)
+	return output.store.save(mediaFileName(media), media.Bytes())
 }
 
-// saveEvents 保存事件中的全部媒体
 func (output mediaOutput) saveEvents(events []aistudio.Event) error {
 	for _, event := range events {
 		if event.Kind == aistudio.EventMedia && event.InlineData != nil {
@@ -166,9 +163,12 @@ func (output mediaOutput) markdown(part aistudio.Part) string {
 	var mimeType, url string
 	switch {
 	case part.InlineData != nil:
-		mimeType, url = part.InlineData.MIME, "data:"+part.InlineData.MIME+";base64,"+base64.StdEncoding.EncodeToString(part.InlineData.Data)
 		if output.base != "" {
-			url = output.base + "/media/" + mediaFileName(*part.InlineData)
+			mimeType, url = part.InlineData.MIME, output.base+"/media/"+mediaFileName(*part.InlineData)
+		} else if raw := part.InlineData.RawBase64(); raw != nil {
+			mimeType, url = part.InlineData.MIME, "data:"+part.InlineData.MIME+";base64,"+string(raw)
+		} else {
+			mimeType, url = part.InlineData.MIME, "data:"+part.InlineData.MIME+";base64,"+base64.StdEncoding.EncodeToString(part.InlineData.Bytes())
 		}
 	case part.ExternalMedia != nil:
 		mimeType, url = part.ExternalMedia.MIME, part.ExternalMedia.URL
@@ -181,9 +181,9 @@ func (output mediaOutput) markdown(part aistudio.Part) string {
 	return fmt.Sprintf("[media](%s)", url)
 }
 
-// mediaFileName 返回按媒体内容命名的文件名
+// mediaFileName 生成 "<sha256><扩展名>" 文件名，未知 MIME 使用 .bin
 func mediaFileName(media aistudio.Blob) string {
-	sum := sha256.Sum256(media.Data)
+	sum := media.SHA256()
 	extension := ".bin"
 	mimeType, _, _ := strings.Cut(media.MIME, ";")
 	if value, ok := mediaExtensions[strings.ToLower(strings.TrimSpace(mimeType))]; ok {
@@ -199,7 +199,7 @@ func (s *server) handleMedia(w http.ResponseWriter, r *http.Request) {
 	s.media.touch(r.PathValue("file"))
 }
 
-// mediaLinkPattern 匹配正文中指向本服务媒体目录的 Markdown 图片
+// mediaLinkPattern 匹配正文中指向本服务 /media/ 的 64 位十六进制 jpg/png/webp Markdown 图片
 var mediaLinkPattern = regexp.MustCompile(`!\[[^\]]*\]\(https?://[^\s)]+/media/([0-9a-f]{64}(\.(?:jpg|png|webp)))\)`)
 
 // restoreMediaLinks 把 assistant 正文中指向本服务媒体目录的图片恢复为图片输入
@@ -224,7 +224,7 @@ func (s *server) restoreMediaLinks(contents []aistudio.Content) error {
 	return nil
 }
 
-// mediaLinkParts 把文本 Part 按其中已保存的媒体链接拆成文本与图片
+// mediaLinkParts 将非思考文本中的本地已存媒体链接拆为文本与内联图片，已回收的链接保持原文本
 func (s *server) mediaLinkParts(part aistudio.Part) ([]aistudio.Part, error) {
 	if part.Text == "" || part.Thought {
 		return []aistudio.Part{part}, nil

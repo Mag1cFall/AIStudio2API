@@ -10,7 +10,6 @@ import { modelMatches } from '../catalog'
 import { pageKindOf } from './kinds'
 import { requestTitle } from '../title'
 
-// MusicImage 是音乐提示中的参考图片
 interface MusicImage extends InlineImage {
   name: string
 }
@@ -22,10 +21,8 @@ interface MusicAudio {
   sample?: boolean
 }
 
-// MusicView 是音乐编辑器的视图：文字或分段编排
 export type MusicView = 'text' | 'composer'
 
-// SectionType 是分段编排中的段落类型
 export const sectionTypes = ['Intro', 'Verse', 'Chorus', 'Bridge', 'Outro', 'Build'] as const
 export type SectionType = (typeof sectionTypes)[number]
 
@@ -39,7 +36,7 @@ export const sectionLabels: Record<SectionType, TranslationKey> = {
   Build: 'pg.sectionBuild',
 }
 
-// MusicSection 是分段编排中的一段：类型、起止秒数、强度与描述
+// MusicSection 的起止时间单位为秒
 interface MusicSection {
   id: string
   type: SectionType
@@ -61,18 +58,15 @@ const { t } = useI18n()
 const sectionPattern =
   /\[(\d+:\d{2})\s*-\s*(\d+:\d{2})\]\s*(\w+):\s*Intensity:\s*(\d+)\/10\.[ ]*([\s\S]*?)(?=\s*\[\d+:\d{2}\s*-\s*\d+:\d{2}\]|$)/g
 
-// clock 把秒数写为 m:ss
 export function clock(seconds: number): string {
   return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`
 }
 
-// seconds 把 m:ss 解析为秒数
 export function seconds(value: string): number {
   const [minutes, rest] = value.split(':').map(Number)
   return minutes! * 60 + rest!
 }
 
-// serializeSections 与官网一致把分段写为提示词
 function serializeSections(sections: readonly MusicSection[]): string {
   return sections
     .map(
@@ -82,7 +76,6 @@ function serializeSections(sections: readonly MusicSection[]): string {
     .join('\n\n')
 }
 
-// parseSections 与官网一致从提示词解析分段，没有分段格式时返回 null
 function parseSections(text: string): MusicSection[] | null {
   const matches = [...text.matchAll(sectionPattern)]
   if (matches.length === 0) return null
@@ -113,7 +106,6 @@ function parseSections(text: string): MusicSection[] | null {
   return sections
 }
 
-// models 返回实时目录中的音乐模型
 function models(): Model[] {
   return useConsole().models.value.filter((model) => pageKindOf(model) === 'music')
 }
@@ -149,13 +141,11 @@ function ensureModel(requested?: string): void {
     state.model = (list.find((model) => model.id === defaultModel) ?? list[0])?.id ?? ''
 }
 
-// setAudio 替换播放栏音频并释放上一段生成结果
 function setAudio(audio: MusicAudio | undefined): void {
   if (state.audio?.url.startsWith('blob:')) URL.revokeObjectURL(state.audio.url)
   state.audio = audio
 }
 
-// edit 打开编辑器，可带示例提示词与示例音频
 function edit(prompt = '', sample?: MusicAudio): void {
   state.editing = true
   state.prompt = prompt
@@ -164,7 +154,6 @@ function edit(prompt = '', sample?: MusicAudio): void {
   setAudio(sample)
 }
 
-// newSession 回到空态
 function newSession(): void {
   controller?.abort()
   sessionEpoch++
@@ -193,13 +182,11 @@ function openComposer(): void {
     : []
 }
 
-// setView 切换文字与分段编排
 function setView(view: MusicView): void {
   if (view === 'composer') openComposer()
   else state.view = 'text'
 }
 
-// syncSections 把分段写回提示词
 function syncSections(): void {
   state.prompt = serializeSections(state.sections)
 }
@@ -227,7 +214,6 @@ function moveSection(from: number, to: number): void {
   syncSections()
 }
 
-// removeSection 删除一段
 function removeSection(index: number): void {
   state.sections.splice(index, 1)
   syncSections()
@@ -264,7 +250,6 @@ async function generateTitle(model: string, prompt: string): Promise<void> {
   if (title !== '') state.title = title
 }
 
-// run 生成音乐，结果放入播放栏，文字部分作为歌词与段落说明
 async function run(): Promise<void> {
   const model = currentModel.value
   if (state.running || model === undefined || state.prompt.trim() === '') return
@@ -294,12 +279,10 @@ async function run(): Promise<void> {
   }
 }
 
-// stop 停止当前生成
 function stop(): void {
   controller?.abort()
 }
 
-// useMusic 返回音乐页状态与操作
 export function useMusic() {
   return {
     state,

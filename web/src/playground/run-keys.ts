@@ -3,7 +3,6 @@ import { useI18n } from '@/i18n'
 import { mac, phone } from './platform'
 import { submitKey } from './shell/preferences'
 
-// commandKey 与 optionKey 是官网提示中的修饰键名称，Mac 上为 ⌘ 与 Option
 const commandKey = mac ? '⌘' : 'Ctrl'
 const optionKey = mac ? 'Option' : 'Alt'
 
@@ -24,7 +23,9 @@ export function appends(event: KeyboardEvent): boolean {
   return event.key === 'Enter' && event.altKey && !event.isComposing && !event.repeat
 }
 
-// submits 与官网 _.uT 一致：手机上不带修饰键的 Enter 换行，输入法组合、连按与追加不运行；Ctrl + Enter 模式下 Mac 用 ⌘、其他平台用 Ctrl 加 Enter 运行，Enter 模式下不带 Shift 与该修饰键的 Enter 运行
+// submits 与官网 _.uT 一致：
+// - 手机上不带修饰键的 Enter 换行，输入法组合、连按与追加快捷键不触发运行
+// - Ctrl+Enter 模式需按 ⌘/Ctrl+Enter；Enter 模式按不带 Shift 与 ⌘/Ctrl 的 Enter 运行
 export function submits(event: KeyboardEvent): boolean {
   const plain =
     event.key === 'Enter' && !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey

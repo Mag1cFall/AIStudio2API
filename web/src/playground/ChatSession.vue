@@ -25,12 +25,10 @@ const scroller = ref<HTMLElement>()
 const content = ref<HTMLElement>()
 const scrollbar = ref<InstanceType<typeof ItemsScrollbar>>()
 
-// streamingIndex 是正在生成的模型轮次下标
 const streamingIndex = computed(() => (session.running ? session.turns.length - 1 : -1))
 // renderBatch 是打开对话后每帧渲染的轮次数，长对话从末尾一批开始逐帧向前补齐，每帧翻倍到 maxRenderBatch
 let renderBatch = 1
 const maxRenderBatch = 12
-// firstShown 是已渲染的第一个轮次下标
 const firstShown = ref(0)
 let filling = 0
 let fillFrame = 0
@@ -42,7 +40,8 @@ function scheduleFill(first = false): void {
   fillFrame = requestAnimationFrame(() => (filling = window.setTimeout(() => void fill(first))))
 }
 
-// fill prepends batches from the end upward and preserves scrollTop when scrolled to the temporary top.
+// fill 从末尾向前逐批补齐轮次：首批等待代码字体就绪并填满首屏后滚到底部
+// 后续批次在用户已停止跟随且停在临时顶部（scrollTop <= 1）时补偿新增高度以保持视口稳定
 async function fill(first: boolean): Promise<void> {
   if (first) await document.fonts.load(codeFont).catch(() => [])
   const prevHeight = scroller.value?.scrollHeight ?? 0
@@ -65,7 +64,8 @@ async function fill(first: boolean): Promise<void> {
   }
   if (firstShown.value > 0) scheduleFill()
 }
-// detached 表示用户向上滚动后停止跟随，回到底部时恢复；lastTop 是判断向上滚动的基准位置，跟随时为自动跟随设定的位置，停止跟随后与向下滚动时为当前位置；lastHeight 是当时的可见高度
+// detached 表示用户向上滚动后停止自动跟随，回到底部时恢复
+// lastTop 为判断向上滚动的基准位置（跟随时取跟随目标，其余取当前位置），lastHeight 为当时的可见高度
 let detached = false
 let lastTop = 0
 let lastHeight = 0
@@ -93,7 +93,6 @@ const responseTurn = (index: number): boolean => {
     turn.parts.every((part) => part.functionResponse !== undefined)
   )
 }
-// responses 返回模型轮次之后紧跟的函数响应片段
 const responses = (index: number): Part[] | undefined =>
   responseTurn(index + 1) ? session.turns[index + 1]!.parts : undefined
 // scrollbarItems 与官网一致：每组连续的用户轮次一个导航点，提示为第一段文字的前 39 个字符
@@ -123,14 +122,14 @@ const scrollable = ref(false)
 const atBottom = ref(true)
 const userScrolling = ref(false)
 
-// measure records whether the conversation is scrollable and whether it sits at the bottom.
+// measure 更新对话是否可滚动以及是否处于底部（1px 误差内）
 function measure(): void {
   const element = scroller.value!
   scrollable.value = element.scrollHeight > element.clientHeight
   atBottom.value = element.scrollTop >= element.scrollHeight - element.clientHeight - 1
 }
 
-// follow scrolls to the bottom unless detached; force re-attaches.
+// follow 滚到底部；已解除自动跟随时跳过，force 为 true 时重新跟随
 function follow(force = false): void {
   const element = scroller.value
   if (!element) return
@@ -144,7 +143,7 @@ function follow(force = false): void {
   atBottom.value = true
 }
 
-// onScroll detaches auto-follow on any upward scroll including subpixel steps and re-attaches at bottom.
+// onScroll 在向上滚动超过 1 + grown（容忍子像素舍入与视口增高）时解除自动跟随，回到底部时恢复
 function onScroll(): void {
   const element = scroller.value!
   const max = element.scrollHeight - element.clientHeight
@@ -167,7 +166,6 @@ const resize = new ResizeObserver(() => {
   if (!content.value?.querySelector('.edit-textarea')) follow()
   measure()
 })
-// observe 观察对话内容与滚动容器的尺寸
 function observe(): void {
   resize.observe(content.value!)
   resize.observe(scroller.value!)

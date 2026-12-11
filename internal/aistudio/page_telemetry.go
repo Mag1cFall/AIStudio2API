@@ -24,11 +24,12 @@ const (
 	clearcutBeacon clearcutShape = iota
 	// clearcutPlain 是带 x-goog-authuser、不带凭据的 cors 上报，正文为 text/plain
 	clearcutPlain
-	// clearcutGzip 是凭据摘要放在 Authorization 头、带 x-goog-authuser 的 cors 上报，正文为 gzip 压缩的 application/binary
+	// clearcutGzip 是 Authorization 放凭据、带 x-goog-authuser 的 cors 上报，正文为 gzip application/binary
 	clearcutGzip
 )
 
-// sendClearcut 按官网页面的请求形状在后台发出一次 clearcut 上报；gzip 正文的界面元素日志批次在本页上一批的请求结束后才发出，按序号顺序到达
+// sendClearcut 按指定请求形状在后台发出一次 clearcut 上报，见 aistudio/waa/waa.md「与官网会话的差异」
+// clearcutGzip 批次经 elementsMu 链式等待上一批请求结束后再发出，保证按序到达
 func (runtime *goWAARuntime) sendClearcut(shape clearcutShape, body []byte) {
 	hashes, err := NewSigner().OriginHashes(runtime.cookies())
 	if err != nil {
@@ -78,7 +79,7 @@ func (runtime *goWAARuntime) sendClearcut(shape clearcutShape, body []byte) {
 				return
 			}
 		}
-		runtime.drain(runtime.do(withRequestClass(ctx, class), http.MethodPost, target, body, headers))
+		runtime.drainDiscard(runtime.do(withRequestClass(ctx, class), http.MethodPost, target, body, headers))
 	})
 	if !started && done != nil {
 		close(done)
@@ -90,7 +91,7 @@ func clearcutClient(locale string, label any, kind int) []any {
 	return []any{1, nil, nil, nil, nil, nil, nil, nil, nil, nil, []any{nil, nil, nil, nil, locale, nil, label, nil, nil, []any{kind, 0}}}
 }
 
-// clearcutEvent 返回官网页面上报中一个事件：0 为毫秒时间，7 为载荷，14 为本地时区相对 UTC 秒数的相反数，其余位置由调用方填写
+// clearcutEvent 返回官网上报事件数组：0-based 下标 0 为毫秒时间戳，7 为载荷，14 为时区相对 UTC 秒数相反数
 func clearcutEvent(size int, now time.Time, zone *time.Location, payload string) []any {
 	event := make([]any, size)
 	event[0] = now.UnixMilli()
@@ -109,7 +110,8 @@ type sourcePosition struct {
 	Column int `json:"column"`
 }
 
-// scriptLoaderPosition 返回官网前端主程序中第一个脚本加载调用 appendChild 的位置，Firefox 以它作为 BotGuard 解释器脚本 CSP 报告的行列号
+// scriptLoaderPosition 返回前端主程序首个脚本加载调用中 appendChild 的 1-based 行列号
+// 对齐 Firefox 的 BotGuard 解释器脚本 CSP 违规报告，见 aistudio/waa/waa.md「与官网会话的差异」
 func scriptLoaderPosition(bundle []byte) (sourcePosition, error) {
 	index := bytes.Index(bundle, []byte(scriptLoaderCall))
 	if index < 0 {
@@ -132,7 +134,8 @@ type cspReport struct {
 	loader sourcePosition
 }
 
-// body 返回解释器脚本 script 违规报告的正文与报告地址：策略按 Firefox 序列化为以 "; " 分隔的指令，report-uri 按文档地址解析为绝对地址
+// body 返回解释器脚本 script 违规报告的报告地址与正文
+// 策略按 Firefox 规则序列化为以 "; " 分隔的指令，report-uri 按文档地址解析为绝对地址
 func (report cspReport) body(script string) (string, []byte, error) {
 	base, err := url.Parse(report.document)
 	if err != nil {
@@ -165,7 +168,7 @@ func (report cspReport) body(script string) (string, []byte, error) {
 	return target, []byte(encoded), err
 }
 
-// sendScriptReport 像 Firefox 一样以不带凭据的匿名请求发出解释器脚本的 CSP 违规报告；策略缺失或校验失败时跳过不发送
+// sendScriptReport 以匿名请求在后台发出解释器脚本的 CSP 违规报告，策略缺失或无效时跳过
 func (runtime *goWAARuntime) sendScriptReport(script string) {
 	target, body, err := runtime.scriptReport.body(script)
 	if err != nil || target == "" {
@@ -182,7 +185,7 @@ func (runtime *goWAARuntime) sendScriptReport(script string) {
 	runtime.startBackground(nil, func(bg context.Context) {
 		ctx, cancel := context.WithTimeout(withRequestClass(bg, requestClass{anonymous: true}), time.Minute)
 		defer cancel()
-		runtime.drain(runtime.do(ctx, http.MethodPost, target, body, headers))
+		runtime.drainDiscard(runtime.do(ctx, http.MethodPost, target, body, headers))
 	})
 }
 
@@ -217,7 +220,8 @@ func wizMessage(value string) (json.RawMessage, error) {
 	return raw, nil
 }
 
-// parsePageTelemetry 读取官网页面 WIZ 数据中的构建标签（cfb2h）、实验 ID（goX6ee）、实验标记串（TSDtV）、1957 采样配置（UUFaWc）与客户端编号（S6lZl）
+// parsePageTelemetry 从页面 WIZ 数据提取 clearcut 上报字段与前端主程序 k 参数
+// 字段映射：cfb2h 构建标签、goX6ee 实验 ID、TSDtV 实验标记串、UUFaWc 1957 采样配置、S6lZl 客户端编号
 func parsePageTelemetry(body []byte, bundle string) (pageTelemetry, error) {
 	for _, match := range wizDataPattern.FindAllSubmatch(body, -1) {
 		var data struct {

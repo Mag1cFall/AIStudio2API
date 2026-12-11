@@ -21,7 +21,6 @@ const initial = computed(() => props.config?.default ?? 8000)
 const canDisable = computed(() => props.config?.can_disable ?? true)
 const thinking = computed(() => value.value !== 0 || !canDisable.value)
 const manual = computed(() => value.value > 0)
-// tip 在所选协议不能表达思考预算时附上原因
 const tip = (text: string) => (props.disabled ? props.disabledTip : text)
 const budgetTip = computed(() =>
   (min.value > 0 ? t('pg.thinkingBudgetMaxTip') : t('pg.thinkingBudgetTip')).replace(
@@ -30,7 +29,6 @@ const budgetTip = computed(() =>
   ),
 )
 
-// setBudget 把输入的预算限制在上下限之间的整数，设为 0 时关闭思考
 function setBudget(input: number): void {
   value.value = Math.min(Math.max(Math.round(input), min.value), max.value)
 }

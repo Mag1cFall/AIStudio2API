@@ -93,13 +93,11 @@ func Discover(chromeRoot string) ([]Account, error) {
 	return accounts, nil
 }
 
-// profileIdentity 为 Preferences.account_info 中的一个 Google 账号
 type profileIdentity struct {
 	Gaia  string `json:"gaia"`
 	Email string `json:"email"`
 }
 
-// profileIdentities 读取 Profile 内全部 Google 账号的 Gaia ID 与邮箱
 func profileIdentities(chromeRoot string, profile string) ([]profileIdentity, error) {
 	data, err := os.ReadFile(filepath.Join(chromeRoot, profile, "Preferences"))
 	if err != nil {
@@ -114,7 +112,6 @@ func profileIdentities(chromeRoot string, profile string) ([]profileIdentity, er
 	return preferences.Accounts, nil
 }
 
-// copyFile 把 src 复制为 dst
 func copyFile(src string, dst string) error {
 	in, err := os.Open(src)
 	if err != nil {
@@ -130,7 +127,8 @@ func copyFile(src string, dst string) error {
 	return err
 }
 
-// openWebData 把 Profile 的 Web Data 与其 WAL 日志复制到临时目录后只读打开
+// openWebData 将 Profile 的 Web Data 与 -wal 复制到临时目录后只读打开，避免与运行中的 Chrome 争锁
+// 调用方必须执行返回的 closeDatabase 以关闭句柄并删除临时目录
 func openWebData(chromeRoot string, profile string) (database *sql.DB, closeDatabase func(), err error) {
 	tempDir, err := os.MkdirTemp("", "aistudio2api-webdata-*")
 	if err != nil {
@@ -160,7 +158,6 @@ func openWebData(chromeRoot string, profile string) (database *sql.DB, closeData
 	}, nil
 }
 
-// tokenRecord 是 token_service 中一个账号的加密 refresh token 与 wrapped binding key
 type tokenRecord struct {
 	encryptedToken []byte
 	bindingKey     []byte
@@ -247,7 +244,6 @@ func splitNatural(value string) []string {
 	return append(parts, value[start:])
 }
 
-// isConnResetError 报告错误是否为对端重置或中止连接
 func isConnResetError(err error) bool {
 	return errors.Is(err, syscall.WSAECONNRESET) || errors.Is(err, syscall.WSAECONNABORTED) || errors.Is(err, syscall.ECONNRESET)
 }

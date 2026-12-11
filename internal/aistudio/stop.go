@@ -5,6 +5,9 @@ import (
 	"strings"
 )
 
+// stopSequenceMatcher 在流式文本中跨分片匹配停止序列
+// prefixes 按长度降序排列，write 将末尾命中的最长前缀暂存在 pending 中避免提前吐出
+// 同一起点命中多个停止序列时优先匹配较短序列
 type stopSequenceMatcher struct {
 	sequences []string
 	prefixes  []string
@@ -77,6 +80,7 @@ func (matcher *stopSequenceMatcher) flush() string {
 	return pending
 }
 
+// boundary 在非文本且非 usage 事件打断文本输出时刷出暂存前缀
 func (matcher *stopSequenceMatcher) boundary(kind EventKind) string {
 	if matcher == nil || kind == EventText || kind == EventUsage {
 		return ""

@@ -5,20 +5,17 @@ import UiDialog from '@/playground/ui/UiDialog.vue'
 import UiIcon from '@/playground/ui/UiIcon.vue'
 import { sampleCategories, sampleVideos, type SampleVideo } from './sample-media'
 
-// SampleSelection 是选中的一张示例图片地址或一个示例视频
 export type SampleSelection = { image: string } | { video: SampleVideo }
 
 const open = defineModel<boolean>('open', { required: true })
 const emit = defineEmits<{ select: [selection: SampleSelection] }>()
 const { t } = useI18n()
-// selected 与官网一致只保留一个选中项
 const selected = ref<SampleSelection>()
 
 watch(open, (value) => {
   if (value) selected.value = undefined
 })
 
-// isSelected 返回该示例是否为选中项
 function isSelected(item: SampleSelection): boolean {
   const current = selected.value
   if (current === undefined) return false
@@ -27,7 +24,6 @@ function isSelected(item: SampleSelection): boolean {
     : 'video' in current && current.video.id === item.video.id
 }
 
-// add 把选中项加入输入框并关闭
 function add(): void {
   if (selected.value === undefined) return
   emit('select', selected.value)

@@ -116,7 +116,6 @@ type openAITool struct {
 
 var assistantImagePattern = regexp.MustCompile(`!\[[^\]]*\]\((data:image/[A-Za-z0-9.+-]+;base64,[A-Za-z0-9+/_=\r\n-]+)\)`)
 
-// openAIModelObject 投影列表与单模型共用的公开字段
 func openAIModelObject(model aistudio.Model) map[string]any {
 	item := map[string]any{
 		"id": model.ID, "object": "model", "created": 0, "owned_by": "google",
@@ -203,7 +202,6 @@ func (s *server) handleOpenAIModels(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, officialOrder("openai", map[string]any{"object": "list", "data": data}))
 }
 
-// handleOpenAIModel 返回实时目录中的单模型或协议化错误
 func (s *server) handleOpenAIModel(w http.ResponseWriter, r *http.Request) {
 	models, ok := s.publicModels(w, r)
 	if !ok {
@@ -604,7 +602,6 @@ type openAIBlock struct {
 	} `json:"input_audio"`
 }
 
-// openAIContentPart 映射内容块，并把图片与文件的 detail 写为媒体分辨率
 func openAIContentPart(block openAIBlock) (aistudio.Part, error) {
 	part, detail, err := openAIContentBlock(block)
 	if err != nil {
@@ -675,7 +672,7 @@ func openAIContentBlock(block openAIBlock) (aistudio.Part, string, error) {
 	}
 }
 
-// mediaURLBytes 零拷贝读取 image_url 或 video_url 的字符串值或 url 字段，并在对象含 detail 时一并返回
+// mediaURLBytes 读取 image_url 或 video_url 的字符串值或对象 url 字段，对象含 detail 时一并返回
 func mediaURLBytes(raw jsonSlice, field string) ([]byte, string, error) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
@@ -702,7 +699,7 @@ func mediaURLBytes(raw jsonSlice, field string) ([]byte, string, error) {
 	return nil, "", fmt.Errorf("%s must contain url", field)
 }
 
-// fileOrInlineBytes 零拷贝解析 data URL、外部媒体链接或普通文件引用，避免为大 Base64 分配字符串副本
+// fileOrInlineBytes 解析 data URL、外部媒体链接或普通文件引用
 func fileOrInlineBytes(raw []byte, name string) (aistudio.Part, error) {
 	if !bytes.HasPrefix(raw, []byte("data:")) {
 		value := string(raw)
@@ -722,6 +719,12 @@ func fileOrInlineBytes(raw []byte, name string) (aistudio.Part, error) {
 			return aistudio.Part{}, fmt.Errorf("data URL: %w", err)
 		}
 		metadata, data = mediaType, decoded
+	} else if bytes.EqualFold(bytes.TrimSpace(metadata), []byte("base64")) {
+		decoded, err := decodeBase64Bytes(encoded)
+		if err != nil {
+			return aistudio.Part{}, fmt.Errorf("data URL: %w", err)
+		}
+		metadata, data = nil, decoded
 	} else {
 		decoded, err := url.PathUnescape(string(encoded))
 		if err != nil {
@@ -729,12 +732,14 @@ func fileOrInlineBytes(raw []byte, name string) (aistudio.Part, error) {
 		}
 		data = []byte(decoded)
 	}
+	if len(data) == 0 {
+		return aistudio.Part{}, fmt.Errorf("data URL must not be empty")
+	}
 	mediaType, _, _ := mime.ParseMediaType(string(metadata))
 	mimeType, data := normalizeImagePayload(attachmentMIME(mediaType, name, data), data)
 	return aistudio.Part{InlineData: aistudio.NewBlob(mimeType, data), DisplayName: name}, nil
 }
 
-// fileDataBytes 零拷贝解析 data URL 或 base64 文件内容
 func fileDataBytes(raw []byte, name string) (aistudio.Part, error) {
 	if bytes.HasPrefix(raw, []byte("data:")) {
 		return fileOrInlineBytes(raw, name)
@@ -743,17 +748,23 @@ func fileDataBytes(raw []byte, name string) (aistudio.Part, error) {
 	if err != nil {
 		return aistudio.Part{}, fmt.Errorf("file_data: %w", err)
 	}
-	mimeType, data := normalizeImagePayload(detectMediaType(name, data), data)
+	if len(data) == 0 {
+		return aistudio.Part{}, fmt.Errorf("file_data must not be empty")
+	}
+	mimeType, data := normalizeImagePayload(attachmentMIME("", name, data), data)
 	return aistudio.Part{InlineData: aistudio.NewBlob(mimeType, data), DisplayName: name}, nil
 }
 
-// fileOrInlinePart 解析字符串形式的 data URL、外部媒体链接或普通文件引用
 func fileOrInlinePart(value string, name string) (aistudio.Part, error) {
 	return fileOrInlineBytes([]byte(value), name)
 }
 
-// detectMediaType 按内容前缀判断不带参数的 MIME，无法识别时依次按 FLAC 头、MPEG 音频帧头与扩展名判断
+// detectMediaType 返回不带参数的 MIME：先查图片魔数与 http.DetectContentType
+// 仍为 application/octet-stream 时再依次按 FLAC 头、MPEG 音频帧头与扩展名判断
 func detectMediaType(name string, data []byte) string {
+	if imageMIME := detectBinaryImageMIME(data, "", name); imageMIME != "" {
+		return imageMIME
+	}
 	detected, _, _ := mime.ParseMediaType(http.DetectContentType(data))
 	switch {
 	case detected == "application/ogg":
@@ -761,18 +772,21 @@ func detectMediaType(name string, data []byte) string {
 	case detected == "audio/wave":
 		return "audio/wav"
 	case detected != "application/octet-stream":
-		return detected
+		return canonicalImageMIME(detected)
 	case bytes.HasPrefix(data, []byte("fLaC")):
 		return "audio/flac"
 	case len(data) >= 2 && data[0] == 0xff && data[1]&0xe0 == 0xe0 && data[1]&0x06 != 0:
 		return "audio/mpeg"
 	}
 	extension := strings.ToLower(path.Ext(name))
+	if mediaType := imageExtensionTypes[extension]; mediaType != "" {
+		return mediaType
+	}
 	if mediaType := audioExtensionTypes[extension]; mediaType != "" {
 		return mediaType
 	}
 	if mediaType, _, err := mime.ParseMediaType(mime.TypeByExtension(extension)); err == nil {
-		return mediaType
+		return canonicalImageMIME(mediaType)
 	}
 	return detected
 }
@@ -783,6 +797,14 @@ func audioMIME(format string) string {
 		return "audio/mpeg"
 	case "wav":
 		return "audio/wav"
+	case "m4a":
+		return "audio/mp4"
+	case "aif":
+		return "audio/aiff"
+	case "oga":
+		return "audio/ogg"
+	case "pcm", "pcm16", "l16":
+		return "audio/l16"
 	default:
 		return "audio/" + strings.ToLower(format)
 	}
@@ -894,14 +916,14 @@ func openAIToolChoice(raw json.RawMessage) (aistudio.ToolConfig, []toolReference
 	return aistudio.ToolConfig{}, nil, fmt.Errorf("unsupported tool_choice type %q", object.Type)
 }
 
-// hostedGoogleTools 为托管工具类型对应的 Google 工具
 var hostedGoogleTools = map[string]string{
 	"web_search": "google_search", "web_search_2025_08_26": "google_search", "web_search_preview": "google_search",
 	"web_search_preview_2025_03_11": "google_search", "code_interpreter": "code_execution", "url_context": "url_context",
 	"google_maps": "google_maps", "image_search": "image_search",
 }
 
-// restrictAllowedTools 只保留 allowed_tools 引用的函数、托管工具对应的 Google 工具与 MCP 服务器，MCP 服务器只有带工具名的引用时只允许这些工具
+// restrictAllowedTools 只保留 allowed 引用的函数、托管 Google 工具与 MCP 服务器
+// 同一 MCP 服务器仅出现带工具名的引用时，只允许这些工具
 func restrictAllowedTools(tools aistudio.Tools, allowed []toolReference) aistudio.Tools {
 	names, google := make(map[string]bool), make(map[string]bool)
 	for _, reference := range allowed {
@@ -927,7 +949,8 @@ func restrictAllowedTools(tools aistudio.Tools, allowed []toolReference) aistudi
 	return tools
 }
 
-// restrictMCPServer 按 tool_choice 限定的 MCP 服务器与工具名裁剪 server，与 server.AllowedTools 取交集；服务器不被允许或交集为空时返回 false
+// restrictMCPServer 按 tool_choice 限定的 MCP 服务器与工具名裁剪 server
+// 与 server.AllowedTools 取交集；服务器不被允许或交集为空时返回 false
 func restrictMCPServer(server aistudio.MCPServer, restricted map[string][]string) (aistudio.MCPServer, bool) {
 	names, ok := restricted[server.Name]
 	if !ok {
@@ -1133,7 +1156,8 @@ func decodeStopSequences(raw json.RawMessage) ([]string, error) {
 	return normalizeStopSequences(multiple), nil
 }
 
-// describedSchema 把结构化输出格式的 description 写入 JSON Schema 顶层 description，Schema 自带的 description 接在其后，没有 Schema 时只含 description
+// describedSchema 把结构化输出格式的 description 写入 JSON Schema 顶层 description
+// Schema 自带 description 时空行接在其后，未提供 Schema 时只含 description
 func describedSchema(schema json.RawMessage, description string) (json.RawMessage, error) {
 	if description == "" {
 		return schema, nil
@@ -1152,7 +1176,6 @@ func describedSchema(schema json.RawMessage, description string) (json.RawMessag
 	return json.Marshal(object)
 }
 
-// systemSegments 把单段系统指令文本转为规范系统指令，空文本为 nil
 func systemSegments(text string) []string {
 	if text == "" {
 		return nil
@@ -1160,7 +1183,6 @@ func systemSegments(text string) []string {
 	return []string{text}
 }
 
-// normalizeStopSequences 删除不会形成停止条件的空字符串
 func normalizeStopSequences(values []string) []string {
 	var normalized []string
 	for _, value := range values {
@@ -1194,7 +1216,6 @@ func buildChatCompletion(id string, created int64, model string, results []gener
 	return response
 }
 
-// chatCompletionChoice 构造非流式响应中第 index 个 choice
 func chatCompletionChoice(index int, result generationResult, tools []openAITool, media mediaOutput) map[string]any {
 	rendered, spans := renderedContent(result.events, media)
 	content := any(rendered)
@@ -1236,20 +1257,15 @@ func (s *server) streamChatCompletion(w http.ResponseWriter, r *http.Request, re
 		return
 	}
 	w = stream
-	var writing sync.Mutex
-	write := func(index int, delta map[string]any, finish *string) error {
-		writing.Lock()
-		defer writing.Unlock()
-		return writeChatChunk(w, id, created, request.Model, index, delta, finish, request.StreamOptions.IncludeUsage)
-	}
+	writer := newChatStreamWriter(w, id, created, request.Model, request.StreamOptions.IncludeUsage)
 	for index := range choices.streams {
-		if err := write(index, map[string]any{"role": "assistant", "content": ""}, nil); err != nil {
+		if err := writer.write(index, map[string]any{"role": "assistant", "content": ""}, nil); err != nil {
 			return
 		}
 	}
 	format, _, _ := request.audioOutput()
 	results, err := choices.run(func(index int, stream eventStream) (generationResult, error) {
-		choice := &chatStreamChoice{server: s, tools: request.Tools, index: index, write: write, media: media, audioFormat: format, audioID: newID("audio")}
+		choice := &chatStreamChoice{server: s, tools: request.Tools, index: index, writer: writer, media: media, audioFormat: format, audioID: newID("audio")}
 		result, err := collectStreamEvents(choices.ctx, stream, choice.emit, false)
 		if err == nil {
 			err = choice.finishAudio(result)
@@ -1259,14 +1275,14 @@ func (s *server) streamChatCompletion(w http.ResponseWriter, r *http.Request, re
 		}
 		if len(result.citations) > 0 {
 			rendered, spans := renderedContent(result.events, media)
-			_ = write(index, map[string]any{"annotations": openAICitations(result.citations, rendered, spans)}, nil)
+			_ = writer.write(index, map[string]any{"annotations": openAICitations(result.citations, rendered, spans)}, nil)
 		}
 		finish := chatFinishReason(result, request.Tools)
 		finalDelta := map[string]any{}
 		if providerReason := providerFinishReason(result.finishReason); providerReason != "" {
 			finalDelta["provider_finish_reason"] = providerReason
 		}
-		return result, write(index, finalDelta, &finish)
+		return result, writer.write(index, finalDelta, &finish)
 	})
 	if err != nil {
 		choices.settle(r.Context())
@@ -1292,15 +1308,66 @@ func (s *server) streamChatCompletion(w http.ResponseWriter, r *http.Request, re
 	_ = writeSSEText(w, "[DONE]")
 }
 
-// chatStreamChoice 把一个 choice 的事件写成带 index 的 Chat chunk
+// chatStreamWriter 预编码 Chat SSE 帧不变前后缀并复用帧缓冲，供多 choice 并发写出增量帧
+// 约束：mu 串行化对 w 的写出并保护 scratch 复用；prefix、suffix 与其余字段初始化后只读
+type chatStreamWriter struct {
+	mu           sync.Mutex
+	w            http.ResponseWriter
+	id           string
+	created      int64
+	model        string
+	includeUsage bool
+	prefix       []byte
+	suffix       []byte
+	scratch      []byte
+}
+
+func newChatStreamWriter(w http.ResponseWriter, id string, created int64, model string, includeUsage bool) *chatStreamWriter {
+	prefix := make([]byte, 0, 128+len(id)+len(model))
+	prefix = append(prefix, `data: {"id":`...)
+	prefix = appendJSONString(prefix, id)
+	prefix = strconv.AppendInt(append(prefix, `,"object":"chat.completion.chunk","created":`...), created, 10)
+	prefix = appendJSONString(append(prefix, `,"model":`...), model)
+	prefix = append(prefix, `,"choices":[{"index":`...)
+	suffix := []byte("},\"finish_reason\":null}]}\n\n")
+	if includeUsage {
+		suffix = []byte("},\"finish_reason\":null}],\"usage\":null}\n\n")
+	}
+	return &chatStreamWriter{
+		w: w, id: id, created: created, model: model, includeUsage: includeUsage,
+		prefix: prefix, suffix: suffix, scratch: make([]byte, 0, 512),
+	}
+}
+
+func (cw *chatStreamWriter) writeDelta(index int, field, value string) error {
+	cw.mu.Lock()
+	defer cw.mu.Unlock()
+	buf := append(cw.scratch[:0], cw.prefix...)
+	buf = strconv.AppendInt(buf, int64(index), 10)
+	buf = append(buf, `,"delta":{"`...)
+	buf = append(buf, field...)
+	buf = append(buf, `":`...)
+	buf = appendJSONString(buf, value)
+	buf = append(buf, cw.suffix...)
+	cw.scratch = buf
+	return writeSSEFrame(cw.w, buf)
+}
+
+func (cw *chatStreamWriter) write(index int, delta map[string]any, finish *string) error {
+	cw.mu.Lock()
+	defer cw.mu.Unlock()
+	return writeChatChunk(cw.w, cw.id, cw.created, cw.model, index, delta, finish, cw.includeUsage)
+}
+
 type chatStreamChoice struct {
-	server    *server
-	tools     []openAITool
-	index     int
-	write     func(int, map[string]any, *string) error
-	toolIndex int
-	content   chatContent
-	media     mediaOutput
+	server     *server
+	tools      []openAITool
+	index      int
+	writer     *chatStreamWriter
+	toolIndex  int
+	hasOutput  bool
+	endsWithNL bool
+	media      mediaOutput
 	// audioFormat 是音频输出的编码格式，pcm 逐块输出，其他格式在结束时整段输出，正文作为 transcript 输出
 	audioFormat string
 	audioID     string
@@ -1324,32 +1391,35 @@ func (choice *chatStreamChoice) finishAudio(result generationResult) error {
 		delete(message, "transcript")
 		audio = message
 	}
-	return choice.write(choice.index, map[string]any{"audio": audio}, nil)
+	return choice.writer.write(choice.index, map[string]any{"audio": audio}, nil)
 }
 
-// emit 写出一个上游事件对应的 delta
 func (choice *chatStreamChoice) emit(event aistudio.Event) error {
 	switch event.Kind {
 	case aistudio.EventText:
 		if choice.audioFormat != "" {
-			return choice.write(choice.index, map[string]any{"audio": map[string]any{"id": choice.audioID, "transcript": event.Text}}, nil)
+			return choice.writer.write(choice.index, map[string]any{"audio": map[string]any{"id": choice.audioID, "transcript": event.Text}}, nil)
 		}
-		return choice.write(choice.index, map[string]any{"content": choice.content.add(event, choice.media)}, nil)
+		if len(event.Text) > 0 {
+			choice.hasOutput = true
+			choice.endsWithNL = event.Text[len(event.Text)-1] == '\n'
+		}
+		return choice.writer.writeDelta(choice.index, "content", event.Text)
 	case aistudio.EventReasoning:
 		if event.Text == "" {
 			return nil
 		}
-		return choice.write(choice.index, map[string]any{"reasoning_content": event.Text}, nil)
+		return choice.writer.writeDelta(choice.index, "reasoning_content", event.Text)
 	case aistudio.EventToolCall:
 		call := event.FunctionCall
 		choice.server.thoughtSignatures.Remember([]aistudio.FunctionCall{*call})
 		if legacyFunctionTools(choice.tools) {
-			return choice.write(choice.index, map[string]any{"function_call": legacyFunctionCall(*call)}, nil)
+			return choice.writer.write(choice.index, map[string]any{"function_call": legacyFunctionCall(*call)}, nil)
 		}
 		toolCall := openAIToolCallItem(*call, choice.tools)
 		toolCall["index"] = choice.toolIndex
 		choice.toolIndex++
-		return choice.write(choice.index, map[string]any{"tool_calls": []any{toolCall}}, nil)
+		return choice.writer.write(choice.index, map[string]any{"tool_calls": []any{toolCall}}, nil)
 	case aistudio.EventMedia, aistudio.EventExecutableCode, aistudio.EventCodeExecutionResult:
 		if choice.audioFormat != "" && audioEvent(event) {
 			if choice.audioFormat != "pcm" {
@@ -1360,30 +1430,36 @@ func (choice *chatStreamChoice) emit(event aistudio.Event) error {
 			if err != nil {
 				return err
 			}
-			return choice.write(choice.index, map[string]any{"audio": map[string]any{"id": choice.audioID, "data": base64.StdEncoding.EncodeToString(data)}}, nil)
+			return choice.writer.write(choice.index, map[string]any{"audio": map[string]any{"id": choice.audioID, "data": base64.StdEncoding.EncodeToString(data)}}, nil)
 		}
-		piece := choice.content.add(event, choice.media)
+		var piece string
+		switch event.Kind {
+		case aistudio.EventMedia:
+			piece = choice.media.markdown(event.Part)
+		case aistudio.EventExecutableCode, aistudio.EventCodeExecutionResult:
+			if piece = renderCodeExecution(event); piece != "" {
+				piece += "\n"
+			}
+		}
 		if piece == "" {
 			return nil
 		}
+		if choice.hasOutput && !choice.endsWithNL {
+			piece = "\n" + piece
+		}
+		choice.hasOutput = true
+		choice.endsWithNL = piece[len(piece)-1] == '\n'
 		if event.InlineData != nil {
 			if err := choice.media.save(*event.InlineData); err != nil {
 				return err
 			}
 		}
-		return choice.write(choice.index, map[string]any{"content": piece}, nil)
+		return choice.writer.writeDelta(choice.index, "content", piece)
 	}
 	return nil
 }
 
 func writeChatChunk(w http.ResponseWriter, id string, created int64, model string, index int, delta map[string]any, finish *string, includeUsage bool) error {
-	if len(delta) == 1 && finish == nil {
-		for field, value := range delta {
-			if text, ok := value.(string); ok && (field == "content" || field == "reasoning_content") {
-				return writeSSEFrame(w, chatDeltaChunk(id, created, model, index, field, text, includeUsage))
-			}
-		}
-	}
 	choice := map[string]any{
 		"index":         index,
 		"delta":         delta,
@@ -1404,20 +1480,6 @@ func writeChatChunk(w http.ResponseWriter, id string, created int64, model strin
 		chunk["usage"] = nil
 	}
 	return writeSSE(w, "", officialOrder("chat", chunk))
-}
-
-// chatDeltaChunk 返回只含 content 或 reasoning_content 增量的 chat.completion.chunk SSE 帧，字节与按官方字段顺序编码的同一对象相同
-func chatDeltaChunk(id string, created int64, model string, index int, field, value string, includeUsage bool) []byte {
-	frame := appendJSONString(append(sseFrameStart("", 160+len(value)), `{"id":`...), id)
-	frame = strconv.AppendInt(append(frame, `,"object":"chat.completion.chunk","created":`...), created, 10)
-	frame = appendJSONString(append(frame, `,"model":`...), model)
-	frame = strconv.AppendInt(append(frame, `,"choices":[{"index":`...), int64(index), 10)
-	frame = appendJSONString(append(append(append(frame, `,"delta":{"`...), field...), `":`...), value)
-	frame = append(frame, `},"finish_reason":null}]`...)
-	if includeUsage {
-		frame = append(frame, `,"usage":null`...)
-	}
-	return append(frame, "}\n\n"...)
 }
 
 func openAIFinishReason(reason string, hasTools bool) string {
@@ -1446,17 +1508,16 @@ func chatFinishReason(result generationResult, tools []openAITool) string {
 	return finish
 }
 
-// legacyFunctionTools 判断工具是否来自旧式 functions
 func legacyFunctionTools(tools []openAITool) bool {
 	return slices.ContainsFunc(tools, func(tool openAITool) bool { return tool.legacy })
 }
 
-// legacyFunctionCall 把函数调用投影为旧式 function_call
 func legacyFunctionCall(call aistudio.FunctionCall) map[string]any {
 	return map[string]any{"name": call.Name, "arguments": string(call.Arguments)}
 }
 
-// contentFilterFinishReason 判断上游结束原因是否为未知编号，未知编号按官网默认的 Content blocked 处理
+// contentFilterFinishReason 判断结束原因是否带有 provider_ 前缀（涵盖 Playground 未知数字编号与 Build 通道未入表命名原因）
+// 这类上游未识别结束原因在 OpenAI 协议中按 content_filter 映射
 func contentFilterFinishReason(reason string) bool {
 	return strings.HasPrefix(reason, "provider_")
 }
@@ -1519,7 +1580,6 @@ func openAIUsage(usage *aistudio.Usage) map[string]any {
 	}
 }
 
-// modalityTokens 返回模态细分中指定模态的 token 数
 func modalityTokens(counts []aistudio.ModalityTokenCount, modality string) int64 {
 	var total int64
 	for _, count := range counts {
@@ -1547,7 +1607,6 @@ type chatContent struct {
 	joined bool
 }
 
-// add 把事件追加到正文并返回追加的片段
 func (content *chatContent) add(event aistudio.Event, media mediaOutput) string {
 	var piece string
 	switch event.Kind {

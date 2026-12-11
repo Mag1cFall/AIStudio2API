@@ -1,9 +1,7 @@
 let worker: Worker | undefined
 let nextID = 0
-// pending 保存等待高亮结果的代码块
 const pending = new Map<number, (html: string) => void>()
 
-// highlightCode 在共用 Worker 中高亮完整代码
 export function highlightCode(code: string, language: string): Promise<string> {
   if (!worker) {
     worker = new Worker(new URL('./highlight-worker.ts', import.meta.url), { type: 'module' })
@@ -19,9 +17,7 @@ export function highlightCode(code: string, language: string): Promise<string> {
   })
 }
 
-// chunkLines 是高亮结果每块的最少行数
 const chunkLines = 8
-// tagOrNewline 匹配高亮 HTML 中的 span 起止标签与换行
 const tagOrNewline = /<span\b[^>]*>|<\/span>|\n/g
 
 // splitHighlighted 把高亮 HTML 按行切成块，只在没有未闭合标签且有可见文字的行末切开，块之间的换行由块元素承担

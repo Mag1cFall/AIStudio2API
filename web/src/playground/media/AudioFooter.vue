@@ -22,25 +22,21 @@ const playing = ref(false)
 const current = ref(0)
 const duration = ref(0)
 
-// clock 把秒数写为 m:ss
 function clock(seconds: number): string {
   const value = Number.isFinite(seconds) ? Math.floor(seconds) : 0
   return `${Math.floor(value / 60)}:${String(value % 60).padStart(2, '0')}`
 }
 
-// toggle 播放或暂停
 function toggle(): void {
   const audio = element.value!
   if (audio.paused) void audio.play()
   else audio.pause()
 }
 
-// seek 跳到进度条位置
 function seek(event: Event): void {
   element.value!.currentTime = Number((event.target as HTMLInputElement).value)
 }
 
-// submit 运行或停止
 function submit(): void {
   if (props.running) emit('stop')
   else if (props.canRun) emit('run')

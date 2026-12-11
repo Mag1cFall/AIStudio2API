@@ -19,10 +19,10 @@ import (
 
 type chromeCookieRefreshFunc func(context.Context, aistudio.AuthSource, aistudio.ChromeOAuthMaterial, string) ([]aistudio.StateCookie, *aistudio.BoundSession, error)
 
-// boundRefreshThreshold 是 Chromium 主动刷新 DBSC 会话时绑定 Cookie 的剩余时间
+// boundRefreshThreshold 是主动刷新 DBSC 绑定会话的剩余有效期阈值，见 docs/protocol.md「Windows Chrome DBSC 导入」
 const boundRefreshThreshold = 2 * time.Minute
 
-// unboundDefaultRotateInterval 是 SpiderMonkey 运行中页面自载入完成起首次执行 RotateCookies 的默认间隔，与上游 identity.hfcr 一致
+// unboundDefaultRotateInterval 是 SpiderMonkey 页面载入后首次 RotateCookies 的默认间隔，与上游 identity.hfcr 一致
 var unboundDefaultRotateInterval = 10 * time.Minute
 
 // unboundMinRotateInterval 是非绑定会话两次 RotateCookies 之间的最短间隔
@@ -32,6 +32,7 @@ var unboundMinRotateInterval = 10 * time.Minute
 var unboundCaptchaBackoff = time.Hour
 
 // unboundRotationState 记录单个运行中 SpiderMonkey 非绑定 Worker 的定时 RotateCookies 调度状态
+// 失败按 5m 指数退避至 30m，触发人机验证退避 unboundCaptchaBackoff，已登出则置 stopped 停止轮换直至代际变化
 type unboundRotationState struct {
 	nextAt    time.Time
 	authGen   uint64
@@ -40,7 +41,12 @@ type unboundRotationState struct {
 	backoff   time.Duration
 }
 
-// authRuntimeRefresher 负责 Chrome OAuth 续签、DBSC 绑定 Cookie 刷新，以及非绑定会话的页面期 RotateCookies 与 LSID 恢复
+// authRuntimeRefresher 负责 Chrome OAuth 续签、DBSC 绑定刷新，以及非绑定会话的 RotateCookies 与 LSID 恢复
+// 认证恢复约定见 docs/protocol.md「Windows Chrome DBSC 导入」
+// 并发与锁序（严格满足 boundLocks -> unboundMu）：
+//   - boundLocks：按 accountID 存放 *sync.Mutex，串行化单账户 DBSC 刷新与非绑定 RotateCookies
+//   - unboundMu：保护 unboundSchedules，持锁期间不获取 boundLocks
+//   - hotGlobalProxy：原子指针，支持运行期热替换默认出口代理
 type authRuntimeRefresher struct {
 	pool          *aistudio.AccountPool
 	store         *aistudio.AccountStore
@@ -50,7 +56,8 @@ type authRuntimeRefresher struct {
 	prepareWorker func(*aistudio.Account, aistudio.AccountConfig) (*accountWorkerUpdate, error)
 	// rotate 刷新账户的 DBSC 会话并返回响应 Cookie
 	rotate func(context.Context, aistudio.StorageState, aistudio.AuthExtension, string) ([]string, error)
-	// bootstrapLSID 以账户自身 Firefox 159 身份与代理仅凭 accounts.google.com LSID 经 ServiceLogin -> BootstrapSession 重签核心 Cookie
+	// bootstrapLSID 以账户自身 Firefox 159 身份与代理，仅凭 accounts.google.com 的 LSID
+	// 经 ServiceLogin -> BootstrapSession 重签核心会话 Cookie
 	bootstrapLSID func(context.Context, aistudio.StorageState, camoufoxnative.Options) (aistudio.BootstrapResult, error)
 	// mergeWorker 把响应 Cookie 写入账户当前 Worker 的页面
 	mergeWorker func(context.Context, string, []string, string) error
@@ -66,6 +73,7 @@ type authRuntimeRefresher struct {
 	unboundMu        sync.Mutex
 	unboundSchedules map[string]*unboundRotationState
 	hotGlobalProxy   atomic.Pointer[string]
+	camoufoxHeaded   bool
 	requests         *requestRegistry
 }
 
@@ -78,7 +86,6 @@ func (refresher *authRuntimeRefresher) SetGlobalProxy(proxy string) {
 	refresher.hotGlobalProxy.Store(&trimmed)
 }
 
-// currentGlobalProxy 返回当前默认出口代理
 func (refresher *authRuntimeRefresher) currentGlobalProxy() string {
 	if refresher == nil {
 		return ""
@@ -101,6 +108,10 @@ type authRetryProtectedTransport struct {
 	refresher *authRuntimeRefresher
 }
 
+// bidiReleaseGate 协调 OpenBidiProtected 认证重试期间的底层租约释放时机
+// mu 保护 requested、committed、abandoned 状态；once 保证底层 release 至多执行一次
+// 状态机：Commit 前收到 Release 仅记 requested；可重试认证失败时调用 Abandon 保留租约供下次重连
+// 成功或终态失败时调用 Commit，若此前已有 Release 请求则立即执行释放
 type bidiReleaseGate struct {
 	mu        sync.Mutex
 	once      sync.Once
@@ -156,7 +167,6 @@ func (gate *bidiReleaseGate) releaseNow() error {
 	return gate.err
 }
 
-// UploadDrive 将 Drive 上传委托给同一认证传输
 func (transport *authRetryTransport) UploadDrive(
 	ctx context.Context,
 	accountID string,
@@ -166,7 +176,6 @@ func (transport *authRetryTransport) UploadDrive(
 	return transport.transport.(aistudio.DriveTransport).UploadDrive(ctx, accountID, token, request)
 }
 
-// DownloadDrive 将 Drive 下载委托给同一认证传输
 func (transport *authRetryTransport) DownloadDrive(
 	ctx context.Context,
 	accountID string,
@@ -176,7 +185,6 @@ func (transport *authRetryTransport) DownloadDrive(
 	return transport.transport.(aistudio.DriveTransport).DownloadDrive(ctx, accountID, token, fileID)
 }
 
-// DeleteDrive 将 Drive 删除委托给同一认证传输
 func (transport *authRetryTransport) DeleteDrive(
 	ctx context.Context,
 	accountID string,
@@ -186,12 +194,10 @@ func (transport *authRetryTransport) DeleteDrive(
 	return transport.transport.(aistudio.DriveTransport).DeleteDrive(ctx, accountID, token, fileID)
 }
 
-// DriveFileExists 将 Drive 文件查询委托给同一认证传输
 func (transport *authRetryTransport) DriveFileExists(ctx context.Context, accountID string, token string, fileID string) (bool, error) {
 	return transport.transport.(aistudio.DriveFileChecker).DriveFileExists(ctx, accountID, token, fileID)
 }
 
-// ReadDriveFile 将对话附件的读取委托给同一认证传输
 func (transport *authRetryTransport) ReadDriveFile(ctx context.Context, accountID string, token string, fileID string) {
 	transport.transport.(aistudio.DriveFileReader).ReadDriveFile(ctx, accountID, token, fileID)
 }
@@ -207,7 +213,6 @@ func (transport *authRetryTransport) UploadAssistantFile(ctx context.Context, ac
 	return path, err
 }
 
-// newAuthRuntimeRefresher 创建生产环境认证续签器
 func newAuthRuntimeRefresher(
 	workers *accountWorkerManager,
 	requests *requestRegistry,
@@ -230,7 +235,7 @@ func newAuthRuntimeRefresher(
 	return refresher
 }
 
-// importCurrentChromeState 从原来源中更新同一 Google 账户的认证材料
+// importCurrentChromeState 从原 Chrome User Data 按邮箱与 GaiaID 匹配原账户（优先原 Profile）并重新导入
 func importCurrentChromeState(ctx context.Context, source aistudio.AuthSource, material aistudio.ChromeOAuthMaterial, proxy string) (aistudio.StorageState, error) {
 	root, err := chromeauth.ChromeRoot(source.Root)
 	if err != nil {
@@ -263,7 +268,7 @@ func importCurrentChromeState(ctx context.Context, source aistudio.AuthSource, m
 	return results[0].State, nil
 }
 
-// markAuthenticationRequired 发布当前认证版本号的账户状态
+// markAuthenticationRequired 在 cause 为明确认证失败且 ctx 未取消时确认账户需重新登录并推送账户状态
 func (refresher *authRuntimeRefresher) markAuthenticationRequired(ctx context.Context, cause error) error {
 	lease, ok := aistudio.AccountLeaseFromContext(ctx)
 	if !ok || ctx.Err() != nil || !aistudio.DefinitiveAuthenticationFailure(cause) {
@@ -368,7 +373,9 @@ func (refresher *authRuntimeRefresher) recoverWorkerFromDisk(ctx context.Context
 	return true, nil
 }
 
-// do 重放认证恢复前尚未产生语义输出的普通或受保护 RPC
+// do 执行一次尚未产生语义输出的普通或受保护 RPC，按以下状态机处理认证恢复
+// - 发送前先刷新即将到期的 DBSC 会话；遇明确认证失败且未标 authHandled 时进入恢复
+// - 至多执行一次磁盘恢复（workerRecovered）与一次认证续签（authRefreshed），仍失败则确认需重新登录
 func (refresher *authRuntimeRefresher) do(ctx context.Context, method string, send func() (*aistudio.RPCResponse, error)) (*aistudio.RPCResponse, error) {
 	workerRecovered := false
 	authRefreshed := false
@@ -433,7 +440,8 @@ func (transport *authRetryProtectedTransport) DoProtected(
 	})
 }
 
-// OpenBidiProtected 在 401 后续签同一账户并重新建立 WebChannel
+// OpenBidiProtected 建立受保护 WebChannel，认证失败时经 bidiReleaseGate 保留租约
+// 至多执行一次磁盘恢复与一次认证续签后重建连接，仍失败则提交释放并确认需重新登录
 func (transport *authRetryProtectedTransport) OpenBidiProtected(
 	ctx context.Context,
 	request aistudio.BidiRequest,
@@ -487,12 +495,10 @@ func (transport *authRetryProtectedTransport) OpenBidiProtected(
 	}
 }
 
-// RanBefore 判断账户页面此前运行过 contents 这同一段对话
 func (transport *authRetryProtectedTransport) RanBefore(accountID string, contents []aistudio.Content) bool {
 	return transport.transport.(aistudio.PageRunsProtectedTransport).RanBefore(accountID, contents)
 }
 
-// DoProtectedTitle 在认证失败后续签同一账户并重放 GenerateTitle 请求
 func (transport *authRetryProtectedTransport) DoProtectedTitle(
 	ctx context.Context,
 	request aistudio.TitleRequest,
@@ -503,7 +509,6 @@ func (transport *authRetryProtectedTransport) DoProtectedTitle(
 	})
 }
 
-// DoProtectedApplet 在认证失败后续签同一账户并重放 Build 应用与云项目请求
 func (transport *authRetryProtectedTransport) DoProtectedApplet(
 	ctx context.Context,
 	request aistudio.AppletProtectedRequest,
@@ -514,7 +519,6 @@ func (transport *authRetryProtectedTransport) DoProtectedApplet(
 	})
 }
 
-// DoProtectedImage 在认证失败后续签同一账户并重放 GenerateImage 请求
 func (transport *authRetryProtectedTransport) DoProtectedImage(
 	ctx context.Context,
 	request aistudio.ImageRequest,
@@ -525,7 +529,6 @@ func (transport *authRetryProtectedTransport) DoProtectedImage(
 	})
 }
 
-// DoProtectedDecision 在认证失败后续签同一账户并重放 CreateDecision 请求
 func (transport *authRetryProtectedTransport) DoProtectedDecision(
 	ctx context.Context,
 	request aistudio.DecisionRequest,
@@ -536,7 +539,8 @@ func (transport *authRetryProtectedTransport) DoProtectedDecision(
 	})
 }
 
-// Refresh 续签 generation 下失效的租约账户并保存新的 storage state，此后已有续签提交时直接复用
+// Refresh 在 generation 下独占续签租约账户并保存新认证状态，若已有更新代际提交则直接复用
+// 有 Chrome OAuth 材料时执行 OAuth 续签（凭据被拒时从原 Chrome 重导）并归零 AuthUser，否则对非绑定会话尝试 LSID 恢复
 func (refresher *authRuntimeRefresher) Refresh(ctx context.Context, generation uint64) error {
 	lease, ok := aistudio.AccountLeaseFromContext(ctx)
 	if !ok {
@@ -583,7 +587,7 @@ func (refresher *authRuntimeRefresher) Refresh(ctx context.Context, generation u
 				Locale:           account.Config.Locale,
 				Timezone:         account.Config.Timezone,
 				Proxy:            proxy,
-				Headless:         true,
+				Headless:         !refresher.camoufoxHeaded,
 				AuthUser:         account.Config.AuthUser,
 			}
 			boot, bootErr := refresher.bootstrapLSID(ctx, *state, bootOptions)
@@ -683,7 +687,8 @@ func (refresher *authRuntimeRefresher) ensureBound(ctx context.Context) error {
 	)
 }
 
-// ensureBoundAccount 为指定账户刷新即将到期的 DBSC 会话并写回磁盘与当前 Worker，ctx 带有同账户租约时直接经租约读写；刷新在途时账户认证版本号变化则丢弃旧响应
+// ensureBoundAccount 为指定账户刷新即将到期的 DBSC 会话并写回磁盘与当前 Worker
+// ctx 携带同账户租约时直接经租约读写，否则按捕获的认证代际校验写回以防覆盖新登录
 func (refresher *authRuntimeRefresher) ensureBoundAccount(ctx context.Context, accountID string) error {
 	if lease, ok := aistudio.AccountLeaseFromContext(ctx); ok && lease.Account().ID == accountID {
 		return refresher.ensureBound(ctx)
@@ -774,7 +779,8 @@ func (refresher *authRuntimeRefresher) resetUnboundSchedule(accountID string) {
 	refresher.unboundMu.Unlock()
 }
 
-// renewUnboundWorker 在 SpiderMonkey 运行中页面到期时通过该 Worker 自身传输执行一次 RotateCookies 并把响应 Cookie 写回账户池
+// renewUnboundWorker 在 SpiderMonkey 非绑定页面到期时经该 Worker 传输执行一次 RotateCookies
+// 持账户级 boundLocks 串行化，仅在认证代际未变时写回账户池并推进下次轮换计划
 func (refresher *authRuntimeRefresher) renewUnboundWorker(
 	ctx context.Context,
 	accountID string,
@@ -834,7 +840,8 @@ func (refresher *authRuntimeRefresher) renewUnboundWorker(
 	return nil
 }
 
-// unboundRotateDue 判断运行中 SpiderMonkey Worker 在 now 是否到期执行 RotateCookies，首次见到该 Worker 时按页面载入时刻起算首个间隔
+// unboundRotateDue 判断运行中 SpiderMonkey Worker 在 now 是否到期执行 RotateCookies
+// 首次见到该 authGen/workerGen 时自 pageLoadedAt 起算首个间隔，已标记 stopped 时返回 false
 func (refresher *authRuntimeRefresher) unboundRotateDue(accountID string, authGen uint64, workerGen uint64, pageLoadedAt time.Time, now time.Time) bool {
 	refresher.unboundMu.Lock()
 	defer refresher.unboundMu.Unlock()

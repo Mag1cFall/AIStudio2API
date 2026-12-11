@@ -37,14 +37,14 @@ export function useNoticeClamp(
   return { open, clamped, clipped, sync }
 }
 
-// useClampToggle 管理截断为 lines 行的正文的展开收起：open 变化时以展开收起的时长与缓动过渡正文高度并向上派发 collapse-resize 事件，收起时在过渡结束后才截断；返回正文当前是否截断
+// useClampToggle 管理截断为 lines 行的正文的展开与收起，返回正文当前是否截断
+// open 变化时过渡正文高度并向上派发 collapse-resize 事件，收起时在过渡结束后再截断
 export function useClampToggle(
   body: Readonly<Ref<HTMLElement | null>>,
   open: Ref<boolean>,
   lines: number,
 ): Ref<boolean> {
   const clamped = ref(!open.value)
-  // running 是进行中的展开或收起过渡
   let running: Animation | undefined
   watch(open, async (next) => {
     running?.cancel()

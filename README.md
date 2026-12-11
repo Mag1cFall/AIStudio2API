@@ -99,7 +99,7 @@
 - **反指纹检测**: 为每个账户固定 Firefox 指纹与出口，官方 WAA 在 SpiderMonkey 的 Firefox 页面环境或 Camoufox 页面中运行
 - **图形界面启动器**: 通过网页管理账户、服务启停、实时日志、模型、请求、用量统计（用过多把 API key 时可按 key 拆分）、按模型与账户查看的号池额度和配置，界面提供深色与浅色两种配色，以及简体中文、繁體中文、English、日本語、한국어、Français 与 Deutsch 七种语言
 - **桌面版**: Windows、macOS 与 Linux 桌面应用在窗口中显示管理页面，关闭窗口后在系统托盘继续运行
-- **在线更新**: 管理端“版本”页显示最新发行版本与更新说明，桌面版与 Linux、macOS 命令行版一键下载并重启到新版本，Linux deb 安装时由系统弹出管理员认证；新版本 1 分钟内没有启动时，浏览器中的管理页面提示重新打开程序与日志位置
+- **在线更新**: 管理端“版本”页显示最新发行版本与更新说明，桌面版与 Linux、macOS 命令行版一键下载并重启到新版本（优先下载对应版本的二进制差分补丁，不匹配时改用高压缩整包，没有更新清单时使用传统发行包），Linux deb 安装时由系统弹出管理员认证；新版本 1 分钟内没有启动时，浏览器中的管理页面提示重新打开程序与日志位置
 - **模块化架构**: Go 负责协议、调度、API 与管理端，SpiderMonkey 或 Camoufox 负责 WAA 运行时，Camoufox 负责隔离登录
 
 ## 系统要求
@@ -143,7 +143,7 @@ npm ci
 npm run build
 cd ..
 mkdir spidermonkey
-curl.exe -L -o spidermonkey\windows.tar.gz https://github.com/Mag1cFall/firefox/releases/download/v159.0-aistudio2api.4/spidermonkey-v159.0-aistudio2api.4-windows-amd64.tar.gz
+curl.exe -L -o spidermonkey\windows.tar.gz https://github.com/Mag1cFall/firefox/releases/download/v159.0-aistudio2api.7/spidermonkey-v159.0-aistudio2api.7-windows-amd64.tar.gz
 tar -xzf spidermonkey\windows.tar.gz -C spidermonkey
 mkdir libwebp
 curl.exe -L -o libwebp\libwebp.tar.gz https://github.com/Mag1cFall/libwebp/releases/download/v1.6.0-aistudio2api.1/libwebp-v1.6.0-aistudio2api.1-windows-amd64.tar.gz
@@ -162,7 +162,7 @@ go build -o aistudio2api.exe ./cmd/aistudio2api
 
 - 下载经 `PROXY` 的第一个代理发出，未设置时使用系统代理
 - 下载中断或连续 30 秒收不到数据时，管理页面显示原因并可重试，重试从已下载的部分继续
-- 环境变量 `CAMOUFOX_PATH` 可以指定已有的同版本可执行文件，版本不符时管理页面给出所需版本；Linux 与 macOS 上若对应目录缺少 Windows 指纹字体，程序在启动准备阶段自动下载或复用 `runtime/camoufox-win-fonts/` 补齐
+- 环境变量 `CAMOUFOX_PATH` 可以指定已有的同版本可执行文件，版本不符时管理页面给出所需版本；Linux 与 macOS 在首次使用 Camoufox 登录、验证或启用 `WAA_BACKEND=camoufox` 时自动下载或复用 `runtime/camoufox-win-fonts/` 补齐 Windows 指纹字体
 
 ### 方式二：macOS 与 Linux 桌面版
 
@@ -215,7 +215,7 @@ cd ..
 arch=$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')
 platform=$([ "$(uname -s)" = Darwin ] && echo darwin || echo linux)
 mkdir -p spidermonkey
-curl -L https://github.com/Mag1cFall/firefox/releases/download/v159.0-aistudio2api.4/spidermonkey-v159.0-aistudio2api.4-$platform-$arch.tar.gz | tar -xz -C spidermonkey
+curl -L https://github.com/Mag1cFall/firefox/releases/download/v159.0-aistudio2api.7/spidermonkey-v159.0-aistudio2api.7-$platform-$arch.tar.gz | tar -xz -C spidermonkey
 mkdir -p libwebp
 curl -L https://github.com/Mag1cFall/libwebp/releases/download/v1.6.0-aistudio2api.1/libwebp-v1.6.0-aistudio2api.1-$platform-$arch.tar.gz | tar -xz -C libwebp
 export CGO_CPPFLAGS="-I$PWD/spidermonkey/include -I$PWD/libwebp/include" CGO_LDFLAGS="-L$PWD/spidermonkey/lib -L$PWD/libwebp/lib"
@@ -290,7 +290,7 @@ docker compose up -d
 设置的生效时机：
 
 - 绝大多数设置保存后对下一次请求立即生效（包括本地 API 密钥、管理登录、默认代理与代理池、上游通道、隐藏模型探测、超时、首字对冲、换号策略、请求改写与日志设置）；进行中的请求沿用开始时的设置，默认代理变更会在各账户在途请求结束后自动切换 Worker
-- 重启生成服务后生效：`WAA_BACKEND` 与 `AISTUDIO_AUTH_STATES`（生成服务运行时可在设置页直接点击重启生成服务）
+- 重启生成服务后生效：`WAA_BACKEND`、`CAMOUFOX_HEADED`、`CAMOUFOX_BROWSER_MODE` 与 `AISTUDIO_AUTH_STATES`（生成服务运行时可在设置页直接点击重启生成服务）
 - 重启管理进程后生效：`LISTEN_ADDR` 与 `PREVIEW_LISTEN_ADDR`
 - 下次启动程序时生效：`AUTO_START`
 
@@ -452,7 +452,7 @@ Gemini 的 `/v1beta` 路径在 `/v1` 下同样可用，Google Gen AI SDK 3.x 默
 
 - Gemini 附件与视频图片输入支持 `inlineData` / `inline_data`、`fileData` / `file_data`、`mimeType` / `mime_type` 和 `fileUri` / `file_uri`
 - 媒体 Base64 数据支持标准与 URL-safe 字母表、带填充与无填充形式，以及 `data:<MIME>;base64,` 前缀；OpenAI 助手历史中的 Markdown 图片同样支持 URL-safe Base64 和 CR/LF 换行
-- 内联 GIF 和视频表单上传的 GIF 按首帧静态图片转换为 PNG，保留逻辑画布、帧位置与透明背景；经 Files API 上传的 GIF 按首帧转换为白底 JPEG
+- 内联 GIF、视频表单上传和经 Files API 上传的 GIF 均取首帧、保持原尺寸画在白底上并编码为质量 92 的 JPEG
 
 ### TTS 语音生成
 
@@ -530,11 +530,11 @@ curl http://127.0.0.1:2048/v1/images/generations \
   }'
 ```
 
-- `size` 为输出图片的宽高，例如 `2560x1440`：服务按最接近的宽高比与能覆盖该尺寸的分辨率生成后缩放为该尺寸
+- `size` 为输出图片的宽高，例如 `768x512` 或 `2560x1440`：支持自定义像素尺寸的模型在宽高均为 64 倍数（256–4096）且未被更高 `quality` 覆盖时直传该尺寸，其余情况按最接近的宽高比与能覆盖该尺寸的分辨率生成后缩放
 - `size` 为 `auto` 或省略时，`quality` 的 `low`、`medium`、`high` 分别按 1K、2K、4K 生成；两者都省略时按模型的默认分辨率生成（Nano Banana 3 为 2K）
 - `background` 取 `auto`、`opaque` 或 `transparent`，用于 Nano Banana 3 这类支持指定背景的模型；透明背景配合 `png` 或 `webp` 输出
-- `output_format` 取 `png`（默认）、`jpeg` 或 `webp`
-- `/v1/images/edits` 与 Responses 的 `image_generation` 工具使用同样的字段，Gemini 原生接口使用 `imageConfig.aspectRatio`、`imageConfig.imageSize`（`512` 至 `8K`，`auto` 由模型决定）、`imageConfig.background` 与 `responseFormat.image.mimeType`（`IMAGE_JPEG`、`IMAGE_PNG`）
+- `output_format` 取 `png`（默认）、`jpeg`、`webp`、`gif`（支持 `frame_count`、`frame_duration_ms` 合成多帧动图，省略 `size` 与 `quality` 时默认取 `1K`，仅返回单张图时输出单帧 GIF）或 `svg`（分层 SVG 矢量图），`complexity` 控制规划思考档位
+- `/v1/images/edits` 与 Responses 的 `image_generation` 工具使用同样的字段，Gemini 原生接口使用 `imageConfig`（`aspectRatio`、`imageSize`、`background`、`task`、`imageOutputOptions`）与 `responseFormat.image.mimeType`（`IMAGE_JPEG`、`IMAGE_PNG`）
 
 ### 视频生成
 
@@ -601,10 +601,12 @@ curl http://127.0.0.1:2048/v1beta/decisions \
 | `gemini-3-pro-image` | Nano Banana Pro | 图片 | 131072 | 32768 |
 | `gemini-3.8-flash-tts` | Gemini 3.8 Flash TTS | 语音合成 | 8192 | 16384 |
 | `gemini-3.8-flash-lite-tts` | Gemini 3.8 Flash Lite TTS | 语音合成 | 8192 | 16384 |
+| `gemini-transcribe-1` | Gemini Transcribe 1 | 转录 | 1048576 | 262144 |
 | `gemini-3.5-transcribe` | Gemini 3.5 Transcribe | 转录 | 98304 | 32768 |
 | `lyria-3.5` | Lyria 3.5 | 音乐 | 1048576 | 65536 |
 | `lyria-3-pro-preview` | Lyria 3 Pro Preview | 音乐 | 1048576 | 65536 |
 | `gemini-3.8-live` | Gemini 3.8 Live | 实时对话 | 131072 | 65536 |
+| `gemini-transcribe-live-1` | Gemini Transcribe Live 1 | 实时转录 | 32768 | 8192 |
 | `gemini-3.5-live-translate-preview` | Gemini 3.5 Live Translate Preview | 实时翻译 | 16384 | 32768 |
 
 目录中另有 `-latest` 别名、Robotics-ER、Gemini 3 系列与早期版本的图片、TTS、Live 模型，各文本与图片模型带 Google 搜索的 `-search` 变体，以及 Build 通道的 `-build` 模型。只对付费 API key 开放的模型（如 Genie 4，`genie-4`）本服务调用不了，管理端模型目录标注“仅限付费 API key”，公开目录不列出。
@@ -687,11 +689,11 @@ cp .env.example .env
 | `PROXY` | 空 | Chrome 导入、登录和账户默认使用的 HTTP、HTTPS 或 SOCKS5 代理，多个代理用逗号分隔组成代理池；留空时使用系统代理 |
 | `INIT_TIMEOUT` | `2m` | 单账户 WAA 初始化超时 |
 | `REQUEST_TIMEOUT` | `30m` | 上游连续没有数据的最长时间，从请求开始到首个数据同样计入；上游仍在输出的请求不受总时长限制 |
-| `WARM_WORKER_LIMIT` | `10`，Camoufox 后端 `5` | 常驻预热账户数 |
+| `WARM_WORKER_LIMIT` | `10`，Camoufox 后端 `5` | 常驻预热账户数，`0` 为不预热、在首个请求到达时按需启动 Worker |
 | `MAX_ACTIVE_WORKERS` | `20`，Camoufox 后端 `10` | 高峰期最多同时运行的 Worker 数 |
-| `WARM_STARTUP_CONCURRENCY` | `5` | 按需扩容时同时冷启动的 Camoufox Worker 数，预热逐个启动；`WAA_BACKEND=spidermonkey` 时不限制 |
+| `WARM_STARTUP_CONCURRENCY` | `5` | 预热与按需扩容时同时启动的 Camoufox Worker 数（预热本机准备并行，同一出口的页面导航逐个错开，不同出口并行）；`WAA_BACKEND=spidermonkey` 时不限制 |
 | `PER_ACCOUNT_CONCURRENCY` | `2` | 单账号同时执行的请求数 |
-| `ROUTING_STRATEGY` | `round-robin` | `round-robin` 轮询；`fill-first` 账号粘性优先 |
+| `ROUTING_STRATEGY` | `round-robin` | `round-robin` 按最久未用在可用账户间轮询（不因附件固定账户）；`fill-first` 按顺序优先复用 |
 | `ACCOUNT_ORDER` | 空 | `fill-first` 依次使用的账户，逗号分隔，未列出的账户排在后面并按 ID 排序；也可在设置页调整 |
 | `MAX_ACCOUNT_SWITCHES` | `3` | 上游返回 403、5xx 等非额度错误时一个请求最多换几次账户重试，`0` 为不换号 |
 | `ACCOUNT_SWITCH_INTERVAL` | `off` | 同一请求内前一个账户失败后，下一个账户向 Google 发出请求前从上次失败起等待的最短秒数；`off` 为不等待，正整数为秒数 |
@@ -723,6 +725,8 @@ cp .env.example .env
 | `FIRST_EVENT_HEDGE_MODELS` | `gemini-4-argon` | 发起备用请求的模型 ID，逗号分隔；备用请求同样计入账户额度 |
 | `FIRST_EVENT_TIMEOUT` | `off` | 单次尝试从取得账户起等待首个上游事件的最长时间，到时取消并换号，取值 `off` 或正整数秒 |
 | `WAA_BACKEND` | `spidermonkey` | WAA 运行的位置，`spidermonkey` 或 `camoufox` |
+| `CAMOUFOX_HEADED` | `false` | 仅 `WAA_BACKEND=camoufox` 时生效：`true` 以可见浏览器窗口启动 Worker，便于实时查看页面与排查问题；无图形界面（如无 `DISPLAY` 的 Linux 或 Docker）时记录原因并按无头运行 |
+| `CAMOUFOX_BROWSER_MODE` | `isolated` | 仅 `WAA_BACKEND=camoufox` 时生效：`isolated` 每个账户一个浏览器（默认）；`shared` 多个账户共用一个浏览器（3 个以上账户内存与启动更省，多个请求同时进行时响应更慢）；有头模式开启时按 `isolated` 运行 |
 | `MEDIA_OUTPUT` | `inline` | Chat Completions 与 Messages 正文中生成图片与音频的引用方式，`inline` 或 `url` |
 | `MEDIA_BASE_URL` | 空 | 媒体 URL 使用的服务地址，例如 `https://ai.example.com`；留空时使用每个请求访问的地址，经反向代理时跟随 `X-Forwarded-Proto` |
 
@@ -757,7 +761,7 @@ cp .env.example .env
 
 服务启动时载入 `AISTUDIO_AUTH_STATES` 中的全部账户，容量由四项控制，在管理页面保存后立即作用于后续调度：
 
-- `WARM_WORKER_LIMIT`：常驻预热规模，调高时补足预热
+- `WARM_WORKER_LIMIT`：常驻预热规模，`0` 为按需启动，调高时补足预热
 - `MAX_ACTIVE_WORKERS`：峰值 Worker 上限，调低时关闭多出的空闲 Worker
 - `WARM_STARTUP_CONCURRENCY`：同时冷启动的 Camoufox Worker 数
 - `PER_ACCOUNT_CONCURRENCY`：单账户请求槽位

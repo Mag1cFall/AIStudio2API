@@ -10,13 +10,12 @@ import (
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
 )
 
-// anthropicClearedToolResult 是清理后的工具结果与参数占位文本
+// anthropicClearedToolResult 是清理后的工具结果占位文本
 const anthropicClearedToolResult = "[cleared]"
 
 // anthropicCompactionPrompt 是 compact_20260112 没有 instructions 时追加在历史末尾的摘要提示词
 const anthropicCompactionPrompt = "You have written a partial transcript for the initial task above. Please write a summary of the transcript. The purpose of this summary is to provide continuity so you can continue to make progress towards solving the task in a future context, where the raw history above may not be accessible and will be replaced with this summary. Write down anything that would be helpful, including the state, next steps, learnings etc. You must wrap your summary in a <summary></summary> block."
 
-// anthropicContextManagement 是 context_management 的上下文编辑策略
 type anthropicContextManagement struct {
 	Edits []anthropicContextEdit `json:"edits"`
 }
@@ -33,20 +32,19 @@ type anthropicContextEdit struct {
 	Instructions         string               `json:"instructions"`
 }
 
-// anthropicEditAmount 是触发条件、保留数量与最少清理量的类型与数值
 type anthropicEditAmount struct {
 	Type  string `json:"type"`
 	Value int64  `json:"value"`
 }
 
-// anthropicCompaction 是本次请求生成的压缩摘要与其用量
 type anthropicCompaction struct {
 	summary string
 	usage   *aistudio.Usage
 	pause   bool
 }
 
-// anthropicContextResult 是上下文管理写入响应的内容：生效的编辑与本次压缩
+// anthropicContextResult 保存上下文管理执行状态
+// requested 控制输出 context_management，compacting 控制输出 usage.iterations
 type anthropicContextResult struct {
 	requested  bool
 	compacting bool
@@ -54,7 +52,6 @@ type anthropicContextResult struct {
 	compaction *anthropicCompaction
 }
 
-// anthropicBlockHead 是定位思考块、工具调用与工具结果所需的块字段
 type anthropicBlockHead struct {
 	Type      string `json:"type"`
 	ID        string `json:"id"`
@@ -109,7 +106,6 @@ func anthropicHistoryBlocks(messages []anthropicMessage) [][]json.RawMessage {
 	return history
 }
 
-// withHistoryBlocks 返回把改写后的块写回后的消息副本
 func withHistoryBlocks(messages []anthropicMessage, history [][]json.RawMessage) []anthropicMessage {
 	edited := slices.Clone(messages)
 	for index, blocks := range history {
@@ -133,7 +129,7 @@ func (s *server) anthropicInputTokens(request anthropicRequest) (int64, error) {
 	return <-aistudio.StartInputTokenEstimate(generate), nil
 }
 
-// applyAnthropicContextEdits 按顺序执行思考与工具结果清理，改写 request.Messages，返回请求的上下文管理结果
+// applyAnthropicContextEdits 按声明顺序执行思考与工具结果清理并原地改写 request.Messages，compact_20260112 仅校验参数并标记延迟压缩
 func (s *server) applyAnthropicContextEdits(request *anthropicRequest) (anthropicContextResult, error) {
 	result := anthropicContextResult{requested: request.ContextManagement != nil, applied: []map[string]any{}}
 	if request.ContextManagement == nil {
@@ -197,7 +193,6 @@ func (s *server) clearAnthropicThinking(request *anthropicRequest, edit anthropi
 	return s.commitAnthropicEdit(request, history, edit, map[string]any{"type": edit.Type, "cleared_thinking_turns": len(cleared)})
 }
 
-// anthropicThinkingBlock 判断块是否为 thinking 或 redacted_thinking
 func anthropicThinkingBlock(raw json.RawMessage) bool {
 	var head anthropicBlockHead
 	_ = json.Unmarshal(raw, &head)
@@ -344,12 +339,11 @@ func (s *server) compactAnthropic(ctx context.Context, request anthropicRequest,
 	return &anthropicCompaction{summary: summary, usage: usage, pause: edit.PauseAfterCompaction}, nil
 }
 
-// block 返回压缩摘要的 compaction 内容块
 func (compaction anthropicCompaction) block() map[string]any {
 	return map[string]any{"type": "compaction", "content": compaction.summary, "encrypted_content": nil}
 }
 
-// usage 在请求带 compact_20260112 时给用量加上各次采样的 iterations，暂停时顶层用量为 0
+// usage 在请求启用 compact_20260112 时为 usage 补充 iterations 列表，暂停模式下仅包含 compaction 项
 func (result anthropicContextResult) usage(usage map[string]any, message *aistudio.Usage) map[string]any {
 	if !result.compacting {
 		return usage

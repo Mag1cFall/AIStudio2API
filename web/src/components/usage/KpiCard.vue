@@ -23,7 +23,7 @@ const props = defineProps<{
   tone?: string | undefined
 }>()
 
-// sparkPath 把序列归一化为 100×28 的折线路径
+// sparkPath 把序列归一化到 100×28 视口，上下各留 2 px 防描边裁切
 const sparkPath = computed(() => {
   const values = props.spark
   if (values.length < 2) return ''

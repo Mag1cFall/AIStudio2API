@@ -3,7 +3,7 @@ import { computed } from 'vue'
 import { useI18n, type TranslationKey } from '@/i18n'
 
 const { locale: formatLocale } = useI18n()
-// timeFormat and fullTimeFormat share Intl.DateTimeFormat instances across turns.
+// timeFormat 与 fullTimeFormat 在模块级跨轮次复用 Intl.DateTimeFormat 实例
 const timeFormat = computed(
   () => new Intl.DateTimeFormat(formatLocale.value, { hour: 'numeric', minute: '2-digit' }),
 )
@@ -87,28 +87,41 @@ const height = ref(0)
 
 // agent 表示模型轮次在 Agent 模式下生成：思考按出现顺序显示为步骤行，完成后过程折叠在耗时标题下
 const agent = computed(() => props.turn.role === 'model' && props.turn.agent === true)
-// thoughtText 是模型轮次的思考摘要
 const thoughtText = computed(() =>
   props.turn.parts
     .filter((part) => part.thought && part.text)
     .map((part) => part.text)
     .join(''),
 )
-// answerParts 是思考以外的片段
 const answerParts = computed(() => props.turn.parts.filter((part) => !part.thought))
-// answerText 是回复正文
+const toolCallCount = computed(
+  () => answerParts.value.filter((part) => Boolean(part.functionCall || part.toolCall)).length,
+)
+const hasNonStreamPart = computed(() =>
+  props.turn.parts.some((part) =>
+    Boolean(
+      part.executableCode ||
+      part.codeExecutionResult ||
+      part.toolResponse ||
+      part.inlineData ||
+      part.fileData,
+    ),
+  ),
+)
 const answerText = computed(() =>
   answerParts.value
     .filter((part) => part.text !== undefined)
     .map((part) => part.text)
     .join(''),
 )
-// Segment 是回复按原顺序分成的一段：连续的文本片段合为一段，start 与 end 为它在回复正文中的位置；Agent 模式下连续的思考片段合为一段；其余片段各成一段，index 为它在 answerParts 中的位置
+// Segment 是回复按原顺序切分的渲染段：
+// - text：连续文本片段合并，start/end 为在 answerText 中的字符范围
+// - thought：Agent 模式下连续思考片段合并
+// - part：其余片段各成一段，index 为在 answerParts 中的下标
 type Segment =
   | { kind: 'text'; start: number; end: number }
   | { kind: 'thought'; text: string }
   | { kind: 'part'; part: Part; index: number }
-// segments 是回复按片段原顺序分成的段
 const segments = computed(() => {
   const list: Segment[] = []
   let offset = 0
@@ -133,7 +146,6 @@ const segments = computed(() => {
   }
   return list
 })
-// thinkingRunning 表示正在输出思考，回复片段出现后结束
 const thinkingRunning = computed(() => props.streaming && answerParts.value.length === 0)
 const shownThought = useReveal(
   () => thoughtText.value,
@@ -143,7 +155,9 @@ const revealedAnswer = useReveal(
   () => answerText.value,
   () => props.streaming,
 )
-// shownSegments 是各段与文本段当前显示的正文：生成中按逐字显示的进度截取，正文尚未揭示到的图片等后续段暂不显示，完成后有依据支撑时与官网一样直接显示插入引用编号的全文，key 为段的原序号
+// shownSegments 是各段当前显示内容，key 为段的原序号：
+// - 生成中按逐字揭示进度截取，尚未揭示到的后续非文本段暂不显示
+// - 完成后若有依据支撑，与官网一致直接输出插入引用编号的全文
 const shownSegments = computed(() => {
   const { supports = [], sources = [] } = props.turn
   const cited = !props.streaming && supports.length > 0 && sources.length > 0
@@ -176,7 +190,6 @@ function isMedia(segment: Segment): boolean {
     (segment.part.inlineData !== undefined || segment.part.fileData !== undefined)
   )
 }
-// isStep 表示该段显示为步骤行：思考、函数调用、可执行代码与执行结果、服务端工具调用与结果
 function isStep(segment: Segment): boolean {
   return (
     segment.kind === 'thought' ||
@@ -192,7 +205,6 @@ function isStep(segment: Segment): boolean {
 const processEnd = computed(() =>
   agent.value ? segments.value.map(isStep).lastIndexOf(true) + 1 : 0,
 )
-// processOpen 表示完成后折叠的过程已展开
 const processOpen = ref(false)
 // pairedResult 表示该片段与之前的调用合在同一个步骤中显示：紧跟在可执行代码后的执行结果，或同一 ID 的服务端工具调用之后的结果
 function pairedResult(index: number): boolean {
@@ -203,13 +215,11 @@ function pairedResult(index: number): boolean {
     answerParts.value[index - 1]?.executableCode !== undefined
   )
 }
-// toolCallIndex 返回 before 之前同一 ID 的服务端工具调用在 answerParts 中的位置，没有时为 -1
 function toolCallIndex(id: string | undefined, before: number): number {
   return answerParts.value.findIndex(
     (part, index) => index < before && part.toolCall !== undefined && part.toolCall.id === id,
   )
 }
-// toolResponse 返回 index 处服务端工具调用之后同一 ID 的结果
 function toolResponse(index: number): Part['toolResponse'] {
   const id = answerParts.value[index]!.toolCall!.id
   return answerParts.value.find(
@@ -236,7 +246,7 @@ function stepImages(index: number): NonNullable<Part['inlineData']>[] {
   }
   return images
 }
-// stepImage 表示 index 处的图片是代码运行步骤的输出：之前连续的图片之前是执行结果
+// stepImage 判断 index 处的图片是否紧跟在代码执行结果（含连续输出图片）之后
 function stepImage(index: number): boolean {
   let position = index
   while (answerParts.value[position]?.inlineData?.mimeType.startsWith('image/')) position--
@@ -246,7 +256,6 @@ function stepImage(index: number): boolean {
 const folded = computed(() => turnProcess.value?.foldable === true && !processOpen.value)
 // StepKind 是步骤组计数的步骤类别，对应 dsh 过程分组的运行代码、搜索网页、访问网页与调用工具
 type StepKind = 'code' | 'search' | 'fetch' | 'tools'
-// stepKinds 是各步骤类别的组标题文案、接在后面时的文案与图标
 const stepKinds: Record<StepKind, { label: TranslationKey; next: TranslationKey; icon: IconName }> =
   {
     code: { label: 'pg.groupCode', next: 'pg.groupCodeNext', icon: 'code' },
@@ -292,7 +301,6 @@ function groupHeader(members: Segment[]): { title: string; icon: IconName } {
     icon: first.icon,
   }
 }
-// StepBlock 是依次显示的一块段：group 为步骤组的标题与图标，没有时各段直接显示
 interface StepBlock {
   key: number
   group?: { title: string; icon: IconName }
@@ -323,7 +331,6 @@ const blocks = computed(() => {
     if (block.group) block.group = groupHeader(block.items.map((item) => item.segment))
   return list
 })
-// StepSection 是依次显示的一段步骤块：fold 表示它是完成后可折叠的过程
 interface StepSection {
   key: string
   fold: boolean
@@ -355,13 +362,11 @@ const sections = computed((): StepSection[] => {
 const Bare: FunctionalComponent = (_, { slots }) => slots.default?.()
 // openGroups 是已展开的步骤组，以组内第一段的序号标识
 const openGroups = ref<number[]>([])
-// toggleGroup 展开或收起步骤组
 function toggleGroup(key: number): void {
   openGroups.value = openGroups.value.includes(key)
     ? openGroups.value.filter((item) => item !== key)
     : [...openGroups.value, key]
 }
-// waiting 表示已提交但还没有收到任何内容
 const waiting = computed(() => props.streaming && props.turn.parts.length === 0)
 const time = computed(() => timeFormat.value.format(props.turn.created))
 const fullTime = computed(() => fullTimeFormat.value.format(props.turn.created))
@@ -370,7 +375,6 @@ const roleLabel = computed(() => {
   if (props.turn.role === 'user') return t('pg.user')
   return isAgent(playground.currentModel.value) ? t('pg.agent') : t('pg.model')
 })
-// hasThoughtSegment 表示模型轮次单独显示思考段
 const hasThoughtSegment = computed(
   () => props.turn.role === 'model' && !agent.value && thoughtText.value !== '',
 )
@@ -384,7 +388,6 @@ const hasStickyCode = computed(() =>
       (part.text !== undefined && (part.text.includes('```') || part.text.includes('~~~'))),
   ),
 )
-// hasAnswerSegment 表示需要显示回复段
 const hasAnswerSegment = computed(
   () =>
     props.turn.role === 'user' ||
@@ -394,19 +397,14 @@ const hasAnswerSegment = computed(
     waiting.value ||
     (props.turn.sources?.length ?? 0) > 0,
 )
-// now 是生成中每 100 ms 更新的时刻
 const now = useRunningClock(() => props.streaming)
-// elapsed 是生成中从提交起的耗时
 const elapsed = computed(() =>
   props.streaming ? Math.round(now.value - session.started) : undefined,
 )
-// thoughtDuration 是思考段的耗时，思考结束前随生成计数
 const thoughtDuration = computed(() => props.turn.thinking ?? elapsed.value)
-// answerDuration 是模型轮次的总耗时，生成中随之计数
 const answerDuration = computed(() =>
   props.turn.role === 'model' ? (props.turn.duration ?? elapsed.value) : undefined,
 )
-// sources 是依据来源中有标题或地址的条目
 const sources = computed(() =>
   (props.turn.sources ?? []).filter((source) => source.title || source.uri),
 )
@@ -439,7 +437,6 @@ function runDuration(ms: number): string {
   return `${text}${total % 60}${t('pg.secondUnit')}`
 }
 
-// responseText 返回已发送的函数响应文本
 function responseText(call: NonNullable<Part['functionCall']>): string {
   const response = props.responses?.find(
     (part) =>
@@ -456,7 +453,6 @@ function responseText(call: NonNullable<Part['functionCall']>): string {
 // editorText 是上次定高时编辑框的文字，文字只在末尾增加时按内容高度直接增高，进入编辑时为 undefined
 let editorText: string | undefined
 
-// startEdit 进入编辑：文本变为可编辑文本框
 async function startEdit(): Promise<void> {
   if (editing.value) {
     finishEdit()
@@ -470,7 +466,6 @@ async function startEdit(): Promise<void> {
   editor.value!.focus({ preventScroll: true })
 }
 
-// finishEdit 保存编辑结果
 function finishEdit(): void {
   if (!editing.value) return
   editing.value = false
@@ -529,8 +524,6 @@ function resizeEditor(): void {
   if (scroller && top !== undefined) scroller.scrollTop = top
 }
 
-// plainText 返回本轮正文的 Markdown 原文
-// renderedText 返回模型轮次各文本段渲染后的文字，按显示顺序以空行连接
 function renderedText(): string {
   return [...(root.value?.querySelectorAll<HTMLElement>('.answer-text') ?? [])]
     .map((element) => element.innerText)
@@ -546,7 +539,6 @@ function plainText(): string {
         .join('')
 }
 
-// branch 从这一轮创建分支并打开
 async function branch(): Promise<void> {
   try {
     const id = await playground.branch(props.index)
@@ -561,14 +553,12 @@ const resize = new ResizeObserver(([entry]) => {
   if (visible.value) height.value = entry!.contentRect.height
 })
 
-// observe 观察轮次是否在视口附近与它的高度，轮次没有渲染时跳过
 function observe(): void {
   if (!root.value) return
   intersection.observe(root.value)
   resize.observe(root.value)
 }
 
-// disconnect 停止观察轮次
 function disconnect(): void {
   intersection.disconnect()
   resize.disconnect()
@@ -581,7 +571,6 @@ onMounted(() => {
   )
   observe()
 })
-// preview 是用户轮次附件的预览对话框：点击图片、视频、音频、文本与 PDF 附件打开
 const { preview, show: showAttachment, release: releasePreview } = useAttachmentPreview()
 onUnmounted(disconnect)
 onUnmounted(releasePreview)
@@ -902,7 +891,15 @@ onActivated(observe)
             class="hover-or-edit"
             :duration="answerDuration"
             :latency="turn.latency"
+            :last-output="turn.lastOutput"
             :tokens="streaming ? undefined : turn.tokens"
+            :thought-tokens="streaming ? undefined : turn.thoughtTokens"
+            :first-output-tokens="turn.firstOutputTokens"
+            :output-chunks="turn.outputChunks"
+            :reasoning-chunks="turn.reasoningChunks"
+            :max-chunk-gap="turn.maxChunkGap"
+            :tool-calls="toolCallCount"
+            :non-stream="hasNonStreamPart"
           />
         </div>
       </div>

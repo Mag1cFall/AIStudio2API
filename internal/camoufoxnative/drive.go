@@ -11,10 +11,9 @@ import (
 	"time"
 )
 
-// accessTokenPath 为官网读取 Drive 授权 token 的 RPC 路径
+// accessTokenPath 对应官网检测 Google Drive 授权状态的 RPC
 const accessTokenPath = "/$rpc/google.internal.alkali.applications.makersuite.v1.MakerSuiteService/GenerateAccessToken"
 
-// driveConsentTimeout 为一次 Drive 授权流程的最长耗时
 const driveConsentTimeout = 3 * time.Minute
 
 // driveAccessButtonExpression 返回 History 页或授权对话框中未被遮挡的 Allow Drive access 按钮（优先语言无关结构选择，兼容英文 aria-label）
@@ -76,7 +75,6 @@ func (session *loginSession) authorizeDrive(ctx context.Context, email string) e
 	return nil
 }
 
-// waitAccessTokenStatus 等待官网页面完成一次 GenerateAccessToken
 func (session *loginSession) waitAccessTokenStatus(ctx context.Context) (int, error) {
 	for session.client.accessTokenStatus.Load() == 0 {
 		if _, err := session.client.evaluate(ctx, session.contextID, "0"); err != nil && !retryablePageEvaluation(err) {
@@ -89,7 +87,7 @@ func (session *loginSession) waitAccessTokenStatus(ctx context.Context) (int, er
 	return int(session.client.accessTokenStatus.Load()), nil
 }
 
-// navigate 在登录 tab 打开官网页面
+// navigate 导航至 pageURL，忽略重定向触发的 NS_ERROR_ABORT
 func (session *loginSession) navigate(ctx context.Context, pageURL string) error {
 	if _, err := session.client.command(ctx, "browsingContext.navigate", map[string]any{
 		"context": session.contextID,
@@ -101,7 +99,6 @@ func (session *loginSession) navigate(ctx context.Context, pageURL string) error
 	return nil
 }
 
-// topLevelContexts 返回当前全部顶层 tab 与其地址
 func (session *loginSession) topLevelContexts(ctx context.Context) (map[string]string, error) {
 	tree, err := session.client.command(ctx, "browsingContext.getTree", map[string]any{"maxDepth": 0})
 	if err != nil {
@@ -120,7 +117,6 @@ func (session *loginSession) topLevelContexts(ctx context.Context) (map[string]s
 	return contexts, nil
 }
 
-// waitPopup 等待官网打开的 OAuth 弹窗
 func (session *loginSession) waitPopup(ctx context.Context, known map[string]string) (string, error) {
 	for {
 		contexts, err := session.topLevelContexts(ctx)
@@ -172,7 +168,6 @@ func (session *loginSession) completeConsent(ctx context.Context, popup string, 
 	}
 }
 
-// consentAccountExpression 返回账户选择页中目标账户的条目
 func consentAccountExpression(email string) string {
 	encoded, _ := json.Marshal(strings.ToLower(strings.TrimSpace(email)))
 	return fmt.Sprintf(`((email) => {
@@ -181,10 +176,8 @@ func consentAccountExpression(email string) string {
 })(%s)`, encoded)
 }
 
-// errElementMissing 表示点击目标暂未出现在页面
 var errElementMissing = errors.New("页面元素不存在")
 
-// clickWhenPresent 等待元素出现后点击
 func (session *loginSession) clickWhenPresent(ctx context.Context, contextID string, expression string) error {
 	for {
 		err := session.click(ctx, contextID, expression)
@@ -200,7 +193,6 @@ func (session *loginSession) clickWhenPresent(ctx context.Context, contextID str
 	}
 }
 
-// click 以真实指针事件点击表达式返回的元素中心
 func (session *loginSession) click(ctx context.Context, contextID string, expression string) error {
 	encoded, err := session.client.evaluateString(ctx, contextID, fmt.Sprintf(`(() => {
   const element = %s;

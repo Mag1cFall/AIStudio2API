@@ -1,7 +1,3 @@
-// Copyright 2009 The Go Authors. All rights reserved.
-// Use of this source code is governed by a BSD-style
-// license that can be found in the LICENSE file.
-
 // Package jpeg 是 Go 1.27 image/jpeg 解码器的分支：输入为内存中的整段数据，顺序扫描的熵解码改为 64 位位缓冲与查表，IDCT 由 amd64 AVX2 与 arm64 NEON 汇编实现，输出与 image/jpeg 逐像素相同
 //
 // JPEG is defined in ITU-T T.81: https://www.w3.org/Graphics/JPEG/itu-t81.pdf.

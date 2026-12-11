@@ -20,7 +20,6 @@ func AccountRhythm(options Options) (rhythm.Rhythm, error) {
 	return loadAccountRhythm(options.StorageStatePath)
 }
 
-// loadAccountRhythm 读取账户 Camoufox 指纹中保存的事件节奏
 func loadAccountRhythm(storageStatePath string) (rhythm.Rhythm, error) {
 	data, err := os.ReadFile(filepath.Join(filepath.Dir(storageStatePath), "camoufox-fingerprint.json"))
 	if err != nil {
@@ -36,7 +35,7 @@ func loadAccountRhythm(storageStatePath string) (rhythm.Rhythm, error) {
 	return *saved.Rhythm, nil
 }
 
-// newPointerStyle 按真实桌面鼠标操纵分布生成账户级速度、曲率与落点偏好，平均移动耗时与基线持平
+// newPointerStyle 生成账户鼠标移动速度（三角分布，均值 1.0）、微弧曲率与落点偏好
 func newPointerStyle() PointerStyle {
 	return PointerStyle{
 		MoveScale:    0.80 + (rand.Float64()+rand.Float64())/2*0.40,
@@ -48,7 +47,7 @@ func newPointerStyle() PointerStyle {
 	}
 }
 
-// fillMissing 为旧指纹补齐缺失的鼠标风格字段
+// fillMissing 补齐未设置的鼠标风格字段，有改动时返回 true
 func (style *PointerStyle) fillMissing() bool {
 	if style.MoveScale > 0 && style.CurveScale > 0 && style.LandingSigma > 0 {
 		return false
@@ -112,7 +111,8 @@ func initialPointerPosition(vw, vh int) (int, int) {
 	return x, y
 }
 
-// curvedMoveActionsWithStyle 按账户速度、微弧偏好与 Fitts 距离对数项生成非对称缓入缓出二次贝塞尔轨迹，平均总时长不高于原 6–7 步 × 10 ms 基线
+// curvedMoveActionsWithStyle 按账户速度、微弧偏好与 Fitts 距离对数项生成二次贝塞尔移动轨迹
+// 总时长钳位至 [30, 88] ms，拆分为 4–9 步非对称缓入缓出移动；move <= 0 时瞬移，距离 < 8 px 时单步直达
 func curvedMoveActionsWithStyle(x0, y0, x1, y1, move, maxX, maxY int, style PointerStyle) []map[string]any {
 	if move <= 0 {
 		return []map[string]any{{"type": "pointerMove", "x": x1, "y": y1, "duration": 0}}
@@ -139,7 +139,7 @@ func curvedMoveActionsWithStyle(x0, y0, x1, y1, move, maxX, maxY int, style Poin
 	cy := float64(y0) + dy*along + ny*offset
 	accelExp := 0.82 + rand.Float64()*0.14
 
-	// 把 targetMs 分配到各步并附轻微自然抖动，总时长严格等于 targetMs
+	// 按随机权重把 targetMs 分配到各步：中间步钳位在 [6, 16] ms，末步取余量且不低于 5 ms，总时长近似 targetMs
 	weights := make([]float64, steps)
 	sumW := 0.0
 	for i := range steps {
@@ -183,16 +183,7 @@ func curvedMoveActionsWithStyle(x0, y0, x1, y1, move, maxX, maxY int, style Poin
 	return actions
 }
 
-// pasteKeyActionsWithLead 在按账户节奏粘贴前加入聚焦到按下的 PasteLead 停顿，总平均粘贴耗时不高于基线
-func pasteKeyActionsWithLead(account rhythm.Rhythm, shift bool) []map[string]any {
-	actions := pasteKeyActions(account, shift)
-	if account.PasteLead > 0 {
-		return append([]map[string]any{pause(account.PasteLead)}, actions...)
-	}
-	return actions
-}
-
-// rerunMoveDuration 把账户的 RerunHover 基线映射为悬停最后一轮后移向 Rerun 按钮的指针耗时（70–125 ms，均值约 100 ms 不增等待）
+// rerunMoveDuration 按账户 RerunHover 的 1/10 计算移向 Rerun 按钮的耗时并钳位至 [70, 125] ms
 func rerunMoveDuration(step rhythm.Rhythm) int {
 	if step.RerunHover <= 0 {
 		return pointerMoveDuration

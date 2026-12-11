@@ -6,7 +6,6 @@ import { isAgent } from './catalog'
 import { errorMessage, streamUpdate, type GenerateRequest, type StreamUpdate } from './request'
 import type { Part, Source, Support } from './types'
 
-// Protocol 是 API 试用页发送请求使用的公开协议
 export type Protocol =
   | 'gemini'
   | 'openai-chat'
@@ -35,7 +34,6 @@ export function protocolsFor(model: Model | undefined): typeof protocolOptions {
   )
 }
 
-// ProtocolSetting 是只有部分协议能表达的运行设置
 export type ProtocolSetting =
   | 'topK'
   | 'stopSequences'
@@ -45,7 +43,6 @@ export type ProtocolSetting =
   | 'thinkingBudget'
   | 'videoSettings'
 
-// unsupported 是各协议无法表达的运行设置
 const unsupported: Record<Protocol, readonly ProtocolSetting[]> = {
   gemini: [],
   'openai-chat': ['topK', 'safety', 'mediaResolution', 'videoSettings'],
@@ -78,7 +75,6 @@ const unsupported: Record<Protocol, readonly ProtocolSetting[]> = {
   ],
 }
 
-// protocolSupports 判断协议能否表达某项运行设置
 export function protocolSupports(protocol: Protocol, setting: ProtocolSetting): boolean {
   return !unsupported[protocol].includes(setting)
 }
@@ -105,14 +101,12 @@ const builtinTools: Record<string, { openai: string; anthropic: { type: string; 
     },
   }
 
-// FunctionDeclaration 是 Gemini 函数声明
 interface FunctionDeclaration {
   name: string
   description?: string
   parameters?: unknown
 }
 
-// requestTools 拆出请求中的内置工具名与函数声明
 function requestTools(request: GenerateRequest): {
   builtin: string[]
   functions: FunctionDeclaration[]
@@ -135,47 +129,39 @@ function searchTools(search: Record<string, unknown>): string[] {
   return 'webSearch' in types ? ['googleSearch', 'imageSearch'] : ['imageSearch']
 }
 
-// systemText 返回请求的系统指令文本
 function systemText(request: GenerateRequest): string {
   return request.systemInstruction?.parts.map((part) => part.text).join('') ?? ''
 }
 
-// dataURL 把内联数据写为 data URL
 export function dataURL(data: { mimeType: string; data: string }): string {
   return `data:${data.mimeType};base64,${data.data}`
 }
 
-// fileName 返回没有文件名的附件在协议请求中的文件名
 function fileName(mimeType: string, index: number): string {
   return `file_${index}.${mimeType.split('/')[1]?.split(';')[0] ?? 'bin'}`
 }
 
-// callID 返回函数调用与结果配对的 ID
 function callID(part: { id?: string; name: string }): string {
   return part.id ?? part.name
 }
 
-// thinkingEffort 返回请求中的思考档位，转为 OpenAI 与 Anthropic 的小写写法
 function thinkingEffort(request: GenerateRequest): string | undefined {
   const level = (request.generationConfig.thinkingConfig as { thinkingLevel?: string } | undefined)
     ?.thinkingLevel
   return level?.toLowerCase()
 }
 
-// thinkingBudget 返回请求中的思考预算，未设置时为 undefined
 function thinkingBudget(request: GenerateRequest): number | undefined {
   return (request.generationConfig.thinkingConfig as { thinkingBudget?: number } | undefined)
     ?.thinkingBudget
 }
 
-// responseSchema 返回结构化输出的 JSON Schema
 function responseSchema(request: GenerateRequest): unknown {
   const config = request.generationConfig
   if (config.responseMimeType !== 'application/json') return undefined
   return config.responseSchema ?? {}
 }
 
-// chatContent 把用户片段写为 Chat Completions 的内容数组
 function chatContent(parts: readonly Part[]): Record<string, unknown>[] {
   return parts.flatMap((part, index): Record<string, unknown>[] => {
     if (part.text !== undefined && !part.thought) return [{ type: 'text', text: part.text }]
@@ -204,7 +190,6 @@ function chatContent(parts: readonly Part[]): Record<string, unknown>[] {
   })
 }
 
-// chatRequest 把 Gemini 请求换为 Chat Completions 请求
 export function chatRequest(
   model: string,
   request: GenerateRequest,
@@ -276,7 +261,6 @@ export function chatRequest(
   return body
 }
 
-// responsesInput 把对话轮次写为 Responses 输入项
 function responsesInput(request: GenerateRequest): Record<string, unknown>[] {
   const items: Record<string, unknown>[] = []
   for (const content of request.contents) {
@@ -354,7 +338,6 @@ export function responsesRequest(
   return body
 }
 
-// anthropicContent 把片段写为 Anthropic 内容块
 function anthropicContent(parts: readonly Part[]): Record<string, unknown>[] {
   return parts.flatMap((part): Record<string, unknown>[] => {
     if (part.text !== undefined && !part.thought) return [{ type: 'text', text: part.text }]
@@ -439,7 +422,6 @@ function anthropicRequest(
   return body
 }
 
-// finishReasons 把各协议的结束原因换为 Gemini 写法
 const finishReasons: Record<string, string> = {
   stop: 'STOP',
   end_turn: 'STOP',
@@ -456,7 +438,6 @@ const finishReasons: Record<string, string> = {
   refusal: 'SAFETY',
 }
 
-// finishReason 返回结束原因的 Gemini 写法，未知值按原样大写
 function finishReason(reason: string): string {
   return finishReasons[reason] ?? reason.toUpperCase()
 }
@@ -471,17 +452,14 @@ function parseArguments(text: string): Record<string, unknown> {
   }
 }
 
-// record 把未知值视为对象读取
 function record(value: unknown): Record<string, unknown> {
   return value !== null && typeof value === 'object' ? (value as Record<string, unknown>) : {}
 }
 
-// stringOf 返回字符串字段，其他类型为空字符串
 function stringOf(value: unknown): string {
   return typeof value === 'string' ? value : ''
 }
 
-// errorOf 读取事件中的错误
 function errorOf(value: Record<string, unknown>): string | undefined {
   const error = value.error ?? record(value.response).error
   if (error === undefined || error === null) return undefined
@@ -489,7 +467,6 @@ function errorOf(value: Record<string, unknown>): string | undefined {
   return typeof message === 'string' ? message : JSON.stringify(error)
 }
 
-// Decoder 把一种协议的事件或完整响应逐步换为片段变化
 interface Decoder {
   event: (value: Record<string, unknown>) => StreamUpdate
   done: (value: Record<string, unknown>) => boolean
@@ -542,7 +519,6 @@ function chatDecoder(): Decoder {
   }
 }
 
-// responsesItem 把 Responses 输出项换为片段
 function responsesItem(item: Record<string, unknown>): Part[] {
   if (item.type === 'function_call')
     return [
@@ -611,7 +587,6 @@ function responsesCodeResult(item: Record<string, unknown>): Part[] {
   return [{ codeExecutionResult: output === '' ? { outcome } : { outcome, output } }]
 }
 
-// responsesUsage 把 Responses 完成对象中的用量与结束原因写入变化
 function responsesUsage(response: Record<string, unknown>, update: StreamUpdate): void {
   const usage = record(response.usage)
   if (typeof usage.output_tokens === 'number') update.tokens = usage.output_tokens
@@ -803,7 +778,6 @@ function anthropicDecoder(): Decoder {
   }
 }
 
-// geminiDecoder 解析 generateContent 的事件或完整响应
 function geminiDecoder(): Decoder {
   return {
     event: (value) => streamUpdate(value),
@@ -811,7 +785,6 @@ function geminiDecoder(): Decoder {
   }
 }
 
-// interactionToolSteps 是服务端工具类型对应的 Interactions 调用与结果步骤类型
 const interactionToolSteps: Record<string, [string, string]> = {
   GOOGLE_SEARCH_WEB: ['google_search_call', 'google_search_result'],
   GOOGLE_SEARCH_IMAGE: ['google_search_call', 'google_search_result'],
@@ -885,7 +858,9 @@ function interactionToolResponse(toolType: string, result: unknown): Record<stri
   return suggestions ? { search_suggestions: suggestions.search_suggestions } : {}
 }
 
-// interactionsInput 把 contents 写为 Interactions 输入步骤：正文与附件为 user_input 或 model_output，思考签名为其前的 thought 步骤，函数调用与结果、代码执行与服务端工具为对应步骤，思考正文不发送
+// interactionsInput 将 contents 转为 Interactions 输入步骤：
+// - 正文与附件归入 user_input / model_output，思考签名独立为前置 thought 步骤，思考正文不发送
+// - 函数调用与结果、代码执行及服务端工具转为各自对应的步骤对象
 function interactionsInput(request: GenerateRequest): Record<string, unknown>[] {
   const steps: Record<string, unknown>[] = []
   let code = ''
@@ -972,7 +947,8 @@ function interactionsInput(request: GenerateRequest): Record<string, unknown>[] 
   return steps
 }
 
-// interactionsRequest 组合 Interactions 创建请求：agent 名称、输入步骤、续接的交互 ID、系统指令、工具与 agent 的 agent_config、environment 字段，工具顺序与官网相同；工具全部关闭时发送空列表，与官网一样不使用工具
+// interactionsRequest 组合 Interactions 创建请求（agent 名称、输入步骤、续接 ID、系统指令与 agent 配置）
+// 工具顺序与官网一致；全部工具关闭时显式发送空数组，表示不使用工具
 function interactionsRequest(
   modelID: string,
   request: GenerateRequest,
@@ -1017,7 +993,6 @@ function interactionsRequest(
   }
 }
 
-// interactionToolParts 把函数调用、代码执行与服务端工具步骤换为片段
 function interactionToolParts(step: Record<string, unknown>): Part[] {
   const type = stringOf(step.type)
   const args = record(step.arguments)
@@ -1052,7 +1027,6 @@ function interactionToolParts(step: Record<string, unknown>): Part[] {
   ]
 }
 
-// interactionContentPart 把一项正文或媒体内容换为片段，thought 表示它属于思考摘要
 function interactionContentPart(raw: unknown, thought: boolean): Part | undefined {
   const content = record(raw)
   const flag = thought ? { thought: true } : {}
@@ -1064,7 +1038,9 @@ function interactionContentPart(raw: unknown, thought: boolean): Part | undefine
   return undefined
 }
 
-// interactionsDecoder 解析 Interactions：流式按步骤开始、增量与结束取正文、思考摘要、思考签名、引用、媒体、函数调用与工具步骤，完成事件带用量与状态；完整响应依次读取全部步骤；思考签名附到其后第一个非思考片段，引用下标换为全部回答正文中的字节位置
+// interactionsDecoder 解析 Interactions 流式事件与完整响应：
+// - 流式按步骤开始/增量/结束提取正文、思考摘要、签名、引用、媒体与工具步骤，完成事件带用量与状态
+// - 完整响应依次解析全部步骤；待用思考签名附到首个非思考片段，引用下标换算为回答正文总字节偏移
 function interactionsDecoder(): Decoder {
   const encoder = new TextEncoder()
   const sources: Source[] = []
@@ -1128,7 +1104,6 @@ function interactionsDecoder(): Decoder {
     if (typeof interaction.status === 'string')
       update.finishReason = finishReason(interaction.status)
   }
-  // step 读取完整响应中的一个步骤
   const step = (update: StreamUpdate, value: Record<string, unknown>) => {
     if (value.type === 'thought') {
       for (const content of (value.summary as unknown[] | undefined) ?? []) {
@@ -1207,7 +1182,6 @@ function interactionsDecoder(): Decoder {
   }
 }
 
-// ImageOptions 是 OpenAI Images 协议的图片数量、尺寸与质量
 export interface ImageOptions {
   count: number
   size: string
@@ -1284,7 +1258,6 @@ function imagesCall(
   return { path: '/v1/images/edits', body: form }
 }
 
-// ProtocolCall 是一次协议请求：路径、请求头、正文与解析器
 interface ProtocolCall {
   path: string
   headers: Headers
@@ -1356,7 +1329,6 @@ export function protocolCall(
   }
 }
 
-// GenerateOptions 是一次试用请求的协议、模型、OpenAI Images 参数、Interactions 的 agent 配置与续接的交互 ID 与回调
 interface GenerateOptions {
   protocol: Protocol
   stream: boolean
@@ -1371,7 +1343,6 @@ interface GenerateOptions {
   onUpdate: (update: StreamUpdate) => void
 }
 
-// streamChunks 以 reader 逐块读取 stream，提前结束时取消读取
 async function* streamChunks<T>(stream: ReadableStream<T>): AsyncGenerator<T> {
   const reader = stream.getReader()
   try {
@@ -1381,7 +1352,6 @@ async function* streamChunks<T>(stream: ReadableStream<T>): AsyncGenerator<T> {
   }
 }
 
-// generate 以所选协议调用本服务公开接口，把流式事件或完整响应换为片段变化回调
 export async function generate(options: GenerateOptions): Promise<void> {
   const call = protocolCall(
     options.protocol,

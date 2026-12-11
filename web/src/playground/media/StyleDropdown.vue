@@ -18,7 +18,6 @@ const chip = computed(() => {
 // draft 是自定义风格输入框的内容，打开菜单时预设风格不填入输入框
 const draft = ref('')
 
-// onOpen 与官网一致：当前风格不是预设时填入自定义输入框
 function onOpen(value: boolean): void {
   open.value = value
   if (value) {
@@ -27,13 +26,11 @@ function onOpen(value: boolean): void {
   }
 }
 
-// choose 选择预设风格
 function choose(preset: StylePreset): void {
   style.value = preset.value
   open.value = false
 }
 
-// onDraft 把自定义风格写回台词块
 function onDraft(event: Event): void {
   draft.value = (event.target as HTMLTextAreaElement).value
   style.value = draft.value

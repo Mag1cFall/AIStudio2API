@@ -4,7 +4,6 @@ import type { IconName } from '@/playground/ui/icons'
 import { hasCode, isAgent, toolCodes, toolCompatible, type Tool } from './catalog'
 import { usePlayground } from './session'
 
-// ToolDefinition 是运行设置中一个工具开关的名称、图标与说明
 interface ToolDefinition {
   id: Tool
   label: TranslationKey
@@ -39,7 +38,6 @@ const toolDefinitions: ToolDefinition[] = [
 // agentCodeExecution 是 agent 的代码执行开关：与官网 agent 页面一样称为代码执行
 const agentCodeExecution = { label: 'pg.codeExecution', tooltip: 'pg.codeExecutionTip' } as const
 
-// useTools 返回当前模型支持的工具及其开启与可用状态
 export function useTools() {
   const { session, currentModel } = usePlayground()
   const tools = computed(() =>
@@ -53,7 +51,6 @@ export function useTools() {
       })),
   )
 
-  // setTool 开启或关闭一个工具
   function setTool(id: Tool, enabled: boolean): void {
     const current = session.settings.tools.filter((tool) => tool !== id)
     session.settings.tools = enabled ? [...current, id] : current

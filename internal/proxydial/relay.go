@@ -11,19 +11,18 @@ import (
 	"strconv"
 	"sync"
 	"time"
-
-	"golang.org/x/net/proxy"
 )
 
 // Relay 在本机回环地址提供无认证 SOCKS5 入口，并经上游代理转发连接
 type Relay struct {
 	listener net.Listener
-	dialer   proxy.ContextDialer
+	dialer   ContextDialer
 	ctx      context.Context
 	cancel   context.CancelFunc
-	mu       sync.Mutex
-	conns    map[net.Conn]struct{}
-	closed   bool
+	// mu 保护 conns 与 closed，Close 在锁内标记关闭并快照活动连接后在锁外逐一关闭
+	mu     sync.Mutex
+	conns  map[net.Conn]struct{}
+	closed bool
 }
 
 // StartRelay 为上游代理启动本机 SOCKS5 中转
@@ -78,7 +77,6 @@ func (relay *Relay) serve() {
 	}
 }
 
-// track 登记活动连接，中转已关闭时返回 false
 func (relay *Relay) track(conn net.Conn) bool {
 	relay.mu.Lock()
 	defer relay.mu.Unlock()
@@ -108,6 +106,7 @@ func (relay *Relay) handle(client net.Conn) {
 	}
 	upstream, err := relay.dialer.DialContext(relay.ctx, "tcp", target)
 	if err != nil {
+		// RFC 1928 应答码 0x04：Host unreachable
 		_, _ = client.Write([]byte{5, 4, 0, 1, 0, 0, 0, 0, 0, 0})
 		return
 	}
@@ -140,7 +139,9 @@ func pipe(destination, source net.Conn, done chan<- struct{}) {
 	done <- struct{}{}
 }
 
-// readSocksConnect 读取无认证 SOCKS5 握手与 CONNECT 请求，返回未解析的目标地址
+// readSocksConnect 解析无认证 SOCKS5（RFC 1928）握手与 CONNECT 请求，返回未解析的目标地址
+// 认证方法仅接受 0x00（无认证，拒绝返回 0xff）；CMD 仅接受 0x01（CONNECT，其余返回应答码 0x07）
+// ATYP 支持 1（IPv4）、3（域名）、4（IPv6），其余返回应答码 0x08
 func readSocksConnect(client net.Conn) (string, error) {
 	header := make([]byte, 2)
 	if _, err := io.ReadFull(client, header); err != nil {

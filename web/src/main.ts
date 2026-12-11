@@ -6,7 +6,8 @@ import { router } from './router'
 import { vTooltip } from './tooltip'
 import './style.css'
 
-// warmCjkFont 在首帧绘制之后的两帧里各排版一个隐藏的汉字，常规与粗体的中文字体提前载入，之后首次显示中文时不再承担载入字体的耗时；汉字随帧排版，不在任务中强制同步布局
+// warmCjkFont 在首帧绘制后的两帧各排版一个隐藏汉字，提前载入常规与粗体中文字体
+// 随动画帧排版，避免在任务中强制同步布局
 function warmCjkFont(): void {
   const probe = document.createElement('span')
   probe.textContent = '中'

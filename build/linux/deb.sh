@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# deb 以 dpkg-deb 打包 Linux 桌面版 .deb，不依赖 wails3/nfpm
+# deb 以 dpkg-deb 打包 Linux 桌面版 .deb
 # 用法：build/linux/deb.sh <桌面版可执行文件> <版本号(不含 v)> <架构> <输出 .deb>
 set -euo pipefail
 binary=$(realpath "$1")

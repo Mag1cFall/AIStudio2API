@@ -8,17 +8,14 @@ const mediaBlobs = new WeakMap<object, Blob>()
 const mediaURLs = new WeakMap<object, string>()
 const mediaRegistry = new FinalizationRegistry<string>((url) => URL.revokeObjectURL(url))
 
-// promptMediaURL 返回服务端保存的对话附件媒体流地址
 export function promptMediaURL(id: string): string {
   return `/api/prompts/media/${encodeURIComponent(id)}`
 }
 
-// cacheAttachmentBlob 绑定内联附件的本地 Blob
 export function cacheAttachmentBlob(inline: NonNullable<Part['inlineData']>, blob: Blob): void {
   mediaBlobs.set(toRaw(inline), blob)
 }
 
-// copyAttachmentBlob 为复制出的内联附件复用已缓存的 Blob
 export function copyAttachmentBlob(
   source: NonNullable<Part['inlineData']>,
   target: NonNullable<Part['inlineData']>,
@@ -27,7 +24,6 @@ export function copyAttachmentBlob(
   if (blob !== undefined) cacheAttachmentBlob(target, blob)
 }
 
-// uploadAttachment 把附件流式上传到对话媒体库，返回带 mediaId 的内联片段
 export async function uploadAttachment(
   file: Blob,
   mimeType = file.type || 'application/octet-stream',
@@ -37,7 +33,6 @@ export async function uploadAttachment(
   return { inlineData }
 }
 
-// localAttachment 创建绑定本地 Blob 的内联附件片段，用于临时对话
 export function localAttachment(
   file: Blob,
   mimeType = file.type || 'application/octet-stream',
@@ -47,12 +42,10 @@ export function localAttachment(
   return { inlineData }
 }
 
-// hasCachedAttachmentBlob 判断内联附件是否持有本地缓存的 Blob
 export function hasCachedAttachmentBlob(inline: NonNullable<Part['inlineData']>): boolean {
   return mediaBlobs.has(toRaw(inline))
 }
 
-// hasSameAttachmentBlob 判断内联附件是否缓存了同一个本地 Blob
 export function hasSameAttachmentBlob(
   inline: NonNullable<Part['inlineData']>,
   blob: Blob,
@@ -81,7 +74,6 @@ export async function loadAttachmentBlob(
   return blob
 }
 
-// blobToBase64 使用浏览器原生 FileReader 把 Blob 编码为 Base64，并响应取消信号
 export function blobToBase64(blob: Blob, signal: AbortSignal | null = null): Promise<string> {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
@@ -124,7 +116,6 @@ export function attachmentURL(part: Part): string {
   return url
 }
 
-// revokeAttachmentURL 立即释放内联附件创建的临时 Object URL 与缓存 Blob
 export function revokeAttachmentURL(part: Part): void {
   if (!part.inlineData) return
   const raw = toRaw(part.inlineData)
@@ -137,7 +128,6 @@ export function revokeAttachmentURL(part: Part): void {
   mediaBlobs.delete(raw)
 }
 
-// revokeTurnURLs 释放多轮对话中全部内联附件的临时 Object URL 与缓存 Blob
 export function revokeTurnURLs(turns: readonly Turn[]): void {
   for (const turn of turns) {
     for (const part of turn.parts) revokeAttachmentURL(part)

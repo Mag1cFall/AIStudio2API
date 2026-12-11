@@ -25,7 +25,7 @@ const loginEmailExpression = `(() => {
   return values.join('\n').match(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/i)?.[0] || '';
 })()`
 
-// LoginOptions 定义纯 Go 隔离登录环境，View 不为空时浏览器以无头方式运行，画面与输入经管理页登录窗口传递
+// LoginOptions 配置隔离登录环境，View 非空时以无头模式运行并经管理页登录窗口交互
 type LoginOptions struct {
 	ExecutablePath string
 	Directory      string
@@ -36,7 +36,7 @@ type LoginOptions struct {
 	Timeout        time.Duration
 	Log            io.Writer
 	View           *LiveView
-	// OnLoggedIn 在导出认证状态后、关闭浏览器之前保存账户，为空时直接关闭浏览器并返回
+	// OnLoggedIn 在导出认证状态后、关闭浏览器前保存账户，未配置时直接结束登录
 	OnLoggedIn func(context.Context, LoginResult) error
 	// CheckVerification 核对已保存账户是否需要验证，传入最新导出的 storage state JSON
 	CheckVerification func(context.Context, []byte) (bool, error)
@@ -46,7 +46,7 @@ type LoginOptions struct {
 	VerifyPollInterval time.Duration
 }
 
-// LoginResult 返回隔离浏览器导出的 Playwright storage state
+// LoginResult 记录隔离浏览器导出的认证状态与登录核对结果
 type LoginResult struct {
 	StorageStateJSON    []byte
 	Email               string
@@ -77,7 +77,6 @@ type VerifyOptions struct {
 	PollInterval      time.Duration
 }
 
-// defaultVerifyPollInterval 是验证页自动再核对的默认间隔
 const defaultVerifyPollInterval = 10 * time.Second
 
 type loginSession struct {
@@ -85,11 +84,9 @@ type loginSession struct {
 	connection *websocket.Conn
 	client     *bidiClient
 	contextID  string
-	// stopView 停止登录窗口的截图与输入转发
-	stopView func()
+	stopView   func()
 }
 
-// ErrNoDisplay 表示本机没有图形界面，无法打开可见的登录窗口
 var ErrNoDisplay = errors.New("当前环境没有图形界面，无法打开 Camoufox 登录窗口：启动服务后在管理页面“添加账户”中选择“浏览器登录”，登录窗口显示在管理页面中")
 
 // HasDisplay 判断本机能否显示可见的浏览器窗口，Linux 上需要 DISPLAY 或 WAYLAND_DISPLAY
@@ -97,7 +94,8 @@ func HasDisplay() bool {
 	return runtime.GOOS != "linux" || os.Getenv("DISPLAY") != "" || os.Getenv("WAYLAND_DISPLAY") != ""
 }
 
-// Login 启动隔离 Camoufox 供用户登录 Google，并在 AI Studio 可用后导出认证状态；配置 OnLoggedIn 时先保存账户再核对，官网要求验证时窗口停在验证页并自动再核对
+// Login 启动隔离 Camoufox 完成 Google 登录并在 AI Studio 可用后导出认证状态
+// 配置 OnLoggedIn 时先保存账户并执行验证核对，需要验证时停留验证页轮询直至通过
 func Login(ctx context.Context, options LoginOptions) (result LoginResult, err error) {
 	if options.View == nil && !HasDisplay() {
 		return LoginResult{}, ErrNoDisplay
@@ -260,14 +258,12 @@ func Verify(ctx context.Context, options VerifyOptions) (bool, error) {
 	return pending, verifyErr
 }
 
-// reportVerifyStep 回调验证阶段步骤，report 为空时不做任何事
 func reportVerifyStep(report func(string), step string) {
 	if report != nil {
 		report(step)
 	}
 }
 
-// verificationURLForAuthUser 返回第 authUser 个会话的 AI Studio 验证页地址
 func verificationURLForAuthUser(authUser int) string {
 	if authUser > 0 {
 		return fmt.Sprintf("%s/u/%d/verify-account", aiStudioOrigin, authUser)
@@ -275,7 +271,6 @@ func verificationURLForAuthUser(authUser int) string {
 	return AccountVerificationURL
 }
 
-// isVerificationPageURL 判断页面地址是否为 AI Studio 验证页
 func isVerificationPageURL(raw string) bool {
 	parsed, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil || parsed.Hostname() != "aistudio.google.com" {
@@ -285,7 +280,6 @@ func isVerificationPageURL(raw string) bool {
 	return cleanPath == "/verify-account" || strings.HasSuffix(cleanPath, "/verify-account")
 }
 
-// isAIStudioAppURL 判断页面地址是否位于非验证页的 AI Studio 页面
 func isAIStudioAppURL(raw string) bool {
 	parsed, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil || parsed.Hostname() != "aistudio.google.com" {
@@ -294,7 +288,8 @@ func isAIStudioAppURL(raw string) bool {
 	return !isVerificationPageURL(raw)
 }
 
-// waitVerification 保持窗口在验证页并监听页面跳转与定时自动再核对，验证通过返回 pending=false，用户关闭窗口或取消任务返回 pending=true 且不报错
+// waitVerification 保持窗口在验证页并监听页面跳转与定时自动再核对
+// 验证通过返回 pending=false；用户关闭窗口或任务取消返回 pending=true 且 err 为 nil
 func (session *loginSession) waitVerification(
 	ctx context.Context,
 	view *LiveView,
@@ -374,7 +369,6 @@ func (session *loginSession) waitVerification(
 	}
 }
 
-// errorText 返回错误文本，nil 返回空字符串
 func errorText(err error) string {
 	if err == nil {
 		return ""
@@ -609,7 +603,6 @@ func decodeStorageCookie(value map[string]any) (storageCookie, bool) {
 	}, true
 }
 
-// Close 结束登录 session 并清理隔离 profile
 func (session *loginSession) Close() error {
 	if session == nil {
 		return nil

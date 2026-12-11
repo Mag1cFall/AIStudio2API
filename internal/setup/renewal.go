@@ -23,13 +23,10 @@ import (
 // renewalInterval 是为配对账户推送新会话的间隔，短于会话签发后约 2 小时的有效期
 const renewalInterval = 100 * time.Minute
 
-// renewalRetry 是推送失败后的重试间隔
 const renewalRetry = 5 * time.Minute
 
-// errRenewalRevoked 表示远程实例已删除该账户或续签凭据失效，之后的续签不会成功
 var errRenewalRevoked = errors.New("远程账户已删除或续签凭据失效")
 
-// renewalsPath 是本机保存远程配对账户续签材料的文件
 var renewalsPath = filepath.Join("runtime", "remote-renewals.json")
 
 // remoteRenewal 是本机为远程实例上一个配对账户签发新会话所需的材料
@@ -42,7 +39,6 @@ type remoteRenewal struct {
 	Proxy   string                       `json:"proxy,omitempty"`
 }
 
-// readRenewals 读取本机保存的全部续签材料，文件不存在时为空
 func readRenewals() ([]remoteRenewal, error) {
 	data, err := os.ReadFile(renewalsPath)
 	if errors.Is(err, os.ErrNotExist) {
@@ -58,7 +54,6 @@ func readRenewals() ([]remoteRenewal, error) {
 	return renewals, nil
 }
 
-// saveRenewals 用 added 替换同一实例同一账户的旧记录后写回续签材料
 func saveRenewals(added []remoteRenewal) error {
 	renewals, err := readRenewals()
 	if err != nil {
@@ -73,7 +68,6 @@ func saveRenewals(added []remoteRenewal) error {
 	return writeRenewals(append(kept, added...))
 }
 
-// removeRenewal 从续签记录中删除 removed 的实例、账户与续签凭据都相同的记录
 func removeRenewal(removed remoteRenewal) error {
 	renewals, err := readRenewals()
 	if err != nil {
@@ -84,7 +78,6 @@ func removeRenewal(removed remoteRenewal) error {
 	}))
 }
 
-// writeRenewals 写回全部续签记录
 func writeRenewals(renewals []remoteRenewal) error {
 	data, err := json.MarshalIndent(renewals, "", "  ")
 	if err != nil {
@@ -99,7 +92,6 @@ func writeRenewals(renewals []remoteRenewal) error {
 	return nil
 }
 
-// originRenewals 返回本机为 origin 保存的续签材料
 func originRenewals(origin string) ([]remoteRenewal, error) {
 	renewals, err := readRenewals()
 	if err != nil {
@@ -125,7 +117,9 @@ type renewalState struct {
 	mintedAt time.Time
 }
 
-// renewRemote 在前台为每个配对账户各自立即以 push 签发并推送新会话，之后在会话签发 100 分钟后推送下一个，推送失败时从这次推送结束起 5 分钟后重试，远程实例已删除账户或续签凭据失效时停止该账户并删除其记录；各账户互不等待，直到 ctx 结束或没有账户
+// renewRemote 在前台并发为每个配对账户按时签发并推送新会话，直到 ctx 结束或无剩余账户
+// 成功后距会话签发 renewalInterval 再次推送，失败后等待 renewalRetry 重试
+// 遇到 errRenewalRevoked 时停止该账户并从本机续签记录中删除
 func renewRemote(ctx context.Context, renewals []remoteRenewal, output io.Writer, push func(context.Context, *renewalState) error) error {
 	fmt.Fprintln(output, "保持此窗口打开，本机按时为这些账户续签")
 	ctx, cancel := context.WithCancelCause(ctx)
@@ -174,7 +168,6 @@ func renewRemote(ctx context.Context, renewals []remoteRenewal, output io.Writer
 	return nil
 }
 
-// pushTo 返回经 client 推送续签的函数
 func pushTo(client *http.Client) func(context.Context, *renewalState) error {
 	return func(ctx context.Context, state *renewalState) error { return pushRenewal(ctx, client, state) }
 }

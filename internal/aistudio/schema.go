@@ -44,7 +44,9 @@ func encodeJSONSchema(raw json.RawMessage) ([]any, error) {
 	return playgroundSchema(schema, true, false), nil
 }
 
-// playgroundSchema 把 Gemini Schema 对象编码为 Playground Schema 数组，属性按 propertyOrdering 排列，其余属性按名称排在后面；emit 为 false 时不写 propertyOrdering 字段，联合分支内是否写由 branchEmit 决定（官网函数声明的联合分支不带该字段）
+// playgroundSchema 把 Gemini Schema 对象编码为 Playground Schema 数组
+// 属性先按 propertyOrdering 排列，其余按名称升序排在后面
+// emit 控制当前层是否写 propertyOrdering；联合分支内是否写由 branchEmit 决定（官网函数声明的联合分支不写）
 func playgroundSchema(schema map[string]any, emit, branchEmit bool) []any {
 	var wire []any
 	ordering, _ := schema["propertyOrdering"].([]string)
@@ -753,7 +755,8 @@ func normalizeFunctionParameters(raw json.RawMessage) (json.RawMessage, error) {
 	return json.Marshal(schema)
 }
 
-// schemaWithPropertyOrdering 为 Schema 与其子 Schema 中带 properties、没有 propertyOrdering 的对象补上 propertyOrdering，属性名按官网页面 JSON.parse 后的键顺序排列
+// schemaWithPropertyOrdering 为 Schema 及子 Schema 中含 properties 且无 propertyOrdering 的对象补全该字段
+// 属性顺序按官网页面 JSON.parse 后的键顺序排列
 func schemaWithPropertyOrdering(raw json.RawMessage) json.RawMessage {
 	var schema map[string]json.RawMessage
 	if json.Unmarshal(raw, &schema) != nil || schema == nil {
@@ -856,7 +859,8 @@ func defineRequiredProperties(value any) bool {
 // maxSchemaRefExpansions 为一个 Schema 中展开本地 $ref 的总次数上限
 const maxSchemaRefExpansions = 500
 
-// inlineSchemaRefs 把指向根 $defs 或 definitions 的本地 $ref 替换为被引用的定义，循环引用与超过 maxSchemaRefExpansions 之后的引用保留原节点
+// inlineSchemaRefs 把指向根 $defs 或 definitions 的本地 $ref 替换为目标定义
+// 循环引用与超过 maxSchemaRefExpansions 之后的引用保留原节点
 func inlineSchemaRefs(raw json.RawMessage) json.RawMessage {
 	root, ok := decodeSchemaValue(raw).(map[string]any)
 	if !ok {
@@ -904,7 +908,8 @@ func lookupSchemaRef(ref string, definitions map[string]any) (any, bool) {
 	return nil, false
 }
 
-// schemaMapKeywords、schemaNodeKeywords 与 schemaArrayKeywords 是值为子 Schema（映射、单节点或数组）的 JSON Schema 关键字，遍历 Schema 时只在这些位置递归
+// schemaMapKeywords、schemaNodeKeywords 与 schemaArrayKeywords 列出值为子 Schema 的关键字
+// 分别对应映射、单节点与数组形态，遍历 Schema 时仅在这些位置递归
 var (
 	schemaMapKeywords   = []string{"properties", "patternProperties", "$defs", "definitions", "dependentSchemas"}
 	schemaNodeKeywords  = []string{"items", "not", "additionalProperties", "contains", "if", "then", "else", "propertyNames", "unevaluatedProperties", "unevaluatedItems"}
@@ -1051,7 +1056,8 @@ func describedSchema(description string, raw json.RawMessage) string {
 	return strings.TrimSpace(description + "\n" + responseSchemaNote + compact.String())
 }
 
-// responseSchemaBeyondPlayground 判断结构化输出 Schema 含 Playground Schema 无法表达的开放值或约束，wire 为该 Schema 的 Playground 编码
+// responseSchemaBeyondPlayground 判断结构化输出 Schema 是否含 Playground 无法表达的开放值或约束
+// wire 为该 Schema 的 Playground 数组编码
 func responseSchemaBeyondPlayground(config GenerationConfig, wire []any) bool {
 	return schemaWireNeedsBuild(wire) || jsonSchemaBeyondPlayground(inlineSchemaRefs(config.responseSchema()))
 }
@@ -1066,7 +1072,8 @@ func RequestNeedsBuild(request GenerateRequest) bool {
 	if schema := request.Config.responseSchema(); len(schema) > 0 {
 		inlined := inlineSchemaRefs(schema)
 		wire, err := encodeJSONSchema(inlined)
-		// Build 仅对 ResponseJSONSchema 原样发送 responseFormat.text.schema；ResponseSchema 经 Build 会丢弃 JSON Schema 约束，留在 Playground 退回 JSON 模式并在系统指令保留完整约束
+		// Build 仅对 ResponseJSONSchema 原样发送 responseFormat.text.schema；
+		// ResponseSchema 经 Build 会丢弃 JSON Schema 约束，留在 Playground 退回 JSON 模式并在系统指令保留完整约束
 		if err != nil || schemaWireNeedsBuild(wire) || len(request.Config.ResponseJSONSchema) > 0 && jsonSchemaBeyondPlayground(inlined) {
 			return true
 		}

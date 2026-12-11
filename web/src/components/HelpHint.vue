@@ -14,7 +14,6 @@ const pinned = ref(false)
 let pinning = false
 let timer = 0
 
-// hover 在指针进入后稍作延迟打开说明，指针离开后稍作延迟关闭，点击打开的说明不随指针关闭
 function hover(entering: boolean): void {
   window.clearTimeout(timer)
   if (pinned.value) return
@@ -26,7 +25,6 @@ function armPin(): void {
   pinning = open.value && !pinned.value
 }
 
-// toggle 点击问号时固定打开或关闭说明，悬停打开时的点击固定说明
 function toggle(value: boolean): void {
   window.clearTimeout(timer)
   if (pinning) {
@@ -41,7 +39,6 @@ function toggle(value: boolean): void {
 onBeforeUnmount(() => window.clearTimeout(timer))
 </script>
 
-<!-- HelpHint 是字段名旁的说明入口：所在行悬停或聚焦时显示，悬停或点击打开说明，点击后保持打开 -->
 <template>
   <PopoverRoot :open="open" @update:open="toggle">
     <PopoverTrigger

@@ -31,7 +31,8 @@ const rowGroup = 4
 // pixelConverter 把源图第 y 行转为每像素 [4]float64 写入 dst，取值与 x/image/draw 对该类型源图的取色相同
 type pixelConverter func(dst []float64, y int)
 
-// Scale 以 CatmullRom 把 src 的 sr 区域缩放为 size 大小的 RGBA 图片，结果与 draw.CatmullRom.Scale(dst, dst.Bounds(), src, sr, draw.Src, nil) 逐像素相同；没有 SIMD 内核时与其余源图类型由该函数缩放
+// Scale 以 CatmullRom 把 src 的 sr 区域缩放为 size 大小的 RGBA 图片，结果与 draw.CatmullRom.Scale 逐像素相同
+// 无 SIMD 内核或非快速路径源图类型时回退到 draw.CatmullRom.Scale
 func Scale(src image.Image, sr image.Rectangle, size image.Point) *image.RGBA {
 	dst := image.NewRGBA(image.Rectangle{Max: size})
 	if !simd || size.X <= 0 || size.Y <= 0 || sr.Empty() || !sr.In(src.Bounds()) {
@@ -115,7 +116,8 @@ func newPixelConverter(src image.Image, x0, n int) (convert pixelConverter, lead
 		lead = x0 - start
 		total := lead + n
 		count := total &^ 7
-		// x/image/draw 只对 4:4:4、4:2:2、4:2:0、4:4:0 有专用路径并把 alpha 记为 1，4:1:1 与 4:1:0 经 At 取色，alpha 为 0xffff 的加权结果
+		// x/image/draw 仅对 4:4:4、4:2:2、4:2:0、4:4:0 走专用路径并记 alpha=1
+		// 4:1:1 与 4:1:0 经 At 取色，alpha 为 0xffff 的加权结果
 		return func(dst []float64, y int) {
 			if count > 0 {
 				chroma := (y>>vertical)*src.CStride + start>>shift

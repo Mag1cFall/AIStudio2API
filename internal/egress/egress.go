@@ -33,7 +33,6 @@ var lookupURLs = []string{
 // lookupTimeout 是一次出口查询等待全部查询服务的总时限
 const lookupTimeout = 5 * time.Second
 
-// fallbackLocale 与 fallbackTimezone 是读不到本机语言与时区时使用的值
 const (
 	fallbackLocale   = "en-US"
 	fallbackTimezone = "UTC"
@@ -47,7 +46,8 @@ type answer struct {
 	Timezone    json.RawMessage `json:"timezone"`
 }
 
-// Lookup 经 proxy 同时请求各查询服务，返回第一个给出有效 IP、国家代码与时区的结果，语言取该国 CLDR 最可能的语言；proxy 为空时直连，总时限 lookupTimeout
+// Lookup 经 proxy 同时请求各查询服务，返回首个有效结果（IP、国家代码、时区与 CLDR 最可能语言）
+// proxy 为空时直连，总时限 lookupTimeout
 func Lookup(ctx context.Context, proxy string) (Exit, error) {
 	client, err := newClient(proxy)
 	if err != nil {
@@ -78,7 +78,8 @@ func Lookup(ctx context.Context, proxy string) (Exit, error) {
 	return Exit{}, errors.Join(errs...)
 }
 
-// Environment 返回账户的语言与时区：两项都给出时原样返回，否则经 proxy 查询出口，未给出的项取出口所在地的语言与时区；查询失败时未给出的项取本机的语言与时区，同时返回查询失败的原因
+// Environment 返回账户的语言与时区：已给出的项原样保留，未给出的项经 proxy 查询出口补齐
+// 查询失败时未给出的项退回本机语言与时区，并同时返回查询错误
 func Environment(ctx context.Context, proxy string, locale string, timezone string) (Exit, error) {
 	if locale != "" && timezone != "" {
 		return Exit{Locale: locale, Timezone: timezone}, nil
@@ -96,7 +97,6 @@ func Environment(ctx context.Context, proxy string, locale string, timezone stri
 	return exit, err
 }
 
-// newClient 返回经 proxy 访问外网的 HTTP 客户端，proxy 为空时直连
 func newClient(proxy string) (*http.Client, error) {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.Proxy = nil
@@ -110,7 +110,6 @@ func newClient(proxy string) (*http.Client, error) {
 	return &http.Client{Transport: transport}, nil
 }
 
-// query 请求一个查询服务并解析出 IP、国家与时区，按国家取 CLDR 最可能的语言
 func query(ctx context.Context, client *http.Client, address string) (Exit, error) {
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, address, nil)
 	if err != nil {
@@ -135,7 +134,6 @@ func query(ctx context.Context, client *http.Client, address string) (Exit, erro
 	return exit, nil
 }
 
-// parse 从查询服务的响应中取出 IP、国家代码与时区，三项都有效时返回出口
 func parse(body []byte) (Exit, error) {
 	var value answer
 	if err := json.Unmarshal(body, &value); err != nil {

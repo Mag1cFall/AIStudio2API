@@ -2,7 +2,7 @@
 # appimage 单遍部署 Linux 桌面版 AppImage：以 linuxdeploy --deploy-deps-only 一次部署主程序、
 # 实际链接的 WebKit 辅助进程与 GTK3/GDK-Pixbuf/GIO 模块（排除 CUPS/TIFF/libgiolibproxy），
 # 原地重定位 WebKit 辅助进程路径、按 DT_NEEDED 可达性裁剪共享库并单遍复制随包库 copyright，
-# 最后以 zstd-19 1M 块压包并拼接官方 type2-runtime。
+# 最后以 zstd-19 1M 块压包并拼接官方 type2-runtime
 # 用法：build/linux/appimage.sh <桌面版可执行文件> <输出 AppImage>
 # 可选环境变量：APPIMAGE_TOOLS_DIR 缓存 linuxdeploy 与 type2-runtime，避免重复下载
 set -euo pipefail
@@ -131,7 +131,7 @@ elif [[ -f "$appdir/usr/lib/gio/modules/giomodule.cache" ]]; then
   sed -i '/^libgiolibproxy\.so:/d' "$appdir/usr/lib/gio/modules/giomodule.cache"
 fi
 
-# 单遍 linuxdeploy：关闭逐库串行 dpkg -S（下文 Python 一次扫 dpkg 索引复制 copyright）与旧 strip
+# 单遍 linuxdeploy：关闭内置 copyright 复制与 strip，由下文一次扫描 dpkg 索引完成
 DISABLE_COPYRIGHT_FILES_DEPLOYMENT=1 NO_STRIP=1 "$ld_bin" --appdir "$appdir" \
   -e "$appdir/usr/bin/$bin_name" \
   --deploy-deps-only "$appdir/usr/lib/gio/modules" \
@@ -256,7 +256,7 @@ for fn in sorted(os.listdir(usr_lib)):
     if os.path.islink(full) and not os.path.exists(full):
         os.remove(full)
 
-# 4. 一次扫描 dpkg 包索引，仅复制仍随包共享库的 copyright 文件（替代 linuxdeploy 逐库调用 dpkg -S）
+# 4. 一次扫描 dpkg 包索引，复制随包共享库的 copyright 文件
 dpkg_lists = glob.glob("/var/lib/dpkg/info/*.list")
 if dpkg_lists and kept_names:
     lib_to_pkg = {}

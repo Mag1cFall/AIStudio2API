@@ -2,7 +2,6 @@
 // ChatSession 与 ComparePane 是独立分块中的对话区与对比窗格，分块载入前为空，各页面实例共用
 const ChatSession = shallowRef<(typeof import('./ChatSession.vue'))['default']>()
 const ComparePane = shallowRef<(typeof import('./ComparePane.vue'))['default']>()
-// loadPanes 载入对话区与对比窗格的分块
 function loadPanes(): void {
   void import('./ChatSession.vue').then((module) => (ChatSession.value = module.default))
   void import('./ComparePane.vue').then((module) => (ComparePane.value = module.default))
@@ -30,7 +29,6 @@ import type { SavedPrompt } from '@/types'
 defineOptions({ name: 'PlaygroundPage' })
 
 const props = defineProps<{ prompt?: SavedPrompt<PromptData> | undefined }>()
-// emit 的 retry 请求重新打开读取失败的已保存会话
 const emit = defineEmits<{ retry: [] }>()
 
 const route = useRoute()
@@ -58,7 +56,6 @@ onMounted(() => {
 })
 
 const promptBox = ref<InstanceType<typeof PromptBox>>()
-// narrow 与 settingsOpen 是运行设置面板的状态，/ 聚焦输入框，Shift+R 切换原始模式
 const { narrow, settingsOpen } = useRunSettingsPanel(
   () => {
     promptBox.value!.focus()
@@ -72,7 +69,6 @@ const { narrow, settingsOpen } = useRunSettingsPanel(
   },
 )
 
-// useStarter 用空态示例填写输入框并聚焦
 function useStarter(item: ZeroStarter): void {
   promptBox.value!.focus()
   void playground.applyStarter(item)

@@ -154,7 +154,7 @@ func (pattern toolPattern) MatchString(value string) bool {
 	return err == nil && matched
 }
 
-// compileToolPattern 编译 JSON Schema 的 ECMA 模式
+// compileToolPattern 编译 JSON Schema 的 ECMA 模式并设单次匹配超时 1 秒以防回溯阻塞
 func compileToolPattern(value string) (jsonschema.Regexp, error) {
 	pattern, err := regexp2.Compile(value, regexp2.ECMAScript)
 	if err != nil {
@@ -214,7 +214,8 @@ func validationSchema(value any) any {
 	return schema
 }
 
-// toolContractState 保存单个生成流的工具约束校验、回复工具 final 解包分段与停止序列状态
+// toolContractState 保存单个生成流的工具约束校验、回复工具 final 解包与停止序列状态（单协程拥有，非并发安全）
+// 启用回复工具时，非 final 客户端工具调用先暂存在 pendingCalls，待正文收尾再统一发出，命中停止序列时丢弃
 type toolContractState struct {
 	ctx                   context.Context
 	contract              *toolContract

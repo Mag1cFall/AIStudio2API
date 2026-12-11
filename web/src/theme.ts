@@ -1,13 +1,11 @@
 import { readonly, ref } from 'vue'
 import { desktopPlatform } from './desktop'
 
-// Theme 是界面配色模式
 type Theme = 'dark' | 'light'
 
 // ThemePreference 是 User settings 中的配色选项，system 跟随系统
 export type ThemePreference = Theme | 'system'
 
-// systemQuery 是系统深色模式的媒体查询
 const systemQuery = window.matchMedia('(prefers-color-scheme: dark)')
 
 // theme 取 index.html 在首帧前按 localStorage 设置的配色模式
@@ -19,15 +17,12 @@ function readStoredTheme(): ThemePreference {
   return stored === 'light' || stored === 'dark' ? stored : 'system'
 }
 
-// preference 是当前配色选项
 const preference = ref<ThemePreference>(readStoredTheme())
 
-// systemTheme 返回系统当前的配色模式
 function systemTheme(): Theme {
   return systemQuery.matches ? 'dark' : 'light'
 }
 
-// applyTheme 切换根元素的配色模式
 function applyTheme(next: Theme): void {
   theme.value = next
   document.documentElement.dataset.theme = next
@@ -37,7 +32,7 @@ systemQuery.addEventListener('change', () => {
   if (preference.value === 'system') applyTheme(systemTheme())
 })
 
-// switchTheme 切换配色模式，给出 origin 时切到浅色的浅色画面从 origin 圆形展开铺满全屏、切到深色时收回 origin，不给 origin 时直接切换
+// switchTheme 切换配色模式；有 origin 时切浅色自 origin 圆形展开、切深色收回 origin，无 origin 时直接切换
 function switchTheme(next: Theme, origin?: { x: number; y: number }): void {
   if (next === theme.value) return
   const root = document.documentElement

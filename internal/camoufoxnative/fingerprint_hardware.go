@@ -7,13 +7,11 @@ import (
 	"strings"
 )
 
-// weighted 是带出现权重的取值
 type weighted[T any] struct {
 	value  T
 	weight float64
 }
 
-// draw 按权重抽取一个取值
 func draw[T any](items []weighted[T]) T {
 	total := 0.0
 	for _, item := range items {
@@ -50,7 +48,7 @@ var firefoxDisplays = []weighted[windowsDisplay]{
 	{windowsDisplay{3440, 1440, []weighted[float64]{{1, 1}}}, 0.0103},
 }
 
-// firefoxTaskbar 是 Firefox 158 指纹保护（ScreenAvailToResolution）在 Windows 上报告可用区域时从屏幕高度减去的 DIP 数，与实际任务栏高度无关
+// firefoxTaskbar 是 Firefox 159 指纹保护（ScreenAvailToResolution）在 Windows 上报告可用区域时从屏幕高度减去的 DIP 数，与实际任务栏高度无关
 const firefoxTaskbar = 48
 
 // firefoxGPUVendors 是 Firefox 硬件报告中 Windows 硬件显卡厂商占比，剔除 Microsoft Basic Render Driver 软件渲染器
@@ -282,7 +280,7 @@ func sampleWindowsHardware() windowsHardwareSample {
 	}
 }
 
-// inferAccountFrameRate 为旧账户指纹按其已保存显卡、屏幕与线程数推算自洽的显示器刷新率
+// inferAccountFrameRate 按指纹已保存的显卡与屏幕物理宽度推算显示器刷新率
 func inferAccountFrameRate(config map[string]any) int {
 	renderer, _ := config["webGl:renderer"].(string)
 	width, _ := integer(config, "screen.width")
@@ -359,7 +357,6 @@ func windowsMediaDevices() map[string]any {
 	return mediaDevicesMap(draw(windowsMediaDeviceCounts))
 }
 
-// mediaDevicesMap 把麦克风、摄像头与扬声器个数编码为 Camoufox 媒体设备配置键
 func mediaDevicesMap(counts [3]int) map[string]any {
 	return map[string]any{"mediaDevices:enabled": true, "mediaDevices:micros": counts[0], "mediaDevices:webcams": counts[1], "mediaDevices:speakers": counts[2]}
 }

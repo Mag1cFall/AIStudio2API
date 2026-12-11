@@ -33,7 +33,6 @@ const visible = computed(() => {
     : values.filter((value) => props.format(value).toLowerCase().includes(needle))
 })
 
-// toggle 切换一个取值的选中状态
 function toggle(value: string, checked: boolean): void {
   emit(
     'change',

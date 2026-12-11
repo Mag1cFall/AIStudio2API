@@ -5,7 +5,6 @@ import { useI18n } from '@/i18n'
 const props = defineProps<{ input?: string; output?: string | undefined; error?: boolean }>()
 const slots = useSlots()
 const { t } = useI18n()
-// hasOutput 表示显示输出段：有输出文本或调用方提供了输出段内容
 const hasOutput = computed(() => props.output !== undefined || slots.output !== undefined)
 </script>
 

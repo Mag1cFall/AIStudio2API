@@ -23,7 +23,6 @@ interface ViewerDialog {
   value: string
 }
 
-// ViewerMessage 是登录窗口连接上的服务端消息
 type ViewerMessage =
   | { type: 'status'; status: string; error?: string }
   | { type: 'dialog'; dialog: ViewerDialog | null }
@@ -37,11 +36,9 @@ const props = defineProps<{
 }>()
 const emit = defineEmits<{ unavailable: []; cancel: []; hide: []; close: [] }>()
 const { t, logText } = useI18n()
-// camoufoxPercent 与 camoufoxSize 是登录浏览器启动前 Camoufox 的下载进度
 const { percent: camoufoxPercent, sizeText: camoufoxSize } = useDownloadProgress(
   () => props.camoufox,
 )
-// camoufoxLabel 是 Camoufox 下载或解压阶段的文字
 const camoufoxLabel = computed(() =>
   t(props.camoufox?.download ? 'accounts.downloadingBrowser' : 'camoufox.preparing'),
 )
@@ -118,7 +115,6 @@ const statusText = computed(() => {
   if (status.value === 'verifying' || props.mode === 'verify') return t('accounts.liveVerifying')
   return t('accounts.liveWaiting')
 })
-// fitScale 是画面完整放进画布区时的缩放，放得下时为 1
 const fitScale = computed(() => {
   if (frame.value === null || stageSize.value.width === 0) return 1
   return Math.min(
@@ -164,7 +160,6 @@ function connect(): void {
   }
 }
 
-// receive 处理登录阶段、页面对话框与画面元数据
 function receive(message: ViewerMessage): void {
   if (message.type === 'status') {
     status.value = message.status
@@ -202,17 +197,14 @@ async function draw(blob: Blob): Promise<void> {
   }
 }
 
-// send 写出一条消息，连接未打开时丢弃
 function send(message: Record<string, unknown>): void {
   if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify(message))
 }
 
-// sendInput 写出一条输入，附带当前画面所属页面
 function sendInput(message: Record<string, unknown>): void {
   if (frame.value !== null) send({ ...message, context: frame.value.context })
 }
 
-// remotePoint 把指针位置换算为页面 CSS 像素
 function remotePoint(event: { clientX: number; clientY: number }): { x: number; y: number } {
   const rect = canvas.value!.getBoundingClientRect()
   const meta = frame.value!
@@ -312,6 +304,7 @@ function touchEnd(event: PointerEvent): void {
 
 function wheel(event: WheelEvent): void {
   event.preventDefault()
+  // deltaMode: 1 为按行（取 16 px），2 为按页，其余为像素
   const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? frame.value!.height : 1
   flushMove()
   sendInput({
@@ -322,13 +315,11 @@ function wheel(event: WheelEvent): void {
   })
 }
 
-// press 写出一次按下并抬起
 function press(key: string): void {
   sendInput({ type: 'key', action: 'down', key })
   sendInput({ type: 'key', action: 'up', key })
 }
 
-// releaseKeys 抬起已按下且符合条件的键
 function releaseKeys(match: (key: string) => boolean = () => true): void {
   for (const [code, key] of pressed) {
     if (!match(key)) continue
@@ -387,18 +378,16 @@ function blur(): void {
   releaseKeys()
 }
 
-// pressDetailOverlay 记下是否在遮罩本身按下，避免框内拖选文字到框外松开时误关弹窗
 function pressDetailOverlay(event: PointerEvent): void {
   detailOverlayPressed = event.target === event.currentTarget
 }
 
-// dismissDetailOverlay 仅在按下与松开都在遮罩本身时关闭核对失败详情弹窗
+// dismissDetailOverlay 仅在按下与松开都在遮罩本身时关闭，避免框内拖选文字到框外松开时误关
 function dismissDetailOverlay(event: MouseEvent): void {
   if (detailOverlayPressed && event.target === event.currentTarget) showCheckDetail.value = false
   detailOverlayPressed = false
 }
 
-// answer 按用户的选择关闭页面对话框
 function answer(accept: boolean): void {
   send({ type: 'dialog', accept, text: dialogText.value })
   dialog.value = null

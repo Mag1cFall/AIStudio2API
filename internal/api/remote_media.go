@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"path"
 	"strings"
 	"syscall"
 	"time"
@@ -19,7 +20,6 @@ import (
 	"golang.org/x/sync/errgroup"
 )
 
-// remoteMediaUserAgent 是下载外部媒体时声明的客户端标识
 const remoteMediaUserAgent = "AIStudio2API (+https://github.com/Mag1cFall/AIStudio2API)"
 
 // remoteMediaClient 是下载外部媒体的 HTTP 客户端，每次重定向前检查目标主机
@@ -30,10 +30,10 @@ var remoteMediaClient = &http.Client{Transport: remoteMediaTransport(), CheckRed
 	return checkRemoteMediaHost(request.Context(), request.URL.Hostname())
 }}
 
-// remoteMediaHeaderTimeout 是下载外部媒体等待响应头的超时
 const remoteMediaHeaderTimeout = 30 * time.Second
 
-// remoteMediaTransport 返回按进程环境变量选择代理并设置响应头超时的 Transport，直连时在建立连接时拒绝实际连接的非公网地址
+// remoteMediaTransport 构造外部媒体下载专用 Transport
+// 命中环境变量代理时直拨代理，直连时在建立连接阶段校验对端实际 IP 拒绝非公网地址
 func remoteMediaTransport() *http.Transport {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.ResponseHeaderTimeout = remoteMediaHeaderTimeout
@@ -62,13 +62,14 @@ func remoteMediaProxy(address string) bool {
 	return false
 }
 
-// proxyDefaultPorts 为代理 URL 省略端口时各协议的端口
 var proxyDefaultPorts = map[string]string{"http": "80", "https": "443", "socks5": "1080", "socks5h": "1080"}
 
 // remoteMediaConcurrency 是一次请求同时下载的外部媒体 URL 数上限
 const remoteMediaConcurrency = 4
 
-// inlineRemoteMedia 把内容中 http(s) URL 形式的文件引用下载为内联媒体，同一 URL 只下载一次，不同 URL 最多 remoteMediaConcurrency 个同时下载，一个失败时取消其余下载，Gemini Files API 的文件 URI 保持文件引用
+// inlineRemoteMedia 将内容中的 http(s) 文件引用并发下载并替换为内联媒体
+// 同一 URL 去重只下载一次，不同 URL 并发上限为 remoteMediaConcurrency，任一失败即取消其余下载
+// Gemini Files API 的文件 URI 保持原样不下载
 func inlineRemoteMedia(ctx context.Context, contents []aistudio.Content) error {
 	var parts []*aistudio.Part
 	// first 是每个 URL 第一次出现的片段，下载时取它声明的 MIME
@@ -111,13 +112,12 @@ func inlineRemoteMedia(ctx context.Context, contents []aistudio.Content) error {
 	return nil
 }
 
-// remoteMediaURL 返回值是否为 http 或 https URL
 func remoteMediaURL(value string) bool {
 	lower := strings.ToLower(value)
 	return strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://")
 }
 
-// checkRemoteMediaHost 拒绝解析到本机、私网、链路本地、组播或未指定地址的主机
+// checkRemoteMediaHost 拒绝解析结果含非公网地址（本机、私网、链路本地、组播或未指定）的主机
 func checkRemoteMediaHost(ctx context.Context, host string) error {
 	addresses, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
 	if err != nil {
@@ -131,7 +131,6 @@ func checkRemoteMediaHost(ctx context.Context, host string) error {
 	return nil
 }
 
-// checkRemoteMediaAddress 拒绝本机、私网、链路本地、组播与未指定地址
 func checkRemoteMediaAddress(address netip.Addr) error {
 	address = address.Unmap()
 	if address.IsLoopback() || address.IsPrivate() || address.IsLinkLocalUnicast() || address.IsMulticast() || address.IsUnspecified() {
@@ -140,7 +139,8 @@ func checkRemoteMediaAddress(address netip.Addr) error {
 	return nil
 }
 
-// downloadRemoteMedia 在请求 context 内下载外部媒体，MIME 依次取响应 Content-Type、声明值与内容判断
+// downloadRemoteMedia 下载外部媒体并规范化图片负载，单文件大小上限为 openAIFileMaxBytes
+// MIME 优先取非八位字节流的响应 Content-Type，其次按声明值、URL 文件名与内容嗅探判定
 func downloadRemoteMedia(ctx context.Context, url string, declared string) (*aistudio.Blob, error) {
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
@@ -175,6 +175,6 @@ func downloadRemoteMedia(ctx context.Context, url string, declared string) (*ais
 	if err != nil || mimeType == "application/octet-stream" || mimeType == "binary/octet-stream" {
 		mimeType = declared
 	}
-	mimeType, data = normalizeImagePayload(attachmentMIME(mimeType, "", data), data)
+	mimeType, data = normalizeImagePayload(attachmentMIME(mimeType, path.Base(response.Request.URL.Path), data), data)
 	return &aistudio.Blob{MIME: mimeType, Data: data}, nil
 }

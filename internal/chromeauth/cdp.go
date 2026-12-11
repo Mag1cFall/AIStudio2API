@@ -76,13 +76,11 @@ func readCDPBrowser(ctx context.Context, endpoint, product string) (BrowserCooki
 	return BrowserCookies{Product: product, Cookies: string(data)}, nil
 }
 
-// cdpSession 在一条浏览器级 CDP 连接上依次发送命令
 type cdpSession struct {
 	conn *websocket.Conn
 	id   int
 }
 
-// call 发送一条命令并把同一 id 的结果解码到 result
 func (session *cdpSession) call(ctx context.Context, method string, params any, result any) error {
 	session.id++
 	message := map[string]any{"id": session.id, "method": method}
@@ -116,13 +114,11 @@ func (session *cdpSession) call(ctx context.Context, method string, params any, 
 	}
 }
 
-// cdpVersion 是浏览器调试接口 /json/version 的产品名与浏览器级 WebSocket 地址
 type cdpVersion struct {
 	Browser              string `json:"Browser"`
 	WebSocketDebuggerURL string `json:"webSocketDebuggerUrl"`
 }
 
-// parseDebugHTTPURL 解析 host:port 或 http(s):// 远程调试地址
 func parseDebugHTTPURL(address string) (*url.URL, error) {
 	address = strings.TrimSpace(address)
 	if !strings.Contains(address, "://") {

@@ -47,9 +47,7 @@ const category = ref<ModelCategory>(10)
 const periodic = ref(false)
 // periodicMounted 在首次进入周期表后保持为真，面板打开期间复用已挂载的周期表
 const periodicMounted = ref(false)
-// hasPeriodic 表示实时目录中有 Gemini 4 的元素代号模型
 const hasPeriodic = computed(() => hasReleasedElements(models.value))
-// showPeriodic 表示面板正在显示周期表
 const showPeriodic = computed(() => periodic.value && hasPeriodic.value)
 
 let premountTimer = 0
@@ -74,14 +72,12 @@ watch(open, (value) => {
   }
 })
 
-// openPeriodic 切换到元素周期表
 function openPeriodic(): void {
   prefetchPeriodic()
   periodicMounted.value = true
   periodic.value = true
 }
 
-// pickCategory 切换到模型列表的一个分类
 function pickCategory(item: ModelCategory): void {
   category.value = item
   periodic.value = false
@@ -95,9 +91,7 @@ const categories = computed(() =>
     return models.value.some((model) => hasCategory(model, item))
   }),
 )
-// modelsById 按模型 ID 建立索引，供代理模型名称常量时间查询
 const modelsById = computed(() => new Map(models.value.map((item) => [item.id, item])))
-// visibleModels 是当前分类与搜索下的模型
 const visibleModels = computed(() => {
   const query = search.value.trim().toLowerCase()
   return models.value.filter((model) => {
@@ -108,14 +102,11 @@ const visibleModels = computed(() => {
   })
 })
 
-// rowBatch 是首屏及每次滚近底部时追加渲染的模型行数
 const rowBatch = 10
-// shownRows 是已渲染的模型行数
 const shownRows = ref(rowBatch)
 const listContainer = useTemplateRef<HTMLElement>('listContainer')
 let listResize: ResizeObserver | undefined
 let fillFrame = 0
-// shownModels 是已渲染的模型行
 const shownModels = computed(() => visibleModels.value.slice(0, shownRows.value))
 
 // fillList 在下一动画帧检查列表是否不足一屏并按批追加，避免切分类或离开周期表时同步强制回流
@@ -134,7 +125,6 @@ function fillList(): void {
   })
 }
 
-// onListScroll 在用户滚近列表底部时按需追加下一批模型行
 function onListScroll(event: Event): void {
   if (showPeriodic.value || shownRows.value >= visibleModels.value.length) return
   const el = event.currentTarget as HTMLElement
@@ -182,14 +172,12 @@ function agentModelName(model: Model): string | undefined {
   return modelsById.value.get(id)?.name ?? id
 }
 
-// categoryLabel 返回分类按钮文字
 function categoryLabel(item: ModelCategory): string {
   if (item === 'All') return t('pg.categoryAll')
   if (item === 'Starred') return t('pg.categoryStarred')
   return t(categoryLabels[item]!)
 }
 
-// switchPage 打开模型所属页面的新会话
 function switchPage(model: Model): void {
   pending.value = undefined
   void router.push({ path: pageRoutes[pageKindOf(model)], query: { model: model.id } })

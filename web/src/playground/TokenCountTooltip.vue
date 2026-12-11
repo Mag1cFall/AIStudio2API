@@ -14,13 +14,11 @@ const input = computed(() => usage.value.input)
 const output = computed(() => usage.value.output)
 const cached = computed(() => usage.value.cached)
 
-// exceeded 表示当前总 token 数已达到或超过模型的上下文上限
 const exceeded = computed(() => {
   const limit = currentModel.value?.input_token_limit
   return limit !== undefined && limit > 0 && total.value >= limit
 })
 
-// usageText 是标题行右侧的当前总 token 与模型输入上限
 const usageText = computed(() => {
   const count = total.value
   const limit = currentModel.value?.input_token_limit
@@ -29,13 +27,11 @@ const usageText = computed(() => {
     : numberFormat.value.format(count)
 })
 
-// parseRate 从价格整句说明中提取每百万 token 的美元单价
 function parseRate(text: string, label: 'Input' | 'Output'): number | undefined {
   const match = text.match(new RegExp(`${label}:\\s*\\$([0-9]+(?:\\.[0-9]+)?)`, 'i'))
   return match ? Number(match[1]) : undefined
 }
 
-// partCost 按每百万 token 单价或按次单价计算一项费用
 function partCost(rate = 0, perRequest = false, tokens = 0): number {
   if (rate <= 0 || tokens <= 0) return 0
   return perRequest ? rate : (tokens / 1_000_000) * rate
@@ -73,7 +69,6 @@ const estimatedCost = computed<number | null>(() => {
   return inCost + outCost
 })
 
-// formatCost 把估算美元费用格式化为可读金额
 function formatCost(value: number): string {
   if (value === 0) return '$0.00'
   if (value < 0.0001) return '< $0.0001'
@@ -83,7 +78,6 @@ function formatCost(value: number): string {
   }).format(value)}`
 }
 
-// lines 是底栏显示的价格分档说明
 const lines = computed(() => {
   const model = currentModel.value
   if (!model) return []
@@ -91,7 +85,6 @@ const lines = computed(() => {
   return priceLines(model, t)
 })
 
-// pricingURL 是底栏价格页面的链接地址
 const pricingURL = computed(() => {
   const model = currentModel.value
   if (!model) return ''

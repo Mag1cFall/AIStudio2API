@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import {
   DropdownMenuContent,
   DropdownMenuItem,
@@ -62,8 +62,19 @@ const driveOpen = ref(false)
 const sampleOpen = ref(false)
 // preparing 为正在读取的附件与正在下载的示例图片数，完成前与官网一样不能运行
 const preparing = ref(0)
+// failedImageURLs 记录浏览器解码失败的图片预览地址，改显文件图标而非破图
+const failedImageURLs = reactive(new Set<string>())
 
-// addDriveFile 把从 Drive 选中的已上传文件作为文件引用加入附件，与本地附件一样记录文件名
+function imagePreviewFailed(part: Part): boolean {
+  const url = attachmentURL(part)
+  return url !== '' && failedImageURLs.has(url)
+}
+
+function markImagePreviewFailed(part: Part): void {
+  const url = attachmentURL(part)
+  if (url !== '') failedImageURLs.add(url)
+}
+
 function addDriveFile(file: DriveFile): void {
   const name = file.displayName || file.name
   driveNames.set(file.uri, name)
@@ -76,7 +87,6 @@ function attach(part: Part): void {
   void countAttachment(session.attachments.at(-1)!)
 }
 
-// addSample 与官网一致：示例图片下载后作为图片附件，示例视频作为 YouTube 视频附件
 async function addSample(selection: SampleSelection): Promise<void> {
   if ('video' in selection) {
     attach({
@@ -132,14 +142,11 @@ const recording = computed(() => (audioRecording.value ? recordingMode.value : '
 const elapsed = ref('')
 let timer = 0
 
-// enabledTools 是已开启并显示为标签的工具
 const enabledTools = computed(() => tools.value.filter((tool) => tool.enabled))
 // filesystem 表示带远程执行环境的 agent 始终启用文件系统工具，标签不能移除
 const filesystem = computed(() => hasCode(currentModel.value, Capability.RemoteEnvironment))
-// toolRow 是已启用工具的标签行，scrollable 记录左右两侧是否还有被遮住的标签
 const toolRow = ref<HTMLElement>()
 const scrollable = ref({ start: false, end: false })
-// measureTools 按滚动位置更新左右滚动按钮
 function measureTools(): void {
   const row = toolRow.value
   if (!row) return
@@ -148,7 +155,6 @@ function measureTools(): void {
     end: row.scrollLeft + row.clientWidth < row.scrollWidth - 1,
   }
 }
-// scrollTools 向左或向右滚动一屏标签
 function scrollTools(direction: number): void {
   toolRow.value!.scrollBy({ left: direction * toolRow.value!.clientWidth, behavior: 'smooth' })
 }
@@ -173,7 +179,6 @@ const canRun = computed(
       panes.some((pane) => pane.session.turns.at(-1)?.role === 'user')),
 )
 
-// placeholder 与官网一致，agent 的占位文字为看看 agent 能做什么
 const placeholder = computed(() =>
   t(isAgent(currentModel.value) ? 'pg.agentPlaceholder' : 'pg.placeholder'),
 )
@@ -187,7 +192,6 @@ const inputs = computed(() => ({
   video: hasCode(currentModel.value, 4),
   audio: hasCode(currentModel.value, 5),
 }))
-// insertLabel 是附件按钮的说明，列出模型可接受的附件类型
 const insertLabel = computed(() => {
   const types = [
     inputs.value.image && t('pg.mediaImages'),
@@ -228,7 +232,6 @@ function resize(): void {
   element.style.height = `${Math.min(Math.max(element.scrollHeight, placeholderHeight, 21), 210)}px`
 }
 
-// remeasure 清除占位文字高度后重新定高
 function remeasure(): void {
   placeholderHeight = undefined
   resize()
@@ -236,7 +239,6 @@ function remeasure(): void {
 
 // measuredWidth 是上次测量占位文字时输入框的宽度，页面未显示时为 0
 let measuredWidth = 0
-// measureWidth 在输入框宽度变化后重新测量，未显示时宽度为 0 不测量
 function measureWidth(width: number): void {
   if (width === 0 || width === measuredWidth) return
   measuredWidth = width
@@ -255,12 +257,10 @@ onMounted(() => {
   document.fonts.addEventListener('loadingdone', onFontsLoaded)
 })
 
-// focus 聚焦输入框
 function focus(): void {
   textarea.value!.focus()
 }
 
-// submit 发送输入或停止生成，对比模式下同时发往每个窗格
 function submit(): void {
   if (running.value) {
     stopAll()
@@ -269,7 +269,6 @@ function submit(): void {
   if (canRun.value) void submitAll()
 }
 
-// runTooltip 是运行按钮的悬停提示
 const runTooltip = useRunTooltip(() => running.value)
 
 // onKeydown 与官网 ms-prompt-box 一致：Escape 失焦，生成中或不能运行时快捷键不起作用，否则按提交键运行或追加
@@ -316,13 +315,11 @@ async function addFiles(files: Iterable<File>): Promise<void> {
   }
 }
 
-// onFileChange 读取文件选择框中的文件
 async function onFileChange(): Promise<void> {
   await addFiles(fileInput.value!.files!)
   fileInput.value!.value = ''
 }
 
-// onDrop 读取拖放到输入框的文件
 async function onDrop(event: DragEvent): Promise<void> {
   dragging.value = false
   await addFiles(event.dataTransfer!.files)
@@ -355,7 +352,6 @@ async function onPaste(event: ClipboardEvent): Promise<void> {
   }
 }
 
-// textPart 表示片段是可以转回输入框文字的文本附件
 function textPart(part: Part): boolean {
   return part.inlineData?.mimeType.startsWith('text/') ?? false
 }
@@ -371,12 +367,12 @@ async function inlineAttachment(index: number): Promise<void> {
   session.draft = [session.draft, text].filter(Boolean).join('\n\n')
 }
 
-// preview 是附件预览对话框：与官网一样点击图片与文本附件的缩略图打开，视频与 PDF 同样可以打开
 const { preview, show: showAttachment, release: releasePreview } = useAttachmentPreview()
 
 // videoSettings 是视频附件的 Video settings 对话框：与官网一样 Gemini API 协议下的视频附件可设置截取、帧率与 Agentic 模式
 const videoSettings = ref<{ open: boolean; part?: Part }>({ open: false })
 const videoOptions = computed(() => protocolSupports(session.settings.protocol, 'videoSettings'))
+// agenticVideo 对应官网能力码 69（Agentic video understanding）
 const agenticVideo = computed(() => hasCode(currentModel.value, 69))
 
 // saveVideoSettings 以保存的视频设置替换附件原有设置，与官网一样按新设置重新统计 token 数
@@ -389,13 +385,11 @@ function saveVideoSettings(
   void countAttachment(part)
 }
 
-// playing 是正在播放的音频附件，与官网 ms-prompt-audio 一样点击播放图标播放、再次点击暂停
 const playing = ref<Part>()
 const player = new Audio()
 player.addEventListener('pause', () => (playing.value = undefined))
 player.addEventListener('ended', () => (playing.value = undefined))
 
-// toggleAudio 播放或暂停音频附件
 function toggleAudio(part: Part): void {
   if (playing.value === part) {
     player.pause()
@@ -406,7 +400,6 @@ function toggleAudio(part: Part): void {
   playing.value = part
 }
 
-// removeAttachment 移除附件，正在播放的音频随之停止
 function removeAttachment(index: number): void {
   const part = session.attachments[index]!
   if (playing.value === part) player.pause()
@@ -414,13 +407,11 @@ function removeAttachment(index: number): void {
   session.attachments.splice(index, 1)
 }
 
-// tick 更新录音计时
 function tick(started: number): void {
   const seconds = Math.floor((Date.now() - started) / 1000)
   elapsed.value = `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`
 }
 
-// startRecording 开始录音：attach 结束后作为音频附件，transcribe 结束后转写为文字
 async function startRecording(mode: 'attach' | 'transcribe'): Promise<void> {
   if (opening.value) return
   if (recording.value !== '') {
@@ -434,7 +425,6 @@ async function startRecording(mode: 'attach' | 'transcribe'): Promise<void> {
   timer = window.setInterval(() => tick(started), 500)
 }
 
-// addPhoto 把相机拍下的照片加入附件
 async function addPhoto(photo: Blob): Promise<void> {
   try {
     attach(await readFile(photo))
@@ -443,7 +433,6 @@ async function addPhoto(photo: Blob): Promise<void> {
   }
 }
 
-// addYouTube 把 YouTube 链接作为视频附件
 function addYouTube(): void {
   const url = youtubeURL.value.trim()
   if (!/^https?:\/\/(www\.|m\.)?(youtube\.com|youtu\.be)\//.test(url)) {
@@ -467,13 +456,20 @@ defineExpose({ focus })
 </script>
 
 <template>
-  <div class="ms-prompt-box" @dragenter.prevent="dragging = true">
+  <div
+    class="ms-prompt-box"
+    data-file-drop-target
+    @dragenter.prevent.stop="dragging = true"
+    @dragover.prevent.stop
+    @drop.prevent.stop="onDrop"
+  >
     <div
       class="dragging-overlay"
       :class="{ dragging }"
-      @dragover.prevent
+      @dragenter.prevent.stop
+      @dragover.prevent.stop
       @dragleave="dragging = false"
-      @drop.prevent="onDrop"
+      @drop.prevent.stop="onDrop"
     >
       <UiIcon name="addCircle" :size="24" />
       {{ t('pg.dropFiles') }}
@@ -503,11 +499,18 @@ defineExpose({ focus })
         <div v-for="(part, index) in session.attachments" :key="index" class="attachment">
           <div class="preview-container">
             <img
-              v-if="attachmentKind(part) === 'image'"
+              v-if="attachmentKind(part) === 'image' && !imagePreviewFailed(part)"
               :src="attachmentURL(part)"
               :alt="attachmentName(part)"
               class="attachment-image"
               @click="showAttachment(part)"
+              @error="markImagePreviewFailed(part)"
+            />
+            <UiIcon
+              v-else-if="attachmentKind(part) === 'image'"
+              name="document"
+              :size="24"
+              class="thumbnail-icon"
             />
             <video
               v-else-if="attachmentKind(part) === 'video'"
@@ -882,6 +885,7 @@ defineExpose({ focus })
   visibility: hidden;
 }
 
+.ms-prompt-box.file-drop-target-active .dragging-overlay,
 .dragging-overlay.dragging {
   pointer-events: auto;
   visibility: visible;

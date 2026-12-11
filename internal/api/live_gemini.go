@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"image"
 	"image/jpeg"
 	"mime"
 	"net/http"
@@ -98,9 +97,10 @@ type geminiLiveSetup struct {
 	SystemInstruction   *geminiContent               `json:"systemInstruction"`
 	Tools               []map[string]json.RawMessage `json:"tools"`
 	RealtimeInputConfig *struct {
-		TurnCoverage               string          `json:"turnCoverage"`
-		AutomaticActivityDetection json.RawMessage `json:"automaticActivityDetection"`
-		ActivityHandling           string          `json:"activityHandling"`
+		TurnCoverage                      string          `json:"turnCoverage"`
+		AutomaticActivityDetection        json.RawMessage `json:"automaticActivityDetection"`
+		ActivityHandling                  string          `json:"activityHandling"`
+		InterimTranscriptTimestampEnabled bool            `json:"interimTranscriptTimestampEnabled"`
 	} `json:"realtimeInputConfig"`
 	SessionResumption *struct {
 		Handle string `json:"handle"`
@@ -124,9 +124,19 @@ type geminiLiveTranscription struct {
 	LanguageCodes    []string `json:"languageCodes"`
 	CustomVocabulary []string `json:"customVocabulary"`
 	Mode             string   `json:"mode"`
+	SourceText       string   `json:"sourceText"`
+	WordTimestamp    bool     `json:"wordTimestamp"`
+	Diarization      bool     `json:"diarization"`
 }
 
-// geminiLiveFunction 是 Live 工具中的函数声明
+type geminiLiveAutomaticActivityDetection struct {
+	Disabled                 bool         `json:"disabled"`
+	StartOfSpeechSensitivity string       `json:"startOfSpeechSensitivity"`
+	PrefixPaddingMS          *geminiInt64 `json:"prefixPaddingMs"`
+	EndOfSpeechSensitivity   string       `json:"endOfSpeechSensitivity"`
+	SilenceDurationMS        *geminiInt64 `json:"silenceDurationMs"`
+}
+
 type geminiLiveFunction struct {
 	Name                 string          `json:"name"`
 	Description          string          `json:"description"`
@@ -143,12 +153,22 @@ type geminiLiveOutput struct {
 	includeThoughts     bool
 }
 
-// geminiLiveMediaResolutions 与 geminiLiveTurnCoverages 把标准枚举名换成 /v1/live setup 的取值
+// 标准 BidiGenerateContent 枚举名映射：前三张转为 /v1/live setup 字符串，后两张转为上游活动检测敏感度枚举号
 var (
 	geminiLiveMediaResolutions = map[string]string{"MEDIA_RESOLUTION_UNSPECIFIED": "", "MEDIA_RESOLUTION_LOW": "low", "MEDIA_RESOLUTION_MEDIUM": "medium", "MEDIA_RESOLUTION_HIGH": "high"}
 	geminiLiveTurnCoverages    = map[string]string{
 		"": "", "TURN_COVERAGE_UNSPECIFIED": "", "TURN_INCLUDES_ONLY_ACTIVITY": "only_activity",
 		"TURN_INCLUDES_ALL_INPUT": "all_input", "TURN_INCLUDES_AUDIO_ACTIVITY_AND_ALL_VIDEO": "audio_activity_and_all_video",
+	}
+	geminiLiveActivityHandlings = map[string]string{
+		"": "", "ACTIVITY_HANDLING_UNSPECIFIED": "", "START_OF_ACTIVITY_INTERRUPTS": "start_of_activity_interrupts",
+		"NO_INTERRUPTION": "no_interruption",
+	}
+	geminiLiveStartSensitivities = map[string]int64{
+		"": 0, "START_SENSITIVITY_UNSPECIFIED": 0, "START_SENSITIVITY_HIGH": 1, "START_SENSITIVITY_LOW": 2,
+	}
+	geminiLiveEndSensitivities = map[string]int64{
+		"": 0, "END_SENSITIVITY_UNSPECIFIED": 0, "END_SENSITIVITY_HIGH": 1, "END_SENSITIVITY_LOW": 2,
 	}
 )
 
@@ -204,6 +224,9 @@ func (s *server) handleGeminiLiveStandard(w http.ResponseWriter, r *http.Request
 		finishBidiSession(r, cancel, connection, nil, waitClose, readerDone, nil)
 		return
 	}
+	if session.IsTranscription() {
+		output.inputTranscription = true
+	}
 	writerDone := make(chan bool, 1)
 	senderDone := make(chan struct{})
 	go s.writeGeminiLiveEvents(ctx, connection, r, session.Events(), startedAt, output, writerDone)
@@ -252,11 +275,10 @@ func geminiLiveDecode(frame []byte, target any) error {
 func geminiLiveBidiSetup(setup geminiLiveSetup) (bidiClientSetup, error) {
 	config := setup.GenerationConfig
 	converted := bidiClientSetup{
-		Type: "setup", Model: strings.TrimPrefix(setup.Model, "models/"), InputModalities: []string{"text", "audio", "image"}, OutputModalities: []string{"audio"},
+		Type: "setup", Model: strings.TrimPrefix(setup.Model, "models/"), InputModalities: []string{"text", "audio", "image"},
 		AffectiveDialog: config.EnableAffectiveDialog,
 	}
 	if len(config.ResponseModalities) > 0 {
-		converted.OutputModalities = nil
 		for _, modality := range config.ResponseModalities {
 			converted.OutputModalities = append(converted.OutputModalities, strings.ToLower(modality))
 		}
@@ -289,14 +311,20 @@ func geminiLiveBidiSetup(setup geminiLiveSetup) (bidiClientSetup, error) {
 	}
 	if input := setup.RealtimeInputConfig; input != nil {
 		if rawJSONConfigured(input.AutomaticActivityDetection) {
-			return bidiClientSetup{}, geminiLiveUnsupported("realtimeInputConfig.automaticActivityDetection")
+			aad, err := geminiLiveAAD(input.AutomaticActivityDetection)
+			if err != nil {
+				return bidiClientSetup{}, err
+			}
+			converted.AutomaticActivityDetection = aad
 		}
 		if input.ActivityHandling != "" && input.ActivityHandling != "ACTIVITY_HANDLING_UNSPECIFIED" {
-			return bidiClientSetup{}, geminiLiveUnsupported("realtimeInputConfig.activityHandling")
+			converted.ActivityHandling = geminiLiveEnum(geminiLiveActivityHandlings, input.ActivityHandling)
 		}
 		converted.TurnCoverage = geminiLiveEnum(geminiLiveTurnCoverages, input.TurnCoverage)
+		converted.InterimTranscriptTimestampEnabled = input.InterimTranscriptTimestampEnabled
 	}
 	if setup.SessionResumption != nil {
+		converted.SessionResumption = true
 		converted.SessionToken = setup.SessionResumption.Handle
 	}
 	if compression := setup.ContextWindowCompression; compression != nil {
@@ -310,9 +338,12 @@ func geminiLiveBidiSetup(setup geminiLiveSetup) (bidiClientSetup, error) {
 	}
 	if transcription := setup.InputAudioTranscription; transcription != nil {
 		smart := strings.EqualFold(transcription.Mode, "SMART")
-		if len(transcription.LanguageCodes) > 0 || len(transcription.CustomVocabulary) > 0 || smart {
+		if len(transcription.LanguageCodes) > 0 || len(transcription.CustomVocabulary) > 0 || smart ||
+			transcription.SourceText != "" || transcription.WordTimestamp || transcription.Diarization {
 			converted.Transcription = &aistudio.BidiTranscriptionConfig{
-				LanguageCodes: transcription.LanguageCodes, CustomVocabulary: transcription.CustomVocabulary, Smart: smart,
+				LanguageCodes: transcription.LanguageCodes, CustomVocabulary: transcription.CustomVocabulary,
+				Smart: smart, SourceText: transcription.SourceText,
+				WordTimestamps: transcription.WordTimestamp, SpeakerLabels: transcription.Diarization,
 			}
 		}
 	}
@@ -320,6 +351,36 @@ func geminiLiveBidiSetup(setup geminiLiveSetup) (bidiClientSetup, error) {
 		converted.ProactiveAudio, converted.ProactiveVideo = proactivity.ProactiveAudio, proactivity.ProactiveVideo
 	}
 	return converted, nil
+}
+
+// geminiLiveAAD 解码标准 setup 的 automaticActivityDetection，枚举名不认识时返回参数错误
+func geminiLiveAAD(raw json.RawMessage) (*aistudio.BidiAutomaticActivityDetection, error) {
+	var parsed geminiLiveAutomaticActivityDetection
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return nil, fmt.Errorf("%w: automaticActivityDetection 无效: %v", aistudio.ErrInvalidArgument, err)
+	}
+	startSens, ok := geminiLiveStartSensitivities[parsed.StartOfSpeechSensitivity]
+	if !ok {
+		return nil, fmt.Errorf("%w: startOfSpeechSensitivity %q 无效", aistudio.ErrInvalidArgument, parsed.StartOfSpeechSensitivity)
+	}
+	endSens, ok := geminiLiveEndSensitivities[parsed.EndOfSpeechSensitivity]
+	if !ok {
+		return nil, fmt.Errorf("%w: endOfSpeechSensitivity %q 无效", aistudio.ErrInvalidArgument, parsed.EndOfSpeechSensitivity)
+	}
+	aad := &aistudio.BidiAutomaticActivityDetection{
+		Disabled:                 parsed.Disabled,
+		StartOfSpeechSensitivity: startSens,
+		EndOfSpeechSensitivity:   endSens,
+	}
+	if parsed.PrefixPaddingMS != nil {
+		value := int64(*parsed.PrefixPaddingMS)
+		aad.PrefixPaddingMS = &value
+	}
+	if parsed.SilenceDurationMS != nil {
+		value := int64(*parsed.SilenceDurationMS)
+		aad.SilenceDurationMS = &value
+	}
+	return aad, nil
 }
 
 // geminiLiveEnum 返回标准枚举名对应的 /v1/live 取值，没有对应时返回小写的原名，由 setup 校验报告
@@ -330,7 +391,6 @@ func geminiLiveEnum(values map[string]string, name string) string {
 	return strings.ToLower(name)
 }
 
-// geminiLiveUnsupported 返回 AI Studio 的 Live 不提供某项设置或消息的参数错误
 func geminiLiveUnsupported(name string) error {
 	return fmt.Errorf("%w: AI Studio 的 Live 不提供 %s", aistudio.ErrInvalidArgument, name)
 }
@@ -363,7 +423,14 @@ func geminiLiveTurnParts(content geminiContent) ([]aistudio.Part, error) {
 		}
 		mimeType := strings.TrimSpace(part.InlineData.MIMEType)
 		_, _, mimeErr := mime.ParseMediaType(mimeType)
-		data, decodeErr := decodeBase64Flexible(part.InlineData.Data)
+		rawBytes, rawErr := part.InlineData.Data.stringBytes()
+		var data []byte
+		var decodeErr error
+		if rawErr != nil {
+			decodeErr = rawErr
+		} else {
+			data, decodeErr = decodeBase64Bytes(rawBytes)
+		}
 		if mimeErr != nil || decodeErr != nil || len(data) == 0 {
 			return nil, fmt.Errorf("%w: inline data 缺少 MIME 或数据", aistudio.ErrInvalidArgument)
 		}
@@ -413,7 +480,8 @@ func geminiLiveTools(tools []map[string]json.RawMessage) ([]aistudio.FunctionDec
 	return functions, search, nil
 }
 
-// readGeminiLiveMessages 读取 setup 之后的标准客户端消息，换成 /v1/live 的消息交给发送循环，消息无效时记录取消原因；消息无效或会话已取消时排空直到对端回应关闭帧
+// readGeminiLiveMessages 读取 setup 之后的标准客户端帧并转为 /v1/live 消息发给发送协程
+// 解码失败时以 bidiClientCause 取消会话；失败或会话取消后持续读空连接直到完成关闭握手
 func readGeminiLiveMessages(
 	ctx context.Context,
 	cancel context.CancelCauseFunc,
@@ -476,8 +544,9 @@ func geminiLiveMessages(frame []byte) ([]bidiClientMessage, error) {
 		return []bidiClientMessage{{Type: "client_content", Turns: turns, TurnComplete: message.ClientContent.TurnComplete}}, nil
 	case message.RealtimeInput != nil:
 		input := message.RealtimeInput
-		if rawJSONConfigured(input.ActivityStart) || rawJSONConfigured(input.ActivityEnd) {
-			return nil, geminiLiveUnsupported("realtimeInput.activityStart and activityEnd")
+		var converted []bidiClientMessage
+		if rawJSONConfigured(input.ActivityStart) {
+			converted = append(converted, bidiClientMessage{Type: "activity_start"})
 		}
 		blobs := append([]geminiBlobPart(nil), input.MediaChunks...)
 		for _, blob := range []*geminiBlobPart{input.Audio, input.Video} {
@@ -485,7 +554,6 @@ func geminiLiveMessages(frame []byte) ([]bidiClientMessage, error) {
 				blobs = append(blobs, *blob)
 			}
 		}
-		var converted []bidiClientMessage
 		for _, blob := range blobs {
 			media, err := geminiLiveMedia(blob)
 			if err != nil {
@@ -498,6 +566,9 @@ func geminiLiveMessages(frame []byte) ([]bidiClientMessage, error) {
 		}
 		if input.AudioStreamEnd {
 			converted = append(converted, bidiClientMessage{Type: "media_end"})
+		}
+		if rawJSONConfigured(input.ActivityEnd) {
+			converted = append(converted, bidiClientMessage{Type: "activity_end"})
 		}
 		return converted, nil
 	case message.ToolResponse != nil:
@@ -531,33 +602,49 @@ func geminiLiveMessages(frame []byte) ([]bidiClientMessage, error) {
 	return nil, fmt.Errorf("%w: 客户端消息需要含 setup、clientContent、realtimeInput、toolResponse 或 contextUpdate", aistudio.ErrInvalidArgument)
 }
 
-// geminiLiveAudioRate 是 /v1/live 音频消息的采样率
+// geminiLiveAudioRate 是 /v1/live 输入音频的目标采样率（Hz）
 const geminiLiveAudioRate = 16000
 
-// geminiLiveMedia 把标准 realtimeInput 的媒体换成 /v1/live 的音频或图像消息：单声道 audio/pcm 按 rate 参数重采样到 16 kHz，PNG 与 WebP 图片转成 JPEG
+// normalizeLiveAudioPCM 把单声道 audio/pcm 按可选 rate 参数重采样到 16 kHz，供标准 Live 与 /v1/live 共用
+func normalizeLiveAudioPCM(mimeType string, data []byte) ([]byte, error) {
+	mediaType, parameters, err := mime.ParseMediaType(mimeType)
+	if err != nil || mediaType != "audio/pcm" {
+		return nil, fmt.Errorf("%w: realtimeInput 的媒体需要 mimeType 与 base64 data", aistudio.ErrInvalidArgument)
+	}
+	rate := geminiLiveAudioRate
+	if value := parameters["rate"]; value != "" {
+		rate, err = strconv.Atoi(value)
+	}
+	if err != nil || rate < minAudioSampleRate || rate > maxAudioSampleRate {
+		return nil, fmt.Errorf("%w: audio/pcm sample rate must be between %d and %d", aistudio.ErrInvalidArgument, minAudioSampleRate, maxAudioSampleRate)
+	}
+	if rate != geminiLiveAudioRate {
+		data = resample.PCM(data, 1, rate, geminiLiveAudioRate)
+	}
+	return data, nil
+}
+
+// geminiLiveMedia 把标准 realtimeInput 的媒体换成 /v1/live 的音频或图像消息，PNG 与 WebP 图片转成 JPEG
 func geminiLiveMedia(blob geminiBlobPart) (bidiClientMessage, error) {
-	mediaType, parameters, err := mime.ParseMediaType(blob.MIMEType)
-	data, decodeErr := decodeBase64Flexible(blob.Data)
+	mediaType, _, err := mime.ParseMediaType(blob.MIMEType)
+	rawBytes, rawErr := blob.Data.stringBytes()
+	var data []byte
+	var decodeErr error
+	if rawErr != nil {
+		decodeErr = rawErr
+	} else {
+		data, decodeErr = decodeBase64Bytes(rawBytes)
+	}
 	if err != nil || decodeErr != nil || len(data) == 0 {
 		return bidiClientMessage{}, fmt.Errorf("%w: realtimeInput 的媒体需要 mimeType 与 base64 data", aistudio.ErrInvalidArgument)
 	}
 	switch mediaType {
 	case "audio/pcm":
-		rate := geminiLiveAudioRate
-		if value := parameters["rate"]; value != "" {
-			rate, err = strconv.Atoi(value)
-		}
-		if err != nil || rate < minAudioSampleRate || rate > maxAudioSampleRate {
-			return bidiClientMessage{}, fmt.Errorf("%w: audio/pcm sample rate must be between %d and %d", aistudio.ErrInvalidArgument, minAudioSampleRate, maxAudioSampleRate)
-		}
-		if rate != geminiLiveAudioRate {
-			data = resample.PCM(data, 1, rate, geminiLiveAudioRate)
-		}
-		return bidiClientMessage{Type: "audio", MIMEType: mediaType, Data: data}, nil
+		return bidiClientMessage{Type: "audio", MIMEType: blob.MIMEType, Data: data}, nil
 	case "image/jpeg":
 		return bidiClientMessage{Type: "image", MIMEType: mediaType, Data: data}, nil
 	case "image/png", "image/webp":
-		if decoded, _, err := image.Decode(bytes.NewReader(data)); err == nil {
+		if decoded, err := decodeImage(data); err == nil {
 			var encoded bytes.Buffer
 			if err := jpeg.Encode(&encoded, decoded, &jpeg.Options{Quality: 92}); err == nil {
 				return bidiClientMessage{Type: "image", MIMEType: "image/jpeg", Data: encoded.Bytes()}, nil

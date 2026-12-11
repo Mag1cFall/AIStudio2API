@@ -1,6 +1,5 @@
 import type { TranslationKey } from '@/i18n'
 
-// SampleVideo 是官网 Sample Media 中的一个 YouTube 示例视频
 export interface SampleVideo {
   id: string
   name: string
@@ -8,7 +7,6 @@ export interface SampleVideo {
   thumbnail: string
 }
 
-// SampleCategory 是官网 Sample Media 中的一组示例图片
 interface SampleCategory {
   name: string
   label: TranslationKey
@@ -49,7 +47,6 @@ export const sampleVideos: SampleVideo[] = [
   },
 ]
 
-// sampleCategory 返回官网一组五张示例图片
 function sampleCategory(name: string, label: TranslationKey): SampleCategory {
   return {
     name,
@@ -72,7 +69,6 @@ export const sampleCategories: SampleCategory[] = [
   sampleCategory('space', 'pg.sampleSpace'),
 ]
 
-// youtubeVideoID 返回 YouTube 视频链接中的视频 ID，不是 YouTube 视频链接时为空
 export function youtubeVideoID(uri: string): string {
   return (
     /^https?:\/\/(?:www\.|m\.)?(?:youtube\.com\/watch\?v=|youtu\.be\/)([\w-]+)/.exec(uri)?.[1] ?? ''

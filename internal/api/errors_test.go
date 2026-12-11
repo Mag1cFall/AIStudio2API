@@ -83,3 +83,188 @@ func TestPublicErrorReason(t *testing.T) {
 		})
 	}
 }
+
+func TestInlineMediaDriveRequiredErrorShapes(t *testing.T) {
+	t.Run("oversized", func(t *testing.T) {
+		err := &aistudio.InlineMediaDriveRequiredError{
+			SizeBytes:   250 << 20,
+			InlineLimit: 200 << 20,
+		}
+
+		t.Run("openai", func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			writeOpenAIRequestError(rec, err)
+			if rec.Code != http.StatusRequestEntityTooLarge {
+				t.Fatalf("status=%d want 413", rec.Code)
+			}
+			var body struct {
+				Error struct {
+					Message string  `json:"message"`
+					Type    string  `json:"type"`
+					Param   *string `json:"param"`
+					Code    string  `json:"code"`
+				} `json:"error"`
+			}
+			if decErr := json.Unmarshal(rec.Body.Bytes(), &body); decErr != nil {
+				t.Fatal(decErr)
+			}
+			if body.Error.Type != "invalid_request_error" || body.Error.Code != "file_too_large" || body.Error.Param != nil {
+				t.Fatalf("unexpected openai error: %+v", body.Error)
+			}
+			if !strings.Contains(body.Error.Message, "250 MiB") || !strings.Contains(body.Error.Message, "200 MiB") || !strings.Contains(body.Error.Message, "Google Drive authorization") {
+				t.Fatalf("message missing real reason: %q", body.Error.Message)
+			}
+		})
+
+		t.Run("anthropic", func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			writeAnthropicRequestError(rec, err)
+			if rec.Code != http.StatusRequestEntityTooLarge {
+				t.Fatalf("status=%d want 413", rec.Code)
+			}
+			var body struct {
+				Type  string `json:"type"`
+				Error struct {
+					Type    string `json:"type"`
+					Message string `json:"message"`
+				} `json:"error"`
+			}
+			if decErr := json.Unmarshal(rec.Body.Bytes(), &body); decErr != nil {
+				t.Fatal(decErr)
+			}
+			if body.Type != "error" || body.Error.Type != "request_too_large" {
+				t.Fatalf("unexpected anthropic error: %+v", body)
+			}
+			if !strings.Contains(body.Error.Message, "250 MiB") || !strings.Contains(body.Error.Message, "200 MiB") {
+				t.Fatalf("message missing size/limit: %q", body.Error.Message)
+			}
+		})
+
+		t.Run("gemini", func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			writeGeminiRequestError(rec, err)
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("status=%d want 400", rec.Code)
+			}
+			var body struct {
+				Error struct {
+					Code    int    `json:"code"`
+					Status  string `json:"status"`
+					Message string `json:"message"`
+				} `json:"error"`
+			}
+			if decErr := json.Unmarshal(rec.Body.Bytes(), &body); decErr != nil {
+				t.Fatal(decErr)
+			}
+			if body.Error.Code != http.StatusBadRequest || body.Error.Status != "INVALID_ARGUMENT" {
+				t.Fatalf("unexpected gemini error: %+v", body.Error)
+			}
+			if !strings.Contains(body.Error.Message, "Google Drive authorization") {
+				t.Fatalf("message missing Drive auth reason: %q", body.Error.Message)
+			}
+		})
+
+		t.Run("interactions", func(t *testing.T) {
+			event := interactionErrorEvent(err, "1")
+			errObj := event["error"].(map[string]any)
+			if errObj["code"] != "INVALID_ARGUMENT" || !strings.Contains(errObj["message"].(string), "250 MiB") {
+				t.Fatalf("unexpected interaction error event: %+v", event)
+			}
+		})
+	})
+
+	for _, tc := range []struct {
+		name          string
+		quotaExceeded bool
+		wantReason    string
+	}{
+		{name: "inline_unsupported_non_image_auth", quotaExceeded: false, wantReason: "Google Drive authorization"},
+		{name: "inline_unsupported_non_image_quota", quotaExceeded: true, wantReason: "Google Drive storage quota is full"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := &aistudio.InlineMediaDriveRequiredError{
+				SizeBytes:         1 << 20,
+				InlineLimit:       200 << 20,
+				QuotaExceeded:     tc.quotaExceeded,
+				InlineUnsupported: true,
+			}
+			if strings.Contains(err.Error(), "exceeds inline limit") {
+				t.Fatalf("contradictory oversized message for 1 MiB PDF: %q", err.Error())
+			}
+
+			t.Run("openai", func(t *testing.T) {
+				rec := httptest.NewRecorder()
+				writeOpenAIRequestError(rec, err)
+				if rec.Code != http.StatusBadRequest {
+					t.Fatalf("status=%d want 400", rec.Code)
+				}
+				var body struct {
+					Error struct {
+						Message string `json:"message"`
+						Type    string `json:"type"`
+						Code    string `json:"code"`
+					} `json:"error"`
+				}
+				if decErr := json.Unmarshal(rec.Body.Bytes(), &body); decErr != nil {
+					t.Fatal(decErr)
+				}
+				if body.Error.Type != "invalid_request_error" || body.Error.Code != "invalid_request" {
+					t.Fatalf("unexpected openai error: %+v", body.Error)
+				}
+				if !strings.Contains(body.Error.Message, "non-image attachment (1 MiB)") || !strings.Contains(body.Error.Message, tc.wantReason) {
+					t.Fatalf("unexpected message: %q", body.Error.Message)
+				}
+			})
+
+			t.Run("anthropic", func(t *testing.T) {
+				rec := httptest.NewRecorder()
+				writeAnthropicRequestError(rec, err)
+				if rec.Code != http.StatusBadRequest {
+					t.Fatalf("status=%d want 400", rec.Code)
+				}
+				var body struct {
+					Type  string `json:"type"`
+					Error struct {
+						Type    string `json:"type"`
+						Message string `json:"message"`
+					} `json:"error"`
+				}
+				if decErr := json.Unmarshal(rec.Body.Bytes(), &body); decErr != nil {
+					t.Fatal(decErr)
+				}
+				if body.Type != "error" || body.Error.Type != "invalid_request_error" {
+					t.Fatalf("unexpected anthropic error: %+v", body)
+				}
+			})
+
+			t.Run("gemini", func(t *testing.T) {
+				rec := httptest.NewRecorder()
+				writeGeminiRequestError(rec, err)
+				if rec.Code != http.StatusBadRequest {
+					t.Fatalf("status=%d want 400", rec.Code)
+				}
+				var body struct {
+					Error struct {
+						Code    int    `json:"code"`
+						Status  string `json:"status"`
+						Message string `json:"message"`
+					} `json:"error"`
+				}
+				if decErr := json.Unmarshal(rec.Body.Bytes(), &body); decErr != nil {
+					t.Fatal(decErr)
+				}
+				if body.Error.Code != http.StatusBadRequest || body.Error.Status != "FAILED_PRECONDITION" {
+					t.Fatalf("unexpected gemini error: %+v", body.Error)
+				}
+			})
+
+			t.Run("interactions", func(t *testing.T) {
+				event := interactionErrorEvent(err, "1")
+				errObj := event["error"].(map[string]any)
+				if errObj["code"] != "FAILED_PRECONDITION" || strings.Contains(errObj["message"].(string), "exceeds inline limit") || !strings.Contains(errObj["message"].(string), tc.wantReason) {
+					t.Fatalf("unexpected interaction error event: %+v", event)
+				}
+			})
+		})
+	}
+}

@@ -32,17 +32,14 @@ function placeholder(type: SectionType): string {
     locale.value === 'en' ? name.toLowerCase() : name,
   )
 }
-// dragging 是正在拖动的段落序号
 const dragging = ref(-1)
 const over = ref(-1)
 
-// setType 修改段落类型
 function setType(index: number, type: SectionType): void {
   state.sections[index]!.type = type
   music.syncSections()
 }
 
-// setTime 修改段落起止时间，非法输入恢复原值
 function setTime(index: number, field: 'startTime' | 'endTime', event: Event): void {
   const input = event.target as HTMLInputElement
   const section = state.sections[index]!
@@ -51,25 +48,21 @@ function setTime(index: number, field: 'startTime' | 'endTime', event: Event): v
   music.syncSections()
 }
 
-// setVolume 修改段落强度
 function setVolume(index: number, value: number): void {
   state.sections[index]!.volume = value
   music.syncSections()
 }
 
-// setDescription 修改段落描述
 function setDescription(index: number, event: Event): void {
   state.sections[index]!.description = (event.target as HTMLTextAreaElement).value
   music.syncSections()
 }
 
-// endDrag 结束拖动
 function endDrag(): void {
   dragging.value = -1
   over.value = -1
 }
 
-// drop 把拖动的段落放到目标位置
 function drop(index: number): void {
   if (dragging.value !== -1 && dragging.value !== index) music.moveSection(dragging.value, index)
   endDrag()

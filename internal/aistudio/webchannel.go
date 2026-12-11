@@ -50,7 +50,16 @@ type BidiProtectedTransport interface {
 	OpenBidiProtected(context.Context, BidiRequest, RequestContext, *AccountLease, func() error) (*BidiSession, error)
 }
 
-// BidiSession 保存一条 Google WebChannel 双向会话
+// BidiSession 保存一条 Google WebChannel 双向会话，可并发发送客户端帧与消费服务端事件
+// 协议与帧序（见 docs/protocol.md「Live 与 Robotics WebSocket」）：
+// - rid（请求序）初始化于 [10000, 99999]，握手及每次前向 POST 收到 ACK 后递增
+// - offset（ofs）记录前向通道已 ACK 的累计消息数，按批量大小递增
+// - aid（数组序）记录已解码的最高下行包序号，重复或乱序旧包（aid <= s.aid）丢弃
+// 锁归属与锁序（sendMu → stateMu / headerMu；outboxMu、releaseMu 不嵌套其他锁）：
+// - sendMu：串行化前向通道 HTTP POST（postBatch）
+// - outboxMu：outbox 与 outboxErr；headerMu：headers（Cookie 轮换写、发请求读）
+// - stateMu：aid、rid、offset、latestResumptionToken 及 qualification* 资格状态
+// - releaseMu：releaseErr（由 runBackchannel 退出时写、Close 等待 done 后读）
 type BidiSession struct {
 	ctx                 context.Context
 	cancel              context.CancelFunc
@@ -281,6 +290,11 @@ func (s *BidiSession) Model() string {
 	return s.model
 }
 
+// IsTranscription 判断会话模型是否为实时转录模型
+func (s *BidiSession) IsTranscription() bool {
+	return s.capabilities["transcription_output"]
+}
+
 func (s *BidiSession) notifyModelAccessChanged() {
 	if s.modelAccessObserver != nil {
 		s.modelAccessObserver()
@@ -325,6 +339,28 @@ func (s *BidiSession) SendMediaEnd(ctx context.Context) error {
 	return s.sendProtected(ctx, body, proofAt, binding, "", false, true)
 }
 
+// SendActivityStart 发送手动活动开始信号并等待前序帧送达
+func (s *BidiSession) SendActivityStart(ctx context.Context) error {
+	body, proofAt, binding, err := s.liveFrame(EncodeBidiActivityStartRequest, func() ([]byte, int, string, error) {
+		return encodeBuildBidiMessage(buildLivePath, map[string]any{"realtimeInput": map[string]any{"activityStart": map[string]any{}}})
+	})
+	if err != nil {
+		return err
+	}
+	return s.sendProtected(ctx, body, proofAt, binding, "", false, true)
+}
+
+// SendActivityEnd 发送手动活动结束信号并等待前序媒体帧送达
+func (s *BidiSession) SendActivityEnd(ctx context.Context) error {
+	body, proofAt, binding, err := s.liveFrame(EncodeBidiActivityEndRequest, func() ([]byte, int, string, error) {
+		return encodeBuildBidiMessage(buildLivePath, map[string]any{"realtimeInput": map[string]any{"activityEnd": map[string]any{}}})
+	})
+	if err != nil {
+		return err
+	}
+	return s.sendProtected(ctx, body, proofAt, binding, "", false, true)
+}
+
 // SendToolResponses 发送官网函数响应帧
 func (s *BidiSession) SendToolResponses(ctx context.Context, results []FunctionResult) error {
 	body, proofAt, binding, err := s.liveFrame(
@@ -353,7 +389,7 @@ func (s *BidiSession) SendClientContent(ctx context.Context, turns []BidiTurn, t
 	)
 }
 
-// bidiTurnsPagePrompt 返回 clientContent 中文本片段的空格拼接与是否含内联媒体，避免把 Base64 写入页面提示词
+// bidiTurnsPagePrompt 提取 clientContent 中的文本以空格拼接并返回是否含内联媒体，不把 Base64 写入页面提示词
 func bidiTurnsPagePrompt(turns []BidiTurn) (string, bool) {
 	var texts []string
 	hasMedia := false
@@ -553,6 +589,7 @@ func (s *BidiSession) forwardEvent(event BidiEvent) bool {
 	}
 }
 
+// handshake 执行 WebChannel 初始化握手（POST count=0），获取 gsessionid 与 SID 并递增 rid
 func (s *BidiSession) handshake(ctx context.Context, protocolHeaders http.Header) error {
 	query := url.Values{
 		"VER":               []string{"8"},
@@ -598,7 +635,8 @@ func (s *BidiSession) handshake(ctx context.Context, protocolHeaders http.Header
 	return nil
 }
 
-// sendProtected 为客户端消息在 proofAt 处写入 fresh proof 后排入前向通道，页面提示词在 Playground 为 binding，在 Build 为消息中的用户文本 text
+// sendProtected 为客户端消息在 proofAt 处写入 fresh proof 后排入前向通道
+// 页面提示词在 Playground 通道为 binding，在 Build 通道为消息用户文本 text
 func (s *BidiSession) sendProtected(ctx context.Context, body []byte, proofAt int, binding string, text string, qualifies bool, wait bool) error {
 	page := binding
 	if s.buildPath != "" {
@@ -705,6 +743,8 @@ func (s *BidiSession) failOutbox(err error) {
 	}
 }
 
+// postBatch 在 sendMu 下串行发送一批前向消息（req0..reqN），ACK 成功后递增 rid 与 offset
+// 若任一步骤失败，回滚本批登记的资格计数，不推进 rid 与 offset
 func (s *BidiSession) postBatch(ctx context.Context, batch []bidiOutgoing) (resultErr error) {
 	s.sendMu.Lock()
 	defer s.sendMu.Unlock()
@@ -779,6 +819,8 @@ func (s *BidiSession) postBatch(ctx context.Context, batch []bidiOutgoing) (resu
 	return nil
 }
 
+// runBackchannel 持续维持下行长轮询，建连后遇网络错误退避 250ms 以最新 aid 续连
+// 退出时按序关闭 wireEvents、等待转发结束、取消会话上下文、释放账户租约并关闭 done
 func (s *BidiSession) runBackchannel(ready chan<- error) {
 	established := false
 	readyOnce := sync.Once{}
@@ -919,6 +961,8 @@ func (reader bidiBackchannelReader) Read(buffer []byte) (int, error) {
 	return count, err
 }
 
+// consumeBackchannelFrame 按序消费下行包 [[aid, payload], ...]
+// 丢弃 aid <= s.aid 的重复包，仅在 payload 解码成功后推进 s.aid 以便重连重收未处理帧
 func (s *BidiSession) consumeBackchannelFrame(raw json.RawMessage) (int, error) {
 	envelopes, err := rawArray(raw, "$webchannel", raw)
 	if err != nil {
@@ -1087,7 +1131,7 @@ func (s *BidiSession) finishQualificationAttempt(allowUnbound bool) time.Time {
 	return time.Time{}
 }
 
-// nextQualificationCheckedAtLocked 返回会话内严格递增的资格顺序时间
+// nextQualificationCheckedAtLocked 返回会话内严格递增的资格顺序时间，调用方持有 s.stateMu
 func (s *BidiSession) nextQualificationCheckedAtLocked() time.Time {
 	last := s.qualificationLastAt
 	if leaseCheckedAt := s.lease.CheckedAt(); last.Before(leaseCheckedAt) {
@@ -1259,6 +1303,7 @@ func parseWebChannelACK(source io.Reader) error {
 	return nil
 }
 
+// readWebChannelFrames 解析 WebChannel 分帧流：每帧为 "<UTF-16 码元长度>\n<JSON>"
 func readWebChannelFrames(source io.Reader, emit func(json.RawMessage) error) error {
 	reader := bufio.NewReader(source)
 	for {
@@ -1306,6 +1351,7 @@ func readUTF16Units(reader *bufio.Reader, units int) ([]byte, error) {
 	return frame, nil
 }
 
+// newWebChannelRID 生成 [10000, 99999] 范围内的随机初始 RID
 func newWebChannelRID() int64 {
 	var raw [4]byte
 	rand.Read(raw[:])

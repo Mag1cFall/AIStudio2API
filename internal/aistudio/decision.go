@@ -128,16 +128,17 @@ func (c *Client) CreateDecision(ctx context.Context, request DecisionRequest) (D
 
 // DoProtectedDecision 写入 CreateDecision fresh proof 后经账户的 WAA 运行时发送，binding 为输入各块以空格连接，页面输入框为空
 func (t *WorkerProtectedTransport) DoProtectedDecision(ctx context.Context, request DecisionRequest, rpc RPCRequest) (*RPCResponse, error) {
-	prompt, err := bindingPrompt(GenerateRequest{Contents: []Content{{Role: RoleUser, Parts: request.Input}}})
+	digest, err := bindingDigest([]Content{{Role: RoleUser, Parts: request.Input}})
 	if err != nil {
 		return nil, err
 	}
-	return t.doPrepared(ctx, prompt, "", "", AccountSelection{
+	return t.doPreparedDigest(ctx, "", digest, "", "", AccountSelection{
 		ModelID: request.Model, Method: "createDecision", AccountID: request.AccountID,
 	}, rpc)
 }
 
-// EncodeCreateDecisionRequest 编码官网 CreateDecision 数组协议：模型、输入 Content 列表、问题 map 与 field 5 的 proof 位，返回正文与 proof 位在正文中的起始字节
+// EncodeCreateDecisionRequest 按 docs/protocol.md「Decision」编码 CreateDecision 数组请求
+// 槽位：field 1 模型、field 2 输入列表、field 3 问题 map、field 5 proof，返回正文与 proof 起始字节偏移
 func EncodeCreateDecisionRequest(request DecisionRequest) ([]byte, int, error) {
 	if len(request.Input) == 0 {
 		return nil, 0, fmt.Errorf("input 不能为空")
@@ -191,7 +192,11 @@ func decisionContent(part Part) ([]any, error) {
 	}
 	mime, data, uri := "", "", ""
 	if part.InlineData != nil {
-		mime, data = part.InlineData.MIME, base64.StdEncoding.EncodeToString(part.InlineData.Data)
+		if raw := part.InlineData.RawBase64(); raw != nil {
+			mime, data = part.InlineData.MIME, string(raw)
+		} else {
+			mime, data = part.InlineData.MIME, base64.StdEncoding.EncodeToString(part.InlineData.Bytes())
+		}
 	} else {
 		mime, uri = part.File.MIME, part.File.ID
 	}
@@ -225,7 +230,8 @@ func interactionMediaCode(mime string) (int, int64, bool) {
 	return 0, 0, false
 }
 
-// DecodeCreateDecisionResponse 解码 CreateDecision 响应：field 1 为问题键与回答，field 2 为用量（输入 token、各模态 token 与 field 10 的总 token），输入被拦截时 field 3 为拦截原因与说明，返回 PromptFeedbackError
+// DecodeCreateDecisionResponse 按 docs/protocol.md「Decision」解码 CreateDecision 响应
+// field 1 问题与回答，field 2 用量（field 1 输入、field 2 各模态、field 10 总量），被拦截时 field 3 返回 PromptFeedbackError
 func DecodeCreateDecisionResponse(body io.Reader) (DecisionResult, error) {
 	raw, err := io.ReadAll(body)
 	if err != nil {
@@ -278,7 +284,9 @@ func DecodeCreateDecisionResponse(body io.Reader) (DecisionResult, error) {
 	return result, nil
 }
 
-// decodeDecisionAnswer 解码一个回答：field 1 为置信度；field 4 为 noul，第 2 项为 P(true)；field 5 为 choice，第 1、2 项为选项与各选项概率；field 6 为 score，第 1、4、5 项为期望等级、各等级概率与各等级说明
+// decodeDecisionAnswer 解码单个问题回答：
+//   - field 1：置信度；field 4：noul（[1]=P(true)）
+//   - field 5：choice（[0]=选项，[1]=各选项概率）；field 6：score（[0]=期望等级，[3]=等级概率，[4]=等级说明）
 func decodeDecisionAnswer(key string, fields []json.RawMessage) (DecisionAnswer, error) {
 	answer := DecisionAnswer{Key: key}
 	if len(fields) == 0 || json.Unmarshal(fields[0], &answer.Confidence) != nil {

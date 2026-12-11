@@ -1,9 +1,10 @@
 <script setup lang="ts">
-import { computed, onDeactivated, onUnmounted, ref, watch } from 'vue'
+import { computed, onDeactivated, onUnmounted, reactive, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { useConsole } from '@/console'
 import { useI18n, type TranslationKey } from '@/i18n'
 import { useMediaQuery } from '../media-query'
+import { fileMIME } from '../file-types'
 import type { IconName } from '@/playground/ui/icons'
 import UiIcon from '@/playground/ui/UiIcon.vue'
 import UiDialog from '@/playground/ui/UiDialog.vue'
@@ -38,20 +39,26 @@ const { state, currentModel } = music
 const codeOpen = ref(false)
 const confirmNew = ref(false)
 const dragging = ref(false)
-// maxImages 是音乐提示可附带的图片上限
 const maxImages = 10
+// failedImageURLs 记录浏览器无法解码的图片 data URL，缩略图改显文件图标与文件名
+const failedImageURLs = reactive(new Set<string>())
 
-// MusicStarter 是带示例音频的示例提示词
+function imagePreviewFailed(url: string): boolean {
+  return failedImageURLs.has(url)
+}
+
+function markImagePreviewFailed(url: string): void {
+  failedImageURLs.add(url)
+}
+
 interface MusicStarter extends Starter {
   audio: string
 }
 
-// MusicExample 是带示例音频的示例卡片
 interface MusicExample extends Example {
   audio: string
 }
 
-// zero 是当前界面语言的官网音乐页空态示例
 const zero = computed(() => ({
   starters: [
     {
@@ -122,7 +129,6 @@ const viewOptions: { value: MusicView; icon: IconName; label: TranslationKey }[]
 const handset = useMediaQuery('(max-width: 768px)')
 const toggle = ref<HTMLElement>()
 const indicator = ref('')
-// placeIndicator 把滑块移到当前视图按钮下方
 function placeIndicator(): void {
   const button = toggle.value?.querySelector<HTMLElement>('[aria-checked="true"]')
   indicator.value = button
@@ -134,7 +140,6 @@ watch(toggle, (element, previous) => {
   if (previous) toggleResize.unobserve(previous)
   if (element) toggleResize.observe(element)
 })
-// realtime 表示所选模型只支持实时音乐会话
 const realtime = computed(() => currentModel.value?.methods.includes('bidiGenerateMusic') ?? false)
 const realtimeMusic = useRealtimeMusic()
 const canRun = computed(() => currentModel.value !== undefined && state.prompt.trim() !== '')
@@ -145,7 +150,6 @@ const fileName = computed(() => {
     : `${name}.${state.audio?.name.split('.').at(-1) ?? 'mp3'}`
 })
 
-// openEditor 打开编辑器并重新抽取提示
 function openEditor(prompt = '', audio?: string): void {
   tipIndex.value = tips.map((tip) => Math.floor(Math.random() * tip.items.length))
   music.edit(
@@ -162,31 +166,26 @@ function requestNewSession(): void {
   else music.newSession()
 }
 
-// confirmNewSession 确认后清空会话
 function confirmNewSession(): void {
   confirmNew.value = false
   music.newSession()
 }
 
-// addImages 加入参考图片
 async function addImages(files: File[]): Promise<void> {
   for (const file of files.slice(0, maxImages - state.images.length))
     state.images.push({ ...(await readImage(file)), name: file.name })
 }
 
-// onDrop 接收拖入的图片
 function onDrop(event: DragEvent): void {
   dragging.value = false
-  const files = [...event.dataTransfer!.files].filter((file) => file.type.startsWith('image/'))
+  const files = [...event.dataTransfer!.files].filter((file) => fileMIME(file).startsWith('image/'))
   void addImages(files)
 }
 
-// appendText 把语音转写结果追加到提示词
 function appendText(text: string): void {
   state.prompt = state.prompt ? `${state.prompt.trimEnd()} ${text}` : text
 }
 
-// onKeydown 处理 Ctrl+Enter 生成
 function onKeydown(event: KeyboardEvent): void {
   if (
     event.key === 'Enter' &&
@@ -199,7 +198,6 @@ function onKeydown(event: KeyboardEvent): void {
   }
 }
 
-// code 按语言生成当前提示词的音乐示例代码
 function code(language: MusicCodeLanguage): string {
   if (realtime.value)
     return realtimeMusicCode(language, {
@@ -304,10 +302,12 @@ onUnmounted(() => {
     <div
       v-else
       class="prompt-input-area"
+      data-file-drop-target
       :class="{ dragging }"
-      @dragover.prevent="dragging = true"
+      @dragenter.prevent.stop="dragging = true"
+      @dragover.prevent.stop="dragging = true"
       @dragleave.self="dragging = false"
-      @drop.prevent="onDrop"
+      @drop.prevent.stop="onDrop"
     >
       <div class="dragging-overlay">
         <UiIcon name="upload" :size="24" />
@@ -324,7 +324,16 @@ onUnmounted(() => {
         <div class="prompt-media-container">
           <div class="prompt-media-list">
             <div v-for="(image, index) in state.images" :key="index" class="media-item">
-              <img :src="dataURL(image)" :alt="image.name" />
+              <img
+                v-if="!imagePreviewFailed(dataURL(image))"
+                :src="dataURL(image)"
+                :alt="image.name"
+                @error="markImagePreviewFailed(dataURL(image))"
+              />
+              <div v-else v-tooltip.below="image.name" class="media-fallback">
+                <UiIcon name="document" :size="24" class="thumbnail-icon" />
+                <span class="media-fallback-name">{{ image.name }}</span>
+              </div>
               <button
                 type="button"
                 ms-button
@@ -572,6 +581,7 @@ onUnmounted(() => {
   pointer-events: none;
 }
 
+.prompt-input-area.file-drop-target-active .dragging-overlay,
 .prompt-input-area.dragging .dragging-overlay {
   visibility: visible;
 }
@@ -644,6 +654,36 @@ onUnmounted(() => {
   height: 48px;
   border-radius: 8px;
   object-fit: cover;
+}
+
+.media-fallback {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 48px;
+  max-width: 168px;
+  padding: 0 10px 0 8px;
+  border-radius: 8px;
+  background-color: var(--color-v3-surface-container-highest);
+  color: var(--color-v3-text);
+}
+
+.thumbnail-icon {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  pointer-events: none;
+}
+
+.media-fallback-name {
+  overflow: hidden;
+  font-size: 12px;
+  line-height: normal;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .remove-media {

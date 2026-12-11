@@ -13,7 +13,7 @@ import (
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
 )
 
-// Config 定义公开 API 服务配置
+// Config 定义公开协议与管理端 HTTP 服务配置
 type Config struct {
 	// PickPath 以系统对话框选择账户目录并返回选中的路径，用户取消时返回空串；只在桌面版提供
 	PickPath func(start string) (string, error)
@@ -35,8 +35,7 @@ type Config struct {
 	// MediaLimit 是媒体目录的总字节上限，超过时删除最久未使用的文件
 	MediaLimit int64
 	// MediaLinks 返回媒体输出是否使用 URL 与设置的服务地址
-	MediaLinks func() (enabled bool, base string)
-	// ResponseModes 返回非流式保活与假流式设置
+	MediaLinks    func() (enabled bool, base string)
 	ResponseModes func() ResponseModes
 	// SearchSettings 返回当前生成服务的搜索型号与全模型搜索设置
 	SearchSettings func() (modelAliases, googleSearch bool)
@@ -69,19 +68,16 @@ type server struct {
 	pairing           *pairingTokens
 	loginViews        *loginViews
 	accountTasks      *accountTasks
-	// background 按响应 ID 保存进行中的 Responses 后台响应
-	background sync.Map
-	// media 是媒体 URL 模式的生成媒体目录
-	media *mediaStore
-	// voices 是 Voice Design 自定义声音
-	voices *voiceStore
-	// voiceRankings 是各声音描述的预置音色排名
+	// background 按响应 ID 映射进行中的 Responses 后台响应（string -> backgroundRun）
+	background    sync.Map
+	media         *mediaStore
+	voices        *voiceStore
 	voiceRankings voiceRankings
 }
 
 var idSequence atomic.Uint64
 
-// NewHandler 创建公开 API 路由
+// NewHandler 创建公开协议与管理端 HTTP 处理器
 func NewHandler(service aistudio.Service, config Config) http.Handler {
 	s := &server{
 		service: service, config: config, responseStates: newResponseStateStore(config.States), uploads: newGeminiUploads(), caches: newGeminiCaches(),
@@ -189,6 +185,17 @@ func NewHandler(service aistudio.Service, config Config) http.Handler {
 		}
 		s.config.APIKeys = keys
 	}
+	// 公开链路嵌套顺序（由外到内）：
+	// 1. requestLoggingMiddleware：注入访问日志上下文（供 authMiddleware、requestBodyMiddleware 与分块上传写入）并记录全链路状态
+	// 2. corsMiddleware：为后续鉴权与错误响应附带 CORS 头，并在鉴权前直接放行 OPTIONS 预检
+	//    （/upload/ 在此插接 geminiUploadHandler，带 upload_id 的分块凭上传会话鉴权并单独限体，其余转入 publicHandler）
+	// 3. bodyLimitMiddleware：在任何读取或解压之前限制原始请求体大小
+	// 4. browserOriginMiddleware：未配 API key 时拦截外部或 null 来源浏览器请求
+	// 5. authMiddleware：校验 API key 并写入账户范围快照，位于解压、正文记录与启动等待之前以尽早拒绝未授权请求
+	// 6. accountContextMiddleware：读取 X-AIStudio-Account 写入目标账户上下文
+	// 7. requestEncodingMiddleware：解压 gzip/zstd 并对解压后正文再次限体，位于 requestBodyMiddleware 之前以记录明文请求体
+	// 8. requestBodyMiddleware：为已鉴权 POST 记录截断后的明文请求与响应正文
+	// 9. waitLaunchMiddleware：阻塞至生成服务启动完成（已发布目录可答复的模型查询除外），最后进入 public 路由
 	publicHandler := bodyLimitMiddleware(browserOriginMiddleware(keys, authMiddleware(keyState, accountContextMiddleware(requestEncodingMiddleware(requestBodyMiddleware(config.Ledger, waitLaunchMiddleware(config.WaitLaunch, s.catalogRead, public)))))))
 	loggedHandler := requestLoggingMiddleware(config.Admin, corsMiddleware(publicHandler))
 	root.Handle("/v1/", loggedHandler)
@@ -217,7 +224,7 @@ func geminiOr(gemini, openai http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
-// waitLaunchMiddleware 让请求在生成服务启动期间等到启动结束再处理，已发布的公开目录能回答的模型查询直接处理，wait 为空时直接处理
+// waitLaunchMiddleware 在生成服务启动期间阻塞请求，已发布公开目录可直接答复的模型查询放行
 func waitLaunchMiddleware(wait func(context.Context), catalogRead func(*http.Request) bool, next http.Handler) http.Handler {
 	if wait == nil {
 		return next

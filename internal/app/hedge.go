@@ -37,6 +37,7 @@ type firstEventSample struct {
 }
 
 // firstEventStats 按模型与通道保存近期原请求的首事件等待，备用请求不计入
+// mu 保护 samples；每键最多保留 firstEventSampleLimit 条，统计时仅计入 firstEventSampleAge 内样本
 type firstEventStats struct {
 	mu      sync.Mutex
 	samples map[firstEventKey][]firstEventSample
@@ -63,7 +64,7 @@ func (stats *firstEventStats) p95(model, channel string, now time.Time) (time.Du
 	return percentile95(waits), len(waits)
 }
 
-// latencies 返回各模型与通道近期样本的 p95，按模型与通道排序
+// latencies 返回各模型与通道近期样本的 p95（P95MS 单位为毫秒），跳过无有效样本项并按模型与通道排序
 func (stats *firstEventStats) latencies(now time.Time) []api.FirstEventLatency {
 	stats.mu.Lock()
 	defer stats.mu.Unlock()
@@ -83,7 +84,9 @@ func (stats *firstEventStats) latencies(now time.Time) []api.FirstEventLatency {
 	return latencies
 }
 
-// seed 从请求账本的近期记录补入原请求样本：跳过开启回复工具的请求；被备用请求取代的原请求取其已等时长，其余只含落败备用请求或没有尝试记录的取首事件减排队
+// seed 按时间顺序从请求账本补入原请求首事件样本，跳过启用回复工具的记录
+// 若原请求曾被备用请求取代，取其尝试耗时 DurationMS；
+// 否则仅对首事件 > 0 且无非备用失败尝试的记录，取 FirstEventMS - QueueMS
 func (stats *firstEventStats) seed(records []api.UsageRecord) {
 	slices.SortFunc(records, func(a, b api.UsageRecord) int { return a.Time.Compare(b.Time) })
 	for _, record := range records {
@@ -102,7 +105,7 @@ func (stats *firstEventStats) seed(records []api.UsageRecord) {
 	}
 }
 
-// recentWaits 返回 firstEventSampleAge 内的样本时长
+// recentWaits 返回距 now 不超过 firstEventSampleAge（含边界）的样本时长
 func recentWaits(samples []firstEventSample, now time.Time) []time.Duration {
 	waits := make([]time.Duration, 0, len(samples))
 	for _, sample := range samples {
@@ -113,7 +116,7 @@ func recentWaits(samples []firstEventSample, now time.Time) []time.Duration {
 	return waits
 }
 
-// percentile95 按最近秩法返回时长的 p95，没有样本时为 0
+// percentile95 按最近秩法返回时长的 p95，无样本时为 0；会原地排序 waits
 func percentile95(waits []time.Duration) time.Duration {
 	if len(waits) == 0 {
 		return 0
@@ -157,7 +160,8 @@ func (service *trackedService) hedgeSelections(primary aistudio.AccountSelection
 	return []aistudio.AccountSelection{other, same}
 }
 
-// tryHedgeLease 按顺序立即取得不会启用回复工具的备用请求租约：其他账户只用 Worker 已就绪且没有活动请求的，原账户用其余并发槽位；都没有时返回 nil
+// tryHedgeLease 按顺序立即取得不会启用回复工具的备用请求租约，无合适槽位时返回 nil
+// 其他账户仅用已就绪且空闲的 Worker（WarmReady），原账户可复用同账户其余并发槽位（WarmAvailable）
 func (service *trackedService) tryHedgeLease(ctx context.Context, selections []aistudio.AccountSelection, request aistudio.GenerateRequest, modelID string) (*aistudio.AccountLease, aistudio.AccountSelection) {
 	for _, selection := range selections {
 		if selection.AccountID == "" && len(selection.AllowedAccountIDs) == 0 {
@@ -198,7 +202,9 @@ type hedgePlan struct {
 	start      func(*aistudio.AccountLease, aistudio.AccountSelection) *generateAttempt
 }
 
-// awaitFirstEvent 等待原请求的首事件，plan 不为 nil 时到阈值后发起备用请求，先出首事件的一方胜出，全部失败时返回 nil；failed 的第二个参数表示同账户的另一尝试仍在等待首事件
+// awaitFirstEvent 等待原请求首事件，plan 非 nil 时超过阈值发起备用请求，先出首事件者胜出
+// 全局同时在途备用请求受 service.hedges <= hedgeLimit 限制，满额或无空闲租约时按 schedulingRecheck（1s）重试
+// 全部失败时返回 nil；failed 回调的第二参数指示同账户另一尝试是否仍在等待首事件
 func (service *trackedService) awaitFirstEvent(
 	requestCtx context.Context,
 	request aistudio.GenerateRequest,
@@ -273,7 +279,7 @@ func (service *trackedService) awaitFirstEvent(
 	return nil
 }
 
-// supersede 取消落败的尝试，在访问日志记为被取代，后台等它结束后清理临时文件并释放租约
+// supersede 取消落败尝试并记入访问日志，后台排空其事件流后清理临时文件并释放租约
 func (service *trackedService) supersede(requestCtx context.Context, requestID string, loser *generateAttempt, reason string) {
 	loser.cancel()
 	api.AddAccessLogAttempt(requestCtx, api.RequestAttempt{

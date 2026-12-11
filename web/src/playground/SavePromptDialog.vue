@@ -16,7 +16,6 @@ watch(open, (value) => {
   descriptionDraft.value = props.description
 })
 
-// save 提交编辑后的标题与描述并关闭对话框
 function save(): void {
   emit('save', titleDraft.value.trim(), descriptionDraft.value.trim())
   open.value = false

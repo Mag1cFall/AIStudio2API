@@ -7,7 +7,6 @@ import UiIcon from '@/playground/ui/UiIcon.vue'
 const router = useRouter()
 const { t } = useI18n()
 
-// openApiKey 打开管理端设置页中的 API 密钥设置
 async function openApiKey(): Promise<void> {
   await router.push({ path: '/', query: { tab: 'settings' } })
   await nextTick()

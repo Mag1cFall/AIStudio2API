@@ -16,6 +16,8 @@ const props = defineProps<{
   envNote?: string | undefined
   // wide 表示控件列加宽，放得下成对的模型下拉
   wide?: boolean
+  // disabled 表示该项当前不可操作，置灰控件与标题但仍可查看说明
+  disabled?: boolean
 }>()
 
 const { t } = useI18n()
@@ -28,19 +30,27 @@ const descriptionParts = computed(
 
 <template>
   <div
-    class="group/row @container border-b border-line py-3.5 last:border-b-0 last:pb-0 [&:has([role=switch])_label]:cursor-pointer"
+    class="group/row @container border-b border-line py-3.5 last:border-b-0 last:pb-0 [&:has([role=switch]:not(:disabled))_label]:cursor-pointer"
   >
     <div
       class="flex flex-col gap-3 has-[[role=switch]]:flex-row has-[[role=switch]]:items-center has-[[role=switch]]:justify-between @xl:flex-row @xl:items-start @xl:justify-between @xl:has-[[role=switch]]:items-start"
     >
       <div class="min-w-0 flex-1 @xl:max-w-md @xl:pt-2">
         <div class="flex flex-wrap items-center gap-2">
-          <span v-if="groupId" :id="`${groupId}-label`" class="text-sm font-medium text-gray-200">{{
-            label
-          }}</span>
-          <label v-else :for="controlId" class="text-sm font-medium text-gray-200">{{
-            label
-          }}</label>
+          <span
+            v-if="groupId"
+            :id="`${groupId}-label`"
+            class="text-sm font-medium"
+            :class="disabled ? 'text-gray-400' : 'text-gray-200'"
+            >{{ label }}</span
+          >
+          <label
+            v-else
+            :for="controlId"
+            class="text-sm font-medium"
+            :class="disabled ? 'text-gray-400' : 'text-gray-200'"
+            >{{ label }}</label
+          >
           <slot name="tag" />
           <HelpHint :label="label">
             <p v-if="description">
@@ -63,7 +73,7 @@ const descriptionParts = computed(
         <slot name="note" />
       </div>
       <fieldset
-        :disabled="env !== undefined"
+        :disabled="env !== undefined || disabled"
         class="w-full min-w-0 disabled:opacity-60 has-[[role=switch]]:flex has-[[role=switch]]:w-auto has-[[role=switch]]:shrink-0 @xl:shrink-0 @xl:has-[[role=switch]]:py-[11px]"
         :class="wide ? '@xl:w-[30rem]' : '@xl:w-80'"
       >

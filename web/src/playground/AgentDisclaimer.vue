@@ -4,9 +4,7 @@ import { useI18n } from '@/i18n'
 import UiIcon from '@/playground/ui/UiIcon.vue'
 
 const props = defineProps<{
-  // running 表示 agent 正在运行，开始运行时横幅收起
   running: boolean
-  // tokenCap 是已设置的 token 上限，有值时横幅收起，按钮为修改上限
   tokenCap: number | null
 }>()
 const emit = defineEmits<{ tokenCap: [] }>()
@@ -23,7 +21,6 @@ watch(
 const collapseButton = ref<HTMLButtonElement>()
 const expandButton = ref<HTMLButtonElement>()
 
-// toggle 展开或收起横幅，焦点移到另一状态的按钮
 function toggle(): void {
   expanded.value = !expanded.value
   void nextTick(() => (expanded.value ? collapseButton : expandButton).value?.focus())
@@ -80,7 +77,8 @@ function toggle(): void {
 </template>
 
 <style scoped>
-/* disclaimer-expanded 为输入框上方的 agent 提示：带 token 上限按钮时铺满输入框宽度、压在输入框后方 6px，收起时下滑隐去，样式与动效取官网 ms-light-bulb-disclaimer */
+/* disclaimer-expanded 为输入框上方的 agent 提示，样式与动效取官网 ms-light-bulb-disclaimer
+ * 带 token 上限按钮时铺满输入框宽度、压在输入框后方 6px，收起时下滑隐去 */
 .disclaimer-expanded {
   position: absolute;
   z-index: -1;

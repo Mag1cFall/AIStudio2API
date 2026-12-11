@@ -18,20 +18,16 @@ const { models } = useConsole()
 const candidates = computed(() =>
   models.value.filter((model) => hasCode(model, 83) && !model.details?.alias),
 )
-// selected 是 agent 当前所用模型
 const selected = computed(() => (agent.value ? agentModelID(agent.value, choice.value) : ''))
-// title 与官网一样是 agent 当前所用模型的名称
 const title = computed(
   () => models.value.find((model) => model.id === selected.value)?.name ?? selected.value,
 )
 
-// back 返回模型选择面板
 function back(): void {
   open.value = false
   modelSelectorOpen.value = true
 }
 
-// pick 把模型设为页面中 agent 所用的模型并关闭面板
 function pick(id: string): void {
   choice.value?.setAgentModel?.(id)
   open.value = false

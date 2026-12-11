@@ -14,7 +14,6 @@ const { state, daikon, tags, styles } = speech
 const block = computed(() => state.blocks[props.index]!)
 const speaker = computed(() => state.speakers[block.value.speaker]!)
 const textarea = ref<HTMLTextAreaElement>()
-// stripOpen 表示表情标签条已展开
 const stripOpen = ref(false)
 // triggerStart 是输入 < 或 [ 触发标签条时触发字符的位置，由按钮展开时为 -1
 const triggerStart = ref(-1)
@@ -57,7 +56,6 @@ function resize(): void {
   element.style.height = `${element.scrollHeight}px`
 }
 
-// toggleStrip 由 + Expression 按钮展开或收起标签条
 function toggleStrip(): void {
   stripOpen.value = !stripOpen.value
   triggerStart.value = -1
@@ -102,14 +100,12 @@ function insertTag(tag: string): void {
   })
 }
 
-// appendText 把语音转写结果追加到台词
 function appendText(text: string): void {
   const current = block.value.text
   block.value.text = current ? `${current.trimEnd()} ${text}` : text
   void nextTick(resize)
 }
 
-// onKeydown 处理 Esc 收起标签条，其余按键交给页面处理运行快捷键
 function onKeydown(event: KeyboardEvent): void {
   if (event.key === 'Escape' && stripOpen.value) {
     event.preventDefault()
@@ -120,7 +116,6 @@ function onKeydown(event: KeyboardEvent): void {
   emit('keydown', event)
 }
 
-// focus 聚焦台词输入框
 function focus(): void {
   textarea.value!.focus()
 }

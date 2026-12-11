@@ -21,7 +21,6 @@ import (
 
 const aiStudioChatURL = "https://aistudio.google.com/prompts/new_chat"
 
-// maxCookieAuthUsers 是识别同一份 Cookie 中会话的序号上限
 const maxCookieAuthUsers = 10
 
 // ErrSignedOut 表示 Cookie 打开 AI Studio 时被转到登录页
@@ -46,7 +45,7 @@ type CookieAccount struct {
 	Restricted string
 }
 
-// VerifyAuthUser 验证 Cookie 中第 authUser 个会话的账号可访问 WAA 页面并读取实时模型目录
+// VerifyAuthUser 验证 Cookie 中第 authUser 个会话可打开 AI Studio 对话页并读取实时模型目录，同时将响应 Cookie 合并回 state
 func VerifyAuthUser(ctx context.Context, state *aistudio.StorageState, proxy string, authUser int) (Verification, error) {
 	client, headers, err := newVerifyClient(ctx, state, proxy)
 	if err != nil {
@@ -64,7 +63,8 @@ func VerifyAuthUser(ctx context.Context, state *aistudio.StorageState, proxy str
 	return Verification{Email: email, ModelCount: models}, nil
 }
 
-// CheckAccess 以 Cookie 中第 authUser 个会话打开对话页并读取 GetLoggingContext，返回页面中登录账户的邮箱；Google 拒绝该账户使用 AI Studio 时返回官网跳转页对应的原因，出口地区不受支持不算拒绝
+// CheckAccess 以 Cookie 中第 authUser 个会话打开对话页并调用 GetLoggingContext，返回登录账户邮箱
+// 账户被 Google 限制使用 AI Studio 时返回对应拒绝错误，但出口地区不受支持（ErrRegionNotSupported）不视为拒绝
 func CheckAccess(ctx context.Context, state *aistudio.StorageState, proxy string, authUser int) (string, error) {
 	client, headers, err := newVerifyClient(ctx, state, proxy)
 	if err != nil {
@@ -81,7 +81,9 @@ func CheckAccess(ctx context.Context, state *aistudio.StorageState, proxy string
 	return email, nil
 }
 
-// DiscoverCookieAccounts 从 u/0 起依次打开 Cookie 中各会话的对话页，返回各序号登录的账户，被转到受限页的会话记下原因后继续，序号不存在（受限页之后以 GetLoggingContext 返回 401 判断）或账户与前面重复时结束
+// DiscoverCookieAccounts 从 u/0 起依次探测 Cookie 中各会话登录的 AI Studio 账户（最多 maxCookieAuthUsers 个）
+// 遇到受限跳转页时，对 u/1+ 追加 GetLoggingContext 核对是否因序号不存在返回鉴权失败；有效受限会话记录原因并继续
+// 遇到 u/1+ 未登录、鉴权失败或邮箱与先前会话重复时终止扫描，随后并发补拉各正常会话的权益等级
 func DiscoverCookieAccounts(ctx context.Context, state *aistudio.StorageState, proxy string) ([]CookieAccount, error) {
 	client, headers, err := newVerifyClient(ctx, state, proxy)
 	if err != nil {
@@ -91,7 +93,6 @@ func DiscoverCookieAccounts(ctx context.Context, state *aistudio.StorageState, p
 	return discoverSessions(ctx, client, state, headers)
 }
 
-// discoverSessions 以验证客户端从 u/0 起依次识别 Cookie 中各会话登录的账户
 func discoverSessions(ctx context.Context, client *http.Client, state *aistudio.StorageState, headers http.Header) ([]CookieAccount, error) {
 	var accounts []CookieAccount
 	for authUser := range maxCookieAuthUsers {
@@ -152,7 +153,6 @@ func newVerifyClient(ctx context.Context, state *aistudio.StorageState, proxy st
 	return client, headers, nil
 }
 
-// chatURLForAuthUser 返回 Cookie 中第 authUser 个会话的对话页地址
 func chatURLForAuthUser(authUser int) string {
 	if authUser > 0 {
 		return fmt.Sprintf("https://aistudio.google.com/u/%d/prompts/new_chat", authUser)
@@ -160,7 +160,6 @@ func chatURLForAuthUser(authUser int) string {
 	return aiStudioChatURL
 }
 
-// verifyChatPage 以账户 Cookie 打开对话页并返回页面中登录账户的邮箱
 func verifyChatPage(ctx context.Context, client *http.Client, state *aistudio.StorageState, userAgent string, authUser int) (string, error) {
 	targetURL := chatURLForAuthUser(authUser)
 	cookie, err := state.CookieHeader(targetURL, time.Now())
@@ -198,7 +197,6 @@ func verifyChatPage(ctx context.Context, client *http.Client, state *aistudio.St
 	return email, mergeResponseCookies(state, response, targetURL)
 }
 
-// fetchBenefitTier 以页面的请求头与 Cookie 读取 GetAiStudioBenefitTier 并解码账户权益等级
 func fetchBenefitTier(ctx context.Context, client *http.Client, state *aistudio.StorageState, headers http.Header, authUser int) (aistudio.BenefitTier, error) {
 	response, err := makerSuiteRequest(ctx, client, state, headers, authUser, "GetAiStudioBenefitTier")
 	if err != nil {
@@ -215,7 +213,6 @@ func fetchBenefitTier(ctx context.Context, client *http.Client, state *aistudio.
 	return aistudio.DecodeBenefitTier(body)
 }
 
-// verifyLoggingContext 以页面的请求头读取 GetLoggingContext，上游拒绝时返回解码后的错误
 func verifyLoggingContext(ctx context.Context, client *http.Client, state *aistudio.StorageState, headers http.Header, authUser int) error {
 	response, err := makerSuiteRequest(ctx, client, state, headers, authUser, "GetLoggingContext")
 	if err != nil {
@@ -232,7 +229,6 @@ func verifyLoggingContext(ctx context.Context, client *http.Client, state *aistu
 	return mergeResponseCookies(state, response, aistudio.MakerSuiteRPCBase+"GetLoggingContext")
 }
 
-// makerSuiteRequest 以页面的请求头与 Cookie 发出正文为 [] 的 MakerSuite RPC
 func makerSuiteRequest(ctx context.Context, client *http.Client, state *aistudio.StorageState, headers http.Header, authUser int, method string) (*http.Response, error) {
 	url := aistudio.MakerSuiteRPCBase + method
 	cookie, err := state.CookieHeader(url, time.Now())

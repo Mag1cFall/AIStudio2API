@@ -5,7 +5,6 @@ import { Capability, hasCode, isAgent, isOmniModel, toolCodes, type Tool } from 
 import type { Protocol } from './protocols'
 import type { AgentEnvironment, Part, RunSettings, Source, Support, Turn } from './types'
 
-// GenerateRequest 是一次 Gemini API 生成请求的正文
 export interface GenerateRequest {
   contents: { role: 'user' | 'model'; parts: Part[] }[]
   systemInstruction?: { parts: { text: string }[] }
@@ -15,7 +14,6 @@ export interface GenerateRequest {
   toolConfig?: { includeServerSideToolInvocations: boolean }
 }
 
-// toolPayloads 是各工具在 Gemini API tools 中的写法
 export const toolPayloads: Partial<Record<Tool, Record<string, unknown>>> = {
   code_execution: { codeExecution: {} },
   google_search: { googleSearch: {} },
@@ -23,7 +21,6 @@ export const toolPayloads: Partial<Record<Tool, Record<string, unknown>>> = {
   google_maps: { googleMaps: {} },
 }
 
-// parseJSON 解析编辑器中的 JSON 文本，空文本或无效 JSON 返回 undefined
 function parseJSON(text: string): unknown {
   if (text.trim() === '') return undefined
   try {
@@ -45,7 +42,6 @@ function requestContents(turns: readonly Turn[], omni: boolean): GenerateRequest
     .filter((turn) => turn.parts.length > 0)
 }
 
-// omitVideoSettings 返回去掉视频截取、帧率与处理方式的片段
 function omitVideoSettings({
   videoMetadata: _metadata,
   mediaProcessing: _mode,
@@ -73,7 +69,6 @@ export function apiPart({
   }
 }
 
-// needsInlineHydration 判断附件片段在发送请求前需要从本地 Blob 或对话媒体库补齐 Base64
 function needsInlineHydration(part: Part): boolean {
   const inline = part.inlineData
   return (
@@ -84,14 +79,12 @@ function needsInlineHydration(part: Part): boolean {
   )
 }
 
-// hydratePart 按需为附件片段临时补齐 Base64 正文
 export async function hydratePart(part: Part, signal: AbortSignal | null = null): Promise<Part> {
   if (!needsInlineHydration(part)) return part
   const data = await blobToBase64(await loadAttachmentBlob(part, signal), signal)
   return { ...part, inlineData: { ...part.inlineData!, data } }
 }
 
-// hydrateRequestTurns 为即将发出的对话轮次按需补齐非 Drive 附件的临时 Base64 正文
 export function hydrateRequestTurns(
   turns: readonly Turn[],
   signal: AbortSignal | null = null,
@@ -198,7 +191,6 @@ export function buildRequest(
   return request
 }
 
-// agentFields 返回 agent 请求的 agent_config 与 environment 字段，都不需要时为 undefined
 export function agentFields(
   settings: RunSettings,
   model: Model | undefined,
@@ -214,7 +206,9 @@ export function agentFields(
   }
 }
 
-// agentConfig 按官方 Interactions REST 写出 agent 的 agent_config：Antigravity 为所选模型与 token 上限，都未设置时不发送；Deep Research 按思考摘要、可视化与协作规划的能力码写出这三项；其余模型不发送
+// agentConfig 按官方 Interactions REST 生成 agent_config：
+// - Antigravity 写出所选模型与 token 上限，两者均未设置时不发送
+// - Deep Research 按思考摘要、可视化与协作规划能力码写出对应字段，其余模型不发送
 function agentConfig(
   settings: RunSettings,
   model: Model | undefined,
@@ -240,7 +234,8 @@ function agentConfig(
   return Object.keys(config).length > 0 ? { type: 'deep-research', ...config } : undefined
 }
 
-// agentEnvironment 按官方 Interactions REST 写出运行设置中的环境：已有环境与官网一样只发环境 ID，新环境带源或规则时为 remote 环境对象，没有规则时不发送 network，什么都没设置时不发送
+// agentEnvironment 按官方 Interactions REST 生成运行环境：
+// 已有环境仅发环境 ID；新环境在存在源或白名单规则时生成 remote 对象，无规则时省略 network
 function agentEnvironment(
   environment: AgentEnvironment,
 ): string | Record<string, unknown> | undefined {
@@ -273,7 +268,8 @@ function agentEnvironment(
   }
 }
 
-// continuation 与官网一样选取 Interactions 续接的起点：以 Interactions 发送且最后一个模型轮带交互 ID 时，以该 ID 续接并只发送其后的轮次，否则发送全部轮次
+// continuation 按官网规则选取 Interactions 续接起点：
+// 使用 Interactions 且末个模型轮含交互 ID 时以该 ID 续接并仅发送其后轮次，否则发送全部轮次
 export function continuation(
   protocol: Protocol,
   turns: readonly Turn[],
@@ -304,7 +300,6 @@ export function failureText(error: unknown, unreachable: string, failed = '{deta
   return (error instanceof TypeError ? unreachable : failed).replace('{detail}', detail)
 }
 
-// apiKey 返回 Playground 请求使用的本服务 API key
 export function apiKey(): string {
   return (useConsole().config.value?.proxy_api_key ?? '').split(',')[0]!.trim()
 }
@@ -323,7 +318,6 @@ export async function errorMessage(response: Response): Promise<string> {
   }
 }
 
-// GeminiChunk 是 streamGenerateContent 的一个事件
 interface GeminiChunk {
   error?: { code?: number; message?: string }
   candidates?: {
@@ -347,7 +341,6 @@ interface GeminiChunk {
   }
 }
 
-// streamUpdate 提取 generateContent 事件或响应中的片段、结束原因、用量与依据来源
 export function streamUpdate(raw: unknown): StreamUpdate {
   const value = raw as GeminiChunk
   const candidate = value.candidates?.[0]
@@ -401,7 +394,6 @@ export function appendParts(parts: Part[], incoming: readonly Part[]): void {
   }
 }
 
-// TokenCountResult 是 countTokens 返回的总 token 数、系统指令 token 数与各轮次 token 数
 export interface TokenCountResult {
   totalTokens: number
   systemTokens?: number
@@ -413,13 +405,11 @@ interface RawTokenPart {
   roleTokens?: number
 }
 
-// sumTokenPart 汇总系统指令或单个轮次的各 Part 与角色 token 数
 function sumTokenPart(item: RawTokenPart | undefined): number | undefined {
   if (!item || (item.partTokens === undefined && item.roleTokens === undefined)) return undefined
   return (item.partTokens ?? []).reduce((sum, count) => sum + count, 0) + (item.roleTokens ?? 0)
 }
 
-// countTokensDetailed 调用本服务 countTokens 返回总输入 token、系统指令 token 与各轮次 token 明细
 export async function countTokensDetailed(
   modelID: string,
   apiKey: string,
@@ -451,7 +441,6 @@ export async function countTokensDetailed(
   }
 }
 
-// countTokens 调用本服务 countTokens 计算当前对话或单个附件的输入 token
 export async function countTokens(
   modelID: string,
   apiKey: string,

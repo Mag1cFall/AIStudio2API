@@ -36,7 +36,7 @@ type commandOptions struct {
 	overrides dataConfigOverrides
 }
 
-// Run 执行单二进制命令入口
+// Run 执行程序入口并返回退出码；初始化日志输出、运行命令并在在线更新完成后重启进程
 func Run(args []string) int {
 	if err := prepareShell(args); err != nil {
 		fmt.Fprintln(i18n.Stderr, "AIStudio2API 启动失败:", err)
@@ -89,9 +89,21 @@ func runCommand(args []string, logs *logOutput, executable string) (restart bool
 	}
 	var serviceErr error
 	stopped := make(chan struct{})
-	// stopService 结束生成服务并等待它退出
-	stopService := func() {
+	var urgentShutdown atomic.Bool
+	serviceCtx := context.WithValue(ctx, urgentShutdownKey{}, &urgentShutdown)
+	// stopService 结束生成服务并等待它退出；urgent 为 true 时用于系统关机/注销，限制总等待约 2 秒
+	stopService := func(urgent bool) {
+		if urgent {
+			urgentShutdown.Store(true)
+		}
 		cancel()
+		if urgent {
+			select {
+			case <-stopped:
+			case <-time.After(urgentShutdownBudget):
+			}
+			return
+		}
 		<-stopped
 	}
 	shell := newShell(options.openUI, cfg.HideDockIcon, stopService)
@@ -100,7 +112,7 @@ func runCommand(args []string, logs *logOutput, executable string) (restart bool
 	defer stopShell()
 	var restarting atomic.Bool
 	go func() {
-		started, err := runService(ctx, cancel, cfg, options, logs, executable, &restarting, ready, shell.pickPath())
+		started, err := runService(serviceCtx, cancel, cfg, options, logs, executable, &restarting, ready, shell.pickPath())
 		serviceErr = err
 		close(stopped)
 		if started {
@@ -115,7 +127,7 @@ func runCommand(args []string, logs *logOutput, executable string) (restart bool
 			return serviceReady{}, shellCtx.Err()
 		}
 	})
-	stopService()
+	stopService(false)
 	if errors.Is(serviceErr, context.Canceled) {
 		serviceErr = nil
 	}
@@ -129,40 +141,49 @@ type serviceReady struct {
 	err error
 }
 
-// runService 装配运行时、打开请求账本并运行管理监听；就绪或启动失败时向 ready 发送一次结果，started 表示服务曾经就绪
+// runService 并行装配运行时与三个本地库后启动管理监听
+// 就绪或启动失败时向 ready 发送一次结果，started 表示服务曾经就绪
 func runService(ctx context.Context, cancel func(), cfg config.Config, options commandOptions, logs *logOutput, executable string, restarting *atomic.Bool, ready chan<- serviceReady, pickPath func(start string) (string, error)) (started bool, err error) {
 	defer func() {
 		if !started && err != nil {
 			ready <- serviceReady{err: err}
 		}
 	}()
-	manager, err := newRuntimeManager(ctx, ".env", cfg, options.overrides)
-	if err != nil {
-		return false, err
-	}
-	defer manager.requests.close()
-	logService := func(level, message string, attrs ...any) {
-		manager.requests.log("service", level, message, attrs...)
-	}
 	var (
-		ledger    *requestdb.Store
-		prompts   *promptdb.Store
-		states    *statedb.Store
-		ledgerErr error
-		promptErr error
-		stateErr  error
-		dbGroup   sync.WaitGroup
+		manager    *runtimeManager
+		managerErr error
+		managerPtr atomic.Pointer[runtimeManager]
+		ledger     *requestdb.Store
+		prompts    *promptdb.Store
+		states     *statedb.Store
+		ledgerErr  error
+		promptErr  error
+		stateErr   error
+		initGroup  sync.WaitGroup
 	)
-	dbGroup.Go(func() {
-		ledger, ledgerErr = requestdb.Open(filepath.Join("runtime", "requests.db"), logService)
+	earlyLog := func(level, message string, attrs ...any) {
+		if m := managerPtr.Load(); m != nil {
+			m.requests.log("service", level, message, attrs...)
+			return
+		}
+		slog.Warn(message, attrs...)
+	}
+	initGroup.Go(func() {
+		manager, managerErr = newRuntimeManager(ctx, ".env", cfg, options.overrides)
+		if manager != nil {
+			managerPtr.Store(manager)
+		}
 	})
-	dbGroup.Go(func() {
+	initGroup.Go(func() {
+		ledger, ledgerErr = requestdb.Open(filepath.Join("runtime", "requests.db"), earlyLog)
+	})
+	initGroup.Go(func() {
 		prompts, promptErr = promptdb.Open(filepath.Join("runtime", "prompts.db"))
 	})
-	dbGroup.Go(func() {
-		states, stateErr = statedb.Open(filepath.Join("runtime", "states.db"), logService)
+	initGroup.Go(func() {
+		states, stateErr = statedb.Open(filepath.Join("runtime", "states.db"), earlyLog)
 	})
-	dbGroup.Wait()
+	initGroup.Wait()
 	closeDBs := func() error {
 		var errs []error
 		if ledger != nil {
@@ -175,6 +196,13 @@ func runService(ctx context.Context, cancel func(), cfg config.Config, options c
 			errs = append(errs, states.Close())
 		}
 		return errors.Join(errs...)
+	}
+	if managerErr != nil {
+		return false, errors.Join(managerErr, closeDBs())
+	}
+	defer manager.requests.close()
+	logService := func(level, message string, attrs ...any) {
+		manager.requests.log("service", level, message, attrs...)
 	}
 	if ledgerErr != nil {
 		return false, errors.Join(fmt.Errorf("打开请求账本: %w", ledgerErr), manager.Close(), closeDBs())
@@ -192,12 +220,15 @@ func runService(ctx context.Context, cancel func(), cfg config.Config, options c
 	manager.states = states
 	manager.logs = logs
 	updater := newSelfUpdater(buildVersion(), executable, manager.egressProxy, manager.requests, updateRestart(cancel, restarting, logService))
-	if err := removeReplacedExecutables(executable); err != nil {
-		logService("WARN", "删除在线更新留下的旧版本失败", "error", err)
-	}
 	manager.pickPath = pickPath
 	started, err = runServer(ctx, cfg, manager, updater, func(address string) {
 		ready <- serviceReady{url: address, log: logService}
+		go func() {
+			if err := removeReplacedExecutables(executable); err != nil {
+				logService("WARN", "删除在线更新留下的旧版本失败", "error", err)
+			}
+		}()
+		removeLegacyRuntimeArtifactsAsync("runtime", cfg.AuthStates, logService)
 		go func() {
 			if err := manager.seedFirstEvents(ctx); err != nil && ctx.Err() == nil {
 				logService("WARN", "读取近期首事件样本失败", "error", err)
@@ -208,7 +239,36 @@ func runService(ctx context.Context, cancel func(), cfg config.Config, options c
 	if started {
 		cancel()
 	}
+	if isUrgentShutdown(ctx) {
+		// 系统关机/注销时先刷新并关闭三个本地库，再在剩余短时限内关闭 Worker 与浏览器
+		dbErr := errors.Join(ledger.Close(), prompts.Close(), states.Close())
+		closeDone := make(chan error, 1)
+		go func() {
+			closeDone <- manager.Close()
+		}()
+		select {
+		case closeErr := <-closeDone:
+			return started, errors.Join(err, dbErr, closeErr)
+		case <-time.After(urgentCloseWorkersBudget):
+			return started, errors.Join(err, dbErr)
+		}
+	}
 	return started, errors.Join(err, manager.Close(), ledger.Close(), prompts.Close(), states.Close())
+}
+
+type urgentShutdownKey struct{}
+
+// 系统关机/注销时的退出时限分配：总预算 2s 内优先完成 HTTP 收尾（400ms）与本地库落盘，
+// 剩余 1400ms 用于关闭 Worker 与浏览器进程
+const (
+	urgentShutdownBudget     = 2 * time.Second
+	urgentHTTPDrainBudget    = 400 * time.Millisecond
+	urgentCloseWorkersBudget = 1400 * time.Millisecond
+)
+
+func isUrgentShutdown(ctx context.Context) bool {
+	flag, _ := ctx.Value(urgentShutdownKey{}).(*atomic.Bool)
+	return flag != nil && flag.Load()
 }
 
 // reclaimFreePages 在服务就绪后把各本地库的空闲页交还文件系统
@@ -265,7 +325,7 @@ func parseFlags(args []string, cfg *config.Config) (commandOptions, error) {
 	return options, nil
 }
 
-// mediaLimit 是 runtime/media 的总字节上限
+// mediaLimit 是 runtime/media 目录的总字节上限（1 GiB）
 const mediaLimit = 1 << 30
 
 // runServer 管理 HTTP 监听，就绪后以管理页面地址调用 onReady，运行到 ctx 结束或监听出错；started 表示监听曾经就绪
@@ -308,13 +368,18 @@ func runServer(ctx context.Context, cfg config.Config, manager *runtimeManager, 
 		SearchSettings: manager.searchSettings, EgressProxy: manager.egressProxy, States: manager.states,
 		PickPath: manager.pickPath, VoicesDir: filepath.Join("runtime", "voices"),
 	})
+	reqCtx, cancelRequests := context.WithCancel(context.Background())
+	defer cancelRequests()
+	baseContext := func(net.Listener) context.Context { return reqCtx }
 	server := &http.Server{
 		Handler:           rootHandler(apiHandler),
+		BaseContext:       baseContext,
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       2 * time.Minute,
 	}
 	previewServer := &http.Server{
 		Handler:           webui.PreviewHandler(),
+		BaseContext:       baseContext,
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       2 * time.Minute,
 	}
@@ -340,7 +405,12 @@ func runServer(ctx context.Context, cfg config.Config, manager *runtimeManager, 
 		received++
 	case <-ctx.Done():
 	}
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	shutdownTimeout := 10 * time.Second
+	if isUrgentShutdown(ctx) {
+		cancelRequests()
+		shutdownTimeout = urgentHTTPDrainBudget
+	}
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 	defer cancel()
 	for _, current := range []*http.Server{server, previewServer} {
 		if err := current.Shutdown(shutdownCtx); err != nil {
@@ -381,7 +451,8 @@ func listenAfter(address string) (net.Listener, string, error) {
 	return nil, "", fmt.Errorf("%s 之后没有可监听的端口", address)
 }
 
-// autoStartService 在管理服务就绪后按配置启动生成服务，账户与配置以外的原因失败时以 5 秒起、翻倍至 5 分钟的间隔重试，手动启动或停止后不再重试
+// autoStartService 在管理服务就绪后按配置自动启动生成服务
+// 账户或配置类错误（adminOperationError）立即停止，其余失败以 5s 起倍增至 5m 重试，直到手动启停
 func autoStartService(ctx context.Context, manager *runtimeManager) {
 	ctx = manager.autoStartContext(ctx)
 	manager.requests.log("service", "INFO", "自动启动生成服务")
@@ -418,7 +489,8 @@ func rootHandler(apiHandler http.Handler) http.Handler {
 	return securityHeaders(cleanLivePath(root))
 }
 
-// cleanLivePath 去掉 //ws/ 开头路径多出的斜杠，官方 SDK 以带尾斜杠的基础地址拼出这样的 Live 路径，ServeMux 对它返回重定向而 WebSocket 客户端不跟随
+// cleanLivePath 去除 //ws/ 路径开头的双斜杠（见 docs/protocol.md「标准 Live 端点」）
+// 官方 SDK 以带尾斜杠的基础地址拼接会产生此路径，ServeMux 重定向会导致 WebSocket 客户端握手失败
 func cleanLivePath(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, "//ws/") {

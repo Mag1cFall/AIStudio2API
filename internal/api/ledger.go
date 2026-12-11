@@ -16,13 +16,11 @@ import (
 	"unicode/utf8"
 )
 
-// requestBodyLimit 是单个请求或响应正文保存的最大字节数
+// requestBodyLimit 是请求正文与响应正文各自保存的最大字节数
 const requestBodyLimit = 64 << 10
 
-// usageMaxSpan 是一次用量查询允许的最长时间范围
 const usageMaxSpan = 93 * 24 * time.Hour
 
-// usageMaxBuckets 是一次用量查询允许的最多分桶数
 const usageMaxBuckets = 1500
 
 // ErrRequestBodyNotFound 表示请求没有保存正文
@@ -45,7 +43,6 @@ var UsageDimensions = []string{"model", "account", "channel", "protocol", "state
 // UsageFilters 按维度限定参与统计的请求，同一维度内多个取值为或关系
 type UsageFilters map[string][]string
 
-// UsageQuery 选择用量统计的时间范围、分桶、时区、筛选与堆叠维度
 type UsageQuery struct {
 	From     time.Time
 	To       time.Time
@@ -57,7 +54,6 @@ type UsageQuery struct {
 	Attempts bool
 }
 
-// UsageLatency 汇总一组请求的平均值与分位耗时
 type UsageLatency struct {
 	AvgMS float64 `json:"avg_ms"`
 	P50MS float64 `json:"p50_ms"`
@@ -90,13 +86,11 @@ type UsageBucket struct {
 	UsageStats
 }
 
-// UsageGroup 保存一个维度取值的汇总
 type UsageGroup struct {
 	Key string `json:"key"`
 	UsageStats
 }
 
-// UsagePair 保存账户与模型组合的汇总
 type UsagePair struct {
 	Account string `json:"account"`
 	Model   string `json:"model"`
@@ -118,7 +112,6 @@ type UsageRecent struct {
 	Tokens   int64 `json:"tokens"`
 }
 
-// UsageReport 返回用量看板的汇总、上一周期、当前吞吐、估算费用、各 API key 的估算费用与未计价模型、逐桶趋势、堆叠序列、分项与筛选候选
 type UsageReport struct {
 	From           time.Time               `json:"from"`
 	To             time.Time               `json:"to"`
@@ -166,7 +159,6 @@ type FirstEventLatency struct {
 	P95MS   int64  `json:"p95_ms"`
 }
 
-// UsageRecordQuery 选择请求记录的时间范围、筛选、状态码、关键字与分页位置
 type UsageRecordQuery struct {
 	From    time.Time
 	To      time.Time
@@ -183,12 +175,11 @@ type UsageCursor struct {
 	ID   string
 }
 
-// EncodeUsageCursor 将分页位置编码为 URL 安全的字符串
+// EncodeUsageCursor 将分页游标编码为 base64url 字符串（格式为毫秒时间戳|ID）
 func EncodeUsageCursor(cursor UsageCursor) string {
 	return base64.RawURLEncoding.EncodeToString([]byte(strconv.FormatInt(cursor.Time.UnixMilli(), 10) + "|" + cursor.ID))
 }
 
-// decodeUsageCursor 解析 EncodeUsageCursor 生成的分页位置
 func decodeUsageCursor(value string) (*UsageCursor, error) {
 	raw, err := base64.RawURLEncoding.DecodeString(value)
 	if err != nil {
@@ -210,7 +201,6 @@ type ProofPhasesMS struct {
 	ComputeMS     float64 `json:"compute_ms"`
 }
 
-// UsageRecord 是一条已完成请求的账本记录
 type UsageRecord struct {
 	ID                     string           `json:"id"`
 	Time                   time.Time        `json:"time"`
@@ -224,6 +214,12 @@ type UsageRecord struct {
 	State                  string           `json:"state"`
 	DurationMS             int64            `json:"duration_ms"`
 	FirstEventMS           int64            `json:"first_event_ms"`
+	LastOutputMS           int64            `json:"last_output_ms"`
+	FirstOutputTokens      int64            `json:"first_output_tokens"`
+	OutputChunks           int              `json:"output_chunks"`
+	ReasoningChunks        int              `json:"reasoning_chunks"`
+	MaxChunkGapMS          int64            `json:"max_chunk_gap_ms"`
+	NonStream              bool             `json:"non_stream"`
 	QueueMS                int64            `json:"queue_ms"`
 	ProofMS                int64            `json:"proof_ms"`
 	ProofPhases            ProofPhasesMS    `json:"proof_phases"`
@@ -257,7 +253,6 @@ type RequestBody struct {
 	ResponseSize int64     `json:"response_size"`
 }
 
-// registerLedger 注册用量统计、请求记录与请求正文接口
 func (s *server) registerLedger(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/usage", s.handleUsage)
 	mux.HandleFunc("GET /api/usage/pairs", s.handleUsagePairs)
@@ -266,10 +261,8 @@ func (s *server) registerLedger(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/requests/{id}/body", s.handleRequestBody)
 }
 
-// usageBucketSizes 是允许手动选择的分桶时长
 var usageBucketSizes = []time.Duration{time.Minute, 5 * time.Minute, 15 * time.Minute, time.Hour, 24 * time.Hour}
 
-// autoUsageBucket 按时间范围长度选择分桶时长
 func autoUsageBucket(span time.Duration) time.Duration {
 	switch {
 	case span <= 2*time.Hour:
@@ -282,7 +275,6 @@ func autoUsageBucket(span time.Duration) time.Duration {
 	return 24 * time.Hour
 }
 
-// parseUsageRange 读取 from 与 to，校验先后顺序与最长范围
 func parseUsageRange(values url.Values) (time.Time, time.Time, error) {
 	from, err := time.Parse(time.RFC3339, values.Get("from"))
 	if err != nil {
@@ -374,7 +366,6 @@ func (s *server) handleUsagePairs(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string][]UsagePair{"pairs": pairs})
 }
 
-// parseUsageRecordQuery 读取请求记录的范围、筛选、状态码、关键字与分页参数
 func parseUsageRecordQuery(r *http.Request) (UsageRecordQuery, error) {
 	values := r.URL.Query()
 	from, to, err := parseUsageRange(values)
@@ -445,7 +436,8 @@ func (s *server) handleRequestBody(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, body)
 }
 
-// bodyCapture 保存截断后的正文与原始字节数，result 直接返回已保存的正文不另复制
+// bodyCapture 并发记录单向正文的前 requestBodyLimit 字节与原始总字节数
+// mu 保护 data 与 size；发生截断时 result 会裁去末尾不完整的 UTF-8 序列
 type bodyCapture struct {
 	mu   sync.Mutex
 	data strings.Builder
@@ -486,7 +478,6 @@ func trimIncompleteUTF8(text string) string {
 	return text
 }
 
-// captureReader 在读取请求正文时复制前缀
 type captureReader struct {
 	io.ReadCloser
 	capture *bodyCapture
@@ -498,7 +489,6 @@ func (reader *captureReader) Read(data []byte) (int, error) {
 	return count, err
 }
 
-// captureWriter 在写出响应正文时复制前缀
 type captureWriter struct {
 	http.ResponseWriter
 	capture *bodyCapture
@@ -518,7 +508,7 @@ func (writer *captureWriter) setError(message string) {
 	setAccessLogResponseError(writer.ResponseWriter, message)
 }
 
-// requestBodyMiddleware 在正文记录开启时按请求日志 ID 保存 POST 请求与响应的截断正文
+// requestBodyMiddleware 在正文记录开启时捕获 POST 请求与响应的截断正文并写入账本；须位于 requestLoggingMiddleware 之内
 func requestBodyMiddleware(ledger RequestLedger, next http.Handler) http.Handler {
 	if ledger == nil {
 		return next

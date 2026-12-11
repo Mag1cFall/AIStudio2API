@@ -24,7 +24,6 @@ import (
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
 )
 
-// geminiFilesURIPrefix 为 Files API 文件 URI 的前缀
 const geminiFilesURIPrefix = "https://generativelanguage.googleapis.com/v1beta/files/"
 
 // geminiUploadTTL 为可续传上传会话在两次请求之间的保留时长
@@ -74,7 +73,7 @@ func geminiFileDriveID(ctx context.Context, service aistudio.FileService, name s
 	return driveID, ok, nil
 }
 
-// resolveGeminiFileNames 把引用客户端指定文件 ID 的 Files API URI 换成 Drive 文件 ID
+// resolveGeminiFileNames 将内容中 Files API URI 形式的公开文件 ID 解析替换为对应的 Drive 文件 ID
 func resolveGeminiFileNames(ctx context.Context, service aistudio.Service, contents []aistudio.Content) error {
 	files, ok := service.(aistudio.FileService)
 	if !ok {
@@ -102,7 +101,9 @@ func resolveGeminiFileNames(ctx context.Context, service aistudio.Service, conte
 	return nil
 }
 
-// geminiUploadSession 是一次可续传上传的元数据、开始请求的选号范围与已接收的分块
+// geminiUploadSession 保存单次可续传上传的元数据、选号上下文与临时分块文件
+// alias、name、mime、scope 与 apiKey 创建后只读，其余状态字段均由 mu 保护
+// 与 geminiUploads.mu 同时获取时须先锁 session.mu 再锁 uploads.mu
 type geminiUploadSession struct {
 	mu       sync.Mutex
 	alias    string
@@ -117,7 +118,7 @@ type geminiUploadSession struct {
 	done     bool
 }
 
-// geminiUploads 保存进行中的可续传上传会话
+// geminiUploads 管理进行中的可续传上传会话，sessions 由 mu 保护
 type geminiUploads struct {
 	mu       sync.Mutex
 	sessions map[string]*geminiUploadSession
@@ -150,7 +151,7 @@ func (uploads *geminiUploads) get(id string) *geminiUploadSession {
 	return uploads.sessions[id]
 }
 
-// discard 结束会话并删除已缓存的分块，调用方持有会话锁
+// discard 从会话表移除并关闭删除临时分块文件，调用方须持有 session.mu
 func (uploads *geminiUploads) discard(id string, session *geminiUploadSession) {
 	uploads.mu.Lock()
 	if uploads.sessions[id] == session {
@@ -199,7 +200,6 @@ func geminiUploadedFileID(uri string) (string, bool) {
 	return geminiDriveID(name)
 }
 
-// geminiPublicFileID 返回文件的公开 ID：客户端指定的 ID 或由 Drive 文件 ID 编码的 ID
 func geminiPublicFileID(metadata aistudio.FileMetadata) string {
 	return cmp.Or(metadata.Alias, geminiFileID(metadata.ID))
 }
@@ -220,12 +220,10 @@ type geminiFileResource struct {
 	Source         string                   `json:"source"`
 }
 
-// geminiVideoFileMetadata 是 File 资源的视频时长
 type geminiVideoFileMetadata struct {
 	VideoDuration string `json:"videoDuration"`
 }
 
-// geminiFileObject 构造 Files API 的 File 资源
 func geminiFileObject(metadata aistudio.FileMetadata) geminiFileResource {
 	id := geminiPublicFileID(metadata)
 	created := metadata.CreatedAt.UTC().Format(time.RFC3339Nano)
@@ -383,7 +381,7 @@ func (s *server) handleGeminiUploadChunk(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, http.StatusOK, officialOrder("gemini", map[string]any{"file": geminiFileObject(metadata)}))
 }
 
-// bufferGeminiUpload 把分块追加到会话的临时文件
+// bufferGeminiUpload 将分块追加到会话临时文件并校验总大小上限，调用方须持有 session.mu
 func bufferGeminiUpload(session *geminiUploadSession, content io.Reader) error {
 	if session.buffer == nil {
 		buffer, err := os.CreateTemp("", "aistudio2api-upload-*")
@@ -541,7 +539,7 @@ func doubleQuotedJSON(raw []byte) []byte {
 	return converted
 }
 
-// geminiUploadName 依次取 displayName、文件段名称与 X-Goog-Upload-File-Name 作为文件名
+// geminiUploadName 按 displayName、文件段名、X-Goog-Upload-File-Name 顺序取文件名，全空时回退为 "file"
 func geminiUploadName(metadata geminiFileMetadata, filename string, r *http.Request) string {
 	for _, name := range []string{metadata.File.DisplayName, filename, r.Header.Get("X-Goog-Upload-File-Name")} {
 		if name = strings.TrimSpace(name); name != "" {
@@ -551,7 +549,6 @@ func geminiUploadName(metadata geminiFileMetadata, filename string, r *http.Requ
 	return "file"
 }
 
-// firstMediaType 返回第一个具体的媒体类型声明
 func firstMediaType(values ...string) string {
 	for _, value := range values {
 		if mediaType := declaredMediaType(value); mediaType != "" {
@@ -561,7 +558,6 @@ func firstMediaType(values ...string) string {
 	return ""
 }
 
-// writeGeminiUploadError 写入带 X-Goog-Upload-Status 的上传错误
 func writeGeminiUploadError(w http.ResponseWriter, status int, statusName string, message string, uploadStatus string) {
 	w.Header().Set("X-Goog-Upload-Status", uploadStatus)
 	writeGeminiError(w, status, statusName, message)
@@ -621,7 +617,8 @@ func (s *server) handleGeminiFileGet(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, officialOrder("gemini", geminiFileObject(metadata)))
 }
 
-// handleGeminiFileURIGet 处理官方 Python SDK 对非 https 文件 uri 拼出的 files/<uri> 路径，取 uri 中最后一个 files/ 之后的文件名
+// handleGeminiFileURIGet 兼容官方 Python SDK 对非 https 文件 URI 拼出的 files/<uri> 路径
+// 取路径中最后一个 /files/ 之后的文件名转交 handleGeminiFileGet
 func (s *server) handleGeminiFileURIGet(w http.ResponseWriter, r *http.Request) {
 	uri := r.PathValue("uri")
 	index := strings.LastIndex(uri, "/files/")
@@ -633,7 +630,6 @@ func (s *server) handleGeminiFileURIGet(w http.ResponseWriter, r *http.Request) 
 	s.handleGeminiFileGet(w, r)
 }
 
-// handleGeminiFileDownload 返回文件内容
 func (s *server) handleGeminiFileDownload(w http.ResponseWriter, r *http.Request, service aistudio.FileService, name string) {
 	driveID, ok, err := geminiFileDriveID(r.Context(), service, name)
 	if err != nil {
@@ -653,7 +649,6 @@ func (s *server) handleGeminiFileDownload(w http.ResponseWriter, r *http.Request
 	writeMediaStream(w, r, media.Body, media.Size)
 }
 
-// handleGeminiFileDelete 删除上传文件并返回空对象
 func (s *server) handleGeminiFileDelete(w http.ResponseWriter, r *http.Request) {
 	service, ok := s.service.(aistudio.FileService)
 	if !ok {
@@ -676,7 +671,7 @@ func (s *server) handleGeminiFileDelete(w http.ResponseWriter, r *http.Request) 
 	writeJSON(w, http.StatusOK, map[string]any{})
 }
 
-// handleGeminiFileList 按创建时间从新到旧分页列出上传文件，pageToken 为下一页的起始位置
+// handleGeminiFileList 分页列出上传文件，默认每页 10 条、上限 100 条
 func (s *server) handleGeminiFileList(w http.ResponseWriter, r *http.Request) {
 	service, ok := s.service.(aistudio.FileService)
 	if !ok {
@@ -706,7 +701,6 @@ func (s *server) handleGeminiFileList(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, officialOrder("gemini", body))
 }
 
-// firstQueryValue 返回第一个非空查询参数，查询参数接受驼峰与下划线两种字段名
 func firstQueryValue(query url.Values, names ...string) string {
 	for _, name := range names {
 		if value := query.Get(name); value != "" {
@@ -716,7 +710,6 @@ func firstQueryValue(query url.Values, names ...string) string {
 	return ""
 }
 
-// writeGeminiFileError 写入文件查询与删除的错误，文件不存在时返回 404
 func writeGeminiFileError(w http.ResponseWriter, r *http.Request, err error) {
 	if !shouldWriteRequestError(r, err) {
 		return
@@ -728,7 +721,6 @@ func writeGeminiFileError(w http.ResponseWriter, r *http.Request, err error) {
 	writeGeminiRequestError(w, err)
 }
 
-// writeGeminiFileNotFound 返回文件不存在的 404
 func writeGeminiFileNotFound(w http.ResponseWriter, name string) {
 	writeGeminiError(w, http.StatusNotFound, "NOT_FOUND", fmt.Sprintf("file %q was not found", strings.TrimPrefix(name, "files/")))
 }

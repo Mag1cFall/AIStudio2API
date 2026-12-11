@@ -10,7 +10,6 @@ import type { Turn } from './types'
 const open = defineModel<boolean>('open', { required: true })
 const { session, currentModel } = usePlayground()
 const { locale } = useI18n()
-// docs 是本服务 README 中的 API 使用说明，中文界面指向中文 README
 const docs = computed(() =>
   locale.value.startsWith('zh')
     ? 'https://github.com/Mag1cFall/AIStudio2API/blob/main/README.md#api-使用'
@@ -38,7 +37,6 @@ const turns = computed<Turn[]>(() => {
   ]
 })
 
-// code 按语言生成当前对话的示例代码，请求与页面运行时以所选协议发送的请求相同
 function code(language: CodeLanguage): string {
   const input = continuation(session.settings.protocol, turns.value)
   let localIndex = 0

@@ -8,7 +8,6 @@ export type { TranslationKey }
 
 type Messages = Record<TranslationKey, string>
 
-// localeLabels 是语言选择器中各语言的名称
 const localeLabels: Record<Locale, string> = {
   'zh-CN': '简体中文',
   'zh-TW': '繁體中文',
@@ -19,7 +18,6 @@ const localeLabels: Record<Locale, string> = {
   de: 'Deutsch',
 }
 
-// LocaleModule 是一种语言的界面文案
 type LocaleModule = { messages: Messages }
 
 // localeModules 按需加载各语言的界面文案，每种语言打包为单独的文件
@@ -33,13 +31,9 @@ const localeModules: Record<Locale, () => Promise<LocaleModule>> = {
   de: () => import('@/locales/de'),
 }
 
-// catalogs 是已加载语言的界面文案
 const catalogs: Partial<Record<Locale, Messages>> = {}
-// serverTables 是已加载语言的服务文案翻译表
 const serverTables: Partial<Record<Locale, Record<string, string>>> = {}
-// serverCatalogs 是首次翻译服务文案时由翻译表建立的翻译器
 const serverCatalogs: Partial<Record<Locale, Catalog>> = {}
-// numberFormats 是首次显示 token 数时建立的各语言数字格式
 const numberFormats: Partial<Record<Locale, Intl.NumberFormat>> = {}
 
 // fetchServerMessages 从后端只读接口读取非源语言的服务文案翻译表，与 Go 侧共用一份压缩表

@@ -75,13 +75,10 @@ const visible = ref<Column[]>(
     (value) => Array.isArray(value) && value.every((item) => allColumns.includes(item as Column)),
   ),
 )
-// columns 是可选的列，API key 列只在提供时出现
 const columns = computed(() => allColumns.filter((item) => item !== 'api_key' || props.apiKeys))
-// shownColumns 是表格中显示的列
 const shownColumns = computed(() => columns.value.filter((item) => visible.value.includes(item)))
 // dense 表示显示 API key 列，此时完成时间以外的列收窄内边距、耗时列收窄，宽度让给模型与账户列
 const dense = computed(() => shownColumns.value.includes('api_key'))
-// cellX 是完成时间以外各列的左右内边距
 const cellX = computed(() => (dense.value ? 'px-2.5' : 'px-4'))
 // latencyBox 是耗时列文字行与条形的宽度，收窄时文字行至少 6rem、随耗时文字加宽，条形与文字行同宽
 const latencyBox = computed(() =>
@@ -115,7 +112,6 @@ let lastTarget: { page: number; cursors: (string | undefined)[] } = {
 
 const filtered = computed(() => props.status !== '' || props.search !== '')
 
-// parameters 在调用时解析时间范围并组合筛选、状态码、关键字与分页参数，范围无效时返回 null
 function parameters(cursor?: string): URLSearchParams | null {
   const query = props.baseQuery()
   if (query === null) return null
@@ -157,7 +153,6 @@ async function load(targetPage = page.value, targetCursors = cursors.value): Pro
   }
 }
 
-// restart 回到第一页重新读取
 function restart(): void {
   void load(0, [undefined])
 }
@@ -193,7 +188,6 @@ onUnmounted(() => {
   window.clearTimeout(searchTimer)
 })
 
-// download 按当前范围与筛选下载 CSV
 function download(): void {
   const query = parameters()
   if (query === null) return
@@ -203,14 +197,13 @@ function download(): void {
   link.click()
 }
 
-// toggleColumn 切换一列的显示
+// toggleColumn 切换列显示并保持 allColumns 的列顺序
 function toggleColumn(column: Column, checked: boolean): void {
   visible.value = checked
     ? allColumns.filter((item) => item === column || visible.value.includes(item))
     : visible.value.filter((item) => item !== column)
 }
 
-// stateClass 返回结果徽标的色调
 function stateClass(record: UsageRecord): string {
   if (record.state === 'failed') return 'bg-red-500/15 text-red-300'
   if (record.state === 'cancelled') return 'bg-gray-500/15 text-gray-300'
@@ -219,7 +212,7 @@ function stateClass(record: UsageRecord): string {
   return 'bg-yellow-500/15 text-yellow-300'
 }
 
-// latencyWidth 把耗时映射到 0 到 100 的条形宽度，3 分钟为满格
+// latencyWidth 把耗时映射到 [4, 100] 的条形百分比宽度，3 分钟满格，下限 4% 保证极短请求仍可见
 function latencyWidth(milliseconds: number): number {
   return Math.min(100, Math.max(4, (milliseconds / 180_000) * 100))
 }

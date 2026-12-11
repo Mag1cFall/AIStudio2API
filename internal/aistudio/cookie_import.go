@@ -12,7 +12,8 @@ import (
 // ErrLoginCookieMissing 表示 Cookie 中没有登录 AI Studio 所需的 Cookie
 var ErrLoginCookieMissing = errors.New("Cookie 缺少登录 Cookie")
 
-// ParseCookieText 把 Cookie 请求头、浏览器扩展导出的 JSON 或 Netscape cookies.txt 转为 storage state，只保留 google.com 及其子域的 Cookie
+// ParseCookieText 把 Cookie 请求头、扩展导出 JSON 或 Netscape cookies.txt 解析为 storage state
+// 只保留 google.com 及其子域的未分区 Cookie，按 (domain, path, name) 去重并校验必需登录 Cookie
 func ParseCookieText(input string) (StorageState, error) {
 	text := strings.TrimSpace(strings.TrimPrefix(input, string(rune(0xFEFF))))
 	var state StorageState
@@ -55,7 +56,6 @@ func ParseCookieText(input string) (StorageState, error) {
 	return state, state.Validate()
 }
 
-// googleCookieDomain 报告 Cookie 域是否为 google.com 或其子域
 func googleCookieDomain(domain string) bool {
 	domain = strings.ToLower(strings.TrimPrefix(strings.TrimSpace(domain), "."))
 	return domain == "google.com" || strings.HasSuffix(domain, ".google.com")
@@ -190,7 +190,8 @@ var accountsHostCookies = map[string]bool{
 	"ACCOUNT_CHOOSER": true,
 }
 
-// parseCookieHeader 解析一行 Cookie 请求头，accounts.google.com 会话 Cookie 归属 accounts.google.com，其余 __Host- 前缀归属 aistudio.google.com，其余归属 .google.com
+// parseCookieHeader 解析单行 Cookie 请求头
+// accountsHostCookies 归属 accounts.google.com，其余 __Host- 前缀归属 aistudio.google.com，余下归属 .google.com
 func parseCookieHeader(header string) ([]StateCookie, error) {
 	if len(header) >= len("Cookie:") && strings.EqualFold(header[:len("Cookie:")], "Cookie:") {
 		header = strings.TrimSpace(header[len("Cookie:"):])

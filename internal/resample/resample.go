@@ -129,7 +129,8 @@ func (f *interpolated) run(y, x []float32, first int) {
 	}
 }
 
-// coefficients 返回 rows 行、每行 taps 个系数：第 p 行为输出时刻落在窗口第 taps/2-1 个输入之后 p/phases 个输入采样时各抽头的权重；各行都是偶函数原型在步长 1/phases 的网格上的采样，原型只算非负一侧
+// coefficients 返回 rows 行、每行 taps 个系数：第 p 行为输出时刻落在窗口第 taps/2-1 个输入之后 p/phases 采样处的各抽头权重
+// 各行是偶函数原型在步长 1/phases 网格上的采样，原型只需计算非负一侧
 func coefficients(phases, rows, taps int, cutoff float64) []float32 {
 	half := taps / 2
 	prototype := make([]float32, phases*half+1)
@@ -166,7 +167,6 @@ func besselI0(x float64) float64 {
 	return sum
 }
 
-// gcd 返回 a 与 b 的最大公约数
 func gcd(a, b int) int {
 	for b != 0 {
 		a, b = b, a%b

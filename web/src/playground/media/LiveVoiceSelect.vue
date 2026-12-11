@@ -30,7 +30,6 @@ const selected = computed({
   },
 })
 
-// options 是带官网说明的音色：描述与音高
 const options = computed(() =>
   props.voices.map((voice) => ({
     name: voice.name,

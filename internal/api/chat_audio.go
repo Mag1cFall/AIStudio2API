@@ -12,7 +12,6 @@ import (
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
 )
 
-// chatAudioConfig 是 Chat 请求 audio 参数的声音与输出格式
 type chatAudioConfig struct {
 	Voice  json.RawMessage `json:"voice"`
 	Format string          `json:"format"`
@@ -21,7 +20,6 @@ type chatAudioConfig struct {
 // chatAudioFormats 是 Chat audio.format 对应的语音编码格式
 var chatAudioFormats = map[string]string{"wav": "wav", "mp3": "mp3", "flac": "flac", "opus": "opus", "aac": "aac", "pcm16": "pcm"}
 
-// chatAudioTTL 是 message.audio.expires_at 距生成时间的时长
 const chatAudioTTL = time.Hour
 
 // audioOutput 返回音频输出的编码格式与声音：modalities 含 audio，或未设置 modalities 而设置了 audio 时输出音频，格式默认为 wav

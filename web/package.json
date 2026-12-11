@@ -32,7 +32,7 @@
     "reka-ui": "2.12.0",
     "thinking-orbs": "0.3.2",
     "vue": "3.5.47",
-    "vue-router": "5.6.1"
+    "vue-router": "5.7.0"
   },
   "devDependencies": {
     "@tailwindcss/vite": "4.3.5",

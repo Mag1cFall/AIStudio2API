@@ -12,12 +12,11 @@ type HostCleanupResult struct {
 	ToastAppIDs int
 }
 
-// Total 返回本次清理的宿主机遗留产物总数
 func (result HostCleanupResult) Total() int {
 	return result.Shortcuts + result.JumpLists + result.ToastAppIDs
 }
 
-// hostCleanupTargets 为待清理的精确文件路径集合，收录已确认属于本产品的 Camoufox 目录中的目标文件
+// hostCleanupTargets 收录已确认属于本产品 Camoufox 目录的精确文件路径集合
 type hostCleanupTargets struct {
 	executables map[string]struct{}
 	toastIcons  map[string]struct{}
@@ -85,7 +84,6 @@ func (targets hostCleanupTargets) hasToastDLL(path string) bool {
 	return ok
 }
 
-// normalizeWindowsPath 规范化路径用于精确路径相等比较：去引号与 \\?\ 前缀，按不区分大小写清洗
 func normalizeWindowsPath(raw string) string {
 	trimmed := strings.TrimSpace(raw)
 	trimmed = strings.Trim(trimmed, `"`)

@@ -14,7 +14,6 @@ import { createPcmPlayer, pcmFormat } from './pcm-player'
 import { base64Bytes, bytesToBase64, pcmToWav } from '../bytes'
 import { startPcmCapture, type PcmCapture } from './pcm-capture'
 
-// LiveVariant 是 Live 模型的会话形态：对话、实时翻译或实时转录
 type LiveVariant = 'conversation' | 'translation' | 'transcription'
 
 // liveVariantOf 按能力码返回模型的会话形态：46 为实时翻译，77 为实时转录
@@ -24,10 +23,8 @@ function liveVariantOf(model: Model | undefined): LiveVariant {
   return 'conversation'
 }
 
-// LiveSource 是会话的实时输入：麦克风、摄像头、屏幕或浏览器标签页音频
 export type LiveSource = 'mic' | 'camera' | 'screen' | 'tab'
 
-// LiveSettings 是 Live 页的运行设置
 export interface LiveSettings {
   systemInstruction: string
   voice: string
@@ -47,7 +44,6 @@ export interface LiveSettings {
   smartTranscription: boolean
 }
 
-// LivePart 是一轮中的内容：文本、思考、带转写的音频或函数调用
 export type LivePart =
   | { type: 'text'; text: string }
   | { type: 'thought'; text: string }
@@ -73,12 +69,10 @@ interface LiveTranscript {
   language: string
 }
 
-// baseLanguage 返回语言代码的大写基础部分，例如 en-US 为 EN
 function baseLanguage(code: string): string {
   return code.split('-')[0]!.toUpperCase()
 }
 
-// groupByLanguage 合并相邻同语言的转写片段，语言变化时另起一段
 function groupByLanguage(chunks: readonly LiveTranscript[]): LiveTranscript[] {
   const paragraphs: LiveTranscript[] = []
   let language = ''
@@ -96,13 +90,11 @@ function groupByLanguage(chunks: readonly LiveTranscript[]): LiveTranscript[] {
   return paragraphs
 }
 
-// firstLanguage 返回片段中第一个语言代码
 function firstLanguage(chunks: readonly LiveTranscript[]): string {
   const chunk = chunks.find((item) => item.language)
   return chunk ? baseLanguage(chunk.language) : ''
 }
 
-// segments 按起点下标把片段切成连续的几段
 function segments<T>(items: readonly T[], starts: readonly number[]): T[][] {
   return starts.map((start, index) => items.slice(start, starts[index + 1] ?? items.length))
 }
@@ -140,14 +132,12 @@ export function outputParagraphs(): LiveTranscript[] {
   })
 }
 
-// LiveTurn 是一轮用户输入或模型输出
 export interface LiveTurn {
   id: number
   role: 'user' | 'model'
   parts: LivePart[]
 }
 
-// LiveStatus 是会话状态：未连接、连接中、进行中或已结束
 type LiveStatus = 'idle' | 'connecting' | 'live' | 'ended'
 
 // minContext 与 defaultMaxContext、defaultTargetContext 是官网 Session Context 滑块的下限与默认值
@@ -155,7 +145,6 @@ export const minContext = 16000
 const defaultMaxContext = 104857
 const defaultTargetContext = 52428
 
-// defaultSettings 返回模型的默认运行设置
 function defaultSettings(model: Model | undefined): LiveSettings {
   return {
     systemInstruction: '',
@@ -208,7 +197,6 @@ keepPage(
     state.output.length > 0,
 )
 
-// disclaimerKey 是浏览器记住已确认 Live 首次使用提示的偏好键
 const disclaimerKey = 'live.disclaimerAcknowledged'
 let disclaimerAcknowledged = readPreference(disclaimerKey, false, (value) => value === true)
 let socket: WebSocket | undefined
@@ -234,7 +222,6 @@ const currentModel = computed(() =>
 )
 const variant = computed(() => liveVariantOf(currentModel.value))
 
-// canUpdate 返回进行中的对话会话能否在会话中更新，要求模型目录带有对应的能力码
 function canUpdate(code: number) {
   return computed(
     () =>
@@ -246,7 +233,6 @@ function canUpdate(code: number) {
 const canUpdateInstructions = canUpdate(Capability.UpdateInstructions)
 const canUpdateTools = canUpdate(Capability.UpdateTools)
 
-// selectModel 切换模型并恢复该模型的默认运行设置
 function selectModel(id: string): void {
   disconnect()
   state.model = id
@@ -256,12 +242,10 @@ function selectModel(id: string): void {
   state.error = ''
 }
 
-// resetSettings 恢复当前模型的默认运行设置
 function resetSettings(): void {
   state.settings = defaultSettings(currentModel.value)
 }
 
-// lastTurn 返回最后一轮，角色不同时新建一轮
 function lastTurn(role: LiveTurn['role']): LiveTurn {
   const last = state.turns.at(-1)
   if (last?.role === role) return last
@@ -270,7 +254,6 @@ function lastTurn(role: LiveTurn['role']): LiveTurn {
   return state.turns.at(-1)!
 }
 
-// lastPart 返回最后一轮中指定类型的最后一个部分，没有时新建
 function lastPart<T extends LivePart['type']>(
   role: LiveTurn['role'],
   type: T,
@@ -283,7 +266,6 @@ function lastPart<T extends LivePart['type']>(
   return turn.parts.at(-1) as Extract<LivePart, { type: T }>
 }
 
-// modelAudioPart 返回模型当前轮的音频部分
 function modelAudioPart(): Extract<LivePart, { type: 'audio' }> {
   return lastPart('model', 'audio', () => ({
     type: 'audio',
@@ -293,7 +275,6 @@ function modelAudioPart(): Extract<LivePart, { type: 'audio' }> {
   }))
 }
 
-// finishModelAudio 把当前轮收到的模型音频封装为可回放的 WAV
 function finishModelAudio(interrupted = false): void {
   if (modelAudio.length === 0) return
   const part = modelAudioPart()
@@ -302,7 +283,6 @@ function finishModelAudio(interrupted = false): void {
   modelAudio = []
 }
 
-// transcriptOf 返回服务端帧中的转写片段
 function transcriptOf(message: LiveServerMessage): LiveTranscript {
   return {
     text: message.text ?? '',
@@ -317,7 +297,6 @@ function closeOutput(): void {
   state.inputStarts.push(state.input.length)
 }
 
-// clearTranscripts 清空翻译与转录面板
 function clearTranscripts(): void {
   state.input = []
   state.output = []
@@ -326,26 +305,22 @@ function clearTranscripts(): void {
   outputOpen = false
 }
 
-// send 发送一帧客户端消息，连接已打开时返回 true
 function send(frame: Record<string, unknown>): boolean {
   if (socket?.readyState !== WebSocket.OPEN) return false
   socket.send(JSON.stringify(frame))
   return true
 }
 
-// notifyUpdate 显示会话中更新的结果
 function notifyUpdate(ok: boolean, done: TranslationKey, failed: TranslationKey): void {
   useConsole().showNotice(useI18n().t(ok ? done : failed), ok ? 'success' : 'error')
 }
 
-// updateInstructions 把运行设置中的系统指令更新到进行中的会话，成功时返回 true
 function updateInstructions(): boolean {
   const ok = send({ type: 'context_update', system_instruction: state.settings.systemInstruction })
   notifyUpdate(ok, 'pg.liveInstructionsUpdated', 'pg.liveInstructionsUpdateFailed')
   return ok
 }
 
-// toolsUpdate 返回运行设置中的工具，会话中变化时整体更新给模型
 function toolsUpdate(): { tools: unknown; google_search: boolean } {
   const settings = state.settings
   return {
@@ -354,7 +329,6 @@ function toolsUpdate(): { tools: unknown; google_search: boolean } {
   }
 }
 
-// sentTools 是会话最近一次发给上游的工具设置
 let sentTools = ''
 
 // 进行中的会话修改函数声明与 Google 搜索后，把工具整体更新给模型
@@ -368,7 +342,6 @@ watch(
   },
 )
 
-// setupFrame 按运行设置生成 /v1/live 的 setup 帧
 function setupFrame(): Record<string, unknown> {
   const settings = state.settings
   const frame: Record<string, unknown> = { type: 'setup', model: state.model }
@@ -408,7 +381,6 @@ function setupFrame(): Record<string, unknown> {
   return frame
 }
 
-// onMessage 处理服务端帧：会话恢复、临时转写、go_away 与错误帧各会话形态相同，其余按会话形态处理
 function onMessage(message: LiveServerMessage): void {
   switch (message.type) {
     case 'session_resumption':
@@ -428,7 +400,6 @@ function onMessage(message: LiveServerMessage): void {
   else onTranscriptMessage(message)
 }
 
-// onConversationMessage 处理对话会话的服务端帧：音频播放并留存回放，文本、思考与函数调用写入对话
 function onConversationMessage(message: LiveServerMessage): void {
   switch (message.type) {
     case 'media':
@@ -476,7 +447,6 @@ function onConversationMessage(message: LiveServerMessage): void {
   }
 }
 
-// onTranscriptMessage 处理实时翻译与转录会话的服务端帧：音频只播放，转写写入面板
 function onTranscriptMessage(message: LiveServerMessage): void {
   switch (message.type) {
     case 'media':
@@ -634,7 +604,6 @@ function connect(): Promise<boolean> {
   return ready
 }
 
-// disconnect 结束会话与全部实时输入
 function disconnect(): void {
   const current = socket
   socket = undefined
@@ -654,7 +623,6 @@ function disconnect(): void {
   if (state.status !== 'idle') state.status = 'ended'
 }
 
-// newSession 清空对话并结束会话
 function newSession(): void {
   disconnect()
   state.turns = []
@@ -664,7 +632,6 @@ function newSession(): void {
   state.status = 'idle'
 }
 
-// requireDisclaimer 尚未确认 Live 首次使用提示时打开确认对话框并返回 true
 function requireDisclaimer(): boolean {
   if (disclaimerAcknowledged) return false
   state.disclaimer = true
@@ -678,7 +645,6 @@ function acknowledgeDisclaimer(): void {
   state.disclaimer = false
 }
 
-// sendText 建立会话后发送一条文本
 async function sendText(text: string): Promise<void> {
   const value = text.trim()
   if (value === '' || requireDisclaimer()) return
@@ -688,7 +654,6 @@ async function sendText(text: string): Promise<void> {
   send({ type: 'text', text: value })
 }
 
-// stopSources 停止全部实时输入
 function stopSources(): void {
   capture?.stop()
   capture = undefined
@@ -701,7 +666,6 @@ function stopSources(): void {
   state.preview = undefined
 }
 
-// stopSource 停止一路实时输入
 function stopSource(source: LiveSource): void {
   if (source === 'mic' || source === 'tab') {
     capture?.stop()
@@ -794,7 +758,6 @@ async function openSource(source: LiveSource): Promise<MediaStream | undefined> 
   }
 }
 
-// toggleSource 打开或关闭一路实时输入，打开前先建立会话
 async function toggleSource(source: LiveSource): Promise<void> {
   if (state.sources.includes(source)) {
     stopSource(source)
@@ -833,7 +796,6 @@ async function toggleSource(source: LiveSource): Promise<void> {
   }
 }
 
-// useLive 返回 Live 页状态与操作
 export function useLive() {
   return {
     state,

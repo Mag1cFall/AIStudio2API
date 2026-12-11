@@ -3,17 +3,12 @@ import { computed, ref, type Ref } from 'vue'
 // ImportFilterKind 是导入对话框候选列表的筛选分段
 export type ImportFilterKind = 'all' | 'unimported' | 'pro'
 
-// ImportCandidateOptions 描述一种导入入口如何检索、归类与勾选候选项
 export interface ImportCandidateOptions<T> {
-  // key 返回候选项的唯一标识
   key: (item: T) => string
-  // matches 判断候选项是否匹配已转为小写并去空白的搜索关键词
+  // matches 判断候选项是否匹配已转小写并去空白的搜索词
   matches: (item: T, needle: string) => boolean
-  // imported 表示候选项是否已导入账户池
   imported: (item: T) => boolean
-  // pro 表示候选项是否属于 Pro+ 权益分段
   pro: (item: T) => boolean
-  // selectable 表示候选项当前能否勾选导入
   selectable: (item: T) => boolean
 }
 
@@ -71,7 +66,6 @@ export function useImportCandidates<T>(
     }
   }
 
-  // reset 清空搜索词与分段筛选
   function reset(): void {
     search.value = ''
     filter.value = 'all'

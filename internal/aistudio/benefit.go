@@ -8,7 +8,7 @@ import (
 	"strings"
 )
 
-// BenefitTier 表示 AI Studio 返回的账户权益等级
+// BenefitTier 表示 docs/protocol.md「账户权益」定义的 AI Studio 账户权益等级
 type BenefitTier int64
 
 const (
@@ -22,6 +22,7 @@ const (
 	BenefitTierPlus BenefitTier = 3
 )
 
+// tieredRPCMethods 是按 docs/protocol.md「账户权益」需要注入 X-AIStudio-G1-Tier 的 MakerSuite RPC
 var tieredRPCMethods = map[string]struct{}{
 	"GenerateContent":          {},
 	"CountTokens":              {},
@@ -71,14 +72,13 @@ func (tier BenefitTier) RequestHeaderValue() string {
 	return tier.HeaderValue()
 }
 
-// setBenefitTier 记录账户的权益等级
 func (c *Client) setBenefitTier(accountID string, tier BenefitTier) {
 	c.tierMu.Lock()
 	c.tiers[accountID] = tier
 	c.tierMu.Unlock()
 }
 
-// DecodeBenefitTier 解码 GetAiStudioBenefitTier 响应正文为账户权益等级
+// DecodeBenefitTier 解码 GetAiStudioBenefitTier 响应（[]、[null]、[0] 均为 Free，超出 0..3 返回协议错误）
 func DecodeBenefitTier(raw []byte) (BenefitTier, error) {
 	return decodeBenefitTier(raw)
 }
@@ -193,6 +193,7 @@ func modelUnavailableReason(model Model) string {
 	return ""
 }
 
+// modelAllowedByTier 按 docs/protocol.md「账户权益」校验账户权益是否满足模型 AccessModes（3=Pro/Ultra，4=Ultra）
 func modelAllowedByTier(model Model, tier BenefitTier) bool {
 	if len(model.AccessModes) == 0 {
 		return true

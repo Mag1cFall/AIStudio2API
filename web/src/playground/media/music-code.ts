@@ -5,13 +5,11 @@ import { extension, pyTriple, tsTemplate } from './code'
 // MusicCodeLanguage 是音乐页获取代码的语言，与官网相同只有 Python 与 TypeScript
 export type MusicCodeLanguage = 'python' | 'typescript'
 
-// musicCodeOptions 是音乐页获取代码的语言选项
 export const musicCodeOptions: CodeOption<MusicCodeLanguage>[] = [
   { value: 'python', label: 'Python', highlight: 'python', file: 'main.py' },
   { value: 'typescript', label: 'TypeScript', highlight: 'typescript', file: 'main.ts' },
 ]
 
-// MusicCodeInput 是音乐页示例代码所需的提示词、参考图片与服务地址
 interface MusicCodeInput {
   baseURL: string
   model: string
@@ -19,17 +17,14 @@ interface MusicCodeInput {
   images: readonly InlineImage[]
 }
 
-// imageFile 返回第 index 张参考图片在示例代码中的本地文件名
 function imageFile(image: InlineImage, index: number): string {
   return `image_${index + 1}.${extension(image.mimeType)}`
 }
 
-// musicPrompt 返回示例代码中的提示词，空输入为官网占位
 function musicPrompt(input: MusicCodeInput): string {
   return input.prompt.trim() === '' ? 'INSERT_INPUT_HERE' : input.prompt
 }
 
-// musicPython 按官网写法生成 google-genai Python 音乐示例，经本服务地址流式生成并保存音频
 function musicPython(input: MusicCodeInput): string {
   const images = input.images
     .map(
@@ -100,7 +95,6 @@ if __name__ == "__main__":
 `
 }
 
-// musicTypescript 按官网写法生成 @google/genai TypeScript 音乐示例，经本服务地址流式生成并保存音频
 function musicTypescript(input: MusicCodeInput): string {
   const images = input.images
     .map(
@@ -177,12 +171,10 @@ main();
 `
 }
 
-// musicCode 按语言生成音乐页当前提示词的示例代码
 export function musicCode(language: MusicCodeLanguage, input: MusicCodeInput): string {
   return language === 'python' ? musicPython(input) : musicTypescript(input)
 }
 
-// RealtimeMusicCodeInput 是实时音乐示例代码所需的非空提示词、已设置的生成参数与服务地址
 interface RealtimeMusicCodeInput {
   baseURL: string
   model: string
@@ -190,7 +182,6 @@ interface RealtimeMusicCodeInput {
   config: Record<string, unknown>
 }
 
-// realtimePython 生成经本服务 /v1/live 连接实时音乐会话、保存 30 秒 WAV 的 Python 示例
 function realtimePython(input: RealtimeMusicCodeInput): string {
   const url = input.baseURL.replace(/^http/, 'ws')
   return `# To run this code you need to install the following dependencies:
@@ -246,7 +237,6 @@ asyncio.run(main())
 `
 }
 
-// realtimeTypescript 生成经本服务 /v1/live 连接实时音乐会话、保存 30 秒 WAV 的 TypeScript 示例
 function realtimeTypescript(input: RealtimeMusicCodeInput): string {
   const url = input.baseURL.replace(/^http/, 'ws')
   return `// To run this code you need to install the following dependencies:
@@ -309,7 +299,6 @@ function finish() {
 `
 }
 
-// realtimeMusicCode 按语言生成实时音乐示例代码
 export function realtimeMusicCode(
   language: MusicCodeLanguage,
   input: RealtimeMusicCodeInput,

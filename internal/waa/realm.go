@@ -16,12 +16,12 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/Mag1cFall/AIStudio2API/internal/imagecodec/libwebp"
 	"github.com/Mag1cFall/AIStudio2API/internal/waa/mozjs"
 	_ "golang.org/x/image/bmp"
-	_ "golang.org/x/image/webp"
 )
 
-// digestBytes 按 SubtleCrypto.digest 的算法名计算摘要
+// digestBytes 按 SubtleCrypto.digest 的算法名计算摘要，未匹配项默认走 SHA-256
 func digestBytes(name string, data []byte) []byte {
 	switch name {
 	case "SHA-1":
@@ -39,24 +39,21 @@ func digestBytes(name string, data []byte) []byte {
 	}
 }
 
-// encodingName 按 WHATWG Encoding 标准把标签解析为编码名，不支持的标签返回空串
 func encodingName(label string) string {
 	return mozjs.EncodingName(label)
 }
 
-// decodeText 以 WHATWG 编码解码字节，fatal 时遇到无效序列返回错误
 func decodeText(name string, data []byte, fatal bool) (string, error) {
 	return mozjs.DecodeText(name, data, fatal)
 }
 
-// decodedImage 描述浏览器解码一张图片后的状态与固有宽高
+// decodedImage 描述浏览器解码一张图片后的状态与固有像素宽高
 type decodedImage struct {
 	OK     bool `json:"ok"`
 	Width  int  `json:"width"`
 	Height int  `json:"height"`
 }
 
-// decodeDataImage 解析 data: 图片地址并按浏览器规则解码其固有宽高
 func decodeDataImage(raw string) decodedImage {
 	data, mimeType, ok := parseDataURL(raw)
 	if !ok {
@@ -155,7 +152,10 @@ func fromHex(b byte) (byte, bool) {
 	}
 }
 
-// decodeImageBytes 解码位图（PNG/GIF/JPEG/WebP/BMP）与 SVG 图片
+// decodeImageBytes 解码位图（PNG/GIF/JPEG/WebP/BMP）与 SVG，返回有效性及固有像素宽高
+// 不超过 256 KiB 的位图完整解码以识别损坏数据，超出时仅解头以控制内存开销
+// allowSniff 为真时允许空 MIME 按内容嗅探位图与 SVG
+// 依据见 aistudio/waa/waa.md「5. 提示词、事件与受保护请求 / /generate_204 与页面图片」
 func decodeImageBytes(data []byte, mimeType string, allowSniff bool) decodedImage {
 	if len(data) == 0 {
 		return decodedImage{}
@@ -170,7 +170,19 @@ func decodeImageBytes(data []byte, mimeType string, allowSniff bool) decodedImag
 	if media == "image/svg+xml" {
 		return decodeSVGImage(data)
 	}
-	if len(data) <= 256<<10 {
+	if libwebp.IsWebP(data) {
+		if len(data) <= 256<<10 {
+			if img, err := libwebp.DecodeBytes(data); err == nil {
+				bounds := img.Bounds()
+				if bounds.Dx() > 0 && bounds.Dy() > 0 {
+					return decodedImage{OK: true, Width: bounds.Dx(), Height: bounds.Dy()}
+				}
+				return decodedImage{}
+			}
+		} else if cfg, err := libwebp.DecodeConfigBytes(data); err == nil && cfg.Width > 0 && cfg.Height > 0 {
+			return decodedImage{OK: true, Width: cfg.Width, Height: cfg.Height}
+		}
+	} else if len(data) <= 256<<10 {
 		if img, _, err := image.Decode(bytes.NewReader(data)); err == nil {
 			bounds := img.Bounds()
 			if bounds.Dx() > 0 && bounds.Dy() > 0 {
@@ -187,7 +199,7 @@ func decodeImageBytes(data []byte, mimeType string, allowSniff bool) decodedImag
 	return decodedImage{}
 }
 
-// decodeSVGImage 严格解析 SVG XML 并提取根元素的固有像素宽高
+// decodeSVGImage 遍历完整 XML 校验格式良好且根元素为 svg，优先取 width/height，缺失时回退 viewBox
 func decodeSVGImage(data []byte) decodedImage {
 	decoder := xml.NewDecoder(bytes.NewReader(data))
 	var rootFound bool

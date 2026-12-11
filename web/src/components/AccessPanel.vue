@@ -40,13 +40,12 @@ const { serviceState } = useConsole()
 const sectionNav = useTemplateRef<HTMLElement>('sectionNav')
 const navFadeRight = useHorizontalNavFade(sectionNav)
 
-// origin 是浏览器访问本服务所用的地址，客户端与示例代码以它为服务地址
+// origin 取浏览器当前访问地址作为客户端配置与示例代码的服务地址
 const origin = window.location.origin
 // loopback 表示服务地址为本机回环地址，在 Docker 中运行的客户端访问不到
 const loopback = ['127.0.0.1', 'localhost', '[::1]'].includes(window.location.hostname)
 
 type SectionID = 'start' | 'clients' | 'capabilities' | 'endpoints'
-// sections 是接入页的分区与导航图标
 const sections: {
   id: SectionID
   label: TranslationKey
@@ -80,7 +79,6 @@ const section = useQueryParam<SectionID>(
 )
 const current = computed(() => sections.find((item) => item.id === section.value)!)
 
-// keys 是生效中的 API key，多个 key 用逗号分隔
 const keys = computed(() => splitKeys(props.config?.proxy_api_key ?? ''))
 const keyIndex = ref(0)
 const keyShown = ref(false)
@@ -91,7 +89,6 @@ watch(keys, (list) => {
 const rowClass =
   'grid min-h-12 grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 py-1.5 @lg:grid-cols-[10rem_minmax(0,1fr)_auto]'
 
-// revealClass 是显示与隐藏密钥按钮的样式
 const revealClass =
   'shrink-0 rounded-md border border-line bg-raised px-2.5 py-1 text-xs text-gray-300 transition hover:bg-line'
 
@@ -99,12 +96,11 @@ const revealClass =
 const placeholderKey = 'aistudio2api'
 const key = computed(() => keys.value[keyIndex.value] ?? placeholderKey)
 
-// masked 在密钥隐藏时把文字中的 API key 显示为圆点，复制时仍用原文
+// masked 隐藏真实密钥，未配置密钥时占位值不脱敏
 function masked(text: string): string {
   return keys.value.length === 0 || keyShown.value ? text : text.replaceAll(key.value, '••••••••')
 }
 
-// baseUrls 是三种协议的 base URL 与填写说明
 const baseUrls = computed(() => [
   { name: 'OpenAI', hint: t('access.openaiHint'), url: `${origin}/v1` },
   { name: 'Anthropic', hint: t('access.rootHint'), url: origin },
@@ -112,12 +108,10 @@ const baseUrls = computed(() => [
 ])
 
 const shell = ref<Shell>(navigator.userAgent.includes('Windows') ? 'windows' : 'unix')
-// shells 是终端写法的选项
 const shells: { value: Shell; label: TranslationKey }[] = [
   { value: 'unix', label: 'access.shellUnix' },
   { value: 'windows', label: 'access.shellWindows' },
 ]
-// envCode 是示例代码读取 key 的三个环境变量的设置命令
 const envCode = computed(() =>
   ['OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'GEMINI_API_KEY']
     .map((name) =>
@@ -126,9 +120,7 @@ const envCode = computed(() =>
     .join('\n'),
 )
 
-// chatModels 是实时目录中的普通对话模型
 const chatModels = computed(() => props.models.filter(chatModel))
-// modelPlaceholder 是目录中没有可用模型时示例中的模型占位
 const modelPlaceholder = 'MODEL_ID'
 
 // keepModel 在目录变化后保留仍可用的所选模型，否则与试用页一样取默认对话模型，没有时取第一个
@@ -137,8 +129,7 @@ function keepModel(selected: string, list: readonly Model[]): string {
   return (defaultChatModel(list) ?? list[0])?.id ?? ''
 }
 
-// TestResult 是连通测试中一个请求的结果：请求、状态、说明、发出时刻与耗时毫秒数
-// 约束：请求进行中时 status 为 'running'、elapsed 为 0
+// TestResult 表示单个连通测试请求的状态，started 与 elapsed 单位为 ms，进行中时 elapsed 为 0
 interface TestResult {
   request: string
   status: 'running' | 'ok' | 'error' | 'cancelled'
@@ -153,23 +144,21 @@ watch(chatModels, (list) => (testModel.value = keepModel(testModel.value, list))
 const testing = ref(false)
 const results = ref<TestResult[]>([])
 let testController: AbortController | undefined
-// now 是测试进行中按时钟更新的 performance.now()
 const now = useRunningClock(() => testing.value)
 
 onUnmounted(() => testController?.abort())
 
-// runningText 返回进行中的请求已用的秒数
 function runningText(item: TestResult): string {
   const seconds = Math.max(0, Math.floor((now.value - item.started) / 1000))
   return formatLogNumber(seconds, locale.value, 0, 'second')
 }
 
-// cancelTest 取消当前进行中的连通测试
 function cancelTest(): void {
   testController?.abort()
 }
 
-// probe 先放入一行进行中的请求，发送后原地换成结果，read 读取成功响应的说明；连接失败、主动取消、返回错误或保活的 200 响应带错误正文时记录原因并返回 false
+// probe 发送探测请求并原地更新结果行，成功返回 true
+// HTTP 200 保活响应也可能在 JSON 正文中携带 error，需一并判为失败
 async function probe(
   request: string,
   init: RequestInit & { path: string },
@@ -207,7 +196,6 @@ async function probe(
   }
 }
 
-// runTest 先读取 /v1/models，成功后向所选模型发一次最短的 Chat Completions 请求
 async function runTest(): Promise<void> {
   if (testing.value) return
   const controller = new AbortController()
@@ -256,7 +244,6 @@ async function runTest(): Promise<void> {
   }
 }
 
-// groups 是客户端分组与组名
 const groups: { id: Client['group']; label: TranslationKey }[] = [
   { id: 'agent', label: 'access.group.agent' },
   { id: 'chat', label: 'access.group.chat' },
@@ -268,7 +255,6 @@ const clientID = useQueryParam(
   clients[0]!.id,
 )
 const client = computed(() => clients.find((item) => item.id === clientID.value)!)
-// clientGroups 是客户端选择列表的各组
 const clientGroups = computed(() =>
   groups.map((group) => ({
     label: t(group.label),
@@ -280,7 +266,6 @@ const clientGroups = computed(() =>
 const clientModel = ref('')
 // Tier 是 Claude Code 的模型档位
 type Tier = 'fable' | 'opus' | 'sonnet' | 'haiku'
-// tierChoices 是用户单独选过模型的档位与所选模型
 const tierChoices = reactive<Partial<Record<Tier, string>>>({})
 // tiers 是各档位的模型，没有单独选过的档位跟随主模型
 const tiers = computed<Record<Tier, string>>(() => ({
@@ -298,23 +283,19 @@ watch(
   },
   { immediate: true },
 )
-// selectedProtocols 是各客户端已选的接入协议
 const selectedProtocols = reactive<Record<string, Protocol>>({})
-// clientProtocol 是当前客户端的接入协议，未选择时为该客户端的第一个协议
 const clientProtocol = computed<Protocol>({
   get: () => selectedProtocols[client.value.id] ?? client.value.protocols[0]!,
   set: (value) => {
     selectedProtocols[client.value.id] = value
   },
 })
-// tierLabels 是 Claude Code 四档模型的选择框名称
 const tierLabels: { tier: Tier; label: TranslationKey }[] = [
   { tier: 'fable', label: 'access.tierFable' },
   { tier: 'opus', label: 'access.tierOpus' },
   { tier: 'sonnet', label: 'access.tierSonnet' },
   { tier: 'haiku', label: 'access.tierHaiku' },
 ]
-// clientInput 是生成当前客户端配置的输入，目录中没有对话模型时模型为占位
 const clientInput = computed(() => ({
   origin,
   key: key.value,
@@ -333,7 +314,7 @@ const clientInput = computed(() => ({
   t,
 }))
 const steps = computed(() => client.value.steps(clientInput.value))
-// displayKey 在密钥隐藏时用圆点代替真实密钥，只用于界面展示，复制与导入链接仍用真实密钥
+// displayKey 在已配置密钥且处于隐藏态时脱敏为圆点，未配置密钥时保留占位值
 const displayKey = computed(() =>
   keys.value.length === 0 || keyShown.value ? key.value : '••••••••',
 )
@@ -394,7 +375,6 @@ const stepViews = computed<StepView[]>(() =>
 )
 // hasAlternatives 表示当前步骤含并列替代方式，不编顺序号
 const hasAlternatives = computed(() => steps.value.some((step) => step.alternative))
-// hasClientControls 表示用户端控件栏至少有一项可见控件
 const hasClientControls = computed(
   () =>
     !client.value.noModel ||
@@ -410,14 +390,12 @@ const capabilityID = useQueryParam(
   'chat',
 )
 const capability = computed(() => capabilities.find((item) => item.id === capabilityID.value)!)
-// capabilityGroups 是能力选择网格的唯一一组
 const capabilityGroups = computed(() => [
   {
     label: t('access.nav.capabilities'),
     items: capabilities.map((item) => ({ id: item.id, label: t(item.label), icon: item.icon })),
   },
 ])
-// capabilityModels 是实时目录中可用于当前能力的模型
 const capabilityModels = computed(() => props.models.filter(capability.value.matches))
 const capabilityModel = ref('')
 watch(
@@ -440,7 +418,6 @@ watch(
   },
   { immediate: true },
 )
-// capabilityCode 是当前能力、协议、语言与模型的示例代码与高亮语言
 const capabilityCode = computed(() => {
   const option =
     languages.value.find((item) => item.value === language.value) ?? languages.value[0]!
@@ -457,20 +434,16 @@ const capabilityCode = computed(() => {
   }
 })
 
-// endpointKey 是端点在展开列表中的标识
 function endpointKey(method: string, path: string): string {
   return `${method} ${path}`
 }
-// expanded 是展开详情的端点
 const expanded = reactive(new Set<string>())
 
-// toggleEndpoint 展开或收起一个端点的详情
 function toggleEndpoint(key: string): void {
   if (expanded.has(key)) expanded.delete(key)
   else expanded.add(key)
 }
 
-// openEndpoint 切到端点分区，展开该端点并滚动到它
 async function openEndpoint(method: string, path: string): Promise<void> {
   const key = endpointKey(method, path)
   section.value = 'endpoints'
@@ -479,7 +452,6 @@ async function openEndpoint(method: string, path: string): Promise<void> {
   document.getElementById(endpointID(key))?.scrollIntoView({ block: 'start' })
 }
 
-// endpointID 是端点行的元素 ID
 function endpointID(key: string): string {
   return `endpoint-${key.replace(/[^a-z0-9]+/gi, '-')}`
 }
@@ -491,28 +463,24 @@ function endpointModel(path: string): string {
   return keepModel('', list) || keepModel('', chatModels.value) || modelPlaceholder
 }
 
-// authLabels 是各认证方式在端点详情中的写法
 const authLabels: Record<Exclude<Auth, 'none'>, string> = {
   openai: 'Authorization: Bearer <API key>',
   anthropic: 'x-api-key: <API key>',
   gemini: 'x-goog-api-key: <API key>',
 }
 
-// authText 返回端点详情中的认证写法：WebSocket 端点以 key 查询参数认证
 function authText(group: EndpointGroup, endpoint: Endpoint): string {
   const auth = endpointAuth(group, endpoint)
   if (auth === 'none') return t('access.detail.noAuth')
   return endpoint.socket ? '?key=<API key>' : authLabels[auth]
 }
 
-// paramHelp 是路径参数的说明文案键
 const paramHelp: Record<string, TranslationKey> = {
   model: 'access.param.model',
   id: 'access.param.id',
   file: 'access.param.file',
 }
 
-// methodClass 是端点方法标记的颜色
 function methodClass(method: string): string {
   if (method === 'GET') return 'text-green-400'
   if (method === 'DELETE') return 'text-red-400'

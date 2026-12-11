@@ -30,7 +30,7 @@ const haloStops: readonly [number, readonly [number, number, number]][] = [
 ]
 const haloCache = new Map<string, string>()
 
-// edgeFade 对应原 CSS mask-image 在四边 0/12/26/48px 处的透明度曲线
+// edgeFade 计算光晕四边在 0/12/26/48px 处的分段羽化透明度
 function edgeFade(pos: number, len: number): number {
   const d = Math.min(pos, len - pos)
   if (d <= 0) return 0
@@ -40,7 +40,7 @@ function edgeFade(pos: number, len: number): number {
   return 0.78
 }
 
-// buildHaloDataUrl 以 64×40 无压缩 PNG 纯 JS 合成与原 CSS 等价的锥形光晕与双轴羽化，零 Canvas IPC 且零 Dawn 着色器编译
+// buildHaloDataUrl 以 64×40 无压缩 PNG 纯 JS 合成锥形光晕与双轴羽化，避免 Canvas IPC 与 Dawn 着色器编译
 function buildHaloDataUrl(cssWidth: number, cssHeight: number): string {
   const key = `${Math.round(cssWidth / 8)}x${Math.round(cssHeight / 8)}`
   const cached = haloCache.get(key)
@@ -160,13 +160,11 @@ onMounted(() => {
 })
 onBeforeUnmount(() => haloObserver?.disconnect())
 
-// Starter 是标题下方的示例提示词
 export interface Starter {
   title: string
   prompt: string
 }
 
-// Example 是右侧的示例卡片
 export interface Example {
   title: string
   prompt: string

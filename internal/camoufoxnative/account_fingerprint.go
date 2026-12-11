@@ -37,9 +37,8 @@ type AccountProfile struct {
 	// AudioSampleRate 为 AudioContext 默认采样率（Hz：48000 或 44100）
 	AudioSampleRate int `json:"audio_sample_rate"`
 	// AudioMaxChannels 为 AudioContext 最大声道数（2、6 或 8）
-	AudioMaxChannels int `json:"audio_max_channels"`
-	// Pointer 为账户鼠标移动与点击落点风格
-	Pointer PointerStyle `json:"pointer"`
+	AudioMaxChannels int          `json:"audio_max_channels"`
+	Pointer          PointerStyle `json:"pointer"`
 }
 
 // AccountFingerprint 返回账户固定 Camoufox 指纹配置，不存在时按当前版本生成并保存
@@ -55,7 +54,6 @@ func AccountProfileConfig(options Options) (AccountProfile, error) {
 	return loadAccountProfile(options.StorageStatePath)
 }
 
-// loadAccountProfile 读取账户指纹文件中保存的持久化外观与行为特征
 func loadAccountProfile(storageStatePath string) (AccountProfile, error) {
 	data, err := os.ReadFile(filepath.Join(filepath.Dir(storageStatePath), "camoufox-fingerprint.json"))
 	if err != nil {
@@ -71,7 +69,6 @@ func loadAccountProfile(storageStatePath string) (AccountProfile, error) {
 	return *saved.Profile, nil
 }
 
-// newAccountProfile 按真实桌面分布生成账户配色、刷新率、书签栏、历史条数、音频输出与鼠标风格
 func newAccountProfile(frameRate int, bookmarksToolbar bool, audioSampleRate int, audioMaxChannels int) AccountProfile {
 	if audioSampleRate <= 0 {
 		audioSampleRate = drawAudioSampleRate()
@@ -90,7 +87,7 @@ func newAccountProfile(frameRate int, bookmarksToolbar bool, audioSampleRate int
 	}
 }
 
-// fillMissing 为旧指纹中缺失的持久化外观与行为特征一次性按真实分布补齐，已有字段保持不变
+// fillMissing 按分布补齐未设置的字段，有改动时返回 true
 func (profile *AccountProfile) fillMissing(config map[string]any) bool {
 	changed := false
 	if profile.ColorScheme != "dark" && profile.ColorScheme != "light" {
@@ -148,7 +145,8 @@ func drawHistoryLength() int {
 	return draw([]weighted[int]{{1, 0.25}, {2, 0.50}, {3, 0.25}})
 }
 
-// applyAccountProfilePreferences 把账户持久化的配色、刷新率、书签栏写入 Firefox 启动首选项，并将 intl.locale.requested 收敛至 Camoufox 内置语言包防止未打包语种阻塞 session.new
+// applyAccountProfilePreferences 将账户配色、刷新率与书签栏写入 Firefox 启动首选项
+// intl.locale.requested 收敛至内置语言包，防止未打包语种阻塞 session.new
 func applyAccountProfilePreferences(prefs map[string]any, profile AccountProfile, options Options) {
 	if req, ok := prefs["intl.locale.requested"].(string); ok && req != "" {
 		prefs["intl.locale.requested"] = packagedUILocale(req)

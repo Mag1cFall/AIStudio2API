@@ -1,6 +1,7 @@
 package egress
 
-// countryLocaleTable 按升序保存 285 条 CLDR ISO-3166 两位国家代码到默认语言或完整区域标签的定长 8 字节记录（2 字节国家码 + 6 字节右补空格的值；不含连字符时拼为 <语言>-<国家>）
+// countryLocaleTable 按升序保存 285 条 CLDR ISO-3166 两位国家代码到默认语言或完整区域标签的定长 8 字节记录
+// 每条为 2 字节国家码加 6 字节右补空格的值，不含连字符时拼为 <语言>-<国家>
 const countryLocaleTable = "" +
 	"ACen    ADca    AEar    AFfa    AGen    AIen    ALsq    AMhy    ANen    AOpt    " +
 	"AQund   ARes    ASsm    ATde    AUen    AWnl    AXsv    AZaz    BAbs    BBen    " +

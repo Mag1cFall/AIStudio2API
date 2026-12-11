@@ -12,7 +12,6 @@ import type { PromptData } from './types'
 const route = useRoute()
 const { t } = useI18n()
 const playground = usePlayground()
-// ready 表示已读取过地址中的会话，读取完成前显示读取中
 const ready = ref(false)
 const prompt = ref<SavedPrompt<PromptData>>()
 
@@ -29,7 +28,6 @@ async function load(id: string): Promise<void> {
   ready.value = true
 }
 
-// retry 重新打开读取失败的会话
 function retry(): void {
   ready.value = false
   void load(String(route.params.id))

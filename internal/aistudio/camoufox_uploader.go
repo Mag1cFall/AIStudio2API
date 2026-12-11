@@ -13,7 +13,7 @@ func (runtime camoufoxRuntime) driveDenied(context.Context) bool {
 	return denied
 }
 
-// beforeUpload 返回 Camoufox 页面冷启动时取得、仍在有效期内的 Drive access token，避免附件上传重复发 GenerateAccessToken
+// beforeUpload 返回冷启动取得的 Drive access token，超过 pageTokenLifetime 时返回空串
 func (runtime camoufoxRuntime) beforeUpload(context.Context, bool) string {
 	token, at, _ := runtime.Worker.DriveAccessToken()
 	if time.Since(at) >= pageTokenLifetime {

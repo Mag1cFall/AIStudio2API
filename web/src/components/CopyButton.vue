@@ -9,7 +9,6 @@ const { t } = useI18n()
 const copied = ref(false)
 let timer = 0
 
-// copy 复制文字并在 1.2 秒内显示已复制
 async function copy(): Promise<void> {
   if (!(await copyText(props.text))) return
   copied.value = true

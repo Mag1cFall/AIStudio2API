@@ -8,7 +8,6 @@ import (
 	"golang.org/x/sys/windows/registry"
 )
 
-// localLocale 返回当前用户的系统语言
 func localLocale() string {
 	key, err := registry.OpenKey(registry.CURRENT_USER, `Control Panel\International`, registry.QUERY_VALUE)
 	if err != nil {
@@ -22,7 +21,6 @@ func localLocale() string {
 	return strings.TrimSpace(locale)
 }
 
-// localTimezone 返回当前用户的 IANA 时区
 func localTimezone() string {
 	key, err := registry.OpenKey(registry.LOCAL_MACHINE, `SYSTEM\CurrentControlSet\Control\TimeZoneInformation`, registry.QUERY_VALUE)
 	if err != nil {
@@ -39,7 +37,6 @@ func localTimezone() string {
 	return fallbackTimezone
 }
 
-// windowsIANAZones 是 Windows 时区名到 IANA 时区的对应
 var windowsIANAZones = map[string]string{
 	"Egypt Standard Time":             "Africa/Cairo",
 	"Morocco Standard Time":           "Africa/Casablanca",

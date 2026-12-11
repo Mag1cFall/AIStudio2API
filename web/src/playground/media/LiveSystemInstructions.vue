@@ -12,7 +12,6 @@ const text = defineModel<string>('text', { required: true })
 const props = defineProps<{ locked: boolean; updatable?: boolean }>()
 const emit = defineEmits<{ update: [] }>()
 const { t } = useI18n()
-// lockedTip 是会话进行中编辑区的官网提示
 const lockedTip = computed(() => (props.locked ? t('pg.liveSystemLocked') : ''))
 const { presets, selected, title, saved, saveError, currentPreset, remember, choose, remove } =
   useInstructionPresets(

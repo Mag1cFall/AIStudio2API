@@ -10,7 +10,8 @@ import (
 // LongContext 是长上下文分档的输入 token 界限，输入超过该值的请求按长上下文单价计费
 const LongContext = 200_000
 
-// price 是一个模型在某一时段内每百万 token 的美元单价，from 为生效起始时刻（零值表示自始生效），cached 为缓存命中输入单价（0 表示无缓存单价并按输入单价计），long 前缀为长上下文分档单价（0 表示不分档）
+// price 是一个模型在某一时段内每百万 token 的美元单价
+// from 零值表示自始生效，cached 为 0 时按 input 计价，long 前缀为 0 表示不分长上下文档
 type price struct {
 	from                              time.Time
 	input, cached, output             float64
@@ -26,7 +27,6 @@ var pacificLocation = func() *time.Location {
 	return location
 }()
 
-// pacificDate 返回美国太平洋时间指定日期零点的 UTC 时刻
 func pacificDate(year int, month time.Month, day int) time.Time {
 	return time.Date(year, month, day, 0, 0, 0, 0, pacificLocation).UTC()
 }
@@ -106,7 +106,6 @@ var prices = map[string][]price{
 // boundaries 是全部模型单价分段切换时刻的升序去重列表
 var boundaries = collectBoundaries()
 
-// collectBoundaries 收集单价表中全部非零的生效起始时刻并按升序去重
 func collectBoundaries() []time.Time {
 	var result []time.Time
 	for _, entries := range prices {
@@ -120,7 +119,6 @@ func collectBoundaries() []time.Time {
 	return slices.CompactFunc(result, time.Time.Equal)
 }
 
-// priceAt 返回在 at 时刻生效的价格段
 func priceAt(entries []price, at time.Time) price {
 	selected := entries[0]
 	for _, entry := range entries[1:] {
@@ -148,7 +146,8 @@ func Priced(model string) bool {
 	return len(prices[model]) > 0
 }
 
-// TierCost 返回一组同模型同分档请求在 at 时刻的美元费用，long 表示这些请求的输入都超过 LongContext，token 为各请求之和，cached 为 input 中命中缓存的部分，output 为思考与回复 token 之和，模型没有单价时为 0
+// TierCost 返回一组同模型同分档请求在 at 时刻的美元费用，模型无单价时为 0
+// long 表示这组请求的输入都超过 LongContext；cached 为 input 中命中缓存的部分，output 为思考与回复 token 之和
 func TierCost(model string, at time.Time, long bool, input, cached, output int64) float64 {
 	entries := prices[model]
 	if len(entries) == 0 {

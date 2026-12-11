@@ -4,14 +4,11 @@ import { onMounted, onUnmounted, ref, watch } from 'vue'
 import { useTheme } from '@/theme'
 
 // ThinkingOrb 是官网 thinking-orb 的点阵球动画
-// speed 是动画速度的倍数，默认 1
 const props = withDefaults(defineProps<{ state: OrbState; speed?: number }>(), { speed: 1 })
-// size 是点阵球的边长
 const size = 64
 const canvas = ref<HTMLCanvasElement>()
 const { theme } = useTheme()
 let stop: (() => void) | undefined
-// presetSpeed 是当前状态预设的动画速度
 let presetSpeed = 1
 // offset 抵消倍数变化前后的时间差，切换倍数时画面连续，单位秒
 let offset = 0

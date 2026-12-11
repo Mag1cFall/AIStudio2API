@@ -27,6 +27,7 @@ import { clearSearchOnEscape } from '@/keyboard'
 import { useI18n, type TranslationKey } from '@/i18n'
 import { useImportCandidates } from '@/importCandidates'
 import { usePaged } from '@/paging'
+import { readPreference, writePreference } from '@/preference'
 import { maskedProxy } from '@/proxy'
 import type {
   Account,
@@ -75,7 +76,6 @@ const props = defineProps<{
   chromeImport: boolean
   // camoufox 是 Camoufox 的准备状态，浏览器登录等待下载时在任务行显示进度
   camoufox: PreparationStatus | undefined
-  // models 与 cooldowns 是实时模型目录与模型冷却，供账户的模型对话框显示
   models: Model[]
   cooldowns: Cooldown[]
 }>()
@@ -100,7 +100,6 @@ const cookieFiles = ref<{ name: string; text: string }[]>([])
 const cookieFileInput = useTemplateRef<HTMLInputElement>('cookieFileInput')
 const cookieCandidates = ref<CookieCandidate[]>([])
 const selectedCookieUsers = ref<string[]>([])
-// discoveringCookies 表示正在识别 Cookie 中登录的账户，cookieLookupStartedAt 是这次识别开始的时刻
 const discoveringCookies = ref(false)
 const cookieLookupStartedAt = ref(0)
 // cookieDiscoveryError 是最近一次识别失败的原因，来自文件时以文件名开头
@@ -109,60 +108,47 @@ const cookieDiscoveryError = ref('')
 let cookieDiscovery = 0
 let cookieDiscoveryTimer: number | undefined
 const showBrowserImport = ref(false)
-// moreSettingsOpen 是导入对话框的更多设置是否展开，每次打开对话框时收起
 const moreSettingsOpen = ref(false)
 watch([showCookieImport, showBrowserImport], () => (moreSettingsOpen.value = false))
-// cookieBrowsers 是本机找到的调试浏览器与其中登录 AI Studio 的账户
 const cookieBrowsers = ref<CookieBrowser[]>([])
-// scanningBrowsers 表示正在查找调试浏览器，browserLookupStartedAt 是这次查找开始的时刻
 const scanningBrowsers = ref(false)
 const browserLookupStartedAt = ref(0)
 const selectedBrowsers = ref<string[]>([])
 const editingAccountID = ref('')
 const pendingAction = ref('')
-// loadingChromeProfiles 与 chromeLoadError 跟踪打开 Chrome 导入对话框后的列表加载状态
 const loadingChromeProfiles = ref(false)
 const chromeLoadError = ref('')
 let chromeLoadSeq = 0
-// showPairingDialog、loadingPairing 与 pairingError 跟踪远程添加对话框的打开与令牌加载状态
 const showPairingDialog = ref(false)
 const loadingPairing = ref(false)
 const pairingError = ref('')
 let pairingLoadSeq = 0
 // refreshingOne 是单独立即刷新中的账户
 const refreshingOne = reactive(new Set<string>())
-// refreshTasks 是服务端进行中的刷新任务
 const refreshTasks = computed(() =>
   props.tasks.filter((task) => task.kind === 'refresh' && task.state === 'running'),
 )
-// refreshTaskAccounts 返回进行中的刷新任务里处于 state 的账户
 function refreshTaskAccounts(state: AccountTaskItem['state']): string[] {
   return refreshTasks.value.flatMap((task) =>
     task.items.filter((item) => item.state === state).map((item) => item.label),
   )
 }
-// refreshing 是单独刷新或刷新任务中正在刷新的账户
 const refreshing = computed(() => new Set([...refreshingOne, ...refreshTaskAccounts('running')]))
 // submitted 是已提交刷新、服务端任务还没有经事件流送达的账户
 const submitted = reactive(new Set<string>())
-// queued 是已提交或刷新任务中尚未轮到的账户
 const queued = computed(() => new Set([...submitted, ...refreshTaskAccounts('pending')]))
-// refreshErrors 是最近一次刷新失败的账户与失败原因
 const refreshErrors = reactive(new Map<string, string>())
-// refreshTotal 与 refreshDone 是进行中的刷新任务的账户数与已结束数，没有刷新任务时 refreshTotal 为 0
 const refreshTotal = computed(() =>
   refreshTasks.value.reduce((sum, task) => sum + task.items.length, 0),
 )
 const refreshDone = computed(() =>
   refreshTasks.value.reduce((sum, task) => sum + taskFinished(task), 0),
 )
-// refreshAllProgress 是刷新全部的进度文字
 const refreshAllProgress = computed(() =>
   t('accounts.refreshingAll')
     .replace('{done}', String(refreshDone.value))
     .replace('{total}', String(refreshTotal.value)),
 )
-// toggling 是正在改变启用状态或账户状态的账户
 const toggling = reactive(new Set<string>())
 const chromeProfiles = ref<ChromeImportProfile[]>([])
 const pairing = ref<PairingToken | null>(null)
@@ -171,7 +157,6 @@ const pairingLogin = ref(false)
 const copiedPairing = ref(false)
 // pairingTimer 在远程添加打开期间于令牌到期时换新
 let pairingTimer: number | undefined
-// loopbackHost 判断主机名是否为本机地址
 function loopbackHost(host: string): boolean {
   const name = host.replace(/^\[|\]$/g, '')
   return name === 'localhost' || name === '::1' || /^127\.\d+\.\d+\.\d+$/.test(name)
@@ -182,9 +167,7 @@ const pairingSystem = ref<'windows' | 'unix'>(
 )
 // pairingLoopback 表示本页经本机地址打开，命令中的地址只在这台设备上有效
 const pairingLoopback = loopbackHost(window.location.hostname)
-// pairingAddress 是命令中的服务地址，本页经本机地址打开时可改为本服务的 HTTPS 地址
 const pairingAddress = ref(window.location.origin)
-// pairingCommand 是在能登录 Google 的电脑上运行的完整命令
 const pairingCommand = computed(
   () =>
     `${pairingSystem.value === 'windows' ? 'cmd /c start /wait aistudio2api.exe' : './aistudio2api'} setup --remote ${pairingAddress.value.trim()} --token ${pairing.value?.token}${pairingLogin.value ? ' --login' : ''}`,
@@ -196,7 +179,6 @@ const pairingInsecure = computed(() => {
 })
 const addMenuOpen = ref(false)
 const selectedChromeProfiles = ref<string[]>([])
-// chromeTiers 记录按需检测返回的 Chrome 账户权益、受限原因或单条错误
 const chromeTiers = reactive(
   new Map<string, { tier?: string; restricted?: string; error?: string }>(),
 )
@@ -206,17 +188,14 @@ const chromeTierDone = ref(0)
 const chromeTierTotal = ref(0)
 let chromeTierController: AbortController | undefined
 
-// chromeTierOf 返回 Chrome 候选行当前已知或已检测出的权益等级
 function chromeTierOf(profile: ChromeImportProfile): string {
   return chromeTiers.get(profile.id)?.tier ?? profile.benefit_tier ?? ''
 }
 
-// chromeRestrictedOf 返回 Chrome 候选行已知或检测发现的受限原因
 function chromeRestrictedOf(profile: ChromeImportProfile): string {
   return profile.restricted || chromeTiers.get(profile.id)?.restricted || ''
 }
 
-// chromeProfileLabel 返回 Chrome 设定档显示名与目录名（重复时去重）
 function chromeProfileLabel(profile: ChromeImportProfile): string {
   const parts = [profile.display_name.trim(), profile.profile.trim()].filter(Boolean)
   return [...new Set(parts)].join(' · ')
@@ -242,7 +221,6 @@ const {
   selectable: (profile) => chromeRestrictedOf(profile) === '',
 })
 
-// hasUncheckedChromeTiers 表示是否存在尚未检测权益且未受限的 Chrome 候选行
 const hasUncheckedChromeTiers = computed(() =>
   chromeProfiles.value.some(
     (profile) =>
@@ -303,7 +281,6 @@ async function probeChromeTiers(forceAll = false): Promise<void> {
   }
 }
 
-// setChromeFilter 切换 Chrome 导入框的分段筛选，切到 Pro+ 且仍有未检测行时自动开始检测
 function setChromeFilter(next: ImportFilterKind): void {
   chromeFilter.value = next
   if (next === 'pro' && hasUncheckedChromeTiers.value && !probingChromeTiers.value) {
@@ -333,7 +310,6 @@ const draft = reactive<AccountDraft>({
 // DisplayAccountState 是账户列表与筛选使用的展示状态，区分需要验证与一般服务受限
 type DisplayAccountState = AccountState | 'verification_required'
 
-// displayState 返回账户在界面上的展示状态
 function displayState(account: Account): DisplayAccountState {
   return account.state === 'restricted' && account.verification_required
     ? 'verification_required'
@@ -350,7 +326,6 @@ const stateKeys: Record<DisplayAccountState, TranslationKey> = {
   unavailable: 'state.unavailable',
   disabled: 'state.disabled',
 }
-// stateTone 是各账户状态气泡的颜色
 const stateTone: Record<DisplayAccountState, string> = {
   ready: 'bg-green-400/10 text-green-400',
   busy: 'bg-blue-400/10 text-blue-400',
@@ -361,20 +336,16 @@ const stateTone: Record<DisplayAccountState, string> = {
   unavailable: 'bg-red-400/10 text-red-400',
   disabled: 'bg-gray-500/10 text-gray-500',
 }
-// accountIconClass 是账户行图标按钮的样式
 const accountIconClass =
   'flex size-7 items-center justify-center rounded text-gray-400 transition hover:bg-line disabled:opacity-50'
-// reasonClass 是查看失败原因的文字按钮样式
 const reasonClass =
   'shrink-0 text-xs text-gray-400 underline underline-offset-2 transition hover:text-gray-200'
-// transitionTitles 是各后台操作的文字
 const transitionTitles: Record<NonNullable<Account['transition']>, TranslationKey> = {
   draining: 'accounts.stageDisabling',
   syncing: 'accounts.stageSyncing',
   saving: 'accounts.stageSaving',
   refreshing: 'accounts.stageRefreshing',
 }
-// stepLabels 是后台操作各步骤的文字
 const stepLabels: Record<NonNullable<Account['transition_step']>, TranslationKey> = {
   waiting: 'accounts.waiting',
   catalog: 'accounts.refreshCatalog',
@@ -392,7 +363,6 @@ const reasonKeys: TranslationKey[] = [
   'accounts.syncFailed',
 ]
 
-// now 是有账户处于后台阶段、有账户任务在运行或正在识别账户时每秒更新的当前时间
 const now = useSecondClock(
   () =>
     props.accounts.some((account) => account.transition !== undefined) ||
@@ -409,7 +379,8 @@ function elapsedSince(start: number): string {
   return elapsedText(start, now.value, locale.value)
 }
 
-// transitionStep 返回账户后台操作当前步骤的文字：等待在途请求时有进行中的请求则带请求数，立即刷新带步骤序号；停用收尾没有步骤，为等待请求或正在收尾；其余操作没有步骤时返回空串
+// transitionStep 格式化后台操作当前步骤
+// 停用收尾无 step 时显示在途请求数或“正在收尾”，有步骤序号时附带 index/total
 function transitionStep(account: Account): string {
   const step = account.transition_step
   const requests =
@@ -425,7 +396,6 @@ function transitionStep(account: Account): string {
     : text
 }
 
-// transitionTitle 返回账户后台操作的文字
 function transitionTitle(account: Account): string {
   return t(transitionTitles[account.transition!])
 }
@@ -438,31 +408,26 @@ function transitionLabel(account: Account): string {
     : transitionOperation(account)
 }
 
-// transitionElapsed 返回账户进入当前操作或步骤以来的已用时间文字，没有进入时刻时返回空串
 function transitionElapsed(account: Account): string {
   return account.transition_since === undefined
     ? ''
     : elapsedSince(serverTime(account.transition_since))
 }
 
-// transitionOperation 返回账户后台操作与当前步骤的文字，窄屏下显示在邮箱下一行
 function transitionOperation(account: Account): string {
   return [transitionTitle(account), transitionStep(account)].filter(Boolean).join(' · ')
 }
 
-// transitionText 返回账户后台操作、当前步骤与已用时间的完整文字
 function transitionText(account: Account): string {
   return [transitionOperation(account), transitionElapsed(account)].filter(Boolean).join(' · ')
 }
 
-// modelsAccountID 是模型对话框显示的账户，modelsTrigger 是打开它的按钮
 const modelsAccountID = ref('')
 const modelsTrigger = ref<HTMLElement | null>(null)
 const modelsAccount = computed(() =>
   props.accounts.find((account) => account.id === modelsAccountID.value),
 )
 
-// openModels 打开账户的模型对话框，关闭后焦点回到 event 所在的按钮
 function openModels(account: Account, event: MouseEvent): void {
   modelsTrigger.value = event.currentTarget as HTMLElement
   modelsAccountID.value = account.id
@@ -494,7 +459,82 @@ const egresses = computed(() =>
   ),
 )
 
-// visibleAccounts 是邮箱与备注检索以及账户属性筛选的交集
+type SortKey = 'name' | 'added' | 'state' | 'tier'
+
+const sortKeys: SortKey[] = ['name', 'added', 'state', 'tier']
+
+const sortLabels: Record<SortKey, TranslationKey> = {
+  name: 'accounts.sortName',
+  added: 'accounts.sortAdded',
+  state: 'accounts.sortState',
+  tier: 'accounts.sortTier',
+}
+
+const sortDirections: Record<SortKey, { asc: TranslationKey; desc: TranslationKey }> = {
+  name: { asc: 'accounts.sortNameAsc', desc: 'accounts.sortNameDesc' },
+  added: { asc: 'accounts.sortAddedAsc', desc: 'accounts.sortAddedDesc' },
+  state: { asc: 'accounts.sortStateAsc', desc: 'accounts.sortStateDesc' },
+  tier: { asc: 'accounts.sortTierAsc', desc: 'accounts.sortTierDesc' },
+}
+
+// tierRank 是按等级排序时各等级的先后，高等级在前（与后端 benefitTierPriority 顺序一致）
+const tierRank: Record<string, number> = { Ultra: 0, Pro: 1, Plus: 2, Free: 3 }
+
+// stateRank 是按状态排序时各状态的先后，需要用户处理的在前
+const stateRank: Record<DisplayAccountState, number> = {
+  auth_required: 0,
+  verification_required: 1,
+  restricted: 2,
+  unavailable: 3,
+  cooldown: 4,
+  disabled: 5,
+  busy: 6,
+  ready: 7,
+}
+
+const sort = ref<{ key: SortKey; descending: boolean }>(
+  readPreference(
+    'accounts.sort',
+    { key: 'name' as SortKey, descending: false },
+    (value) =>
+      typeof value === 'object' &&
+      value !== null &&
+      sortKeys.includes((value as { key?: SortKey }).key as SortKey) &&
+      typeof (value as { descending?: unknown }).descending === 'boolean',
+  ),
+)
+watch(sort, (value) => writePreference('accounts.sort', value), { deep: true })
+
+function accountAddedTime(account: Account): number {
+  if (!account.added_at) return 0
+  const parsed = Date.parse(account.added_at)
+  return Number.isNaN(parsed) ? 0 : parsed
+}
+
+function toggleSort(key: SortKey): void {
+  sort.value =
+    sort.value.key === key
+      ? { key, descending: !sort.value.descending }
+      : { key, descending: key === 'added' }
+}
+
+function sortDirectionKey(key: SortKey, descending: boolean): TranslationKey {
+  return descending ? sortDirections[key].desc : sortDirections[key].asc
+}
+
+function addedDateText(account: Account): string {
+  const timestamp = accountAddedTime(account)
+  if (timestamp === 0) return ''
+  return t('accounts.addedDate').replace(
+    '{date}',
+    new Date(timestamp).toLocaleDateString(locale.value, {
+      year: 'numeric',
+      month: 'numeric',
+      day: 'numeric',
+    }),
+  )
+}
+
 const visibleAccounts = computed(() => {
   const needle = search.value.trim().toLowerCase()
   return props.accounts.filter(
@@ -507,20 +547,48 @@ const visibleAccounts = computed(() => {
       (selectedEgress.value === '*' || account.egress === selectedEgress.value),
   )
 })
-// 账户列表每页 50 条，检索或筛选变化时回到第一页
+const sortedAccounts = computed(() => {
+  const { key, descending } = sort.value
+  const dir = descending ? -1 : 1
+  return [...visibleAccounts.value].sort((left, right) => {
+    if (key === 'added') {
+      const diff = accountAddedTime(left) - accountAddedTime(right)
+      return diff !== 0 ? diff * dir : left.label.localeCompare(right.label)
+    }
+    if (key === 'tier') {
+      const leftRank = tierRank[left.benefit_tier]
+      const rightRank = tierRank[right.benefit_tier]
+      if (leftRank === undefined && rightRank === undefined)
+        return left.label.localeCompare(right.label)
+      if (leftRank === undefined) return 1
+      if (rightRank === undefined) return -1
+      const diff = leftRank - rightRank
+      return diff !== 0 ? diff * dir : left.label.localeCompare(right.label)
+    }
+    if (key === 'state') {
+      const diff = stateRank[displayState(left)] - stateRank[displayState(right)]
+      return diff !== 0 ? diff * dir : left.label.localeCompare(right.label)
+    }
+    return left.label.localeCompare(right.label) * dir
+  })
+})
 const {
   page: accountPage,
   pages: accountPages,
   paged: pagedAccounts,
-} = usePaged(visibleAccounts, 50)
-watch([search, selectedState, selectedTier, selectedEgress], () => (accountPage.value = 1))
+} = usePaged(sortedAccounts, 50)
 const accountList = ref<HTMLElement>()
-// 翻页后列表回到顶部
+watch(
+  [search, selectedState, selectedTier, selectedEgress, sort],
+  () => {
+    accountPage.value = 1
+    accountList.value?.scrollTo({ top: 0 })
+  },
+  { deep: true },
+)
 watch(accountPage, () => accountList.value?.scrollTo({ top: 0 }))
 
-// selected 是勾选的账户
 const selected = reactive(new Set<string>())
-// selectedAccounts 是当前筛选结果中已勾选的账户
 const selectedAccounts = computed(() =>
   visibleAccounts.value.filter((account) => selected.has(account.id)),
 )
@@ -531,7 +599,6 @@ const allSelected = computed(
 )
 const someSelected = computed(() => selectedAccounts.value.length > 0 && !allSelected.value)
 
-// toggleAccountSelected 勾选或取消一个账户
 function toggleAccountSelected(accountID: string): void {
   if (selected.has(accountID)) selected.delete(accountID)
   else selected.add(accountID)
@@ -545,18 +612,15 @@ function toggleRowSelected(account: Account, event: MouseEvent): void {
   toggleAccountSelected(account.id)
 }
 
-// toggleAllSelected 勾选当前筛选结果中的全部账户，已全部勾选时取消
 function toggleAllSelected(): void {
   if (allSelected.value) for (const account of visibleAccounts.value) selected.delete(account.id)
   else for (const account of visibleAccounts.value) selected.add(account.id)
 }
 
-// bulkDisabled 判断所选账户是否全部已处于目标启用状态
 function bulkDisabled(enabled: boolean): boolean {
   return selectedAccounts.value.every((account) => account.enabled === enabled)
 }
 
-// bulkSetEnabled 启用或停用所选账户中状态不同的账户，结束后提示成功与失败的数量并清空选择
 async function bulkSetEnabled(enabled: boolean): Promise<void> {
   const targets = selectedAccounts.value.filter((account) => account.enabled !== enabled)
   selected.clear()
@@ -574,13 +638,11 @@ async function bulkSetEnabled(enabled: boolean): Promise<void> {
   )
 }
 
-// bulkRefresh 按并发限制刷新所选的启用账户并清空选择
 function bulkRefresh(): void {
   void refreshAccounts(selectedAccounts.value.filter((account) => account.enabled))
   selected.clear()
 }
 
-// bulkDelete 把所选账户交给可撤销的删除并清空选择
 function bulkDelete(): void {
   emit('delete', [...selectedAccounts.value])
   selected.clear()
@@ -596,9 +658,10 @@ const reason = ref<{
   syncError?: string | undefined
 } | null>(null)
 
-// accountSummary 把账户等级、出口、语言、时区与原电脑最近续签的时间合成一行
 function accountSummary(account: Account): string {
+  const joined = sort.value.key === 'added' ? addedDateText(account) : ''
   return [
+    ...(joined ? [joined] : []),
     account.benefit_tier === 'Unknown' ? t('accounts.tierUnknown') : account.benefit_tier,
     account.egress ? maskedProxy(account.egress) : t('accounts.direct'),
     account.locale,
@@ -620,12 +683,10 @@ function accountSummary(account: Account): string {
   ].join(' · ')
 }
 
-// actionError 将账户写操作错误发送到全局通知
 function actionError(error: unknown): void {
   emit('notice', errorText(error), 'error')
 }
 
-// runAction 以 key 占用 pendingAction 执行账户操作，出错时发送通知，结束时释放 pendingAction
 async function runAction(key: string, action: () => Promise<void>): Promise<void> {
   pendingAction.value = key
   try {
@@ -641,18 +702,15 @@ async function runAction(key: string, action: () => Promise<void>): Promise<void
 let addMenuTrigger: HTMLElement | null = null
 let modalTrigger: HTMLElement | null = null
 
-// rememberAddTrigger 记录触发添加账户菜单的按钮
 function rememberAddTrigger(event: Event): void {
   if (event.currentTarget instanceof HTMLElement) addMenuTrigger = event.currentTarget
 }
 
-// openEmptyAddMenu 从空态“添加账户”按钮打开添加菜单并记下触发按钮
 function openEmptyAddMenu(event: MouseEvent): void {
   rememberAddTrigger(event)
   addMenuOpen.value = true
 }
 
-// anyModalOpen 表示六个自写账户弹窗中任一处于打开状态
 function anyModalOpen(): boolean {
   return (
     showEditor.value ||
@@ -673,7 +731,7 @@ function captureAddModalTrigger(): void {
   }
 }
 
-// restoreModalFocus 在自写弹窗全部关闭后把焦点放回触发按钮
+// restoreModalFocus 仅在全部自写弹窗关闭后恢复焦点，弹窗间直接切换时不归还
 function restoreModalFocus(event: Event): void {
   if (anyModalOpen()) {
     event.preventDefault()
@@ -704,10 +762,8 @@ function beginEdit(account: Account, event?: MouseEvent): void {
   showEditor.value = true
 }
 
-// overlayPressed 是按下时直接落在遮罩上的遮罩元素，在对话框内按下时为 null
 let overlayPressed: EventTarget | null = null
 
-// pressOverlay 记下这次按下是否直接落在遮罩上
 function pressOverlay(event: PointerEvent): void {
   overlayPressed = event.target === event.currentTarget ? event.currentTarget : null
 }
@@ -756,12 +812,10 @@ function closeBrowserLogin(): void {
   showBrowserLogin.value = false
 }
 
-// camoufoxPercent 与 camoufoxSize 是浏览器登录任务行显示的 Camoufox 下载进度
 const { percent: camoufoxPercent, sizeText: camoufoxSize } = useDownloadProgress(
   () => props.camoufox,
 )
 
-// taskStatus 返回任务第二行的状态文字：等待 Camoufox 下载时为下载进度，进行中为当前步骤与已用时间
 function taskStatus(task: AccountTask): string {
   if (waitsForCamoufox(task, props.camoufox)) {
     if (!camoufoxSize.value) return t('accounts.downloadingBrowser')
@@ -776,7 +830,6 @@ function taskStatus(task: AccountTask): string {
 // listedTasks 是任务列表显示的账户任务，刷新任务的进度显示在刷新全部按钮与账户行
 const listedTasks = computed(() => props.tasks.filter((task) => task.kind !== 'refresh'))
 
-// taskTitles 是各类账户任务的标题
 const taskTitles: Record<AccountTask['kind'], TranslationKey> = {
   login: 'accounts.browserLogin',
   relogin: 'common.relogin',
@@ -795,7 +848,6 @@ const taskStates: Record<AccountTaskItem['state'], TranslationKey> = {
   failed: 'accounts.taskFailed',
 }
 
-// taskSteps 是任务中处理中的账户各步骤的文字
 const taskSteps: Record<NonNullable<AccountTaskItem['step']>, TranslationKey> = {
   login: 'accounts.liveWaiting',
   reading: 'accounts.taskReading',
@@ -805,27 +857,22 @@ const taskSteps: Record<NonNullable<AccountTaskItem['step']>, TranslationKey> = 
   verify: 'accounts.liveVerifying',
 }
 
-// taskStep 返回任务中处理中的账户当前步骤的文字，没有步骤时为空串
 function taskStep(item: AccountTaskItem): string {
   return item.step === undefined ? '' : t(taskSteps[item.step])
 }
 
-// taskElapsed 返回任务的已用时间
 function taskElapsed(task: AccountTask): string {
   return elapsedSince(serverTime(task.started_at))
 }
 
-// taskFinished 返回任务中已结束的账户数
 function taskFinished(task: AccountTask): number {
   return task.items.filter((item) => item.state === 'done' || item.state === 'failed').length
 }
 
-// taskError 返回任务中一个账户的失败原因，错误码按当前语言显示
 function taskError(item: AccountTaskItem): string {
   return errorText(new ApiError(item.error ?? '', 0, item.code ?? ''))
 }
 
-// showTaskError 在悬窗中显示任务中一个账户的失败原因
 function showTaskError(task: AccountTask, item: AccountTaskItem): void {
   reason.value = {
     title: item.label || t(taskTitles[task.kind]),
@@ -843,7 +890,6 @@ async function dismissTask(task: AccountTask): Promise<void> {
   }
 }
 
-// downloadingRelogins 是重新登录正在等待 Camoufox 下载的账户，账户行显示下载进度
 const downloadingRelogins = computed(
   () =>
     new Set(
@@ -853,7 +899,6 @@ const downloadingRelogins = computed(
     ),
 )
 
-// downloadingVerifications 是账户验证正在等待 Camoufox 下载的账户，账户行显示下载进度
 const downloadingVerifications = computed(
   () =>
     new Set(
@@ -863,7 +908,6 @@ const downloadingVerifications = computed(
     ),
 )
 
-// reloggingAccounts 是有进行中重新登录任务的账户
 const reloggingAccounts = computed(
   () =>
     new Set(
@@ -873,7 +917,6 @@ const reloggingAccounts = computed(
     ),
 )
 
-// verifyingAccounts 是有进行中账户验证任务的账户
 const verifyingAccounts = computed(
   () =>
     new Set(
@@ -891,7 +934,6 @@ watch(
   },
 )
 
-// viewerTaskID 是页内登录窗口显示的登录任务，为空时登录窗口关闭
 const viewerTaskID = ref('')
 const viewerTask = computed(() => props.tasks.find((task) => task.id === viewerTaskID.value))
 
@@ -900,31 +942,26 @@ watch(viewerTask, (task) => {
   if (task === undefined || task.state === 'done') viewerTaskID.value = ''
 })
 
-// newViewID 生成登录窗口 ID
 function newViewID(): string {
   return Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) =>
     byte.toString(16).padStart(2, '0'),
   ).join('')
 }
 
-// openViewer 在登录任务带登录窗口 ID 时打开页内登录窗口
 function openViewer(task: AccountTask): void {
   if (task.view) viewerTaskID.value = task.id
 }
 
-// cancelViewerTask 关闭登录窗口并取消它显示的登录
 function cancelViewerTask(): void {
   void dismissTask(viewerTask.value!)
   viewerTaskID.value = ''
 }
 
-// viewerUnavailable 在登录窗口无法连接时取消登录
 function viewerUnavailable(): void {
   cancelViewerTask()
   emit('notice', t('accounts.liveUnavailable'), 'error')
 }
 
-// beginBrowserLogin 在账户任务中启动浏览器登录并关闭登录设置
 function beginBrowserLogin(): Promise<void> {
   return runAction('browser-login', async () => {
     openViewer(await api.createAccount({ ...accountEnvironment }, newViewID()))
@@ -932,7 +969,6 @@ function beginBrowserLogin(): Promise<void> {
   })
 }
 
-// showPairing 显示配对令牌，并在它到期时换新
 function showPairing(token: PairingToken): void {
   pairing.value = token
   window.clearTimeout(pairingTimer)
@@ -942,7 +978,6 @@ function showPairing(token: PairingToken): void {
   )
 }
 
-// loadPairing 读取仍在有效期内的配对令牌，没有时生成新令牌，结果与错误显示在对话框内
 async function loadPairing(): Promise<void> {
   const sequence = ++pairingLoadSeq
   window.clearTimeout(pairingTimer)
@@ -965,7 +1000,6 @@ async function loadPairing(): Promise<void> {
   }
 }
 
-// openPairing 立即打开远程添加对话框并在框内加载配对令牌
 function openPairing(): void {
   captureAddModalTrigger()
   showPairingDialog.value = true
@@ -980,7 +1014,6 @@ function renewPairing(): Promise<void> {
   })
 }
 
-// closePairing 关闭远程添加并停止令牌换新
 function closePairing(): void {
   pairingLoadSeq++
   window.clearTimeout(pairingTimer)
@@ -990,10 +1023,8 @@ function closePairing(): void {
   pairing.value = null
 }
 
-// copyPairingTimer 是远程添加复制提示的恢复定时器
 let copyPairingTimer: number | undefined
 
-// copyPairing 复制配对命令
 async function copyPairing(): Promise<void> {
   if (!(await copyText(pairingCommand.value))) return
   copiedPairing.value = true
@@ -1001,7 +1032,6 @@ async function copyPairing(): Promise<void> {
   copyPairingTimer = window.setTimeout(() => (copiedPairing.value = false), 1200)
 }
 
-// clearFilters 清空搜索关键词与全部账户筛选下拉
 function clearFilters(): void {
   search.value = ''
   selectedState.value = ''
@@ -1009,7 +1039,6 @@ function clearFilters(): void {
   selectedEgress.value = '*'
 }
 
-// loadChromeProfiles 读取本机可导入的 Chrome 账户，结果与错误显示在对话框内
 async function loadChromeProfiles(): Promise<void> {
   const sequence = ++chromeLoadSeq
   chromeProfiles.value = []
@@ -1029,7 +1058,6 @@ async function loadChromeProfiles(): Promise<void> {
   }
 }
 
-// openChromeImport 立即打开 Chrome 导入对话框并在框内加载账户列表
 function openChromeImport(): void {
   captureAddModalTrigger()
   showChromeImport.value = true
@@ -1052,7 +1080,6 @@ function closeChromeImport(): void {
   selectedChromeProfiles.value = []
 }
 
-// importChromeAccounts 在账户任务中导入选中的 Chrome 账户并关闭对话框
 function importChromeAccounts(): Promise<void> {
   return runAction('chrome-import', async () => {
     const chosen = new Set(selectedChromeProfiles.value)
@@ -1067,7 +1094,6 @@ function importChromeAccounts(): Promise<void> {
   })
 }
 
-// openCookieImport 提交等待中的删除后打开粘贴 Cookie 对话框
 async function openCookieImport(): Promise<void> {
   captureAddModalTrigger()
   await commitDelete()
@@ -1082,7 +1108,6 @@ function closeCookieImport(): void {
   cookieFiles.value = []
 }
 
-// resetCookieDiscovery 清除识别结果并丢弃等待中与进行中的识别
 function resetCookieDiscovery(): void {
   cookieDiscovery++
   window.clearTimeout(cookieDiscoveryTimer)
@@ -1093,18 +1118,15 @@ function resetCookieDiscovery(): void {
   resetCookieFilter()
 }
 
-// scheduleCookieDiscovery 在粘贴或输入停顿后识别 Cookie
 function scheduleCookieDiscovery(): void {
   resetCookieDiscovery()
   cookieDiscoveryTimer = window.setTimeout(() => void discoverCookieAccounts(), 400)
 }
 
-// cookieSources 返回待识别的 Cookie：选择的各个文件，没有选择文件时为粘贴的文本
 function cookieSources(): { name: string; text: string }[] {
   return cookieFiles.value.length > 0 ? cookieFiles.value : [{ name: '', text: cookieText.value }]
 }
 
-// readCookieFiles 读取选择的 Cookie 文件并识别其中的账户
 async function readCookieFiles(event: Event): Promise<void> {
   const input = event.target as HTMLInputElement
   cookieFiles.value = await Promise.all(
@@ -1114,13 +1136,11 @@ async function readCookieFiles(event: Event): Promise<void> {
   void discoverCookieAccounts()
 }
 
-// clearCookieFiles 取消选择的文件，改为粘贴
 function clearCookieFiles(): void {
   cookieFiles.value = []
   scheduleCookieDiscovery()
 }
 
-// discoverCookieAccounts 逐个识别 Cookie 来源中各会话登录的账户，默认勾选尚未导入的账户（全部已导入时勾选全部以直接更新 Cookie），失败原因显示在对话框中
 async function discoverCookieAccounts(): Promise<void> {
   resetCookieDiscovery()
   const sequence = cookieDiscovery
@@ -1128,7 +1148,6 @@ async function discoverCookieAccounts(): Promise<void> {
   if (sources.every((source) => source.text.trim() === '')) return
   cookieLookupStartedAt.value = Date.now()
   discoveringCookies.value = true
-  // failed 是出错时正在识别的文件名
   let failed = ''
   try {
     const found: CookieCandidate[] = []
@@ -1152,17 +1171,15 @@ async function discoverCookieAccounts(): Promise<void> {
   }
 }
 
-// cookieKey 是候选账户在勾选列表中的标识：Cookie 来源序号与会话序号
 function cookieKey(candidate: CookieCandidate): string {
   return `${candidate.source}:${candidate.auth_user}`
 }
 
-// importableCookieCandidates 是没有服务受限、可以勾选的候选账户
 const importableCookieCandidates = computed(() =>
   cookieCandidates.value.filter((item) => item.restricted === ''),
 )
 
-// defaultCookieUsers 是默认勾选的候选账户：有未导入或需要重新登录的账户时为这些账户，否则为全部可导入的候选账户
+// defaultCookieUsers 优先默认勾选未导入或需重新登录的账户，全部已导入时全选以便直接更新 Cookie
 const defaultCookieUsers = computed(() => {
   const unimported = importableCookieCandidates.value
     .filter((item) => !item.imported || item.sign_in_required)
@@ -1209,10 +1226,8 @@ const {
   selectable: (item) => item.email !== '' && item.error === '' && item.restricted === '',
 })
 
-// pasteSteps 是粘贴 Cookie 的操作步骤
 const pasteSteps: TranslationKey[] = ['accounts.pasteStep1', 'accounts.pasteStep2']
 
-// openBrowserImport 打开指纹浏览器导入并查找本机调试浏览器
 async function openBrowserImport(): Promise<void> {
   captureAddModalTrigger()
   await commitDelete()
@@ -1224,7 +1239,6 @@ function browserKey(browser: CookieBrowser): string {
   return `${browser.address}#${browser.auth_user}`
 }
 
-// browserSummary 返回浏览器条目第二行：未登录提示、读取错误或浏览器名、地址与 u/N
 function browserSummary(browser: CookieBrowser): string {
   if (browser.signed_out) return t('accounts.browserSignedOut')
   return (
@@ -1239,7 +1253,6 @@ function browserSummary(browser: CookieBrowser): string {
   )
 }
 
-// scanBrowsers 查找本机调试浏览器并经对话框里的代理识别账户，默认勾选可导入的账户
 async function scanBrowsers(): Promise<void> {
   browserLookupStartedAt.value = Date.now()
   scanningBrowsers.value = true
@@ -1269,13 +1282,12 @@ function closeBrowserImport(): void {
   resetBrowserFilter()
 }
 
-// switchToCookiePaste 关闭指纹浏览器导入并打开粘贴 Cookie
 function switchToCookiePaste(): void {
   closeBrowserImport()
   void openCookieImport()
 }
 
-// importBrowserAccounts 在账户任务中导入勾选的调试浏览器账户并关闭对话框，语言与时区按出口位置填写
+// importBrowserAccounts 仅传入代理，语言与时区留空按出口位置填写
 function importBrowserAccounts(): Promise<void> {
   return runAction('browser-import', async () => {
     const chosen = new Set(selectedBrowsers.value)
@@ -1297,7 +1309,7 @@ function importBrowserAccounts(): Promise<void> {
   })
 }
 
-// addMethods 是“添加账户”菜单中的导入方式，顺序按常用程度；服务所在平台不能从 Chrome 导入时该项不可选并说明原因
+// addMethods 按常用程度排列添加账户的导入方式
 const addMethods = computed<
   {
     label: TranslationKey
@@ -1365,7 +1377,6 @@ async function importCookieAccounts(): Promise<void> {
   })
 }
 
-// reasonCopy 是原因对话框复制的文字：状态原因与目录同步失败的原因
 const reasonCopy = computed(() =>
   [reason.value?.text, reason.value?.syncError].filter(Boolean).join('\n\n'),
 )
@@ -1378,10 +1389,8 @@ const savingText = computed(() => {
     : ''
 })
 
-// saveController 中止进行中的编辑保存，关闭编辑对话框时使用
 let saveController: AbortController | undefined
 
-// saveAccount 保存已有账户配置并刷新产品数据，保存期间关闭对话框会中止保存
 async function saveAccount(): Promise<void> {
   pendingAction.value = `edit:${editingAccountID.value}`
   const controller = new AbortController()
@@ -1400,7 +1409,6 @@ async function saveAccount(): Promise<void> {
   }
 }
 
-// updateEnabled 保存账户是否参与请求
 async function updateEnabled(account: Account, enabled: boolean): Promise<void> {
   toggling.add(account.id)
   try {
@@ -1430,7 +1438,6 @@ async function changeState(account: Account, state: 'ready' | 'disabled'): Promi
   }
 }
 
-// loginAccount 在账户任务中打开浏览器重新登录账户
 function loginAccount(account: Account): Promise<void> {
   return runAction(`login:${account.id}`, async () => {
     openViewer(await api.loginAccount(account.id, newViewID()))
@@ -1444,7 +1451,6 @@ function verifyAccount(account: Account): Promise<void> {
   })
 }
 
-// refreshNotice 返回刷新结果提示：账户仍为服务受限时只写这一点，由服务受限变为就绪时写明已解除，其余写出权益与模型数的变化，previous 为刷新前的状态
 function refreshNotice(result: AccountRefresh, previous: Account['state']): string {
   const state = result.account.state
   if (state === 'restricted') {
@@ -1460,7 +1466,6 @@ function refreshNotice(result: AccountRefresh, previous: Account['state']): stri
     .replace('{models}', change(String(result.previous_models), String(result.models)))
 }
 
-// refreshOne 读取一个账户的权益与模型目录，完成后立即更新该行，失败原因记在该行
 async function refreshOne(id: string): Promise<AccountRefresh> {
   refreshingOne.add(id)
   refreshErrors.delete(id)
@@ -1491,7 +1496,6 @@ async function refreshAccount(account: Account): Promise<void> {
   }
 }
 
-// refreshAccounts 把 accounts 中尚未在刷新或排队的账户交给服务端的刷新任务
 async function refreshAccounts(accounts: Account[]): Promise<void> {
   const ids = accounts
     .map((account) => account.id)
@@ -1506,10 +1510,10 @@ async function refreshAccounts(accounts: Account[]): Promise<void> {
   }
 }
 
-// finishedRefreshes 是已提示结果的刷新任务
+// finishedRefreshes 去重已提示结果的刷新任务，避免关闭前重复弹通知
 const finishedRefreshes = new Set<string>()
 
-// 刷新任务送达后由任务接管已提交的账户；账户开始刷新或刷新成功时清除该行上次的失败原因，失败时记下原因；任务结束后提示成功与失败的数量并关闭任务
+// 服务端刷新任务经事件流送达后清除本地 submitted 占位，同步各行错误并在任务结束时通知并关闭
 watch(
   () => props.tasks.filter((task) => task.kind === 'refresh'),
   (tasks) => {
@@ -1870,8 +1874,10 @@ watch(
         v-else
         class="flex min-h-0 flex-1 flex-col overflow-hidden rounded-lg border border-line bg-panel max-md:max-h-[70vh] max-md:shrink-0 max-md:basis-auto"
       >
-        <div class="flex min-h-10 items-center gap-3 border-b border-line px-4 py-1.5 text-xs">
-          <label class="flex cursor-pointer items-center gap-3">
+        <div
+          class="flex min-h-10 flex-wrap items-center gap-x-3 gap-y-1.5 border-b border-line px-4 py-1.5 text-xs"
+        >
+          <label class="flex shrink-0 cursor-pointer items-center gap-3">
             <input
               class="h-4 w-4 shrink-0 accent-blue-600"
               type="checkbox"
@@ -1880,7 +1886,7 @@ watch(
               :aria-label="t('accounts.selectAllRows')"
               @change="toggleAllSelected"
             />
-            <span class="text-gray-400 tabular-nums">{{
+            <span class="whitespace-nowrap text-gray-400 tabular-nums">{{
               selectedAccounts.length > 0
                 ? t('accounts.selectedCount').replace('{count}', String(selectedAccounts.length))
                 : t(
@@ -1936,6 +1942,48 @@ watch(
               </DropdownMenuContent>
             </DropdownMenuPortal>
           </DropdownMenuRoot>
+          <div class="ml-auto flex flex-wrap items-center gap-x-3 gap-y-1">
+            <span id="account-sort-label" class="whitespace-nowrap text-gray-500">{{
+              t('accounts.sort')
+            }}</span>
+            <span class="h-3 w-px bg-line" aria-hidden="true" />
+            <div
+              role="group"
+              aria-labelledby="account-sort-label"
+              class="flex flex-wrap items-center gap-x-3 gap-y-1"
+            >
+              <button
+                v-for="key in sortKeys"
+                :key="key"
+                v-tooltip="
+                  sort.key === key
+                    ? t('accounts.sortClickAgain').replace(
+                        '{direction}',
+                        t(sortDirectionKey(key, !sort.descending)),
+                      )
+                    : t(sortDirectionKey(key, key === 'added'))
+                "
+                type="button"
+                class="inline-flex items-center gap-1 whitespace-nowrap transition-colors hover:text-gray-200"
+                :class="sort.key === key ? 'text-gray-200' : 'text-gray-500'"
+                :aria-pressed="sort.key === key"
+                :aria-label="
+                  sort.key === key
+                    ? `${t(sortLabels[key])} · ${t(sortDirectionKey(key, sort.descending))}`
+                    : t(sortLabels[key])
+                "
+                @click="toggleSort(key)"
+              >
+                {{ t(sortLabels[key]) }}
+                <UiIcon
+                  v-if="sort.key === key"
+                  name="chevronDown"
+                  :size="11"
+                  :class="sort.descending ? '' : 'rotate-180'"
+                />
+              </button>
+            </div>
+          </div>
         </div>
         <div
           ref="accountList"

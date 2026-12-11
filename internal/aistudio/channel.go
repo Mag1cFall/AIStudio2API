@@ -72,7 +72,6 @@ func (p *AccountPool) SetAccountOrder(accountIDs []string) {
 	p.notifyLocked()
 }
 
-// apiKeyContextKey 是请求上下文中所用 API key 的键
 type apiKeyContextKey struct{}
 
 // ContextWithAPIKey 返回带有请求所用 API key 的上下文，账户池只在该 key 绑定的账户中选号
@@ -86,7 +85,6 @@ func APIKeyFromContext(ctx context.Context) string {
 	return key
 }
 
-// accountContextKey 是请求上下文中指定账户的键
 type accountContextKey struct{}
 
 // ContextWithAccount 返回带有请求指定账户的上下文，账户池只用该账户
@@ -100,7 +98,6 @@ func contextAccount(ctx context.Context) string {
 	return accountID
 }
 
-// accountScopeContextKey 是请求准入时 API key 账户范围快照的键
 type accountScopeContextKey struct{}
 
 // ContextWithAccountScope 返回带有准入时账户范围快照的上下文，密钥热更新后在途请求不会超出该范围
@@ -108,7 +105,8 @@ func ContextWithAccountScope(ctx context.Context, accountIDs []string) context.C
 	return context.WithValue(ctx, accountScopeContextKey{}, append([]string{}, accountIDs...))
 }
 
-// ContextWithSelectionScope 返回带有 source 中所用 API key、准入账户范围快照与指定账户的 ctx，供跨请求的操作沿用发起请求的选号范围
+// ContextWithSelectionScope 将 source 中的 API key、准入账户范围快照与指定账户复制到 ctx
+// 供跨请求或后台操作沿用发起请求时的选号范围
 func ContextWithSelectionScope(ctx, source context.Context) context.Context {
 	if key, ok := source.Value(apiKeyContextKey{}).(string); ok {
 		ctx = ContextWithAPIKey(ctx, key)
@@ -141,7 +139,8 @@ func (p *AccountPool) SetGenerateContentAccounts(accountIDs []string) {
 	p.generateContentAccounts = accounts
 }
 
-// SetBuildChatAccounts 设置专用于 -build 对话模型的账户：-build 模型只在这些账户上自动选号，其余模型不在这些账户上自动选号；号池中没有其中任何账户时不区分
+// SetBuildChatAccounts 设置专用于 -build 对话模型的账户（-build 与其余模型自动选号互斥）
+// 号池中不存在任何已配置的专用账户时不作区分
 func (p *AccountPool) SetBuildChatAccounts(accountIDs []string) {
 	accounts := make(map[string]bool, len(accountIDs))
 	for _, accountID := range accountIDs {
@@ -153,7 +152,8 @@ func (p *AccountPool) SetBuildChatAccounts(accountIDs []string) {
 	p.notifyLocked()
 }
 
-// routeFor 返回模型选路 route 在租约账户上的实际选路：账户设为改走 GenerateContent 时，被迁移到任务接口的模型（后台任务的模型目标）改走 GenerateContent
+// routeFor 返回 route 在租约账户上的实际选路
+// 账户配置为改走 GenerateContent 时，将任务接口的模型目标切回 GenerateContent
 func (l *AccountLease) routeFor(route InteractionRouting) InteractionRouting {
 	if !route.IsModel() || !route.IsTask() {
 		return route
@@ -191,7 +191,6 @@ func (p *AccountPool) apiKeyScope(ctx context.Context) (bool, map[string]struct{
 	return true, accountSet(scope)
 }
 
-// accountSet 把账户 ID 切片去空白后转为集合
 func accountSet(accountIDs []string) map[string]struct{} {
 	allowed := make(map[string]struct{}, len(accountIDs))
 	for _, accountID := range accountIDs {
@@ -202,7 +201,6 @@ func accountSet(accountIDs []string) map[string]struct{} {
 	return allowed
 }
 
-// accountAllowed 返回账户是否在允许集合中
 func accountAllowed(allowed map[string]struct{}, accountID string) bool {
 	_, ok := allowed[accountID]
 	return ok
@@ -227,7 +225,8 @@ func (p *AccountPool) ScopedSelection(ctx context.Context, selection AccountSele
 	return selection
 }
 
-// modelScopeLocked 返回模型自动选号可用的账户 ID：MODEL_ACCOUNTS 的绑定再按号池中现有的 -build 专用账户取舍，两者都没有时 bound 为 false，调用方持有 p.mu
+// modelScopeLocked 返回模型自动选号允许的账户 ID，调用方持有 p.mu
+// 按 MODEL_ACCOUNTS 与号池现有 -build 专用账户综合筛选，均未限定时 bound 为 false
 func (p *AccountPool) modelScopeLocked(modelID string) (scope []string, bound bool) {
 	modelID = strings.TrimPrefix(strings.TrimSpace(modelID), "models/")
 	scope, bound = p.modelAccounts[modelID]
@@ -292,6 +291,7 @@ func (l *AccountLease) CooldownScope(scope string) string {
 	return ChannelCooldownScope(l.Channel(), scope)
 }
 
+// channelEnabledLocked 判断通道是否启用（ChannelAssistant 恒启用），调用方持有 p.mu
 func (p *AccountPool) channelEnabledLocked(channel Channel) bool {
 	if channel == ChannelAssistant {
 		return true
@@ -302,6 +302,7 @@ func (p *AccountPool) channelEnabledLocked(channel Channel) bool {
 	return slices.Contains(p.channels, channel)
 }
 
+// enabledChannelsLocked 返回当前启用的通道列表（未配置时默认仅 Playground），调用方持有 p.mu
 func (p *AccountPool) enabledChannelsLocked() []Channel {
 	if len(p.channels) == 0 {
 		return []Channel{ChannelPlayground}
@@ -325,7 +326,7 @@ func buildMethodSelection(selection AccountSelection) bool {
 		strings.TrimSpace(selection.Capability) == "" && !selection.PlaygroundOnly
 }
 
-// selectionChannelsLocked 返回选择可使用的通道顺序，优先通道排在首位，限定通道的模型只使用该通道
+// selectionChannelsLocked 返回选择可用的通道顺序（优先通道在前、限定通道只用该通道），调用方持有 p.mu
 func (p *AccountPool) selectionChannelsLocked(selection AccountSelection) []Channel {
 	if p.assistantSelectionLocked(selection) {
 		return []Channel{ChannelAssistant}
@@ -365,7 +366,7 @@ func (p *AccountPool) selectionChannelsLocked(selection AccountSelection) []Chan
 	return ordered
 }
 
-// preferredChannelOpenLocked 判断账户的优先通道支持选择且未冷却
+// preferredChannelOpenLocked 判断账户优先通道支持选择且未冷却，调用方持有 p.mu
 func (p *AccountPool) preferredChannelOpenLocked(account *Account, selection AccountSelection, now time.Time) bool {
 	preferred := selection.PreferredChannel
 	if preferred == "" || !slices.Contains(p.selectionChannelsLocked(selection), preferred) ||
@@ -376,7 +377,7 @@ func (p *AccountPool) preferredChannelOpenLocked(account *Account, selection Acc
 	return !cooling
 }
 
-// channelSupportsLocked 判断账户的通道目录是否支持选择
+// channelSupportsLocked 判断账户的指定通道目录是否支持选择，调用方持有 p.mu
 func (p *AccountPool) channelSupportsLocked(account *Account, channel Channel, selection AccountSelection) bool {
 	if strings.TrimSpace(selection.ModelID) == "" {
 		return channel == ChannelPlayground
@@ -401,12 +402,12 @@ func (p *AccountPool) channelSupportsLocked(account *Account, channel Channel, s
 	}
 }
 
-// accountSupportsAnyChannelLocked 判断账户至少有一个通道支持选择
+// accountSupportsAnyChannelLocked 判断账户至少有一个可用通道支持选择，调用方持有 p.mu
 func (p *AccountPool) accountSupportsAnyChannelLocked(account *Account, selection AccountSelection) bool {
 	return p.accountSupportsChannelsLocked(account, p.selectionChannelsLocked(selection), selection)
 }
 
-// accountSupportsChannelsLocked 判断账户在 channels 中至少有一个通道支持选择
+// accountSupportsChannelsLocked 判断账户在 channels 中至少有一个通道支持选择，调用方持有 p.mu
 func (p *AccountPool) accountSupportsChannelsLocked(account *Account, channels []Channel, selection AccountSelection) bool {
 	for _, channel := range channels {
 		if p.channelSupportsLocked(account, channel, selection) {
@@ -416,7 +417,7 @@ func (p *AccountPool) accountSupportsChannelsLocked(account *Account, channels [
 	return false
 }
 
-// accountChannelCooldownLocked 返回账户全部支持通道都冷却时最早恢复的冷却
+// accountChannelCooldownLocked 返回账户全部支持通道均冷却时最早恢复的冷却，调用方持有 p.mu
 func (p *AccountPool) accountChannelCooldownLocked(account *Account, selection AccountSelection, now time.Time) (CooldownState, bool) {
 	scope := selectionAccessScope(selection)
 	var earliest CooldownState
@@ -435,7 +436,8 @@ func (p *AccountPool) accountChannelCooldownLocked(account *Account, selection A
 	return earliest, !earliest.Until.IsZero()
 }
 
-// channelCandidatesLocked 按 indices 的账户顺序与通道顺序展开候选，轮询策略按最近使用时间最久优先排列
+// channelCandidatesLocked 按 indices 与通道顺序展开候选，调用方持有 p.mu
+// round-robin 策略按作用域内 (账户, 通道) 最近使用时间最久者优先排序
 func (p *AccountPool) channelCandidatesLocked(indices []int, selection AccountSelection) []channelCandidate {
 	channels := p.selectionChannelsLocked(selection)
 	candidates := make([]channelCandidate, 0, len(indices)*len(channels))
@@ -483,12 +485,12 @@ func (p *AccountPool) assistantSelectionLocked(selection AccountSelection) bool 
 	return selection.Method == "generateContent" && p.assistantModelLocked(selection.ModelID)
 }
 
-// assistantBusyLocked 判断账户正在为 -build 生成选择运行另一个写代码助手生成，同一账户同时只运行一个
+// assistantBusyLocked 判断账户是否正在运行另一轮 -build 生成（同账户串行），调用方持有 p.mu
 func (p *AccountPool) assistantBusyLocked(account *Account, selection AccountSelection) bool {
 	return account.assistantBusy && p.assistantSelectionLocked(selection)
 }
 
-// modelCapabilityLocked 返回目录中首个同 ID 模型的能力标记
+// modelCapabilityLocked 返回目录中首个同 ID 模型的能力标记，调用方持有 p.mu
 func (p *AccountPool) modelCapabilityLocked(modelID string, capability string) bool {
 	modelID = strings.TrimPrefix(strings.TrimSpace(modelID), "models/")
 	if modelID == "" {
@@ -504,7 +506,7 @@ func (p *AccountPool) modelCapabilityLocked(modelID string, capability string) b
 	return false
 }
 
-// buildSupportsModelLocked 判断账户 Build 目录可经生成请求调用模型，anyTier 为 true 时不检查账户权益
+// buildSupportsModelLocked 判断账户 Build 目录可经生成调用模型，anyTier 为 true 时忽略权益，调用方持有 p.mu
 func (p *AccountPool) buildSupportsModelLocked(account *Account, modelID string, anyTier bool) bool {
 	modelID = strings.TrimPrefix(strings.TrimSpace(modelID), "models/")
 	found := false
@@ -548,7 +550,7 @@ func buildCatalogHasMethod(account *Account, modelID string, method string) bool
 	return slices.ContainsFunc(account.buildModels, func(model Model) bool { return model.ID == modelID && hasMethod(model, method) })
 }
 
-// buildSupportsMethodLocked 判断账户 Build 目录可经 embedding 或实时方法调用 Playground 目录没有的模型
+// buildSupportsMethodLocked 判断账户 Build 目录可经指定方法调用 Playground 缺失的模型，调用方持有 p.mu
 func (p *AccountPool) buildSupportsMethodLocked(account *Account, modelID string, method string) bool {
 	modelID = strings.TrimPrefix(strings.TrimSpace(modelID), "models/")
 	if p.hasPlaygroundModelLocked(modelID) {
@@ -577,7 +579,7 @@ func buildPublicMethods(model Model) []string {
 	return methods
 }
 
-// buildOnlyModelsLocked 返回启用账户 Build 目录中 Playground 目录没有的可生成、embedding 与实时模型
+// buildOnlyModelsLocked 返回启用账户 Build 目录中 Playground 缺失的可服务模型，调用方持有 p.mu
 func (p *AccountPool) buildOnlyModelsLocked() []Model {
 	if !p.channelEnabledLocked(ChannelBuild) {
 		return nil
@@ -608,6 +610,7 @@ func (p *AccountPool) buildOnlyModelsLocked() []Model {
 	return models
 }
 
+// hasPlaygroundModelLocked 判断任意账户的 Playground 目录是否含 modelID，调用方持有 p.mu
 func (p *AccountPool) hasPlaygroundModelLocked(modelID string) bool {
 	for _, account := range p.accounts {
 		for _, model := range account.Models {
@@ -651,6 +654,7 @@ func (p *AccountPool) OutputContinuationRounds(modelID string, maxOutputTokens *
 	return 1
 }
 
+// hasBuildModelLocked 判断启用 Build 通道下是否存在可服务的 Build 模型，调用方持有 p.mu
 func (p *AccountPool) hasBuildModelLocked(modelID string, method string) bool {
 	if !p.channelEnabledLocked(ChannelBuild) {
 		return false
@@ -697,18 +701,24 @@ func preferredSelectionMethod(current string, methods []string) string {
 	return current
 }
 
-// callableModelsLocked 返回 targets 中各账户按选号的同一判定可以调用的模型 ID，按 ID 排序，不看账户的启用、状态与冷却
-// 与选号共用模型绑定的账户、selectionChannelsLocked 与 channelSupportsLocked，启用 Build 通道时同步纳入账户的 Build 目录
+// callableModelsLocked 返回 targets 中各账户按选号规则可调用的模型 ID（已排序），调用方持有 p.mu
+// 忽略账户启用、状态与冷却；与选号共用模型绑定、通道规则及已启用的 Build 目录
 func (p *AccountPool) callableModelsLocked(targets []*Account) map[string][]string {
 	buildEnabled := p.channelEnabledLocked(ChannelBuild)
-	methodByID := make(map[string]string)
+	methodHint := 0
+	if len(p.accounts) > 0 {
+		methodHint = len(p.accounts[0].Models)
+	}
+	methodByID := make(map[string]string, methodHint)
 	for _, account := range p.accounts {
-		for _, model := range account.Models {
-			methodByID[model.ID] = preferredSelectionMethod(methodByID[model.ID], model.Methods)
+		for i := range account.Models {
+			m := &account.Models[i]
+			methodByID[m.ID] = preferredSelectionMethod(methodByID[m.ID], m.Methods)
 		}
 		if buildEnabled {
-			for _, model := range account.buildModels {
-				methodByID[model.ID] = preferredSelectionMethod(methodByID[model.ID], model.Methods)
+			for i := range account.buildModels {
+				m := &account.buildModels[i]
+				methodByID[m.ID] = preferredSelectionMethod(methodByID[m.ID], m.Methods)
 			}
 		}
 	}
@@ -728,7 +738,7 @@ func (p *AccountPool) callableModelsLocked(targets []*Account) map[string][]stri
 	}
 	callable := make(map[string][]string, len(targets))
 	for _, account := range targets {
-		ids := []string{}
+		ids := make([]string, 0, len(account.Models))
 		var added map[string]struct{}
 		if buildEnabled && len(account.buildModels) > 0 {
 			added = make(map[string]struct{}, len(account.Models)+len(account.buildModels))
@@ -748,8 +758,9 @@ func (p *AccountPool) callableModelsLocked(targets []*Account) map[string][]stri
 			}
 		}
 		if added != nil {
-			for _, model := range account.buildModels {
-				if _, ok := added[model.ID]; ok || modelUnavailableReason(model) != "" {
+			for i := range account.buildModels {
+				model := &account.buildModels[i]
+				if _, ok := added[model.ID]; ok || modelUnavailableReason(*model) != "" {
 					continue
 				}
 				if scope, bound := p.modelScopeLocked(model.ID); bound && !slices.Contains(scope, account.ID) {
@@ -768,7 +779,7 @@ func (p *AccountPool) callableModelsLocked(targets []*Account) map[string][]stri
 	return callable
 }
 
-// modelChannelsLocked 返回至少一个启用账户可以调用模型的通道，anyTier 为 true 时不检查账户权益
+// modelChannelsLocked 返回至少一个启用账户可调用模型的通道，anyTier 为 true 时忽略权益，调用方持有 p.mu
 func (p *AccountPool) modelChannelsLocked(model Model, anyTier bool) []string {
 	selection := modelSelection(model.ID, model.Methods, anyTier)
 	var channels []string

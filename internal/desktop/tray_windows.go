@@ -8,12 +8,10 @@ import (
 	"syscall"
 	"unsafe"
 
-	"github.com/wailsapp/wails/v3/pkg/application"
 	"github.com/wailsapp/wails/v3/pkg/w32"
 	"golang.org/x/sys/windows"
 )
 
-// menuClass 为自绘托盘菜单的窗口类名
 const menuClass = "AIStudio2APITrayMenu"
 
 // dwmwaWindowCornerPreference 为 DWM 的窗口圆角属性，dwmwcpRoundSmall 为 Windows 11 菜单使用的小圆角
@@ -23,10 +21,8 @@ const (
 )
 
 var (
-	// createCompatibleBitmap 为 gdi32 的 CreateCompatibleBitmap，用于双缓冲绘制
 	createCompatibleBitmap = windows.NewLazySystemDLL("gdi32.dll").NewProc("CreateCompatibleBitmap")
-	// notifyIconGetRect 为 shell32 的 Shell_NotifyIconGetRect，返回托盘图标的屏幕位置
-	notifyIconGetRect = windows.NewLazySystemDLL("shell32.dll").NewProc("Shell_NotifyIconGetRect")
+	notifyIconGetRect      = windows.NewLazySystemDLL("shell32.dll").NewProc("Shell_NotifyIconGetRect")
 )
 
 // menuPalette 为自绘菜单一种主题的颜色，与管理端下拉菜单相同
@@ -35,9 +31,7 @@ type menuPalette struct {
 }
 
 var (
-	// darkPalette 为深色主题的菜单颜色
-	darkPalette = menuPalette{w32.RGB(0x16, 0x1b, 0x22), w32.RGB(0x30, 0x36, 0x3d), w32.RGB(0xd1, 0xd9, 0xe0), w32.RGB(0x21, 0x26, 0x2d), w32.RGB(0xff, 0xff, 0xff), w32.RGB(0x60, 0xa5, 0xfa)}
-	// lightPalette 为浅色主题的菜单颜色
+	darkPalette  = menuPalette{w32.RGB(0x16, 0x1b, 0x22), w32.RGB(0x30, 0x36, 0x3d), w32.RGB(0xd1, 0xd9, 0xe0), w32.RGB(0x21, 0x26, 0x2d), w32.RGB(0xff, 0xff, 0xff), w32.RGB(0x60, 0xa5, 0xfa)}
 	lightPalette = menuPalette{w32.RGB(0xff, 0xff, 0xff), w32.RGB(0xd0, 0xd7, 0xde), w32.RGB(0x33, 0x3b, 0x45), w32.RGB(0xee, 0xf1, 0xf5), w32.RGB(0x1f, 0x23, 0x28), w32.RGB(0x25, 0x63, 0xeb)}
 )
 
@@ -65,18 +59,14 @@ type trayMenu struct {
 }
 
 var (
-	// activeMenu 为当前弹出的自绘菜单，没有时为 nil
-	activeMenu *trayMenu
-	// registerMenu 保证自绘菜单的窗口类只注册一次
+	activeMenu   *trayMenu
 	registerMenu sync.Once
 )
 
-// attachMenu 设置托盘图标：单击不做任何事，双击显示窗口，右键或键盘打开托盘图标的上下文菜单时由 trayMessage 弹出自绘菜单
-func (s *App) attachMenu(tray *application.SystemTray) {
-	tray.OnDoubleClick(s.show)
-}
-
-// trayMessage 拦截托盘图标的 WM_CONTEXTMENU，在托盘图标处弹出自绘菜单；NOTIFYICON_VERSION_4 下 lParam 高字为图标编号，wParam 为右键或键盘打开菜单时的屏幕坐标
+// trayMessage 拦截托盘图标的 WM_CONTEXTMENU 并在图标处弹出自绘菜单
+//
+// NOTIFYICON_VERSION_4 约定下，msg 为 WM_USER+1、lParam 低字为事件消息、
+// 高字为图标 ID，wParam 低/高字分别为触发菜单时的屏幕坐标 (x, y)
 func (s *App) trayMessage(hwnd uintptr, msg uint32, wParam, lParam uintptr) (uintptr, bool) {
 	if msg != w32.WM_USER+1 || lParam&0xffff != w32.WM_CONTEXTMENU {
 		return 0, false
@@ -98,7 +88,6 @@ func (s *App) trayMessage(hwnd uintptr, msg uint32, wParam, lParam uintptr) (uin
 	return 0, true
 }
 
-// menuEntries 返回自绘菜单的各项：显示窗口（没有 WebView2 时省略）、在浏览器中打开、开机自启动、退出，开机自启动的勾选取自系统设置
 func (s *App) menuEntries() []menuEntry {
 	labels := s.labels()
 	enabled, err := s.autostartEnabled()
@@ -117,11 +106,10 @@ func (s *App) menuEntries() []menuEntry {
 		menuEntry{},
 		menuEntry{label: labels[2], checked: enabled, run: s.toggleAutostart},
 		menuEntry{},
-		menuEntry{label: labels[3], run: s.app.Quit},
+		menuEntry{label: labels[3], run: s.quit},
 	)
 }
 
-// popup 在托盘图标 anchor 旁弹出自绘菜单并让它获得焦点，已有弹出的菜单时先关闭它
 func (s *App) popup(anchor w32.RECT) {
 	if activeMenu != nil {
 		w32.DestroyWindow(activeMenu.hwnd)
@@ -166,7 +154,6 @@ func (s *App) popup(anchor w32.RECT) {
 	w32.SetForegroundWindow(menu.hwnd)
 }
 
-// placeMenu 返回菜单左上角：左边对齐 anchor、底边贴着 anchor 上方，右侧放不下时右边对齐 anchor，上方放不下时贴着 anchor 下方，再限制在工作区内
 func placeMenu(anchor w32.RECT, width, height int, work w32.RECT) (int, int) {
 	left, top := int(anchor.Left), int(anchor.Top)-height
 	if left+width > int(work.Right) {
@@ -178,14 +165,13 @@ func placeMenu(anchor w32.RECT, width, height int, work w32.RECT) (int, int) {
 	return max(int(work.Left), min(left, int(work.Right)-width)), max(int(work.Top), min(top, int(work.Bottom)-height))
 }
 
-// createFont 创建字号为 size 像素的 ClearType 字体
+// createFont 创建 ClearType 字体；LOGFONT.Height 取负值以按字符像素高度匹配 size
 func createFont(face string, size int) w32.HFONT {
 	font := w32.LOGFONT{Height: -int32(size), Weight: w32.FW_NORMAL, CharSet: w32.DEFAULT_CHARSET, Quality: w32.CLEARTYPE_QUALITY}
 	copy(font.FaceName[:w32.LF_FACESIZE-1], windows.StringToUTF16(face))
 	return w32.CreateFontIndirect(&font)
 }
 
-// px 把 96 DPI 下的像素换算为菜单所在显示器的像素
 func (m *trayMenu) px(value int) int {
 	return w32.MulDiv(value, m.dpi, 96)
 }
@@ -214,7 +200,6 @@ func (m *trayMenu) layout() (int, int) {
 	return max(widest+m.px(48), m.px(160)) + 2, y + m.px(4) + 1
 }
 
-// paint 在 dc 上绘制菜单：边框、背景、高亮项、文字、分隔线与勾选
 func (m *trayMenu) paint(dc w32.HDC, width, height int32) {
 	fill(dc, w32.RECT{Right: width, Bottom: height}, m.colors.border)
 	fill(dc, w32.RECT{Left: 1, Top: 1, Right: width - 1, Bottom: height - 1}, m.colors.background)
@@ -240,25 +225,23 @@ func (m *trayMenu) paint(dc w32.HDC, width, height int32) {
 			w32.SelectObject(dc, m.glyph)
 			w32.SetTextColor(dc, m.colors.check)
 			check := w32.RECT{Left: row.Right - 2*padding, Top: row.Top, Right: row.Right - padding, Bottom: row.Bottom}
+			// U+E73E 为 Segoe MDL2 Assets / Fluent Icons 的勾选字形（CheckMark）
 			drawText(dc, "", &check, w32.DT_CENTER)
 		}
 	}
 }
 
-// fill 用 color 填充矩形
 func fill(dc w32.HDC, rect w32.RECT, color w32.COLORREF) {
 	brush := w32.CreateSolidBrush(color)
 	w32.FillRect(dc, &rect, brush)
 	w32.DeleteObject(brush)
 }
 
-// drawText 在矩形内垂直居中绘制单行文字，align 为水平对齐方式
 func drawText(dc w32.HDC, text string, rect *w32.RECT, align uint32) {
 	value := windows.StringToUTF16(text)
 	w32.DrawText(dc, value, len(value)-1, rect, align|w32.DT_SINGLELINE|w32.DT_VCENTER|w32.DT_NOPREFIX)
 }
 
-// hit 返回客户区纵坐标 y 处的菜单项，分隔线与菜单以外返回 -1
 func (m *trayMenu) hit(y int32) int {
 	for index, entry := range m.entries {
 		if entry.label != "" && y >= m.tops[index] && y < m.tops[index+1] {
@@ -268,7 +251,6 @@ func (m *trayMenu) hit(y int32) int {
 	return -1
 }
 
-// next 返回从 from 起沿 direction 方向的下一个可选项，首尾相接
 func (m *trayMenu) next(from, direction int) int {
 	count := len(m.entries)
 	for range count {
@@ -294,14 +276,12 @@ func (m *trayMenu) highlight(index int) {
 	w32.InvalidateRect(m.hwnd, nil, false)
 }
 
-// choose 关闭菜单并执行第 index 项
 func (m *trayMenu) choose(index int) {
 	run := m.entries[index].run
 	w32.DestroyWindow(m.hwnd)
 	go run()
 }
 
-// menuProc 为自绘菜单的窗口过程：鼠标悬停高亮、点击执行，方向键、Home、End 移动高亮，回车或空格执行，Esc 或失去焦点时关闭
 func menuProc(hwnd w32.HWND, msg uint32, wParam, lParam uintptr) uintptr {
 	menu := activeMenu
 	if menu == nil || menu.hwnd != hwnd {

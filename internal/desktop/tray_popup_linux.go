@@ -15,14 +15,12 @@ import (
 //go:embed tray.html
 var trayPage string
 
-// attachMenu 单击显示主窗口，右键打开自绘菜单
 func (s *App) attachMenu(tray *application.SystemTray) {
 	click := func() { application.InvokeAsync(s.show) }
 	popup := func(x, y int) { application.InvokeAsync(func() { s.popupTray(tray, x, y) }) }
 	s.bindTray(tray, click, popup)
 }
 
-// popupTray 在托盘旁创建菜单并定位后显示，文字、主题与勾选状态取自当前设置
 func (s *App) popupTray(tray *application.SystemTray, x, y int) {
 	s.mu.Lock()
 	previous, locale, theme := s.menu, s.locale, s.theme
@@ -60,9 +58,4 @@ func (s *App) popupTray(tray *application.SystemTray, x, y int) {
 	s.positionTrayMenu(tray, window, x, y)
 	window.Show()
 	window.Focus()
-}
-
-// trayMessage 只在 Windows 上拦截托盘消息
-func (s *App) trayMessage(uintptr, uint32, uintptr, uintptr) (uintptr, bool) {
-	return 0, false
 }

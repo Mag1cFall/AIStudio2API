@@ -55,10 +55,8 @@ const emit = defineEmits<{ logout: [] }>()
 const { t, logText } = useI18n()
 const { notice, closeNotice } = useConsole()
 
-// noticeText 是按界面语言显示的提示正文，服务文案翻译表到达后随之更新
 const noticeText = computed(() => logText(notice.message))
 const noticeBody = useTemplateRef<HTMLElement>('noticeBody')
-// noticeOpen、noticeClamped、noticeClipped 管理提示正文的展开收起与三行超行判定
 const {
   open: noticeOpen,
   clamped: noticeClamped,
@@ -85,7 +83,6 @@ watch(narrow, (value) => {
   expanded.value = !value
 })
 
-// closeDrawer 在窄屏导航跳转后收起抽屉
 function closeDrawer(): void {
   if (narrow.value) expanded.value = false
 }
@@ -94,7 +91,6 @@ const paletteOpen = ref(false)
 const paletteShown = ref(false)
 const paletteMode = ref<PaletteMode>('root')
 
-// openPalette 收起窄屏抽屉并打开命令面板
 function openPalette(mode: PaletteMode): void {
   closeDrawer()
   paletteShown.value = true

@@ -146,7 +146,8 @@ func (frontend frontendModels) template(catalog modelCatalog, modelID string) (m
 	return modelEntry{}, false
 }
 
-// DiscoverHiddenModels 从账户页面载入的官网前端主程序与对话页分块找出 ListModels 没有列出的推荐模型，经 CountTokens 确认可用后加入账户目录，返回隐藏模型 ID 到依据模型 ID 的映射
+// DiscoverHiddenModels 从官网前端主程序与对话页分块发现 ListModels 未列出的推荐模型
+// 经 CountTokens 确认可用后加入账户目录（受 catalogMu 保护），返回隐藏模型 ID 到依据模型 ID 的映射
 func (c *Client) DiscoverHiddenModels(ctx context.Context, accountID string) (map[string]string, error) {
 	c.catalogMu.RLock()
 	catalog := c.catalogs[accountID]
@@ -216,7 +217,8 @@ func (c *Client) frontendModels(ctx context.Context, accountID string, bundle st
 	return parsed, nil
 }
 
-// withHidden 返回加入隐藏模型条目的目录副本：条目复制自依据模型的参数与能力，不带依据模型的官网资料、权益限制与付费标记，ID 与名称为隐藏模型 ID 并标为隐藏；目录已列出或依据模型不在目录中的隐藏模型不加入
+// withHidden 返回加入隐藏模型条目的目录副本：参数与能力复制自依据模型，清除官网资料、权益限制与付费标记
+// 目录已列出或依据模型不在目录中的隐藏模型跳过
 func (catalog modelCatalog) withHidden(hidden map[string]string) modelCatalog {
 	if len(hidden) == 0 {
 		return catalog
@@ -235,7 +237,7 @@ func (catalog modelCatalog) withHidden(hidden map[string]string) modelCatalog {
 		models = append(models, model)
 		entries[modelID] = modelEntry{model: model, defaults: template.defaults}
 	}
-	catalog.models, catalog.entries = models, entries
+	catalog.models, catalog.entries, catalog.shared = models, entries, nil
 	return catalog
 }
 
@@ -255,7 +257,7 @@ func (catalog modelCatalog) withoutHidden() modelCatalog {
 			entries[model.ID] = entry
 		}
 	}
-	catalog.models, catalog.entries = models, entries
+	catalog.models, catalog.entries, catalog.shared = models, entries, nil
 	return catalog
 }
 

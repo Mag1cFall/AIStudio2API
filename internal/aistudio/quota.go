@@ -13,6 +13,7 @@ import (
 	"github.com/Mag1cFall/AIStudio2API/internal/camoufoxnative"
 )
 
+// quotaResetTimezone 是 Google AI 每日配额重置时区（太平洋时间次日 00:00）
 const quotaResetTimezone = "America/Los_Angeles"
 
 // ShortLimitKind 是短期限额冷却的类型名，也是其冷却原因的前缀
@@ -53,7 +54,8 @@ var usageLimitResetPattern = regexp.MustCompile(`resets in (?:(\d+) hours?)?(?:,
 type CooldownState struct {
 	Until  time.Time `json:"until"`
 	Reason string    `json:"reason,omitempty"`
-	Level  int       `json:"level,omitempty"`
+	// Level 是递增冷却在 planLimitBackoff 中的档位（0 表示非递增，范围 1..len(planLimitBackoff)）
+	Level int `json:"level,omitempty"`
 	// Fallback 是套餐限额或每日限额冷却期间，忽略这两类冷却的回退选号另受的较早结束的冷却
 	Fallback *CooldownState `json:"fallback,omitempty"`
 	// RejectedSize 是套餐限额或每日限额冷却期间上游在 RejectedUntil 之前以额度拒绝过的最小请求输入字节数
@@ -74,12 +76,14 @@ func (c CooldownState) rejects(size int64, now time.Time) bool {
 	return now.Before(c.RejectedUntil) && size >= c.RejectedSize
 }
 
-// QuotaCooldown 表示上游额度限制对应的调度冷却
+// QuotaCooldown 表示上游额度或拒绝错误对应的调度冷却
 type QuotaCooldown struct {
-	Until    time.Time
-	Global   bool
-	Kind     string
-	Reason   string
+	Until time.Time
+	// Global 为 true 时冷却整个账户全部模型，否则仅冷却当前 scope
+	Global bool
+	Kind   string
+	Reason string
+	// Escalate 为 true 时按 planLimitBackoff 逐次升级时长，否则直接使用 Until
 	Escalate bool
 	// RequestSize 是被拒请求输入正文的字节数，0 表示未知
 	RequestSize int64
@@ -90,7 +94,9 @@ func (c QuotaCooldown) ShouldRefreshBenefitTier() bool {
 	return c.Kind == ShortLimitKind && c.Escalate
 }
 
-// QuotaCooldownForError 解析上游分钟或每日额度限制
+// QuotaCooldownForError 将 HTTP 429 上游错误解析为对应的额度冷却
+// 依次识别每日限额（太平洋时间次日重置）、分钟限额、无配额（limit: 0）、RetryDelay 与套餐重置等待时长
+// 无明确恢复时间时进入递增退避（Escalate=true），按元数据区分全账户与单模型范围
 func QuotaCooldownForError(err error, now time.Time) (QuotaCooldown, bool) {
 	var rpcError *RPCError
 	if !errors.As(err, &rpcError) || rpcError.StatusCode != http.StatusTooManyRequests {
@@ -157,7 +163,8 @@ func RegionRejectionCooldown(err error) (QuotaCooldown, bool) {
 	return QuotaCooldown{Global: true, Kind: RegionRejectionKind, Reason: RegionRejectionKind + ": " + rpcError.Error(), Escalate: true}, true
 }
 
-// AccountRejectionCooldown 返回上游以 403、协议错误码 7 拒绝账户且官网不跳转拒绝页时的冷却：账户在该模型上自上次成功后第一次被拒只记下不冷却，再被拒时以 planLimitBackoff 递增
+// AccountRejectionCooldown 返回上游 403/code 7 拒绝且官网不跳转拒绝页时的递增冷却
+// 账户在该模型自上次成功后首次被拒仅记录不冷却，再次被拒按 planLimitBackoff 递增
 func AccountRejectionCooldown(err error) (QuotaCooldown, bool) {
 	var rpcError *RPCError
 	if !errors.As(err, &rpcError) || rpcError.StatusCode != http.StatusForbidden || rpcError.Code != 7 || rpcError.accessDenial() != nil {
@@ -212,7 +219,8 @@ func samePlanWindow(previous, next CooldownState) bool {
 	return strings.HasPrefix(previous.Reason, PlanLimitKind) && strings.HasPrefix(next.Reason, PlanLimitKind) && next.Until.Sub(previous.Until).Abs() < time.Minute
 }
 
-// withRejection 返回沿用 previous 的拒绝记录的冷却，size 大于 0 时再记下上游以套餐限额或每日限额拒绝了 size 字节的请求：记录仍有效时取较小的字节数，已失效时进入下一档有效期
+// withRejection 返回沿用 previous 拒绝记录的冷却；size > 0 时记录被套餐或每日限额拒绝的输入字节数
+// 原记录有效期内取较小字节数，已失效时递增 RejectedLevel 并进入下一档有效期
 func (c CooldownState) withRejection(previous CooldownState, size int64, now time.Time) CooldownState {
 	c.RejectedSize, c.RejectedUntil, c.RejectedLevel = previous.RejectedSize, previous.RejectedUntil, previous.RejectedLevel
 	switch {
@@ -237,6 +245,7 @@ func dailyQuotaEvidence(value string) bool {
 		strings.Contains(value, "daily limit") || strings.Contains(value, "try again tomorrow")
 }
 
+// minuteQuotaReset 按 windowStart（Unix 秒）计算分钟窗口结束时刻，仅在落在 (now, now+1m] 内时采信，否则退回 now+1m
 func minuteQuotaReset(windowStart string, now time.Time) time.Time {
 	seconds, err := strconv.ParseInt(strings.TrimSpace(windowStart), 10, 64)
 	if err == nil {

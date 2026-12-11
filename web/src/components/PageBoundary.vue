@@ -16,7 +16,6 @@ function drawingFailed(info: string): boolean {
   )
 }
 
-// error 是显示中的页面在 setup 或渲染函数里抛出的错误，插槽用它代替页面内容
 const error = ref<Error | null>(null)
 watch(
   () => props.page,

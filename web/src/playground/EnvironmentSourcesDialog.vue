@@ -17,9 +17,7 @@ const sources = defineModel<EnvironmentSource[]>('sources', { required: true })
 defineProps<{ readonly?: boolean }>()
 const { t } = useI18n()
 
-// draft 是对话框中尚未保存的源
 const draft = ref<EnvironmentSource[]>([])
-// selected 是右侧正在编辑的源的序号
 const selected = ref(0)
 watch(open, (value) => {
   if (!value) return
@@ -43,18 +41,15 @@ function add(kind: (typeof kinds)[number]): void {
   selected.value = draft.value.length - 1
 }
 
-// remove 删除一个源并选中第一个源
 function remove(index: number): void {
   draft.value.splice(index, 1)
   selected.value = 0
 }
 
-// setTarget 与官网一样把挂载路径补成以 / 开头
 function setTarget(value: string): void {
   if (current.value) current.value.target = value.startsWith('/') ? value : `/${value}`
 }
 
-// save 保存源并关闭对话框
 function save(): void {
   sources.value = draft.value
   open.value = false

@@ -13,28 +13,23 @@ const emit = defineEmits<{
 const { t } = useI18n()
 
 const keys = computed(() => splitKeys(props.modelValue))
-// draft 是输入框中尚未加入列表的文字
 const draft = ref('')
 // shown 是单独显示原文的 key
 const shown = reactive(new Set<string>())
 // duplicate 是最近一次输入中与列表重复的 key，提示显示期间该标签高亮
 const duplicate = ref('')
 let duplicateTimer: number | undefined
-// list 是标签区，超过约三行时在框内滚动
 const list = useTemplateRef<HTMLElement>('list')
 
-// reveal 把标签区滚到第 index 个标签，新加的标签在末尾
 async function reveal(index: number): Promise<void> {
   await nextTick()
   list.value?.children[index]?.scrollIntoView({ block: 'nearest' })
 }
 
-// visible 判断 key 是否以原文显示
 function visible(key: string): boolean {
   return props.revealed || shown.has(key)
 }
 
-// add 把逗号分隔的文字拆成 key 加入列表，去掉首尾空白，丢弃空值，已有的 key 标出且不重复加入
 function add(text: string): void {
   const next = [...keys.value]
   for (const key of splitKeys(text)) {
@@ -50,19 +45,16 @@ function add(text: string): void {
   } else if (duplicate.value) void reveal(next.indexOf(duplicate.value))
 }
 
-// remove 从列表中删除一个 key
 function remove(key: string): void {
   shown.delete(key)
   emit('update:modelValue', keys.value.filter((item) => item !== key).join(','))
 }
 
-// toggle 切换一个 key 的原文显示
 function toggle(key: string): void {
   if (shown.has(key)) shown.delete(key)
   else shown.add(key)
 }
 
-// typed 记下输入框的文字，输入逗号时把逗号前的文字加入列表，逗号后的文字留在输入框
 function typed(event: Event): void {
   const input = event.target as HTMLInputElement
   const index = input.value.lastIndexOf(',')
@@ -73,13 +65,11 @@ function typed(event: Event): void {
   draft.value = input.value
 }
 
-// commit 把输入框中的文字加入列表并清空输入框
 function commit(): void {
   add(draft.value)
   draft.value = ''
 }
 
-// pasted 把粘贴的逗号分隔内容整体拆成 key 加入列表
 function pasted(event: ClipboardEvent): void {
   const text = event.clipboardData?.getData('text') ?? ''
   if (!text.includes(',')) return
