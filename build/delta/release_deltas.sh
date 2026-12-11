@@ -1,5 +1,5 @@
 #!/bin/bash
-# release_deltas.sh 为当前发行版本生成各目标的高压缩 .zst 整包、最近 5 个正式版的跨版本差分补丁与 update-manifest.json
+# release_deltas.sh 为当前发行版本生成各目标的高压缩 .zst 整包、最近 3 个带差分更新器的正式版的跨版本差分补丁与 update-manifest.json
 # 用法：bash build/delta/release_deltas.sh <RELEASE_TAG> <DIST_DIR>
 set -euo pipefail
 
@@ -56,8 +56,15 @@ for spec in "${targets[@]}"; do
     -out "$dist/aistudio2api-${tag}-${base_key}.${zst_ext}" -manifest "$manifest"
 done
 
-# 拉取最近 5 个正式版（不含预发布与草稿），为可用目标生成跨版本差分补丁；单个旧版失败不阻塞发布
-prev_tags=$(gh release list --limit 8 --exclude-drafts --exclude-pre-releases --json tagName -q '.[].tagName' | grep -vxF "$tag" | head -n 5 || true)
+# min_delta_from 是带差分更新器的最早版本，更早的版本不读更新清单
+min_delta_from="v0.4.0"
+# delta_mem_mib 是单个差分进程的内存预算，单位 MiB
+delta_mem_mib=3072
+
+# 拉取最近 3 个带差分更新器的正式版（不含预发布与草稿），为可用目标生成跨版本差分补丁；单个旧版失败不阻塞发布
+prev_tags=$(gh release list --limit 8 --exclude-drafts --exclude-pre-releases --json tagName -q '.[].tagName' | grep -vxF "$tag" |
+  while read -r prev; do printf '%s\n%s\n' "$min_delta_from" "$prev" | sort -V -C && echo "$prev"; done | head -n 3 || true)
+jobs_list=()
 for prev in $prev_tags; do
   for spec in "${targets[@]}"; do
     IFS='|' read -r key ext binary _ <<< "$spec"
@@ -72,10 +79,33 @@ for prev in $prev_tags; do
     [ -f "$old_archive" ] || continue
     old_bin="$work/old/${prev}-${key}"
     if extract_from_archive "$old_archive" "$binary" "$old_bin" && [ -f "$old_bin" ]; then
-      patch_out="$dist/aistudio2api-${prev}-to-${tag}-${key}.bsz"
-      "$delta_bin" -mode diff -tag "$tag" -from "$prev" -target "$key" \
-        -old "$old_bin" -new "$new_bin" -out "$patch_out" -manifest "$manifest" || rm -f "$patch_out"
+      jobs_list+=("${prev}|${key}")
     fi
-    rm -f "$old_archive" "$old_bin"
+    rm -f "$old_archive"
   done
+done
+
+# 差分按核数与内存预算并行生成，各自写独立清单，全部结束后按版本与目标的固定顺序并入总清单
+mem_mib=$(awk '/MemTotal/ {print int($2 / 1024)}' /proc/meminfo 2>/dev/null || echo "$delta_mem_mib")
+parallel=$(nproc)
+[ $((mem_mib / delta_mem_mib)) -lt "$parallel" ] && parallel=$((mem_mib / delta_mem_mib))
+[ "$parallel" -ge 1 ] || parallel=1
+mkdir -p "$work/manifests"
+for job in "${jobs_list[@]}"; do
+  IFS='|' read -r prev key <<< "$job"
+  while [ "$(jobs -rp | wc -l)" -ge "$parallel" ]; do wait -n || true; done
+  (
+    patch_out="$dist/aistudio2api-${prev}-to-${tag}-${key}.bsz"
+    "$delta_bin" -mode diff -tag "$tag" -from "$prev" -target "$key" -old "$work/old/${prev}-${key}" -new "$work/new/${key}" \
+      -out "$patch_out" -manifest "$work/manifests/${prev}-${key}.json" || rm -f "$patch_out" "$work/manifests/${prev}-${key}.json"
+    rm -f "$work/old/${prev}-${key}"
+  ) &
+done
+wait
+for job in "${jobs_list[@]}"; do
+  IFS='|' read -r prev key <<< "$job"
+  part="$work/manifests/${prev}-${key}.json"
+  [ -f "$part" ] || continue
+  jq --indent 2 --arg k "$key" --slurpfile p "$part" '.targets[$k].deltas += $p[0].targets[$k].deltas' "$manifest" > "$manifest.tmp"
+  mv "$manifest.tmp" "$manifest"
 done
