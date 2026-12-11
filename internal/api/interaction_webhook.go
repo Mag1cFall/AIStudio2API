@@ -31,20 +31,18 @@ type interactionWebhookEvent struct {
 	UserMetadata json.RawMessage        `json:"user_metadata,omitempty"`
 }
 
-// interactionWebhookData 是事件指向的交互 ID 与失败时的错误
 type interactionWebhookData struct {
 	ID           string `json:"id"`
 	ErrorCode    string `json:"error_code,omitempty"`
 	ErrorMessage string `json:"error_message,omitempty"`
 }
 
-// interactionWebhookEvents 是交互终态对应的 webhook 事件类型
+// interactionWebhookEvents 映射交互终态到 webhook 事件类型，incomplete 与 completed 共用 interaction.completed
 var interactionWebhookEvents = map[string]string{
 	"completed": "interaction.completed", "incomplete": "interaction.completed", "requires_action": "interaction.requires_action",
 	"failed": "interaction.failed", "cancelled": "interaction.cancelled",
 }
 
-// validate 要求请求为后台交互且地址为 http 或 https URL
 func (config interactionWebhookConfig) validate(background bool) error {
 	if !background {
 		return fmt.Errorf("webhook_config requires background to be true")
@@ -57,7 +55,7 @@ func (config interactionWebhookConfig) validate(background bool) error {
 	return nil
 }
 
-// sendInteractionWebhook 向每个地址发送交互终态事件，failure 为后台请求写出的 Gemini 错误
+// sendInteractionWebhook 为每个配置地址异步投递交互终态事件，failure 为后台任务写出的 Gemini 错误 JSON
 func sendInteractionWebhook(config interactionWebhookConfig, id, status string, failure []byte) {
 	event := interactionWebhookEvent{Type: interactionWebhookEvents[status], Version: "v1", Timestamp: time.Now().UTC().Format(time.RFC3339), Data: interactionWebhookData{ID: id}}
 	var written struct {

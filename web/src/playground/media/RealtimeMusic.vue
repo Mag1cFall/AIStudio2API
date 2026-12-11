@@ -25,13 +25,11 @@ const statusText = computed(
     })[state.status],
 )
 
-// toggle 播放或暂停
 function toggle(): void {
   if (playing.value) void music.pause()
   else void music.play(props.model)
 }
 
-// setWeight 修改提示词权重
 function setWeight(index: number, value: number): void {
   state.prompts[index]!.weight = Math.round(value * 100) / 100
   music.promptsChanged()

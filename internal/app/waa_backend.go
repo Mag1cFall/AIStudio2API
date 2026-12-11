@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"os"
 	"sync"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
@@ -10,32 +11,73 @@ import (
 	"github.com/Mag1cFall/AIStudio2API/internal/config"
 )
 
+// camoufoxHasDisplay 判断当前环境能否显示可见的 Camoufox 浏览器窗口，供测试替换
+// 默认实现除平台显示检测外，在 /.dockerenv 或 /run/.containerenv 存在时视为无可见窗口
+var camoufoxHasDisplay = defaultCamoufoxHasDisplay
+
+func defaultCamoufoxHasDisplay() bool {
+	if !camoufoxnative.HasDisplay() {
+		return false
+	}
+	for _, marker := range []string{"/.dockerenv", "/run/.containerenv"} {
+		if _, err := os.Stat(marker); err == nil {
+			return false
+		}
+	}
+	return true
+}
+
+// effectiveCamoufoxOptions 返回 Camoufox 后端实际生效的有头模式、共享浏览器开关与是否因无图形界面回退无头
+func effectiveCamoufoxOptions(cfg config.Config, hasDisplay bool) (headed bool, sharedBrowser bool, noDisplayFallback bool) {
+	if cfg.WAABackend != config.WAABackendCamoufox {
+		return false, false, false
+	}
+	if cfg.CamoufoxHeaded {
+		if hasDisplay {
+			return true, false, false
+		}
+		noDisplayFallback = true
+	}
+	return false, cfg.CamoufoxBrowserMode == config.CamoufoxBrowserModeShared, noDisplayFallback
+}
+
 // camoufoxHostCleanupOnce 保证每进程仅在启动时后台清理一次宿主机遗留 Camoufox 快捷方式、跳转列表与通知标识
 var camoufoxHostCleanupOnce sync.Once
 
 // camoufoxWorkerPath 是 Camoufox 后端 Worker 选项中的可执行文件路径，Worker 启动时换成已就绪的 Camoufox
 const camoufoxWorkerPath = "camoufox"
 
-// prepareWAABackend 按 WAA 后端返回 Worker 选项中的 Camoufox 路径与账户登录驱动，Camoufox 后端在后台准备 Camoufox
+// prepareWAABackend 按 WAA 后端返回 Worker 路径与登录驱动（见 aistudio/waa/waa.md「1. 后端与职责边界」）
+// SpiderMonkey 返回空路径并后台清理账户 Camoufox 缓存；Camoufox 后台下载并返回占位路径；登录始终用 Camoufox
 func prepareWAABackend(cfg config.Config, requests *requestRegistry, accounts []*aistudio.Account, proxy func() string) (string, aistudio.IsolatedLoginDriver) {
-	removeStaleCamoufoxProfiles(requests)
+	go removeStaleCamoufoxProfiles(requests)
 	removeStaleCamoufoxHostArtifactsAsync(requests)
 	login := camoufoxLoginDriver{proxy: proxy}
 	if cfg.WAABackend == config.WAABackendSpiderMonkey {
 		requests.logStage("service", "INFO", api.LogStage{Name: "运行时装配", Step: 2, Steps: 3}, "使用 SpiderMonkey WAA 后端", "accounts", len(accounts))
-		for _, account := range accounts {
-			if err := camoufoxnative.RemoveAccountCache(account.StoragePath); err != nil {
-				requests.log(account.ID, "WARN", "Camoufox 缓存清理失败", "error", err)
+		if len(accounts) > 0 {
+			targets := make([]struct{ id, storage string }, len(accounts))
+			for i, account := range accounts {
+				targets[i] = struct{ id, storage string }{id: account.ID, storage: account.StoragePath}
 			}
+			go func() {
+				for _, target := range targets {
+					if err := camoufoxnative.RemoveAccountCache(target.storage); err != nil {
+						requests.log(target.id, "WARN", "Camoufox 缓存清理失败", "error", err)
+					}
+				}
+			}()
 		}
 		return "", login
 	}
 	requests.logStage("service", "INFO", api.LogStage{Name: "运行时装配", Step: 2, Steps: 3}, "使用 Camoufox WAA 后端", "accounts", len(accounts))
+	if _, _, noDisplayFallback := effectiveCamoufoxOptions(cfg, camoufoxHasDisplay()); noDisplayFallback {
+		requests.log("service", "WARN", "当前环境没有图形界面，Camoufox 有头模式不可用，改按无头模式运行")
+	}
 	camoufoxnative.PrepareInBackground(proxy())
 	return camoufoxWorkerPath, login
 }
 
-// removeStaleCamoufoxProfiles 清理上次进程遗留的 Camoufox profile
 func removeStaleCamoufoxProfiles(requests *requestRegistry) {
 	if removed, err := camoufoxnative.RemoveStaleProfiles(); err != nil {
 		requests.log("service", "WARN", "遗留 Camoufox profile 清理失败", "removed", removed, "error", err)
@@ -44,7 +86,6 @@ func removeStaleCamoufoxProfiles(requests *requestRegistry) {
 	}
 }
 
-// removeStaleCamoufoxHostArtifactsAsync 在后台清理宿主机遗留的 Camoufox 开始菜单快捷方式、跳转列表与通知标识，不阻塞启动
 func removeStaleCamoufoxHostArtifactsAsync(requests *requestRegistry) {
 	camoufoxHostCleanupOnce.Do(func() {
 		go func() {
@@ -60,7 +101,8 @@ func removeStaleCamoufoxHostArtifactsAsync(requests *requestRegistry) {
 	})
 }
 
-// newWAAWorker 启动账户的 Camoufox 或 SpiderMonkey Worker，Camoufox 尚未就绪时返回正在准备的进度或准备失败的原因
+// newWAAWorker 按 ExecutablePath 启动账户 Worker：空路径走 SpiderMonkey，非空经 ReadyPath 取 Camoufox
+// Camoufox 尚未就绪时返回准备进度或失败原因（见 aistudio/waa/waa.md「1. 后端与职责边界」）
 func newWAAWorker(ctx context.Context, accountID string, options camoufoxnative.Options) (*aistudio.NativeWorker, error) {
 	if options.ExecutablePath == "" {
 		return aistudio.NewSpiderMonkeyWorker(ctx, accountID, options)
@@ -95,7 +137,7 @@ func (driver camoufoxLoginDriver) Login(ctx context.Context, request aistudio.Is
 	return login.Login(ctx, request)
 }
 
-// Verify 等 Camoufox 就绪后打开账户验证页并自动再核对
+// Verify 等 Camoufox 就绪后打开账户验证页并自动再核对，返回账户是否仍需验证（准备失败时保守返回 true）
 func (driver camoufoxLoginDriver) Verify(ctx context.Context, request aistudio.AccountVerifyRequest) (bool, error) {
 	proxy := ""
 	if driver.proxy != nil {

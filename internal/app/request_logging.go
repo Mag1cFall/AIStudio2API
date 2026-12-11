@@ -14,7 +14,8 @@ import (
 	"github.com/Mag1cFall/AIStudio2API/internal/requestdb"
 )
 
-// requestLogData 投影请求身份、参数与端到端用量
+// requestLogData 投影请求身份、参数与端到端用量；耗时字段统一换算为毫秒（float64）
+// AverageTokensPerSecond、SpeedWarning 与 SpeedNote 按 api.ComputeRequestSpeed 统一计算
 func requestLogData(entry api.AccessLog) *api.RequestLog {
 	data := &api.RequestLog{
 		ID: entry.RequestID, Model: entry.Model, Method: entry.Method, Path: entry.Path,
@@ -44,9 +45,25 @@ func requestLogData(entry api.AccessLog) *api.RequestLog {
 			InputTokens: usage.InputTokens + usage.ToolTokens, CachedTokens: usage.CachedTokens, ReasoningTokens: usage.ReasoningTokens,
 			ReplyTokens: usage.OutputTokens, OutputTokens: output, TotalTokens: usage.TotalTokens,
 		}
-		if generation := entry.Latency - entry.FirstEvent; generation > 0 && output > entry.FirstOutput {
-			data.Usage.AverageTokensPerSecond = float64(output-entry.FirstOutput) / generation.Seconds()
-		}
+		speed := api.ComputeRequestSpeed(api.RequestSpeedInput{
+			DurationMS:        float64(entry.Latency) / float64(time.Millisecond),
+			FirstEventMS:      float64(entry.FirstEvent) / float64(time.Millisecond),
+			LastOutputMS:      float64(entry.LastOutput) / float64(time.Millisecond),
+			QueueMS:           float64(entry.QueueWait) / float64(time.Millisecond),
+			ProofMS:           float64(entry.Proof.Total) / float64(time.Millisecond),
+			AttemptCount:      len(entry.Attempts),
+			ReasoningTokens:   usage.ReasoningTokens,
+			ReplyTokens:       usage.OutputTokens,
+			FirstOutputTokens: entry.FirstOutput,
+			OutputChunks:      entry.OutputChunks,
+			ReasoningChunks:   entry.ReasoningChunks,
+			MaxChunkGapMS:     float64(entry.MaxChunkGap) / float64(time.Millisecond),
+			ToolCalls:         entry.ToolCalls,
+			NonStream:         entry.NonStream,
+		})
+		data.Usage.AverageTokensPerSecond = speed.TokensPerSecond
+		data.Usage.SpeedWarning = speed.Warning
+		data.Usage.SpeedNote = speed.Note
 	}
 	return data
 }
@@ -92,7 +109,6 @@ func finishedRequestLog(entry api.AccessLog) (*api.RequestLog, string, string) {
 	return data, level, message
 }
 
-// RecordAccessLog 保存请求结果日志
 func (admin *runtimeAdmin) RecordAccessLog(entry api.AccessLog) {
 	data, level, message := finishedRequestLog(entry)
 	admin.recordRequestLog(entry.Account, level, "request.finished", message, data)
@@ -108,7 +124,10 @@ func requestRow(entry api.AccessLog, finished time.Time) requestdb.Row {
 	row := requestdb.Row{
 		ID: entry.RequestID, Time: finished, Protocol: requestProtocol(entry.Path), Path: entry.Path,
 		Model: entry.Model, Account: entry.Account, Channel: entry.Channel, APIKey: entry.APIKey, Status: entry.Status, State: data.State,
-		Duration: entry.Latency, FirstEvent: entry.FirstEvent, Queue: entry.QueueWait, Proof: entry.Proof,
+		Duration: entry.Latency, FirstEvent: entry.FirstEvent, LastOutput: entry.LastOutput,
+		FirstOutputTokens: entry.FirstOutput, OutputChunks: entry.OutputChunks, ReasoningChunks: entry.ReasoningChunks, MaxChunkGap: entry.MaxChunkGap,
+		NonStream: entry.NonStream,
+		Queue: entry.QueueWait, Proof: entry.Proof,
 		ToolCalls: entry.ToolCalls, ReplyTool: entry.ReplyTool, ReplyToolCalls: entry.ReplyToolCalls, ReplyToolContinuations: entry.ReplyToolContinuations,
 		Error:         cmp.Or(data.Error, entry.TrailingError),
 		Attempts:      entry.Attempts,
@@ -146,7 +165,7 @@ func requestProtocol(path string) string {
 	return "other"
 }
 
-// recordRequestLog 统一请求日志的账户来源与事件载荷
+// recordRequestLog 写入请求关联日志，source 为空时默认记为 "request"
 func (admin *runtimeAdmin) recordRequestLog(source, level, event, message string, data *api.RequestLog) {
 	if source == "" {
 		source = "request"
@@ -154,7 +173,7 @@ func (admin *runtimeAdmin) recordRequestLog(source, level, event, message string
 	admin.requests.recordLog(api.AdminLog{Source: source, Level: level, Event: event, Message: message, Request: data})
 }
 
-// logRequestProgress 将等待与恢复事件关联到所属请求，并带上登记时的模型与开始时间，attrs 依次为字段的英文标识与取值
+// logRequestProgress 将等待与恢复事件关联到所属请求，attrs 须成对传入 string 字段标识与取值
 func (registry *requestRegistry) logRequestProgress(id, source, level, message string, attrs ...any) {
 	registry.mu.Lock()
 	request := registry.active[id].request

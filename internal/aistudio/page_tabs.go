@@ -10,11 +10,11 @@ import (
 	"time"
 )
 
-// pageTab 是账户 WAA Worker 的一个页面
-// holder 为正在使用它的请求租约，extra 为 nil 时是 Worker 的主页面
-// used 是 holder 在主页面上取 proof 或发送请求时的 Worker 页面
-// retired 表示页面在重新载入后等 holder 结束再关闭，不分给其他请求；退役的主页面让出主页面的位置，holder 仍在 used 上取 proof 与发送
-// freed 是页面最近一次空出（请求归还租约或页面打开）的时刻，还没用过的主页面为零值
+// pageTab 是账户 WAA Worker 的一个页面，其全部字段由 NativeWorker.tabsMu 保护
+// holder 为当前占用的请求租约，extra 为 nil 时表示主页面
+// used 为 holder 在主页面上取 proof 或发送请求时绑定的 Worker 页面
+// retired 表示重载后等待 holder 结束再关闭，不再分配；退役主页面让出主位置，holder 仍在 used 上完成
+// freed 为最近一次空出（归还租约或新开完成）的时刻，未使用过的主页面为零值
 type pageTab struct {
 	holder  *AccountLease
 	extra   *extraPage
@@ -23,7 +23,6 @@ type pageTab struct {
 	freed   time.Time
 }
 
-// pageModelKey 标记请求的模型，按需新开的页面以它载入新对话页
 type pageModelKey struct{}
 
 // ContextWithPageModel 返回携带规范化请求模型的上下文，按需新开标签页时直接以该模型载入
@@ -35,7 +34,7 @@ func ContextWithPageModel(ctx context.Context, modelID string) context.Context {
 	return context.WithValue(ctx, pageModelKey{}, modelID)
 }
 
-// HasIdlePage 无锁判断账户此刻是否有未被占用且未在重置的空闲页面
+// HasIdlePage 无锁判断账户当前可用页面数是否大于 activeLeases，已关闭时返回 false
 func (worker *NativeWorker) HasIdlePage(activeLeases int) bool {
 	if worker.camoufox != nil {
 		return worker.camoufox.ReadyPages() > activeLeases
@@ -50,7 +49,7 @@ func (worker *NativeWorker) HasIdlePage(activeLeases int) bool {
 	return ready > activeLeases
 }
 
-// syncReadyPages 按当前未退役页面数更新 readyPages，调用方持有 tabsMu
+// syncReadyPages 按当前未退役页面数更新 readyPages；调用方持有 tabsMu，内部会读 stateMu.RLock
 func (worker *NativeWorker) syncReadyPages() {
 	if phase := worker.State().Phase; phase == WorkerClosing || phase == WorkerClosed {
 		worker.readyPages.Store(-1)
@@ -76,24 +75,28 @@ type tabOpener interface {
 	openTab(ctx context.Context) (workerRuntime, error)
 }
 
-// openTab 像用户在同一浏览器窗口新开一个标签页一样载入官网新对话页：与本页共用 Cookie、出口与页面缓存，sessionStorage 中的窗口 ID 与页面状态各自独立；ctx 带本页 ListModels 中的请求模型时以该模型打开，页面模型与请求相同，不用再换模型
+// openTab 像新开标签页一样载入官网新对话页：与本页共用 Cookie、出口、页面存储与页面缓存
+// sessionStorage 窗口 ID 与页面状态独立；ctx 携带 pageModelKey 时以该模型打开，否则按偏好选模型
 func (runtime *goWAARuntime) openTab(ctx context.Context) (workerRuntime, error) {
 	options := runtime.options
 	options.StartupProgress = nil
-	if model, _ := ctx.Value(pageModelKey{}).(string); model != "" && runtime.elements != nil && runtime.elements.listedModel("models/"+model) {
-		options.Model = model
+	if model, _ := ctx.Value(pageModelKey{}).(string); strings.TrimSpace(model) != "" {
+		options.Model = strings.TrimPrefix(strings.TrimSpace(model), "models/")
+	} else {
+		options.Model = ""
 	}
 	next, fingerprint, err := pageRuntime(options, runtime.client, runtime.session, runtime.pageCache)
 	if err != nil {
 		return nil, err
 	}
+	next.storage = runtime.storage
 	if err := next.open(ctx, fingerprint); err != nil {
 		return nil, err
 	}
 	return next, nil
 }
 
-// leaseActive 判断租约仍未归还
+// leaseActive 在 lease.operation 锁内判断租约是否仍未归还
 func leaseActive(lease *AccountLease) bool {
 	lease.operation.Lock()
 	defer lease.operation.Unlock()
@@ -256,7 +259,8 @@ func (worker *NativeWorker) deferOnPage(ctx context.Context, lease *AccountLease
 	}
 }
 
-// pageForRPC 非阻塞返回发送页面伴随 RPC 使用的页面：租约已持有页面时返回该页面，上下文不带租约而带共享调用发起请求的页面时返回该页面，否则直接返回当前主页面，不等待也不新开页面
+// pageForRPC 非阻塞返回发送页面伴随 RPC 所用的页面
+// 依次取租约已持有页面、ctx 共享调用发起页，否则返回当前主页面
 func (worker *NativeWorker) pageForRPC(ctx context.Context) workerRuntime {
 	if lease, ok := AccountLeaseFromContext(ctx); ok {
 		if page := worker.heldPage(lease); page != nil {
@@ -307,7 +311,8 @@ func (worker *NativeWorker) pageFor(lease *AccountLease) *pageTab {
 	return free
 }
 
-// openSpare 在 lease 取走最后一个空闲页面、账户另有页面在用时，像用户再开一个标签页一样在后台预先载入页面，以 ctx 中请求的模型打开，账户的页面数至多比单账户并发数多 1；调用方持有 tabsMu
+// openSpare 在取走最后一个空闲页且账户已有并发占用时后台预开一页，页面总数上限为并发上限加 1
+// 调用方持有 tabsMu，内部会短暂获取 lease.operation 与 lease.pool.mu
 func (worker *NativeWorker) openSpare(ctx context.Context, lease *AccountLease) {
 	if worker.spare {
 		return
@@ -331,7 +336,8 @@ func (worker *NativeWorker) openSpare(ctx context.Context, lease *AccountLease) 
 	worker.openPage(ctx, true)
 }
 
-// openPage 在后台像用户新开一个标签页一样以 ctx 中请求的模型载入页面，载入期间 spare 为真，结束后把页面作为空闲页面加入或记下失败原因，并唤醒等待页面的请求；spare 表示这是预先打开，失败时记日志；调用方持有 tabsMu
+// openPage 在后台按 ctx 中的模型新开页面，载入期间 spare 为真，完成后入队或记录 openErr 并唤醒等待方
+// spare 为真表示预开（失败记告警）；调用方持有 tabsMu，后台按 openingMu -> tabsMu 顺序更新列表
 func (worker *NativeWorker) openPage(ctx context.Context, spare bool) {
 	worker.spare, worker.openErr = true, nil
 	model, _ := ctx.Value(pageModelKey{}).(string)
@@ -357,7 +363,8 @@ func (worker *NativeWorker) openPage(ctx context.Context, spare bool) {
 	}()
 }
 
-// lockPage 取得页面界面操作的锁，返回此时取 proof 用的页面与解锁函数：新开的页面为它自己，主页面为取得锁时 Worker 的当前页面，并记为 holder 使用的页面，退役的主页面为 holder 此前使用的页面
+// lockPage 取得页面界面操作锁，返回取 proof 用的 runtime 与解锁函数
+// 额外页锁 extra.operationMu；主页面按 operationMu -> tabsMu -> runtimeMu 锁定并绑定非退役页的 used
 func (worker *NativeWorker) lockPage(tab *pageTab) (workerRuntime, func()) {
 	if tab.extra != nil {
 		tab.extra.operationMu.Lock()
@@ -373,7 +380,8 @@ func (worker *NativeWorker) lockPage(tab *pageTab) (workerRuntime, func()) {
 	return runtime, worker.operationMu.Unlock
 }
 
-// tabPage 返回请求在页面上发送用的页面：新开的页面为它自己，主页面为 holder 取 proof 或此前发送时的页面，都还没有时为 Worker 的当前页面，并记为 holder 使用的页面
+// tabPage 返回请求发送所用的页面 runtime：额外页为其自身，主页面取已绑定的 used
+// 主页面尚未绑定 used 时按 tabsMu -> runtimeMu 绑定当前主页面并返回
 func (worker *NativeWorker) tabPage(tab *pageTab) workerRuntime {
 	if tab.extra != nil {
 		return tab.extra.runtime
@@ -386,7 +394,9 @@ func (worker *NativeWorker) tabPage(tab *pageTab) workerRuntime {
 	return tab.used
 }
 
-// retirePages 在主页面切换为新页面后处理此前的页面：仍有请求在用的新开页面与主页面上的旧页面等该请求的租约归还后关闭，在用的旧页面让出主页面的位置，新页面作为空闲的主页面分给其他请求，其余立即关闭；等进行中的新开页面结束后进行
+// retirePages 在主页面切换后处置旧页：在用额外页与在用旧主页面标记 retired，待租约归还后关闭
+// 若旧主页面仍在用，则在队首补入新的空闲主页面槽位；其余空闲额外页与无占用的 previous 立即关闭
+// 按 openingMu -> tabsMu 顺序加锁，等待进行中的后台建页结束后再清理
 func (worker *NativeWorker) retirePages(previous workerRuntime) error {
 	worker.openingMu.Lock()
 	defer worker.openingMu.Unlock()
@@ -454,7 +464,8 @@ func tabRuntime(tab *pageTab) workerRuntime {
 	return tab.used
 }
 
-// closeExtraPages 等进行中的新开页面结束后关闭按需打开的其他页面与重新载入前仍有请求在用的主页面，当前主页面保留
+// closeExtraPages 关闭全部额外页与退役主页面，仅保留当前非退役主页面
+// 按 openingMu -> tabsMu 顺序加锁，等待进行中的后台建页结束后关闭
 func (worker *NativeWorker) closeExtraPages() error {
 	worker.openingMu.Lock()
 	defer worker.openingMu.Unlock()

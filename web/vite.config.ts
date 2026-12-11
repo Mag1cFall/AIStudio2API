@@ -10,10 +10,10 @@ const serviceTarget = process.env.SERVICE_TARGET ?? 'http://127.0.0.1:2048'
 // GenerateBundle 是插件 generateBundle 钩子的函数形式
 type GenerateBundle = Extract<NonNullable<Plugin['generateBundle']>, (...args: never[]) => unknown>
 
-// latinFontSubsets 仅保留界面 7 种语言用到的 latin 与 latin-ext 字体子集，剔除西里尔、希腊、越南等未用子集
+// latinFontSubsets 仅保留界面 7 种语言用到的 latin 字体子集（含德法变音与 œ），剔除未用的 latin-ext、西里尔、希腊与越南子集
 function latinFontSubsets(): Plugin {
   const face = /@font-face\s*\{[^}]*\}/g
-  const latin = /-latin(?:-ext)?-wght-normal\.woff2/
+  const latin = /-latin-wght-normal\.woff2/
   return {
     name: 'latin-font-subsets',
     enforce: 'pre',
@@ -233,8 +233,8 @@ export default defineConfig({
     tailwindcss(),
     compileHintFirst(),
     compression({
-      algorithms: [defineAlgorithm('gzip', { level: 9 })],
-      exclude: /index\.html$/,
+      algorithms: [defineAlgorithm('zstandard')],
+      exclude: /index\.html$|\.woff2$/,
       deleteOriginalAssets: true,
     }),
   ],

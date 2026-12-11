@@ -15,7 +15,6 @@ import (
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
 )
 
-// decisionRequest 是 Decisions API 请求：model、各问题共用的 input 与按问题 ID 给出的问题
 type decisionRequest struct {
 	Model     string                      `json:"model"`
 	Input     json.RawMessage             `json:"input"`
@@ -51,13 +50,11 @@ type decisionUsage struct {
 // orderedFields 是按切片顺序编码的 JSON 对象成员
 type orderedFields []orderedField
 
-// orderedField 是 JSON 对象的一个成员
 type orderedField struct {
 	key   string
 	value any
 }
 
-// MarshalJSON 按切片顺序写出对象成员
 func (fields orderedFields) MarshalJSON() ([]byte, error) {
 	var buffer bytes.Buffer
 	buffer.WriteByte('{')
@@ -78,7 +75,6 @@ func (fields orderedFields) MarshalJSON() ([]byte, error) {
 	return buffer.Bytes(), nil
 }
 
-// handleDecision 以 Gemini Decision 模型回答 POST /v1beta/decisions 的决策问题
 func (s *server) handleDecision(w http.ResponseWriter, r *http.Request) {
 	service, ok := s.service.(aistudio.DecisionService)
 	if !ok {
@@ -170,7 +166,6 @@ func (request decisionRequest) decision() (aistudio.DecisionRequest, error) {
 	return decision, nil
 }
 
-// decision 转换一个问题的说明与 criteria
 func (question decisionQuestion) decision(key string) (aistudio.DecisionQuestion, error) {
 	result := aistudio.DecisionQuestion{Key: key, Type: question.Type}
 	instructions, err := decisionContents(question.Instructions)
@@ -225,7 +220,6 @@ func decisionContents(raw json.RawMessage) ([]interactionInput, error) {
 	return interactionList[interactionInput](raw)
 }
 
-// decisionInput 把 input 的文本、图片、音频、文档与视频内容块转换为 part
 func decisionInput(raw json.RawMessage) ([]aistudio.Part, error) {
 	contents, err := decisionContents(raw)
 	if err != nil {
@@ -296,7 +290,7 @@ func decisionAnswerJSON(answer aistudio.DecisionAnswer) decisionAnswer {
 	return result
 }
 
-// compareDecisionLevel 按等级序号比较 score 的概率或等级说明
+// compareDecisionLevel 将 score 等级键解析为整数比较，确保按数值升序排列
 func compareDecisionLevel(a, b aistudio.DecisionProbability) int {
 	left, _ := strconv.Atoi(a.Key)
 	right, _ := strconv.Atoi(b.Key)

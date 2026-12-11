@@ -8,6 +8,7 @@ import {
   DropdownMenuTrigger,
 } from 'reka-ui'
 import { useI18n } from '@/i18n'
+import { fileMIME, imageAccept } from '@/playground/file-types'
 import type { IconName } from '@/playground/ui/icons'
 import UiIcon from '@/playground/ui/UiIcon.vue'
 import CameraDialog from '../CameraDialog.vue'
@@ -26,14 +27,12 @@ const { t } = useI18n()
 const input = ref<HTMLInputElement>()
 const camera = ref<InstanceType<typeof CameraDialog>>()
 
-// onChange 读取选择的图片文件
 function onChange(): void {
-  const files = [...input.value!.files!].filter((file) => file.type.startsWith('image/'))
+  const files = [...input.value!.files!].filter((file) => fileMIME(file).startsWith('image/'))
   input.value!.value = ''
   if (files.length > 0) emit('images', files)
 }
 
-// onCapture 把相机照片作为图片文件
 function onCapture(photo: Blob): void {
   emit('images', [
     new File([photo], `Camera ${new Date().toLocaleString()}.jpg`, { type: 'image/jpeg' }),
@@ -72,7 +71,7 @@ function onCapture(photo: Blob): void {
     ref="input"
     type="file"
     class="file-input"
-    accept="image/*"
+    :accept="imageAccept"
     :multiple="multiple"
     @change="onChange"
   />

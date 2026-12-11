@@ -2,7 +2,8 @@
 
 package imagecodec
 
-// filterRow 计算 cur 相对 prev 的 Sub、Up、Average、Paeth 过滤结果写入对应缓冲，sums 依次为 None、Sub、Up、Average、Paeth 的逐字节绝对值和；cur 与 prev 之前 bpp 字节为 0，各缓冲在 n 之后保留 rowPad 字节
+// filterRow 计算 cur 相对 prev 的 Sub、Up、Average、Paeth 过滤结果写入对应缓冲，sums 依次为五种过滤的逐字节绝对值和
+// 约束：cur 与 prev 之前 bpp 字节须为 0，各缓冲在 n 之后须保留 rowPad 字节
 //
 //go:noescape
 func filterRow(cur, prev, sub, up, avg, paeth *byte, n, bpp int, sums *[5]int)

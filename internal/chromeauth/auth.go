@@ -26,7 +26,8 @@ type Account struct {
 	Importable  bool   `json:"importable"`
 }
 
-// ImportOptions 保存 Chrome 批量导入参数
+// ImportOptions 保存 Chrome 批量导入参数，ChromeRoot 为空时使用稳定版默认目录
+// AccountIDs、Profiles 与 Emails 取并集匹配并按邮箱去重
 type ImportOptions struct {
 	AccountIDs []string
 	ChromeRoot string
@@ -35,7 +36,7 @@ type ImportOptions struct {
 	Emails     []string
 }
 
-// ImportResult 返回一个已验证前的账号状态
+// ImportResult 是单个 Chrome 账号导入后、尚未做 AI Studio 可访问性验证的 StorageState 与元信息
 type ImportResult struct {
 	Profile     string
 	DisplayName string
@@ -52,7 +53,8 @@ type ProfileTierResult struct {
 	Error       string
 }
 
-// CheckProfileTiers 复用一次主密钥读取与官网公共头，并发检测所选 Chrome 账号的 AI Studio 权益并逐条回调结果
+// CheckProfileTiers 复用一次主密钥读取与官网公共头，并发（最多 4 路）检测所选 Chrome 账号的 AI Studio 权益
+// onResult 由内部互斥锁串行回调，ctx 取消后不再触发回调
 func CheckProfileTiers(ctx context.Context, options ImportOptions, onResult func(ProfileTierResult)) error {
 	if err := ensurePlatformImport(); err != nil {
 		return err
@@ -160,7 +162,7 @@ func Import(ctx context.Context, options ImportOptions) ([]ImportResult, error) 
 	return results, nil
 }
 
-// Refresh 以导入来源 Chrome profile 的身份使用保存的 OAuth 续签材料重新签发 Google Cookie，并返回 google.com 的 DBSC 会话登记
+// Refresh 以来源 Chrome profile 身份用保存的 OAuth 续签材料重新签发 Google Cookie，并返回 google.com 的 DBSC 会话登记
 func Refresh(ctx context.Context, source aistudio.AuthSource, material aistudio.ChromeOAuthMaterial, proxy string) ([]aistudio.StateCookie, *aistudio.BoundSession, error) {
 	identity, proxyURL, err := sourceIdentity(source, proxy)
 	if err != nil {
@@ -181,7 +183,6 @@ func ChromeRoot(root string) (string, error) {
 	return DefaultChromeRoot()
 }
 
-// sourceIdentity 返回导入来源 Chrome profile 的请求身份与校验后的代理，来源未记录目录时使用稳定版 Chrome 目录
 func sourceIdentity(source aistudio.AuthSource, proxy string) (chromeIdentity, string, error) {
 	if err := ensurePlatformImport(); err != nil {
 		return chromeIdentity{}, "", err
@@ -299,6 +300,8 @@ func missingValues(requested map[string]struct{}, found map[string]struct{}) []s
 	return missing
 }
 
+// decryptV20Token 用 App-Bound 主密钥解密 Chrome v20 格式的 refresh token
+// 密文帧布局（总长至少 31 字节，无 AAD）：3B 前缀 "v20" + 12B AES-GCM nonce + 密文与末尾 16B tag
 func decryptV20Token(masterKey []byte, encrypted []byte) (string, error) {
 	if len(encrypted) < 3+12+16 || string(encrypted[:3]) != "v20" {
 		return "", fmt.Errorf("refresh token 密文版本不是 v20")

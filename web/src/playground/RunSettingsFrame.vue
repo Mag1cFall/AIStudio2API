@@ -21,7 +21,6 @@ const { t, locale } = useI18n()
 const loading = useConsole().loading
 const header = ref<HTMLElement | null>(null)
 const heading = ref<HTMLElement | null>(null)
-// headingText 是运行设置标题栏显示的标题
 const headingText = computed(() => props.title || t('pg.runSettings'))
 // compact 表示标题放不下时获取代码按钮只显示图标
 const compact = ref(false)
@@ -29,7 +28,7 @@ let fitSeq = 0
 let lastHeaderWidth = 0
 let resizeObserver: ResizeObserver | undefined
 
-// fit 先显示获取代码按钮的文字，下一帧标题因此被截断时改为只显示图标
+// fit 先展开获取代码按钮文字，下一帧若标题被截断则切换为仅图标
 async function fit(): Promise<void> {
   const seq = ++fitSeq
   const current = heading.value
@@ -43,7 +42,6 @@ async function fit(): Promise<void> {
   compact.value = element.scrollWidth > element.clientWidth
 }
 
-// refit 在挂载、页面重新激活、宽度变化、网页字体载入完成与语言或标题变化后重新测量标题
 function refit(): void {
   void fit()
 }

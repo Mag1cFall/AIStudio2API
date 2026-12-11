@@ -7,7 +7,6 @@ import (
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
 )
 
-// mapSearchOptions 将公开搜索偏好保留到共同工具配置
 func mapSearchOptions(size string, location json.RawMessage, filters json.RawMessage) (*aistudio.GoogleSearchOptions, error) {
 	switch size {
 	case "", "low", "medium", "high":

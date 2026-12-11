@@ -25,9 +25,13 @@ import (
 	"github.com/Mag1cFall/AIStudio2API/internal/egress"
 )
 
-// runtimeAdmin 投影运行时权威状态
+// runtimeAdmin 实现单代生成服务的管理端操作、状态快照推送与账户生命周期协调
+// 锁归属（四把锁互不嵌套）：
+//   - publishMu：串行化管理页 SSE 状态快照的生成与推送，保证先生成的快照先到达
+//   - proxyMu：保护 globalProxy、activeProxy 与 config.Proxy 的读写
+//   - probeMu：保护代理池后台探测协程取消函数 probeCancel，释锁后再调用 cancel
+//   - transitionMu：保护各账户进行中的后台收尾表 transitions，释锁后再取消或等待完成
 type runtimeAdmin struct {
-	// publishMu 串行化状态快照的生成与推送
 	publishMu   sync.Mutex
 	lifecycle   context.Context
 	pool        *aistudio.AccountPool
@@ -48,7 +52,8 @@ type runtimeAdmin struct {
 	transitionMu sync.Mutex
 	// transitions 是各账户进行中的后台收尾：启停收尾与添加、导入、登录后的目录同步
 	transitions map[string]*accountTransition
-	// accountCommit 返回提交账户新增、导入与登录结果所用的管理接口与结束提交的函数，结束前生成服务不换代
+	// accountCommit 返回提交账户变更所用的当前管理接口与结束函数，结束前生成服务不换代
+	// 约束：持有期间不执行浏览器交互或后台目录同步，提交完成后立即释放
 	accountCommit func() (*runtimeAdmin, func())
 }
 
@@ -81,7 +86,6 @@ func invalidConfigError(err error) error {
 	return &adminOperationError{status: http.StatusBadRequest, code: "invalid_config", message: err.Error()}
 }
 
-// newRuntimeAdmin 创建管理端服务
 func newRuntimeAdmin(
 	lifecycle context.Context,
 	pool *aistudio.AccountPool,
@@ -180,7 +184,8 @@ func (admin *runtimeAdmin) AccountExits(ctx context.Context) ([]api.AccountExit,
 	return exits, nil
 }
 
-// accountEnvironment 在后台确定新账户的语言与时区并返回等待结果的函数，该函数只调用一次：locale 或 timezone 未给出时按 proxy 出口的地理位置填写，查询出口失败时取本机的语言与时区；取结果时写入日志，查询失败为 WARN
+// accountEnvironment 异步确定新账户的语言与时区并返回单次调用的等待函数
+// locale 或 timezone 为空时按 proxy 出口地理位置填充，查询失败回退本机设置并记 WARN 日志
 func (admin *runtimeAdmin) accountEnvironment(ctx context.Context, proxy string, locale string, timezone string) func() egress.Exit {
 	type lookup struct {
 		exit egress.Exit
@@ -203,6 +208,7 @@ func (admin *runtimeAdmin) accountEnvironment(ctx context.Context, proxy string,
 	}
 }
 
+// CreateAccount 以隔离 Camoufox 登录新增账户：登录即经 accountCommit 落盘，随后在窗口内流式核对验证状态
 func (admin *runtimeAdmin) CreateAccount(ctx context.Context, input api.AccountCreateInput, view *camoufoxnative.LiveView) (_ api.AdminAccount, err error) {
 	accountConfig := aistudio.DefaultAccountConfig("")
 	accountConfig.Proxy = strings.TrimSpace(input.Proxy)
@@ -403,7 +409,8 @@ func restrictedChromeSelection(accounts []chromeauth.Account, ids []string, exis
 // browserDebugReadTimeout 是扫描单个本机远程调试浏览器读取 Cookie 的最长时间
 const browserDebugReadTimeout = 15 * time.Second
 
-// CookieBrowsers 列出本机开启远程调试的浏览器，读取其 Cookie 并经 proxy 识别其中各会话登录 AI Studio 的账户，每个账户一项，proxy 为空时用默认出口
+// CookieBrowsers 扫描本机开启远程调试的浏览器，读取 Cookie 并经 proxy 识别各会话登录的 AI Studio 账户
+// 每个会话账户返回一项；proxy 为空时使用默认出口，单浏览器读取超时为 browserDebugReadTimeout
 func (admin *runtimeAdmin) CookieBrowsers(ctx context.Context, proxy string) ([]api.CookieBrowser, error) {
 	addresses, err := chromeauth.DebugAddresses(ctx)
 	if err != nil {
@@ -465,7 +472,8 @@ func (admin *runtimeAdmin) DiscoverCookieAccounts(ctx context.Context, input api
 	return cookieAccountEntries(api.CookieBrowser{DeviceBound: state.DeviceBoundSession()}, accounts, admin.pool.Status()), nil
 }
 
-// cookieAccountEntries 以 template 为模板为每个会话账户生成一项，按账户池状态 statuses 标记已导入、需要重新登录与服务受限的账户，没有账户时只返回 template
+// cookieAccountEntries 以 template 为模板为每个会话账户生成一项，无账户时仅返回 template
+// 按账户池 statuses 标记已导入、需重新登录与服务受限状态，并补齐已知权益
 func cookieAccountEntries(template api.CookieBrowser, accounts []chromeauth.CookieAccount, statuses []aistudio.AccountStatus) []api.CookieBrowser {
 	if len(accounts) == 0 {
 		return []api.CookieBrowser{template}
@@ -508,7 +516,8 @@ func (admin *runtimeAdmin) accountIDs() map[string]string {
 	return existing
 }
 
-// checkAccountAccess 在导入前确认账户不在服务受限状态，再以认证状态打开 AI Studio 并返回页面中登录账户的邮箱，Google 拒绝该账户使用 AI Studio 时返回说明原因的错误，服务受限时另在账户根目录记下原因
+// checkAccountAccess 在导入前校验账户未服务受限并探测 AI Studio 页面访问，返回页面登录邮箱
+// Google 拒绝访问时返回说明错误；属 ErrServiceRestricted 时另将受限原因持久化到账户根目录
 func (admin *runtimeAdmin) checkAccountAccess(ctx context.Context, email string, state *aistudio.StorageState, proxy string, authUser int) (string, error) {
 	if restricted := admin.accountIDs()[strings.ToLower(email)]; restricted != "" {
 		return "", accountRestricted(email, restricted)
@@ -523,7 +532,6 @@ func (admin *runtimeAdmin) checkAccountAccess(ctx context.Context, email string,
 	return signedIn, err
 }
 
-// accountRestricted 返回账户服务受限、拒绝导入的错误
 func accountRestricted(email string, reason string) error {
 	return &adminOperationError{status: http.StatusForbidden, code: "account_restricted", message: fmt.Sprintf("%s 服务受限，未导入：%s", email, reason)}
 }
@@ -624,7 +632,8 @@ func (admin *runtimeAdmin) ImportChromeAccounts(ctx context.Context, input api.C
 	return accounts, nil
 }
 
-// ImportAccountState 导入远程配对上传或 Cookie 导入的认证状态与 Camoufox 指纹，未给标签时以 Cookie 中第 auth_user 个会话登录的账户邮箱为标签
+// ImportAccountState 导入远程配对上传或 Cookie 导入的认证状态与 Camoufox 指纹
+// 未给标签时以第 auth_user 个会话登录邮箱为标签；携带 RenewalToken 且账户已存在时返回 409 冲突
 func (admin *runtimeAdmin) ImportAccountState(ctx context.Context, input api.AccountStateInput) (_ api.AdminAccount, err error) {
 	startedAt := time.Now()
 	label := strings.TrimSpace(input.Label)
@@ -768,7 +777,8 @@ func (admin *runtimeAdmin) accountID(id string) string {
 	return ""
 }
 
-// updateImportedAccount 就地替换已有账户的 Cookie、认证材料与会话序号，保留 runtime-state.json 中的文件资源绑定与模型资格，仅在账户备注为空时补填 defaultNote
+// updateImportedAccount 就地替换已有账户的 Cookie、认证材料与会话序号并重置 Worker
+// 保留 runtime-state.json 中的文件资源绑定与模型资格，仅在原备注为空时补填 defaultNote
 func (admin *runtimeAdmin) updateImportedAccount(
 	ctx context.Context,
 	accountID string,
@@ -857,7 +867,8 @@ func (admin *runtimeAdmin) UpdateAccount(ctx context.Context, accountID string, 
 	return target.syncedAccount(enabled)
 }
 
-// SetAccountState 在提交时的生成服务把账户改为 state：disabled 停用账户；ready 先启用停用的账户，再清除服务受限、全局冷却与需要重新登录的标记（各模型的冷却保留），之后由下一次请求按上游结果重新判定
+// SetAccountState 在提交时的生成服务切换账户状态，仅接受 disabled 或 ready
+// ready 会启用已停用账户并清除服务受限、全局冷却与需重新登录标记（保留单模型冷却），由后续请求重新判定
 func (admin *runtimeAdmin) SetAccountState(_ context.Context, accountID string, state string) (api.AdminAccount, error) {
 	target, done := admin.accountCommit()
 	defer done()
@@ -998,7 +1009,8 @@ func (admin *runtimeAdmin) setAccountEnabled(accountID string, enabled bool) (ap
 	return admin.account(accountID)
 }
 
-// startTransition 把账户的后台收尾阶段设为 stage 并推送状态，在生命周期内后台运行 run，结束后清除阶段并再次推送；调用方先以 cancelTransition 结束该账户进行中的收尾
+// startTransition 设置账户后台收尾阶段并在生命周期内异步执行 run，结束后清除阶段并推送状态
+// 约束：调用方必须先以 cancelTransition 结束该账户进行中的收尾
 func (admin *runtimeAdmin) startTransition(accountID string, stage aistudio.AccountTransition, run func(context.Context)) {
 	admin.pool.SetTransition(accountID, stage, "")
 	ctx, cancel := context.WithCancel(admin.lifecycle)
@@ -1270,7 +1282,6 @@ func (admin *runtimeAdmin) VerifyAccount(ctx context.Context, accountID string, 
 	return current, nil
 }
 
-// reportAccountVerifyStep 把验证阶段的步骤映射并报告到账户任务
 func reportAccountVerifyStep(ctx context.Context, step string) {
 	switch step {
 	case "verifying":
@@ -1389,7 +1400,7 @@ func signingCookiesChanged(previous, next []aistudio.StateCookie) bool {
 	return false
 }
 
-// saveLogin 以浏览器登录得到的认证状态与指纹目录替换账户的登录状态，重建该账户的 Worker 并返回账户
+// saveLogin 替换账户登录状态与指纹，关闭旧 Worker、归零 AuthUser 并清空模型资格与目录缓存
 func (admin *runtimeAdmin) saveLogin(ctx context.Context, accountID string, state aistudio.StorageState, fingerprintDirectory string) (*aistudio.Account, error) {
 	lease, err := admin.acquireAccount(ctx, accountID)
 	if err != nil {
@@ -1711,6 +1722,7 @@ func adminAccountDTO(status aistudio.AccountStatus) api.AdminAccount {
 		ID: status.ID, Label: status.Label, Note: status.Note, Enabled: status.Enabled, State: string(status.State),
 		Proxy: status.Proxy, Egress: status.Egress, Locale: status.Locale, Timezone: status.Timezone,
 		Models: append([]string{}, status.Models...), BenefitTier: status.BenefitTier, Message: status.Message,
+		AddedAt:          status.AddedAt,
 		PairingRenewedAt: pairingRenewedAt(status.Directory),
 		Transition:       string(status.Transition), ActiveRequests: status.ActiveRequests, CatalogError: status.CatalogError,
 		TransitionStep: string(status.TransitionStep), TransitionIndex: status.TransitionIndex, TransitionTotal: status.TransitionTotal,
@@ -1769,6 +1781,8 @@ func (admin *runtimeAdmin) RuntimeConfig(context.Context) (api.RuntimeConfig, er
 	return value, nil
 }
 
+// UpdateRuntimeConfig 校验并持久化 .env，随后立即热应用账户路由选择并推送目录快照
+// 其余热更项由 runtimeManager 应用，生效时机见 docs/development.md「配置、账户和持久状态」
 func (admin *runtimeAdmin) UpdateRuntimeConfig(_ context.Context, value api.RuntimeConfig) (api.RuntimeConfig, error) {
 	saved, err := config.Load(admin.configPath)
 	if err != nil {
@@ -1789,6 +1803,10 @@ func (admin *runtimeAdmin) UpdateRuntimeConfig(_ context.Context, value api.Runt
 	buildChatProtocol := strings.ToLower(strings.TrimSpace(value.BuildChatProtocol))
 	if buildChatProtocol == "" {
 		buildChatProtocol = saved.BuildChatProtocol
+	}
+	camoufoxBrowserMode := strings.ToLower(strings.TrimSpace(value.CamoufoxBrowserMode))
+	if camoufoxBrowserMode == "" {
+		camoufoxBrowserMode = saved.CamoufoxBrowserMode
 	}
 	cfg := config.Config{
 		AutoStart:      value.AutoStart,
@@ -1817,6 +1835,8 @@ func (admin *runtimeAdmin) UpdateRuntimeConfig(_ context.Context, value api.Runt
 		ModelAccounts:          strings.TrimSpace(value.ModelAccounts),
 		APIKeyAccounts:         strings.TrimSpace(value.APIKeyAccounts),
 		WAABackend:             value.WAABackend,
+		CamoufoxHeaded:         value.CamoufoxHeaded,
+		CamoufoxBrowserMode:    camoufoxBrowserMode,
 		MediaOutput:            strings.ToLower(strings.TrimSpace(value.MediaOutput)),
 		MediaBaseURL:           strings.TrimSpace(value.MediaBaseURL),
 		BuildChatModels:        value.BuildChatModels, BuildChatProtocol: buildChatProtocol, HideModels: strings.TrimSpace(value.HideModels),
@@ -1944,7 +1964,8 @@ func (admin *runtimeAdmin) CatalogModels(ctx context.Context) ([]aistudio.Model,
 	return admin.service.catalogModels(), nil
 }
 
-// openAdminEvents 创建绑定进程生命周期的管理事件流
+// openAdminEvents 创建绑定进程生命周期的管理事件流，按内容去重并合并高频请求引起的快照刷新
+// 初始快照顺序与去重规则见 docs/logging.md「管理事件流」
 func openAdminEvents(
 	ctx context.Context,
 	lifecycle context.Context,
@@ -2176,8 +2197,11 @@ func runtimeConfigDTO(cfg config.Config) api.RuntimeConfig {
 		ModelChannels:          cfg.ModelChannels,
 		ModelAccounts:          cfg.ModelAccounts,
 		APIKeyAccounts:         cfg.APIKeyAccounts,
-		WAABackend:             cfg.WAABackend,
-		MediaOutput:            cfg.MediaOutput,
+		WAABackend:               cfg.WAABackend,
+		CamoufoxHeaded:           cfg.CamoufoxHeaded,
+		CamoufoxBrowserMode:      cfg.CamoufoxBrowserMode,
+		CamoufoxDisplayAvailable: camoufoxHasDisplay(),
+		MediaOutput:              cfg.MediaOutput,
 		MediaBaseURL:           cfg.MediaBaseURL,
 		Environment:            append([]string{}, cfg.Environment...),
 		Invalid:                invalidConfigDTO(cfg.Invalid),
@@ -2187,7 +2211,6 @@ func runtimeConfigDTO(cfg config.Config) api.RuntimeConfig {
 	}
 }
 
-// invalidConfigDTO 把加载时无效的配置项转为管理接口的表示
 func invalidConfigDTO(values []config.InvalidValue) []api.InvalidConfigValue {
 	result := make([]api.InvalidConfigValue, 0, len(values))
 	for _, value := range values {

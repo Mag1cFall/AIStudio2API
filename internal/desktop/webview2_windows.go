@@ -19,19 +19,15 @@ import (
 // webview2BootstrapperURL 为微软 WebView2 Evergreen 引导程序的下载地址
 const webview2BootstrapperURL = "https://go.microsoft.com/fwlink/p/?LinkId=2124703"
 
-// webview2DownloadTimeout 为下载 WebView2 引导程序一次请求从发出到读完的上限，超时按下载失败处理
 const webview2DownloadTimeout = 2 * time.Minute
 
 // webview2Cancelled 为用户在引导程序窗口中取消安装时引导程序的退出码
 const webview2Cancelled = 0x80040810
 
-// idOK 为 MessageBox 中“确定”按钮的返回值
 const idOK = 1
 
-// errWebView2Cancelled 表示用户在引导程序窗口中取消了安装
 var errWebView2Cancelled = errors.New("用户取消了 WebView2 运行时安装")
 
-// bootstrapper 为后台下载 WebView2 引导程序的结果
 type bootstrapper struct {
 	path string
 	err  error
@@ -77,7 +73,6 @@ func installWebView2() bool {
 	return false
 }
 
-// downloadWebView2Bootstrapper 下载 WebView2 Evergreen 引导程序到临时文件并返回其路径
 func downloadWebView2Bootstrapper(ctx context.Context) (string, error) {
 	request, _ := http.NewRequestWithContext(ctx, http.MethodGet, webview2BootstrapperURL, nil)
 	response, err := (&http.Client{Timeout: webview2DownloadTimeout}).Do(request)
@@ -103,7 +98,6 @@ func downloadWebView2Bootstrapper(ctx context.Context) (string, error) {
 	return file.Name(), nil
 }
 
-// runWebView2Bootstrapper 以 /install 运行引导程序，用户在引导程序窗口中取消安装时返回 errWebView2Cancelled
 func runWebView2Bootstrapper(path string) error {
 	err := exec.Command(path, "/install").Run()
 	var exit *exec.ExitError
@@ -116,7 +110,6 @@ func runWebView2Bootstrapper(path string) error {
 	return nil
 }
 
-// messageBox 显示标题为 AIStudio2API 的系统消息框并返回用户按下的按钮
 func messageBox(text string, style uint32) int32 {
 	title, _ := windows.UTF16PtrFromString("AIStudio2API")
 	body, _ := windows.UTF16PtrFromString(text)

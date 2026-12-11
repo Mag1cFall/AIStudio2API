@@ -1,6 +1,5 @@
 import { onActivated, onUnmounted, ref, watch, type Ref } from 'vue'
 
-// queryValue 读取地址栏查询参数并限制在允许值内
 function queryValue<T extends string>(name: string, allowed: readonly T[], fallback: T): T {
   const value = new URLSearchParams(window.location.search).get(name) as T | null
   return value !== null && allowed.includes(value) ? value : fallback
@@ -30,7 +29,6 @@ function bindQuery<T extends string>(name: string, read: () => T, fallback: T): 
   return state
 }
 
-// useQueryParam 以限定取值的查询参数保存页面内状态
 export function useQueryParam<T extends string>(
   name: string,
   allowed: readonly T[],
@@ -39,7 +37,6 @@ export function useQueryParam<T extends string>(
   return bindQuery(name, () => queryValue(name, allowed, fallback), fallback)
 }
 
-// useQueryText 以任意文本的查询参数保存页面内状态
 export function useQueryText(name: string, fallback = ''): Ref<string> {
   return bindQuery(
     name,

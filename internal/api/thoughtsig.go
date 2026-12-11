@@ -8,10 +8,10 @@ import (
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
 )
 
-// thoughtSignatureCapacity 是 Chat 工具调用思考签名的保留条数
 const thoughtSignatureCapacity = 4096
 
-// thoughtSignatureStore 保存本进程 Chat 响应中工具调用的思考签名
+// thoughtSignatureStore 按 FIFO 保存本进程 Chat 响应中工具调用的思考签名
+// 容量上限为 thoughtSignatureCapacity，signatures 与 order 均由 mu 保护
 type thoughtSignatureStore struct {
 	mu         sync.Mutex
 	signatures map[string]string
@@ -22,7 +22,7 @@ func newThoughtSignatureStore() *thoughtSignatureStore {
 	return &thoughtSignatureStore{signatures: make(map[string]string)}
 }
 
-// Remember 保存一次响应中带签名的工具调用
+// Remember 保存带 ID 与签名的工具调用，超出 thoughtSignatureCapacity 时按插入顺序淘汰最旧条目
 func (store *thoughtSignatureStore) Remember(calls []aistudio.FunctionCall) {
 	store.mu.Lock()
 	defer store.mu.Unlock()

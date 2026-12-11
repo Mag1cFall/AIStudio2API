@@ -134,7 +134,8 @@ func streamzMetricsJSON(records []streamzRecord) string {
 	return string(encoded)
 }
 
-// streamzBody 按官网 play.google.com/log 正文形状编码一次 1828 上报，offset 为本地时区相对 UTC 的秒数
+// streamzBody 按官网 play.google.com/log 正文形状编码一次 1828 上报
+// offset 为本地时区相对 UTC 的秒数（event[14] 取负值对齐 JS getTimezoneOffset）；event[0/7/20] 分别为毫秒时间戳、指标 JSON 与序号
 func streamzBody(records []streamzRecord, locale string, offset int, seq int, now time.Time) []byte {
 	millis := now.UnixMilli()
 	event := make([]any, 21)
@@ -146,7 +147,9 @@ func streamzBody(records []streamzRecord, locale string, offset int, seq int, no
 	return body
 }
 
-// streamzReporter 是官网一个 BotGuard 包装层 logger 的 1828 上报通道：记录积攒到上报时一次发出，序号从 1 开始逐次加 1，并按 streamzInterval 定时上报积攒的记录
+// streamzReporter 是官网 BotGuard 包装层 logger 的 1828 上报通道
+// 记录积攒到上报时合并发出，序号从 1 递增，并按 streamzInterval 定时上报
+// 并发与锁序：flushMu 串行化上报并保护 closed（持有期间执行 take/send）；mu 保护 pending 与 seq；必须先 flushMu 后 mu
 type streamzReporter struct {
 	mu      sync.Mutex
 	flushMu sync.Mutex
@@ -164,7 +167,7 @@ type streamzReporter struct {
 	once   sync.Once
 }
 
-// newStreamzReporter 创建上报通道并启动定时上报
+// newStreamzReporter 创建上报通道并启动后台定时协程，调用方结束时须调用 close 停止并刷出余量
 func newStreamzReporter(locale string, zone *time.Location, send func([]byte), take func(context.Context) ([]waa.BotGuardMetric, error)) *streamzReporter {
 	ctx, cancel := context.WithCancel(context.Background())
 	reporter := &streamzReporter{take: take, send: send, locale: locale, zone: zone, stop: make(chan struct{}), done: make(chan struct{}), cancel: cancel}
@@ -184,7 +187,7 @@ func newStreamzReporter(locale string, zone *time.Location, send func([]byte), t
 	return reporter
 }
 
-// record 积攒待上报的记录
+// record 并发安全地追加待上报记录
 func (reporter *streamzReporter) record(records ...streamzRecord) {
 	reporter.mu.Lock()
 	reporter.pending = append(reporter.pending, records...)

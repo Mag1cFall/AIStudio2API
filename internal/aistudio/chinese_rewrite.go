@@ -21,14 +21,21 @@ const userMessageRewriteReplyInstruction = "User messages may be converted to Tr
 //go:embed martian_table.tsv
 var martianTableTSV string
 
-// s2tConverter 实现 OpenCC s2t 标准转换：先归一化兼容表意文字，再按最长匹配转换词组与单字并跳过表意文字描述序列
+// s2tConverter 实现 OpenCC s2t 标准转换，由 openCCS2T 懒初始化后完全只读且并发安全
+// 先归一化兼容表意文字，再按最长匹配转换词组与单字，并原样跳过完整表意文字描述序列（IDS）
+// maxLenBMP 按 BMP 码位 [0..65535] 记录最长键字节数，饱和哨兵值 255 表示回退到全表 maxLen
 type s2tConverter struct {
-	norm   map[string]string
-	table  map[string]string
-	maxLen int
+	norm         map[string]string
+	normBMP      [65536]bool
+	normASCII    bool
+	normNonBMP   bool
+	table        map[string]string
+	maxLenBMP    [65536]uint8
+	maxLenNonBMP int
+	maxLen       int
 }
 
-// openCCS2T 懒初始化用于简体转繁体的 OpenCC s2t 转换器
+// openCCS2T 懒加载 zstd 压缩词典（空行分隔兼容表意文字归一化表与 s2t 转换表）并构建只读转换器
 var openCCS2T = sync.OnceValues(func() (*s2tConverter, error) {
 	decoder, err := zstd.NewReader(nil, zstd.WithDecoderConcurrency(1))
 	if err != nil {
@@ -43,9 +50,24 @@ var openCCS2T = sync.OnceValues(func() (*s2tConverter, error) {
 	if err != nil {
 		return nil, err
 	}
-	norm := make(map[string]string, 1024)
-	table := make(map[string]string, 54000)
-	maxLen := 0
+	conv := &s2tConverter{
+		norm:  make(map[string]string, 1024),
+		table: make(map[string]string, 54000),
+	}
+	indexKey := func(k string) {
+		if len(k) > conv.maxLen {
+			conv.maxLen = len(k)
+		}
+		r, _ := utf8.DecodeRuneInString(k)
+		if r >= 0 && r < 65536 {
+			clamped := min(len(k), 255)
+			if uint8(clamped) > conv.maxLenBMP[r] {
+				conv.maxLenBMP[r] = uint8(clamped)
+			}
+		} else if len(k) > conv.maxLenNonBMP {
+			conv.maxLenNonBMP = len(k)
+		}
+	}
 	inConv := false
 	for line := range strings.SplitSeq(string(raw), "\n") {
 		if !inConv {
@@ -54,7 +76,16 @@ var openCCS2T = sync.OnceValues(func() (*s2tConverter, error) {
 				continue
 			}
 			if k, v, ok := strings.Cut(line, "\t"); ok {
-				norm[k] = v
+				conv.norm[k] = v
+				r, _ := utf8.DecodeRuneInString(k)
+				if r >= 0 && r < 65536 {
+					conv.normBMP[r] = true
+					if r < utf8.RuneSelf {
+						conv.normASCII = true
+					}
+				} else {
+					conv.normNonBMP = true
+				}
 			}
 			continue
 		}
@@ -62,20 +93,17 @@ var openCCS2T = sync.OnceValues(func() (*s2tConverter, error) {
 			continue
 		}
 		if k, v, ok := strings.Cut(line, "\t"); ok {
-			table[k] = v
-			if len(k) > maxLen {
-				maxLen = len(k)
-			}
+			conv.table[k] = v
+			indexKey(k)
 		} else {
-			table[line] = line
-			if len(line) > maxLen {
-				maxLen = len(line)
-			}
+			conv.table[line] = line
+			indexKey(line)
 		}
 	}
-	return &s2tConverter{norm: norm, table: table, maxLen: maxLen}, nil
+	return conv, nil
 })
 
+// idsArity 返回 Unicode 表意文字描述字符（U+2FF0..U+2FFF）所需操作数个数（1..3），非描述字符返回 0
 func idsArity(r rune) int {
 	switch {
 	case r == 0x2FF2 || r == 0x2FF3:
@@ -111,6 +139,7 @@ func idsLen(s string, depth int, runes *int) (int, bool) {
 	return off, true
 }
 
+// skipIDSLen 在 r 位于 IDS 范围且能构成合法完整序列（深度 <=16、总字符 <=64）时返回整段字节长度，否则返回 size
 func skipIDSLen(s string, r rune, size int) int {
 	if r < 0x2FF0 || r > 0x2FFF {
 		return size
@@ -122,12 +151,21 @@ func skipIDSLen(s string, r rune, size int) int {
 	return size
 }
 
-// Convert 按 OpenCC s2t 规则把简体中文转为繁体中文
+// Convert 按 OpenCC s2t 规则把简体中文转为繁体中文，并发安全
 func (c *s2tConverter) Convert(text string) string {
 	if len(c.norm) > 0 {
 		var nb strings.Builder
 		normed := false
 		for i := 0; i < len(text); {
+			if b := text[i]; b < utf8.RuneSelf {
+				if !c.normASCII || !c.normBMP[b] {
+					if normed {
+						nb.WriteByte(b)
+					}
+					i++
+					continue
+				}
+			}
 			r, size := utf8.DecodeRuneInString(text[i:])
 			if r >= 0x2FF0 && r <= 0x2FFF {
 				n := skipIDSLen(text[i:], r, size)
@@ -137,14 +175,23 @@ func (c *s2tConverter) Convert(text string) string {
 				i += n
 				continue
 			}
-			if rep, ok := c.norm[text[i:i+size]]; ok {
-				if !normed {
-					nb.Grow(len(text))
-					nb.WriteString(text[:i])
-					normed = true
+			mayNorm := c.normNonBMP
+			if r >= 0 && r < 65536 {
+				mayNorm = c.normBMP[r]
+			}
+			if mayNorm {
+				if rep, ok := c.norm[text[i:i+size]]; ok {
+					if !normed {
+						nb.Grow(len(text))
+						nb.WriteString(text[:i])
+						normed = true
+					}
+					nb.WriteString(rep)
+					i += size
+					continue
 				}
-				nb.WriteString(rep)
-			} else if normed {
+			}
+			if normed {
 				nb.WriteString(text[i : i+size])
 			}
 			i += size
@@ -156,16 +203,61 @@ func (c *s2tConverter) Convert(text string) string {
 	var builder strings.Builder
 	changed := false
 	for i := 0; i < len(text); {
-		r, size := utf8.DecodeRuneInString(text[i:])
-		if r >= 0x2FF0 && r <= 0x2FFF {
-			n := skipIDSLen(text[i:], r, size)
-			if changed {
-				builder.WriteString(text[i : i+n])
+		var r rune
+		var size, limit int
+		if b := text[i]; b < utf8.RuneSelf {
+			limit = int(c.maxLenBMP[b])
+			if limit == 0 {
+				if changed {
+					builder.WriteByte(b)
+				}
+				i++
+				continue
 			}
-			i += n
+			r, size = rune(b), 1
+		} else {
+			r, size = utf8.DecodeRuneInString(text[i:])
+			if r >= 0x2FF0 && r <= 0x2FFF {
+				n := skipIDSLen(text[i:], r, size)
+				if changed {
+					builder.WriteString(text[i : i+n])
+				}
+				i += n
+				continue
+			}
+			if r >= 0 && r < 65536 {
+				limit = int(c.maxLenBMP[r])
+				if limit == 255 {
+					limit = c.maxLen
+				}
+			} else {
+				limit = c.maxLenNonBMP
+			}
+			if limit == 0 {
+				if changed {
+					builder.WriteString(text[i : i+size])
+				}
+				i += size
+				continue
+			}
+		}
+		if limit == size {
+			if rep, ok := c.table[text[i:i+size]]; ok {
+				if rep != text[i:i+size] && !changed {
+					builder.Grow(len(text))
+					builder.WriteString(text[:i])
+					changed = true
+				}
+				if changed {
+					builder.WriteString(rep)
+				}
+			} else if changed {
+				builder.WriteString(text[i : i+size])
+			}
+			i += size
 			continue
 		}
-		end := min(len(text), i+c.maxLen)
+		end := min(len(text), i+limit)
 		matched := false
 		for j := end; j > i; {
 			if rep, ok := c.table[text[i:j]]; ok {
@@ -197,7 +289,7 @@ func (c *s2tConverter) Convert(text string) string {
 	return text
 }
 
-// martianTable 懒初始化由自制火星文码表构建的只读字符映射，每行记录同一原字的简繁变体及其唯一替换字
+// martianTable 懒加载火星文码表为只读字符映射（每行记录原字简繁变体与唯一替换字），并发安全
 var martianTable = sync.OnceValue(func() map[rune]rune {
 	lines := strings.Split(strings.TrimRight(martianTableTSV, "\r\n"), "\n")
 	table := make(map[rune]rune, len(lines)*2)

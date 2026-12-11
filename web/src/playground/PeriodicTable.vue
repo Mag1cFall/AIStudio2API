@@ -44,9 +44,7 @@ import {
 const props = withDefaults(
   defineProps<{
     models: Model[]
-    // selected 是当前页面已选模型的 ID
     selected: string
-    // query 是面板搜索框中的文字
     query: string
     // visible 表示周期表当前可见，切入时播放入场动画
     visible?: boolean
@@ -57,7 +55,6 @@ const emit = defineEmits<{ choose: [model: Model] }>()
 const { t } = useI18n()
 const grid = useTemplateRef<HTMLElement>('grid')
 
-// hovered 与 focused 是指针悬停与键盘聚焦的元素
 const hovered = ref<ElementSymbol>()
 const focused = ref<ElementSymbol>()
 // entering 在切入周期表期间为真，波纹入场结束后清除，不残留已完成的动画对象
@@ -90,11 +87,8 @@ watch(
 )
 onBeforeUnmount(() => window.clearTimeout(enterTimer))
 
-// released 是实时目录中各元素对应的模型，已选模型所在的元素取已选模型
 const released = computed(() => releasedElements(props.models, props.selected))
-// selectedSymbol 是已选模型的元素
 const selectedSymbol = computed(() => elementOfID(props.selected))
-// latestSymbol 是发布日期最新的已发布元素
 const latestSymbol = computed(() => {
   let latest: ElementSymbol | undefined
   let date = 0
@@ -111,15 +105,12 @@ const restingSymbol = computed<ElementSymbol>(
       ? selectedSymbol.value
       : (latestSymbol.value ?? released.value.keys().next().value)) ?? elements[0]!.symbol,
 )
-// active 是元素卡片展示的元素
 const active = computed(() => {
   const symbol = hovered.value ?? focused.value ?? restingSymbol.value
   return elementsBySymbol.get(symbol) ?? elements[0]!
 })
-// activeModel 是元素卡片展示的元素对应的模型
 const activeModel = computed(() => released.value.get(active.value.symbol))
 
-// matches 返回元素是否符合搜索文字：元素符号、本地化名称、代号、原子序数与对应模型的名称和 ID
 function matches(element: Element, query: string): boolean {
   const model = released.value.get(element.symbol)
   return (
@@ -152,10 +143,8 @@ const tiles = computed(() => {
   })
 })
 
-// legend 是“已发布 N 个”中数字前后的文字
 const legend = computed(() => t('pg.periodicReleased').split('{count}'))
 
-// facts 是元素卡片中模型的规格：token 上限、价格、知识截止与发布日期
 const facts = computed(() => {
   const model = activeModel.value
   if (model === undefined) return []
@@ -184,7 +173,6 @@ const facts = computed(() => {
   return list
 })
 
-// tileLabel 返回已发布元素格的无障碍名称
 function tileLabel(element: Element, model: Model): string {
   const parts = [
     t(`pg.element.${element.symbol}`),
@@ -195,7 +183,6 @@ function tileLabel(element: Element, model: Model): string {
   return parts.join(', ')
 }
 
-// onGridOver 通过网格级事件委托更新当前悬停的元素符号
 function onGridOver(event: MouseEvent): void {
   const target =
     event.target instanceof HTMLElement ? event.target.closest<HTMLElement>('[data-symbol]') : null
@@ -203,7 +190,6 @@ function onGridOver(event: MouseEvent): void {
   if (symbol !== undefined && symbol !== hovered.value) hovered.value = symbol
 }
 
-// move 以方向键、Home 与 End 在已发布的元素格之间移动焦点
 function move(event: KeyboardEvent): void {
   const buttons = [...grid.value!.querySelectorAll<HTMLButtonElement>('button.tile')]
   const index = buttons.indexOf(event.currentTarget as HTMLButtonElement)

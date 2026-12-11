@@ -15,13 +15,10 @@ import type { Model } from '@/types'
 import ompIcon from './icons/omp.svg?raw'
 import piIcon from './icons/pi.svg?raw'
 
-// Shell 是写环境变量的终端
 export type Shell = 'unix' | 'windows'
 
-// Protocol 是客户端连接本服务使用的接入协议
 export type Protocol = 'chat' | 'responses' | 'anthropic' | 'gemini'
 
-// protocolNames 是各接入协议的显示名称
 export const protocolNames: Record<Protocol, string> = {
   chat: 'OpenAI Chat Completions',
   responses: 'OpenAI Responses',
@@ -29,7 +26,7 @@ export const protocolNames: Record<Protocol, string> = {
   gemini: 'Gemini API',
 }
 
-// ClientInput 是生成客户端配置所需的服务地址、API key、所选模型、Claude Code 四档模型、全部对话模型、实时目录、终端、接入协议与界面文案；masked 为真时用于屏幕展示脱敏
+// ClientInput 是生成客户端配置所需的上下文；masked 为真时用于屏幕展示脱敏
 export interface ClientInput {
   origin: string
   key: string
@@ -51,7 +48,7 @@ export interface ClientField {
   choice?: boolean
 }
 
-// ClientStep 是客户端配置的一步：code 为要写入文件或在终端运行的内容，fields 为在客户端界面中填写的字段，alternative 表示与上一步为并列替代方式
+// ClientStep 是客户端配置的一步：alternative 表示与上一步为并列替代方式
 export type ClientStep =
   | {
       kind: 'code'
@@ -63,13 +60,13 @@ export type ClientStep =
     }
   | { kind: 'fields'; text: TranslationKey; fields: ClientField[]; alternative?: boolean }
 
-// ClientLink 是一键导入客户端的链接
 export interface ClientLink {
   label: TranslationKey
   href: string
 }
 
-// Client 是接入页的一个客户端：分组、图标、可用协议（第一个为默认）、说明、主页与生成配置的方法，noModel 表示配置不使用所选模型，importsAll 表示一次配置接入全部协议
+// Client 是接入页的一个客户端配置定义
+// protocols 首项为默认协议，noModel 表示配置不依赖所选模型，importsAll 表示一次配置接入全部协议
 export interface Client {
   id: string
   name: string
@@ -87,13 +84,10 @@ export interface Client {
   links?: (input: ClientInput) => ClientLink[]
 }
 
-// keyVariable 是客户端从环境变量读取 key 时使用的变量名
 const keyVariable = 'AISTUDIO2API_KEY'
 
-// providerID 是写入客户端配置的提供商 ID
 const providerID = 'aistudio2api'
 
-// everyProtocol 是四种接入协议，Chat Completions 为默认
 const everyProtocol: Protocol[] = ['chat', 'responses', 'anthropic', 'gemini']
 
 // providerApis 是 pi、omp、dsh 与 OpenClaw 配置的 api 字段在各协议下的取值
@@ -125,7 +119,6 @@ function stripSvgTitle(svg: string): string {
   return svg.replace(/<title>[\s\S]*?<\/title>/g, '')
 }
 
-// homeFile 按终端返回用户目录下的配置文件路径
 function homeFile(shell: Shell, relative: string): string {
   return shell === 'windows' ? `%USERPROFILE%\\${relative.replaceAll('/', '\\')}` : `~/${relative}`
 }

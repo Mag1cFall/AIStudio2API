@@ -38,7 +38,8 @@ type AppletProtectedTransport interface {
 	DoProtectedApplet(context.Context, AppletProtectedRequest, RPCRequest) (*RPCResponse, error)
 }
 
-// AppletProtectedRequest 是 Build 应用、云项目与 agency 生成 RPC 的 proof 参数：proof 绑定 Binding 的 SHA-256，Digest 非空时直接绑定 Digest
+// AppletProtectedRequest 是 Build 应用、云项目与 agency 生成 RPC 的 proof 参数
+// 默认绑定 Binding 的 SHA-256，Digest 非空时直接绑定 Digest
 type AppletProtectedRequest struct {
 	Model      string
 	Binding    string
@@ -103,7 +104,8 @@ type assistantPostTurn struct {
 	done   chan struct{}
 }
 
-// assistantAppletCache 按账户保存本进程打开过的 Build 应用、页面协议标志、协议切换日志状态与在途后置伴随任务
+// assistantAppletCache 按账户缓存本进程打开过的 Build 应用、页面协议标志、协议日志去重键与在途后置任务
+// mu 保护全部字段，并发安全；取消与等待在途后置任务均在锁外执行，避免阻塞其他账户
 type assistantAppletCache struct {
 	mu           sync.Mutex
 	protocol     string
@@ -262,7 +264,8 @@ func (c *Client) assistantRPC(ctx context.Context, accountID string, base string
 	return raw, nil
 }
 
-// assistantProtectedRPC 以账户身份写入 fresh proof 后发送 Build 应用与云项目 RPC 并返回响应正文，proof 写在 body 的第 request.ProofField 个字段
+// assistantProtectedRPC 写入 fresh proof 后发送 Build 应用与云项目 RPC 并返回响应正文
+// proof 写入 body 的 1 基字段号 request.ProofField
 func (c *Client) assistantProtectedRPC(ctx context.Context, accountID string, method string, body []any, request AppletProtectedRequest) (json.RawMessage, error) {
 	transport, ok := c.protected.(AppletProtectedTransport)
 	if !ok {
@@ -328,7 +331,9 @@ func firstString(values []any, index int) string {
 	return value
 }
 
-// openAssistantApplet 照官网从 My apps 打开账户的应用：读取应用后同时读取快照、对话记录、功能与待处理的对比、开通开发环境并列出密钥与 trajectory（legacy 模式同步列出离线任务），之后在后台记入最近使用、列出文件、读取日志并签发令牌，本进程每个应用只打开一次；应用以 404 报告不存在时返回 errAssistantAppletGone
+// openAssistantApplet 按 docs/build.md「打开应用」打开账户的 Build 应用（本进程同应用只打开一次）
+// 先调 GetApplet（404 返回 errAssistantAppletGone），再并发拉取快照、历史游标、开发环境、密钥与轨迹
+// 随后异步执行最近使用、根目录列表、日志流与令牌签发；legacy 模式额外拉取离线任务列表
 func (c *Client) openAssistantApplet(ctx context.Context, lease *AccountLease, applet string, model string, agency bool) (assistantOpenedApplet, error) {
 	accountID := lease.Account().ID
 	if opened, ok := c.assistants.get(accountID, applet); ok {
@@ -451,7 +456,9 @@ func (c *Client) assistantLogs(ctx context.Context, accountID string, applet str
 	}
 }
 
-// decodeAssistantApplet 读取 GetApplet 或 CreateApplet 响应第 index 项的应用 [应用 ID, 创建时间, 修改时间, 元数据, ...]，快照时间在 field 7，开发环境地址在 field 12；CreateApplet 顶层 field 4 与 GetApplet 顶层 field 2 为活跃 trajectory ID
+// decodeAssistantApplet 按 docs/build.md「打开应用」「CreateApplet」解析响应第 index 项的应用数组
+// 应用槽位：[0]=ID、[3]=元数据、[6](field 7)=快照时间、[11](field 12)=开发环境地址
+// 活跃 trajectory ID 在 GetApplet(index=0) 位于顶层 [1](field 2)，CreateApplet(index=1) 位于顶层 [3](field 4)
 func decodeAssistantApplet(raw json.RawMessage, method string, index int) (assistantOpenedApplet, error) {
 	var root []any
 	if err := json.Unmarshal(raw, &root); err != nil {
@@ -471,7 +478,6 @@ func decodeAssistantApplet(raw json.RawMessage, method string, index int) (assis
 	return assistantOpenedApplet{applet: id, trajectory: trajectory, metadata: metadata, devURL: firstString(applet, 11), snapshot: valueAt(applet, 6)}, nil
 }
 
-// valueAt 返回 values[index]，越界时为 nil
 func valueAt(values []any, index int) any {
 	if index < 0 || index >= len(values) {
 		return nil
@@ -479,22 +485,19 @@ func valueAt(values []any, index int) any {
 	return values[index]
 }
 
-// listAssistantTrajectories 列出应用的 trajectory
 func (c *Client) listAssistantTrajectories(ctx context.Context, accountID string, applet string) {
 	c.assistantCompanion(ctx, accountID, MakerSuiteRPCBase, "ListAppletTrajectories", []any{applet})
 }
 
-// listAssistantUnsetSecrets 列出应用未设置的密钥
 func (c *Client) listAssistantUnsetSecrets(ctx context.Context, accountID string, applet string) {
 	c.assistantCompanion(ctx, accountID, MakerSuiteRPCBase, "ListUnsetAppletSecrets", []any{applet})
 }
 
-// listAssistantSecrets 列出应用的密钥
 func (c *Client) listAssistantSecrets(ctx context.Context, accountID string, applet string) {
 	c.assistantCompanion(ctx, accountID, MakerSuiteRPCBase, "ListAppletSecrets", []any{"applets/" + applet, int64(100)})
 }
 
-// listAssistantFiles 列出应用根目录
+// listAssistantFiles 列出应用根目录 "."
 func (c *Client) listAssistantFiles(ctx context.Context, accountID string, applet string) {
 	c.assistantCompanion(ctx, accountID, appletControlRPCBase, "ApplyFileSystemOperation", []any{[]any{[]any{nil, nil, nil, nil, []any{"."}}}, nil, nil, nil, applet})
 }
@@ -506,7 +509,6 @@ func (c *Client) mintAssistantToken(ctx context.Context, accountID string, apple
 	}
 }
 
-// startAssistantTrajectory 照官网点击新对话列出应用的 trajectory
 func (c *Client) startAssistantTrajectory(ctx context.Context, accountID string, applet string) {
 	c.listAssistantTrajectories(ctx, accountID, applet)
 }
@@ -524,7 +526,8 @@ type assistantKey struct {
 	value   string
 }
 
-// resolveAssistantKey 照官网 Gemini Key Resolve 取得新建应用使用的 API key：优先免费层项目中的 key，免费层项目没有 key 时在第一个免费层项目中生成，仍没有时新建项目并在其中生成，都不成时使用其他项目的第一个 key，仍没有时返回空串
+// resolveAssistantKey 按 docs/build.md「CreateApplet」顺序取得新建应用用的 Gemini API key：
+// 1. 免费层项目已有 key -> 2. 在首个免费层项目生成 -> 3. 新建云项目并生成 -> 4. 其他项目首个 key -> 5. 空串
 func (c *Client) resolveAssistantKey(ctx context.Context, accountID string, model string) (string, error) {
 	raw, err := c.assistantRPC(ctx, accountID, MakerSuiteRPCBase, "ListImportedProjects", []any{})
 	if err != nil {
@@ -647,7 +650,9 @@ func (c *Client) generateAssistantKey(ctx context.Context, accountID string, mod
 	return value, nil
 }
 
-// createAssistantApplet 照官网从 Build 首页新建应用：取得账户的 API key 后以首条提示与 key 新建应用，没有 key 时不带 key，把应用 ID 写入账户运行状态并在后台记入最近使用，返回应用 ID 与 CreateApplet field 4 返回的初始 trajectory ID；binding 为默认标题与首条提示以空格连接
+// createAssistantApplet 按 docs/build.md「CreateApplet」新建应用并写入账户运行状态
+// WAA proof 位于 field 8，binding 为默认标题与首条提示以空格连接；后台异步上报 StoreRecentApplet
+// 返回应用 ID 与 CreateApplet field 4 给出的初始 trajectory ID
 func (c *Client) createAssistantApplet(ctx context.Context, lease *AccountLease, model string, prompt string) (string, string, error) {
 	accountID := lease.Account().ID
 	key, err := c.resolveAssistantKey(ctx, accountID, model)
@@ -703,7 +708,8 @@ func (c *Client) afterAssistantCreated(ctx context.Context, accountID string, ap
 	group.Wait()
 }
 
-// afterAssistantTurn 发送官网在回复完成后发出的伴随请求：新应用的第一段对话先开通开发环境并签发令牌，每轮都列出文件与密钥、保存应用、按包含回复的对话 history 生成后续建议并记入最近使用
+// afterAssistantTurn 按 docs/build.md「回复后」发送回复完成后的伴随请求
+// 新应用首轮先开通开发环境并签发令牌，每轮均列文件与密钥、保存应用、按 history 生成建议并更新最近使用
 func (c *Client) afterAssistantTurn(ctx context.Context, accountID string, model string, target assistantTarget, history []Content) {
 	opened, ok := c.assistants.get(accountID, target.applet)
 	if !ok {
@@ -738,7 +744,8 @@ func (c *Client) afterAssistantTurn(ctx context.Context, accountID string, model
 		[]any{[]any{assistantTimestamp(time.Now()), nil, appletReference(target.applet), title, description}})
 }
 
-// suggestAssistantChips 照官网按对话生成后续操作建议，正文为 [对话, proof, 标题, 简介, null, 应用 ID]，对话只含文本 Part，proof 绑定全部文本以空格连接；失败只记入日志
+// suggestAssistantChips 按 docs/build.md「回复后」生成后续操作建议，失败仅记日志
+// 正文为 [对话, proof, 标题, 简介, null, 应用 ID]，对话仅含非思考文本，proof 绑定各段文本以空格连接
 func (c *Client) suggestAssistantChips(ctx context.Context, accountID string, model string, applet string, title string, description string, history []Content) {
 	var contents []any
 	var texts []string
@@ -767,7 +774,8 @@ func (c *Client) suggestAssistantChips(ctx context.Context, accountID string, mo
 	}
 }
 
-// cleanAssistantMetadata 按官网保存与应用日志规范清洗应用元数据：字段 6（metadata[5]）写入 applet ID，清空字段 7（metadata[6]）与字段 8（metadata[7]）
+// cleanAssistantMetadata 按 docs/build.md「回复后」规整保存与日志用的应用元数据（补齐 11 项）
+// 字段 6（metadata[5]）写入 applet ID，字段 7（metadata[6]）与字段 8（metadata[7]）置 nil
 func cleanAssistantMetadata(source []any, applet string) []any {
 	metadata := slices.Clone(source)
 	for len(metadata) < 11 {
@@ -787,7 +795,8 @@ func assistantDuration(d time.Duration) []any {
 	return []any{secs, nanos}
 }
 
-// logAssistantTurn 按官网每轮结束（成功、取消或失败）在后台发送 MakerSuiteService/Log 闭环日志，携带与本轮生成相同的 runId、首字耗时、总耗时与轮次类型
+// logAssistantTurn 按 docs/build.md「回复后」在每轮结束（成功、取消或失败）后异步发送 MakerSuiteService/Log
+// 携带本轮 runID、首字/总耗时（毫秒精度）与轮次类型（1=新建应用或新轨迹首轮，2=续接轮）
 func (c *Client) logAssistantTurn(ctx context.Context, accountID string, target assistantTarget, runID string, contents []Content, firstByte time.Duration, total time.Duration, errMsg string) {
 	if runID == "" || target.applet == "" {
 		return

@@ -27,13 +27,11 @@ watch(
   { immediate: true },
 )
 
-// changed 把编辑结果写回 schema 文本
 function changed(): void {
   written = schemaText(tree.value)
   text.value = written
 }
 
-// add 在根对象末尾添加属性
 function add(): void {
   tree.value.children.push(newEntry())
   changed()

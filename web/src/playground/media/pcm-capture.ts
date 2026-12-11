@@ -26,7 +26,6 @@ class PcmCapture extends AudioWorkletProcessor {
 registerProcessor('pcm-capture', PcmCapture)
 `
 
-// PcmCapture 是一路正在采集的音频
 export interface PcmCapture {
   stop(): void
 }

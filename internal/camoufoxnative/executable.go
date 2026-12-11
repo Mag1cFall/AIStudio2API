@@ -10,12 +10,12 @@ import (
 	"strings"
 )
 
-// FindExecutable 定位与 camoufoxRelease 同版本的 Camoufox，都没有时经 proxy 下载，proxy 为空时直连；Linux 与 macOS 定位到已有浏览器时按需补齐 Windows 字体分包
+// FindExecutable 定位与 camoufoxRelease 同版本的 Camoufox，本地缺失时经 proxy（空则直连）自动下载
+// 查找顺序：CAMOUFOX_PATH、工作目录与可执行文件旁的 runtime/camoufox；Linux 与 macOS 下按需补齐 Windows 字体分包
 func FindExecutable(ctx context.Context, proxy string) (string, error) {
 	return findExecutableForOS(ctx, proxy, runtime.GOOS)
 }
 
-// findExecutableForOS 按指定宿主系统定位或安装 Camoufox，并在 Linux 与 macOS 定位到已有浏览器时补齐缺失的 Windows 字体分包
 func findExecutableForOS(ctx context.Context, proxy string, hostOS string) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
@@ -47,7 +47,7 @@ func findExecutableForOS(ctx context.Context, proxy string, hostOS string) (stri
 	return path, nil
 }
 
-// Installed 表示本机已有与 camoufoxRelease 同版本的 Camoufox，不触发下载
+// Installed 检查本机是否已就绪 camoufoxRelease 版本的 Camoufox 及其 Windows 字体分包
 func Installed() bool {
 	if configured := strings.TrimSpace(os.Getenv("CAMOUFOX_PATH")); configured != "" {
 		path, err := validateCamoufoxExecutable(configured)
@@ -61,7 +61,6 @@ func Installed() bool {
 	return ok && hasWindowsFontsInDir(windowsFontsDirForExecutable(path, runtime.GOOS), runtime.GOOS)
 }
 
-// installedExecutable 在运行目录与可执行文件旁查找已安装的 Camoufox
 func installedExecutable(ctx context.Context, name string) (string, bool) {
 	candidates := []string{filepath.Join("runtime", "camoufox", name)}
 	if executable, executableErr := os.Executable(); executableErr == nil {
@@ -117,7 +116,7 @@ func validateCamoufoxExecutable(path string) (string, error) {
 	return absolute, nil
 }
 
-// camoufoxVersion 读取发行目录 application.ini 中的 Camoufox 版本
+// camoufoxVersion 从 application.ini 读取版本，同时兼容 Windows/Linux 同级目录与 macOS .app/Contents/Resources
 func camoufoxVersion(executable string) (string, error) {
 	directory := filepath.Dir(executable)
 	for _, candidate := range []string{

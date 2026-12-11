@@ -19,6 +19,7 @@ import (
 )
 
 // StateCookie 表示 Playwright storage state 中的 Cookie
+// 约束：Expires 单位为 Unix 秒，负值表示会话 Cookie；格式见 docs/protocol.md「storage-state.json 结构」
 type StateCookie struct {
 	Name         string  `json:"name"`
 	Value        string  `json:"value"`
@@ -67,6 +68,7 @@ type StorageOrigin struct {
 }
 
 // StorageState 表示可原样写回的 Playwright storage state
+// extra 保留顶层未知扩展字段（含 aistudio2api），见 docs/protocol.md「storage-state.json 结构」
 type StorageState struct {
 	Cookies []StateCookie   `json:"cookies"`
 	Origins []StorageOrigin `json:"origins"`
@@ -143,7 +145,7 @@ func (s StorageState) HasBoundCookie() bool {
 	return false
 }
 
-// isBoundSIDTSValue 判断 sidts- Cookie 值是否具有 DBSC 设备绑定载荷长度
+// isBoundSIDTSValue 判断 sidts- 值解码后 protobuf 字段 1（tag 0x0a）长度是否达到 DBSC 下限
 func isBoundSIDTSValue(value string) bool {
 	encoded, ok := strings.CutPrefix(value, "sidts-")
 	if !ok || len(encoded) < 60 {
@@ -213,6 +215,21 @@ func (s *StorageState) MarkDeviceBound() bool {
 	return true
 }
 
+// needsMarkDeviceBound 判断状态是否含设备绑定 Cookie 且尚未持久化设备绑定标记
+func (s StorageState) needsMarkDeviceBound() bool {
+	if !s.HasBoundSessionCookie() {
+		return false
+	}
+	extension, exists, err := s.AuthExtension()
+	if err != nil {
+		return false
+	}
+	if exists && extension.OAuth != nil && strings.TrimSpace(extension.OAuth.RefreshToken) != "" {
+		return false
+	}
+	return !(exists && extension.DeviceBound)
+}
+
 // DeviceBoundSession 表示会话为设备绑定副本且缺少本地 Chrome OAuth 续签材料，约 2 小时内失效
 func (s StorageState) DeviceBoundSession() bool {
 	extension, exists, err := s.AuthExtension()
@@ -234,7 +251,8 @@ func (s StorageState) HasLSID(now time.Time) bool {
 	return ok
 }
 
-// BoundCookieLifetime 按 Chromium MinimumBoundCookieLifetime 返回 DBSC 会话绑定 Cookie 中最早到期者的剩余时间，缺少或已到期时为 0
+// BoundCookieLifetime 按 Chromium MinimumBoundCookieLifetime 返回 DBSC 绑定 Cookie 最短剩余时长
+// 任一绑定项缺失或已过期返回 0；会话 Cookie（Expires < 0）或超长过期值视为未到期
 func (s StorageState) BoundCookieLifetime(session BoundSession, now time.Time) time.Duration {
 	if len(session.Credentials) == 0 {
 		return 0
@@ -322,7 +340,7 @@ func LoadStorageState(filePath string) (StorageState, error) {
 	return state, nil
 }
 
-// WriteStorageState 原子写回 Playwright storage state
+// WriteStorageState 校验后以 0o600 权限原子写回 Playwright storage state
 func WriteStorageState(filePath string, state StorageState) error {
 	if err := state.Validate(); err != nil {
 		return err
@@ -359,7 +377,8 @@ func (s StorageState) Validate() error {
 	return nil
 }
 
-// CookieHeader 为目标 URL 构造当前有效的 Cookie 请求头
+// CookieHeader 为目标 URL 构造有效未分区 Cookie 头，按 path 长度降序、同长度保持原序
+// 规则见 docs/protocol.md「storage-state.json 结构」
 func (s StorageState) CookieHeader(targetURL string, now time.Time) (string, error) {
 	target, err := url.Parse(targetURL)
 	if err != nil {
@@ -457,7 +476,7 @@ func (s StorageState) cookieValueFor(name, host, reqPath string, isHTTPS bool, n
 	return selected, selectedPath >= 0
 }
 
-// MergeSetCookieHeaders 将响应轮换的 Cookie 合并到 storage state，替换的 Cookie 保留原有位置
+// MergeSetCookieHeaders 将响应 Set-Cookie 合并到未分区条目：替换保留原位、新项追加末尾、过期删除
 func (s *StorageState) MergeSetCookieHeaders(headers []string, sourceURL string, now time.Time) error {
 	source, err := url.Parse(sourceURL)
 	if err != nil {

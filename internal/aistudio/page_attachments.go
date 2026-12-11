@@ -7,15 +7,19 @@ import (
 	"time"
 )
 
-// pageUploader 是在服务上传附件前后发出官网页面伴随请求的账户页面
+// pageUploader 是在上传附件前后发出官网页面伴随请求的账户页面，见 aistudio/waa/waa.md「与官网会话的差异」
 type pageUploader interface {
-	// driveDenied 判断页面载入时申请 Drive access token 被拒，这样的页面插入附件时不再申请令牌与应用文件夹，附件内联
+	// driveDenied 判断页面载入时申请 Drive access token 是否被拒，被拒时附件改走内联且不再申请令牌与文件夹
 	driveDenied(ctx context.Context) bool
-	// beforeUpload 像官网插入文件一样记录两次点击插入按钮，账户尚未确认首次上传素材提示时记录确认框并发送 UpdateUserPreferences，rerun 为真且本页面点过 Run 时页面按 Rerun 运行、不插入文件；返回页面载入时取得、仍在有效期内的 access token，没有时为空
+	// beforeUpload 记录官网插入文件的两次点击操作；未确认首次上传素材提示时记录确认框并发送 UpdateUserPreferences
+	// rerun 为真且本页面点过 Run 时按 Rerun 处理、不记录插入操作
+	// 返回页面载入时取得且在 pageTokenLifetime 内的 access token，无可用令牌时返回空串
 	beforeUpload(ctx context.Context, rerun bool) string
-	// inlined 在附件内联时像官网输入框显示附件一样经 count 为每个附件发出只含该文件内联数据的 CountTokens，rerun 为真且本页面点过 Run 时附件已在对话中、不发
+	// inlined 在附件内联时经 count 为每个附件并发发出只含该文件内联数据的 CountTokens
+	// rerun 为真且本页面点过 Run 时附件已在对话中，跳过发送
 	inlined(ctx context.Context, rerun bool, files []inlineFile, count func(context.Context, []byte) ([]byte, error))
-	// uploaded 在服务上传完附件后像官网输入框显示附件一样经 drive.count 统计各附件的 token，并在页面发出带这些附件的 GenerateContent 后经 drive.read 像对话中的附件一样读取文件
+	// uploaded 在附件上传后经 drive.count 统计各附件 token
+	// 并在页面发出带这些附件的 GenerateContent 后经 drive.read 读取非图片 Drive 文件的元数据与缩略图
 	uploaded(ctx context.Context, files []FileRef, drive pageDrive)
 }
 
@@ -31,18 +35,16 @@ type pageDrive struct {
 	read  func(ctx context.Context, fileID string)
 }
 
-// pageIssuedKey 是上下文中标记 MakerSuite RPC 由账户页面发出的键
 type pageIssuedKey struct{}
 
-// issuedByPage 返回其中的 MakerSuite RPC 像官网页面自己发出的附件伴随请求一样由账户页面发出的上下文
+// issuedByPage 标记 ctx 内的 MakerSuite RPC 由账户页面发出（用于附件伴随请求）
 func issuedByPage(ctx context.Context) context.Context {
 	return context.WithValue(ctx, pageIssuedKey{}, true)
 }
 
-// pageWorkers 是各账户的 WAA Worker，键为账户 ID
+// pageWorkers 按账户 ID 登记活跃的 *NativeWorker
 var pageWorkers sync.Map
 
-// pageWorker 返回账户的 WAA Worker，没有时为 nil
 func pageWorker(accountID string) *NativeWorker {
 	worker, ok := pageWorkers.Load(accountID)
 	if !ok {
@@ -83,8 +85,8 @@ func (runtime *goWAARuntime) driveDeniedFast() (denied bool, known bool) {
 	}
 }
 
-// beforeUploadNonBlocking 不等页面启动请求返回，记录官网插入文件的界面操作
-// GetUserPreferences 尚未返回时这组操作不做，步数计入下一次取 proof 的跳过步数
+// beforeUploadNonBlocking 非阻塞记录插入文件的界面操作，不等待启动请求返回
+// GetUserPreferences 未就绪或空闲区间不足时跳过，将对应步数计入 skippedInserts
 func (runtime *goWAARuntime) beforeUploadNonBlocking(ctx context.Context, rerun bool) {
 	if rerun && runtime.pointer != nil && !runtime.pointer.Clicked().IsZero() {
 		return
@@ -120,7 +122,8 @@ func (runtime *goWAARuntime) beforeUploadNonBlocking(ctx context.Context, rerun 
 	}
 }
 
-// markAppFolderCalled 记下共享查询发出 GetAppFolder 的页面已按官网 shareReplay(1) 发出过 GetAppFolder，该页面为 ctx 中发起请求所在的页面，没有时为当前主页面
+// markAppFolderCalled 按官网 shareReplay(1) 标记对应页面已发出过 GetAppFolder
+// 目标页面优先取 ctx 中共享调用记录的页面，否则取当前主页面
 func markAppFolderCalled(ctx context.Context, accountID string) {
 	worker := pageWorker(accountID)
 	if worker == nil {

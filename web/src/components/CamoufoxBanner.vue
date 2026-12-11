@@ -9,7 +9,6 @@ const props = defineProps<{ camoufox: PreparationStatus }>()
 const emit = defineEmits<{ retry: [] }>()
 const { t, logText } = useI18n()
 const { percent, sizeText } = useDownloadProgress(() => props.camoufox)
-// label 是下载或解压阶段的文字
 const label = computed(() =>
   t(props.camoufox.download ? 'camoufox.downloading' : 'camoufox.preparing'),
 )

@@ -50,7 +50,6 @@ const time = computed(() =>
   ),
 )
 
-// title 是这一步的标题：停顿写明时长与是否已恢复，其余为日志消息
 const title = computed(() => {
   if (!pause.value) return logText(latest.value.message)
   const duration = formatLogDuration(pauseDuration(props.step), locale.value)
@@ -60,12 +59,10 @@ const title = computed(() => {
   )
 })
 
-// summaryKey 是摘要所用的时长字段，停顿与没有时长字段的步骤为空
 const summaryKey = computed(() =>
   pause.value ? undefined : summaryKeys.find((key) => logDuration(latest.value, key) !== undefined),
 )
 
-// summary 是标题后的摘要：停顿恢复后为恢复时的输出类型，其余为时长字段的取值
 const summary = computed(() => {
   if (summaryKey.value !== undefined)
     return formatLogDuration(logDuration(latest.value, summaryKey.value)!, locale.value)
@@ -75,7 +72,6 @@ const summary = computed(() => {
     : ''
 })
 
-// fields 是另起几行、名称与取值对齐显示的字段，停顿只显示标题
 const fields = computed(() =>
   pause.value
     ? []
@@ -94,10 +90,8 @@ const fields = computed(() =>
         })),
 )
 
-// repeats 是合并为这一步的同类事件数，停顿不计
 const repeats = computed(() => (pause.value ? 1 : props.step.events.length))
 
-// occurrences 列出合并的同类事件各自的时刻与字段原文
 const occurrences = computed(() =>
   props.step.events
     .map((event) =>
@@ -132,7 +126,6 @@ const occurrences = computed(() =>
 </template>
 
 <style scoped>
-/* request-step 是请求时间线的一步：时刻一列，标题、摘要与账户一行，字段在标题下方按名称与取值对齐 */
 .request-step {
   display: grid;
   grid-template-columns: max-content minmax(0, 1fr);

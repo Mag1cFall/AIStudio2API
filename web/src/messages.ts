@@ -1,6 +1,5 @@
 // verb 匹配 Go 格式串中的一个格式动词，与 internal/i18n 相同
 const verb = /%(?:\[\d+\])?[-+# 0]*\d*(?:\.\d+)?[a-zA-Z%]/g
-// han 判断文案是否含汉字
 const han = /\p{Script=Han}/u
 // separators 是整句没有匹配时依次尝试的列表切分符，各段分别翻译
 const separators = ['\n', ' | ', '; ', '；']
@@ -21,13 +20,11 @@ interface Entry {
   text: string
 }
 
-// escape 转义正则中的特殊字符
 const escape = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 
 // codePoints 返回文字的码位数，与 Go 按 rune 计数相同
 const codePoints = (text: string) => text.replace(/[\uD800-\uDBFF][\uDC00-\uDFFF]/g, '_').length
 
-// pair 返回文字第 i 与 i+1 个 UTF-16 码元拼成的整数
 const pair = (text: string, i: number) => (text.charCodeAt(i) << 16) | text.charCodeAt(i + 1)
 
 // compile 把格式串转为整句匹配的正则源码，开头的格式动词取最长匹配，记录最长的字面片段与字面字符数

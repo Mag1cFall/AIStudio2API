@@ -119,6 +119,7 @@ func resolveSafetySettings(settings []SafetySetting, imageRoute bool) ([]SafetyS
 }
 
 // encodeSafetySettings 编码 GenerateContent 根字段 3 的安全设置
+// 单条形态为 [null, null, category, threshold]，跳过仅 Build 支持的类别
 func encodeSafetySettings(settings []SafetySetting) []any {
 	if len(settings) == 0 {
 		return nil

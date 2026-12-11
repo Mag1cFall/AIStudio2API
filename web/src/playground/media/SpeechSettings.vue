@@ -18,23 +18,19 @@ const { t } = useI18n()
 const speech = useSpeech()
 const { state, currentModel, daikon, multi, openAIMulti, usedSpeakers, temperature } = speech
 const modelOpen = ref(false)
-// editing 是正在编辑名称的说话人序号
 const editing = ref(-1)
 const aliasInput = ref<HTMLInputElement[]>([])
 
-// setTemperature 写入温度，空值时恢复模型默认
 function setTemperature(event: Event): void {
   const value = (event.target as HTMLInputElement).value
   state.settings.temperature = value === '' ? null : Number(value)
 }
 
-// characteristics 与官网一致返回说话人卡片的描述与音高
 function characteristics(voice: string): string {
   const detail = speech.voiceDetail(voice)
   return detail ? voiceTraits(detail).join(', ') : ''
 }
 
-// editAlias 开始编辑说话人名称
 function editAlias(index: number): void {
   editing.value = index
   void nextTick(() => aliasInput.value[0]?.select())

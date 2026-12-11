@@ -45,7 +45,6 @@ import { useRoute, useRouter } from 'vue-router'
 import type { IconName } from '@/icons'
 
 const { availableLocales, locale, setLocale, t, logText } = useI18n()
-// lazyPanel 创建按需加载的页面组件
 function lazyPanel(loader: AsyncComponentLoader) {
   return defineAsyncComponent({
     loader,
@@ -142,7 +141,6 @@ const navigationBar = ref<HTMLElement | null>(null)
 const navFadeRight = useHorizontalNavFade(navigationBar)
 const mainEl = useTemplateRef<HTMLElement>('mainEl')
 
-// wideQuery 匹配导航纵向排列的宽屏
 const wideQuery = window.matchMedia('(min-width: 48rem)')
 
 // revealCurrentTab 把窄屏横向导航的当前项横向滚入视野
@@ -274,7 +272,6 @@ const camoufoxInTask = computed(
     accountTasks.value.some((task) => waitsForCamoufox(task, status.value?.camoufox)),
 )
 
-// switching 表示生成服务正在启动或停止
 const switching = computed(
   () => serviceState.value === 'launching' || serviceState.value === 'stopping',
 )
@@ -290,13 +287,11 @@ const statusTextColor = computed(() => {
   if (switching.value) return 'text-cyan-300'
   return 'text-gray-500'
 })
-// serviceStateLabel 是生成服务状态在当前语言下的文案
 const serviceStateLabel = computed(() =>
   disconnected.value ? t('app.reconnecting') : t(`state.${serviceState.value}`),
 )
 // serviceStates 是状态区可能显示的服务状态，各状态文案叠放在同一格，宽度取最长的一项
 const serviceStates = ['running', 'launching', 'stopping', 'stopped', 'unavailable'] as const
-// transitionLabels 是生成服务各启动与停止步骤的文字
 const transitionLabels: Record<ServiceTransition, TranslationKey> = {
   probe_proxies: 'app.stepProbeProxies',
   wait_camoufox: 'app.stepWaitCamoufox',
@@ -309,13 +304,11 @@ const transitionLabels: Record<ServiceTransition, TranslationKey> = {
 // now 是生成服务处于启动或停止步骤时每秒更新的当前时间
 const now = useSecondClock(() => status.value?.transition_since !== undefined)
 
-// transitionStep 是当前启动或停止步骤的文字，没有步骤时为空串
 const transitionStep = computed(() => {
   const transition = status.value?.transition
   return transition === undefined ? '' : t(transitionLabels[transition])
 })
 
-// transitionElapsed 是当前步骤的已用时间文字
 const transitionElapsed = computed(() => {
   const since = status.value?.transition_since
   return elapsedText(since === undefined ? now.value : serverTime(since), now.value, locale.value)
@@ -364,7 +357,7 @@ let cancelStudioWarmup: (() => void) | undefined
 onMounted(() => {
   revealCurrentTab()
   window.addEventListener('keydown', onGlobalKeydown)
-  // 首屏可交互后的空闲时段并行预热 API 试用页入口、字体与周期表分块，不抢占首屏请求也不产生主线程长任务
+  // 首屏可交互后的空闲时段预热 API 试用页入口、字体与周期表分块，输入时自动让出，保持首屏与首次进试用页均不退化
   cancelStudioWarmup = schedulePrefetchQueue([prefetchStudioEntry, periodicTableLoader.prefetch], {
     initialDelay: 40,
     stepDelay: 40,

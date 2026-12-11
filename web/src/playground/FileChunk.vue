@@ -13,17 +13,13 @@ const props = defineProps<{ part: Part }>()
 const emit = defineEmits<{ preview: [] }>()
 const { t, tokenLabel } = useI18n()
 
-// name 是附件的文件名或视频标题，没有记录时为链接或 MIME 类型
 const name = computed(() => attachmentName(props.part))
-// kind 是可在对话框中预览的附件类型，为空时附件不能点开
 const kind = computed(() => attachmentKind(props.part))
 // youtube 是 YouTube 视频附件的视频 ID，与官网一样在文件条上方嵌入播放器
 const youtube = computed(() => youtubeVideoID(props.part.fileData?.fileUri ?? ''))
-// tokens 是附件加入时统计的 token 数
 const tokens = computed(() =>
   props.part.tokenCount === undefined ? '' : tokenLabel(props.part.tokenCount),
 )
-// source 是内联音频与视频的缓存 Blob 播放地址
 const source = computed(() => attachmentURL(props.part))
 
 // thumbnail 与官网 Drive 缩略图一致：PDF 显示第一页预览，无法解析的 PDF 与其他文件显示文件图标

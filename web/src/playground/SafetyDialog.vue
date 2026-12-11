@@ -9,7 +9,6 @@ const open = defineModel<boolean>('open', { required: true })
 const { t } = useI18n()
 const { session } = usePlayground()
 
-// categoryLabels 是官网安全类别名
 const categoryLabels: Record<SafetyCategory, TranslationKey> = {
   HARM_CATEGORY_HARASSMENT: 'pg.harassment',
   HARM_CATEGORY_HATE_SPEECH: 'pg.hate',
@@ -17,7 +16,6 @@ const categoryLabels: Record<SafetyCategory, TranslationKey> = {
   HARM_CATEGORY_DANGEROUS_CONTENT: 'pg.dangerousContent',
 }
 
-// thresholdLabels 是滑块五档的名称
 const thresholdLabels: Record<SafetyThreshold, TranslationKey> = {
   OFF: 'pg.blockOff',
   BLOCK_NONE: 'pg.blockNone',
@@ -26,12 +24,10 @@ const thresholdLabels: Record<SafetyThreshold, TranslationKey> = {
   BLOCK_LOW_AND_ABOVE: 'pg.blockMost',
 }
 
-// setLevel 按滑块位置设置类别的阈值
 function setLevel(category: SafetyCategory, index: number): void {
   session.settings.safety[category] = safetyThresholds[index]!
 }
 
-// resetDefaults 把全部类别恢复为关闭
 function resetDefaults(): void {
   for (const category of safetyCategories) session.settings.safety[category] = 'OFF'
 }

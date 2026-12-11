@@ -48,8 +48,8 @@ type openAITranscriptionWord struct {
 	Speaker string  `json:"speaker,omitempty"`
 }
 
-// audioTokensPerSecond 是 Gemini 音频输入每秒的 token 数
-const audioTokensPerSecond = 32
+// audioTokensPerSecond 是 Gemini 音频每秒约合的 token 数，用于在无文件头时估算音频时长
+const audioTokensPerSecond = 25
 
 const transcriptionMultipartMemory = 1 << 20
 
@@ -96,10 +96,14 @@ func (s *server) handleOpenAITranscription(w http.ResponseWriter, r *http.Reques
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", err.Error())
 		return
 	}
-	smartTranscription, _, err := transcriptionBool(r, "smart_transcription")
+	smartTranscription, smartSet, err := transcriptionBool(r, "smart_transcription")
 	if err != nil {
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", err.Error())
 		return
+	}
+	sourceText := r.FormValue("source_text")
+	if sourceText != "" && !smartSet {
+		smartTranscription = true
 	}
 	if smartTranscription && (wordTimestamps || speakerLabels) {
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", "smart_transcription cannot be combined with word_timestamps or speaker_labels")
@@ -110,41 +114,43 @@ func (s *server) handleOpenAITranscription(w http.ResponseWriter, r *http.Reques
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", err.Error())
 		return
 	}
-	language := normalizeTranscriptionLanguage(r.FormValue("language"))
-	vocabulary, err := transcriptionVocabulary(r.MultipartForm.Value["custom_vocabulary"])
+	languages, err := transcriptionLanguages(r.MultipartForm.Value)
+	if err != nil {
+		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", err.Error())
+		return
+	}
+	language := ""
+	if len(languages) > 0 {
+		language = languages[0]
+	}
+	vocabulary, err := transcriptionVocabulary(r.MultipartForm.Value)
 	if err != nil {
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", err.Error())
 		return
 	}
 	timed := subtitleFormat(responseFormat) || responseFormat == "verbose_json" || responseFormat == "diarized_json"
-	if timed && !wordTimestampsSet && !smartTranscription && len(vocabulary) == 0 {
+	if timed && !wordTimestampsSet && !smartTranscription {
 		wordTimestamps = true
 	}
 	if responseFormat == "diarized_json" && !speakerLabelsSet && !smartTranscription {
 		speakerLabels = true
 	}
-	if len(vocabulary) > 0 && wordTimestamps {
-		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", "custom_vocabulary cannot be combined with word_timestamps")
-		return
-	}
-	file, header, mimeType, ok := openAIAudioFile(w, r)
+	audio, ok := openAIAudioFile(w, r)
 	if !ok {
 		return
 	}
-	defer file.Close()
+	defer audio.close()
 	config := aistudio.GenerationConfig{
 		Temperature: temperature,
 		TranscriptionConfig: &aistudio.TranscriptionConfig{
 			WordTimestamps: wordTimestamps, SpeakerLabels: speakerLabels,
 			SmartTranscription: smartTranscription, CustomVocabulary: vocabulary,
+			LanguageCodes: languages, SourceText: sourceText,
 		},
 	}
-	if language != "" {
-		config.TranscriptionConfig.LanguageCodes = []string{language}
-	}
 	request := aistudio.TranscriptionRequest{
-		ID: newID("transcription"), Model: model, Name: header.Filename, MIME: mimeType,
-		Size: header.Size, Reader: file, Config: config,
+		ID: newID("transcription"), Model: model, Name: audio.name, MIME: audio.mime,
+		Size: audio.size, Reader: audio.file, Config: config,
 	}
 	if stream {
 		streamTranscription(w, r, service, request, responseFormat)
@@ -158,10 +164,12 @@ func (s *server) handleOpenAITranscription(w http.ResponseWriter, r *http.Reques
 		writeOpenAIRequestError(w, err)
 		return
 	}
-	writeTranscriptionResponse(w, responseFormat, "transcribe", language, result, words, wavSeconds(file, header.Size))
+	writeTranscriptionResponse(w, responseFormat, "transcribe", language, result, words, wavSeconds(audio.file, audio.size))
 }
 
-// streamTranscription 以 SSE 写出转录：每段正文为 transcript.text.delta，diarized_json 另为每个分段写出 transcript.text.segment，结束时写出带全文与用量的 transcript.text.done；首段正文晚于心跳间隔时由心跳先写出响应头
+// streamTranscription 以 SSE 写出转录流，结束时发送带全文与用量的 transcript.text.done
+// diarized_json 收到带转录元数据的事件时发送 transcript.text.segment，其余正文发送 transcript.text.delta
+// 首段事件晚于心跳间隔时由心跳先刷出响应头
 func streamTranscription(w http.ResponseWriter, r *http.Request, service aistudio.TranscriptionService, request aistudio.TranscriptionRequest, responseFormat string) {
 	stream := keepStreamAlive(w, sseHeartbeat)
 	defer stream.stop()
@@ -223,17 +231,31 @@ func parseAudioForm(w http.ResponseWriter, r *http.Request) bool {
 	return true
 }
 
-// openAIAudioFile 读取 multipart 的 file 段并识别音频 MIME，失败时写入 OpenAI 错误并返回 false
-func openAIAudioFile(w http.ResponseWriter, r *http.Request) (multipart.File, *multipart.FileHeader, string, bool) {
+// openAIAudioInput 保存已校验的 multipart 音频文件与元数据
+type openAIAudioInput struct {
+	file multipart.File
+	name string
+	mime string
+	size int64
+}
+
+func (input openAIAudioInput) close() {
+	if input.file != nil {
+		_ = input.file.Close()
+	}
+}
+
+// openAIAudioFile 读取 multipart 的 file 段并识别或规范化音频 MIME，失败时写入 OpenAI 错误并返回 false
+func openAIAudioFile(w http.ResponseWriter, r *http.Request) (openAIAudioInput, bool) {
 	file, header, err := r.FormFile("file")
 	if err != nil {
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", "file is required")
-		return nil, nil, "", false
+		return openAIAudioInput{}, false
 	}
-	fail := func(status int, code string, message string) (multipart.File, *multipart.FileHeader, string, bool) {
+	fail := func(status int, code string, message string) (openAIAudioInput, bool) {
 		_ = file.Close()
 		writeOpenAIError(w, status, code, message)
-		return nil, nil, "", false
+		return openAIAudioInput{}, false
 	}
 	if strings.TrimSpace(header.Filename) == "" {
 		return fail(http.StatusBadRequest, "invalid_request", "filename is required")
@@ -251,7 +273,12 @@ func openAIAudioFile(w http.ResponseWriter, r *http.Request) (multipart.File, *m
 	if !supportedTranscriptionMIME(mimeType) {
 		return fail(http.StatusBadRequest, "invalid_request", "file must contain supported audio")
 	}
-	return file, header, mimeType, true
+	if mimeType == "video/webm" {
+		mimeType = "audio/webm"
+	}
+	return openAIAudioInput{
+		file: file, name: header.Filename, mime: mimeType, size: header.Size,
+	}, true
 }
 
 func supportedTranscriptionResponseFormat(value string) bool {
@@ -263,7 +290,6 @@ func supportedTranscriptionResponseFormat(value string) bool {
 	}
 }
 
-// subtitleFormat 判断转录格式是否为需要时间戳的字幕
 func subtitleFormat(value string) bool {
 	return value == "srt" || value == "vtt"
 }
@@ -301,7 +327,7 @@ func normalizeTranscriptionLanguage(value string) string {
 	return value
 }
 
-func transcriptionVocabulary(values []string) ([]string, error) {
+func transcriptionStringList(values []string, fieldName string) ([]string, error) {
 	result := make([]string, 0, len(values))
 	for _, value := range values {
 		value = strings.TrimSpace(value)
@@ -311,7 +337,7 @@ func transcriptionVocabulary(values []string) ([]string, error) {
 		if strings.HasPrefix(value, "[") {
 			var decoded []string
 			if err := json.Unmarshal([]byte(value), &decoded); err != nil {
-				return nil, errors.New("custom_vocabulary must be repeated text fields or a JSON string array")
+				return nil, fmt.Errorf("%s must be repeated text fields or a JSON string array", fieldName)
 			}
 			for _, item := range decoded {
 				if item = strings.TrimSpace(item); item != "" {
@@ -325,12 +351,44 @@ func transcriptionVocabulary(values []string) ([]string, error) {
 	return result, nil
 }
 
+func transcriptionLanguages(form map[string][]string) ([]string, error) {
+	raw := slices.Concat(form["language"], form["languages[]"], form["languages"])
+	items, err := transcriptionStringList(raw, "languages")
+	if err != nil {
+		return nil, err
+	}
+	var result []string
+	for _, item := range items {
+		code := normalizeTranscriptionLanguage(item)
+		if code != "" && !slices.Contains(result, code) {
+			result = append(result, code)
+		}
+	}
+	return result, nil
+}
+
+func transcriptionVocabulary(form map[string][]string) ([]string, error) {
+	raw := slices.Concat(form["custom_vocabulary[]"], form["custom_vocabulary"], form["keywords[]"], form["keywords"])
+	items, err := transcriptionStringList(raw, "custom_vocabulary")
+	if err != nil {
+		return nil, err
+	}
+	var result []string
+	for _, item := range items {
+		if !slices.Contains(result, item) {
+			result = append(result, item)
+		}
+	}
+	return result, nil
+}
+
 func supportedTranscriptionMIME(value string) bool {
 	value = strings.ToLower(strings.TrimSpace(strings.Split(value, ";")[0]))
 	return strings.HasPrefix(value, "audio/") || value == "video/mp4" || value == "video/webm"
 }
 
-// writeTranscriptionResponse 按 response_format 写出转录或翻译结果，words 为 true 时 verbose_json 带逐词时间，seconds 为从文件头读出的音频秒数
+// writeTranscriptionResponse 按 response_format 写出转录或翻译结果
+// words 为 true 时 verbose_json 附带逐词时间，seconds 为从文件头读出的音频秒数
 func writeTranscriptionResponse(w http.ResponseWriter, responseFormat string, task string, language string, result aistudio.TranscriptionResult, words bool, seconds float64) {
 	if responseFormat == "text" {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
@@ -351,7 +409,8 @@ func writeTranscriptionResponse(w http.ResponseWriter, responseFormat string, ta
 	writeJSON(w, http.StatusOK, officialOrder("openai", transcriptionBody(responseFormat, task, language, result, words, seconds)))
 }
 
-// transcriptionBody 返回 json、verbose_json 或 diarized_json 的响应体：json 与 diarized_json 带 token 用量，verbose_json 带按音频时长计的用量
+// transcriptionBody 构造 json、verbose_json 或 diarized_json 的响应体
+// json 与 diarized_json 输出 token 用量，verbose_json 输出按音频时长计的 duration 用量
 func transcriptionBody(responseFormat string, task string, language string, result aistudio.TranscriptionResult, words bool, seconds float64) map[string]any {
 	duration := transcriptionDuration(result, seconds)
 	switch responseFormat {
@@ -383,7 +442,6 @@ func transcriptionBody(responseFormat string, task string, language string, resu
 	return body
 }
 
-// diarizedSegment 返回第 index 个上游转录分段对应的 diarized_json 分段
 func diarizedSegment(index int, item aistudio.TranscriptMetadata) openAIDiarizedSegment {
 	start, end := transcriptBounds(item.Words)
 	return openAIDiarizedSegment{Type: "transcript.text.segment", ID: fmt.Sprintf("seg_%d", index), Start: start, End: end, Text: item.Text, Speaker: item.Speaker}
@@ -404,7 +462,8 @@ func transcriptionTokens(usage aistudio.Usage) map[string]any {
 	return tokens
 }
 
-// transcriptionDuration 返回输入音频的秒数：有文件头秒数时取它，否则取最后一个词的结束时间与上游音频 token 数按每秒 32 个换算两者中的较大值
+// transcriptionDuration 估算输入音频秒数：优先取文件头秒数
+// 否则取全部分段最大词尾时间与音频 token 估算时长（按 audioTokensPerSecond）的较大值
 func transcriptionDuration(result aistudio.TranscriptionResult, seconds float64) float64 {
 	if seconds > 0 {
 		return seconds
@@ -487,7 +546,6 @@ func transcriptionSubtitles(format string, metadata []aistudio.TranscriptMetadat
 	return builder.String()
 }
 
-// subtitleTimestamp 将秒数格式化为字幕时间戳
 func subtitleTimestamp(seconds float64, separator string) string {
 	milliseconds := int64(math.Round(seconds * 1000))
 	return fmt.Sprintf("%02d:%02d:%02d%s%03d",

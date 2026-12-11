@@ -24,14 +24,12 @@ void Promise.all([import('@vscode/markdown-it-katex'), import('./katex.scss')]).
   katexVersion.value += 1
 })
 
-// MarkdownNode 是正文的渲染节点：块元素、块内行内 HTML、代码块或整段 HTML 的块
 export type MarkdownNode =
   | { kind: 'element'; tag: string; attrs: Record<string, string>; children: MarkdownNode[] }
   | { kind: 'inline'; html: string }
   | { kind: 'code'; code: string; language: string }
   | { kind: 'html'; html: string }
 
-// Block 是正文中一个顶层块，offset 为它在原文中的起始字符位置
 export interface Block {
   key: number
   offset: number
@@ -84,7 +82,6 @@ function buildNodes(tokens: Token[], env: Env): MarkdownNode[] {
   return root
 }
 
-// lineOffsets 返回每一行起始的字符位置
 function lineOffsets(text: string): number[] {
   const offsets = [0]
   for (let index = text.indexOf('\n'); index >= 0; index = text.indexOf('\n', index + 1))
@@ -149,7 +146,6 @@ export class IncrementalMarkdown {
   }
 }
 
-// codeRanges 返回原文中围栏与缩进代码块所占的字符区间
 function codeRanges(text: string): [number, number][] {
   const offsets = lineOffsets(text)
   return markdown

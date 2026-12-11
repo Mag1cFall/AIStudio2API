@@ -31,7 +31,6 @@ const baseName = ref('')
 // opened 每次打开加一，使各界面重新创建
 const opened = ref(0)
 
-// references 是 Remix 可选的基础声音：已保存的自定义声音与当前模型的预置音色
 const references = computed<VoiceReference[]>(() => [
   ...customVoices.value.map((voice) => ({
     id: voice.id,
@@ -56,19 +55,16 @@ const width = computed(() =>
   view.value === 'selector' ? '760px' : view.value === 'design' && ready.value ? '420px' : '920px',
 )
 
-// choose 进入一种创建方式
 function choose(next: 'design' | 'replica'): void {
   view.value = next
 }
 
-// back 回到创建方式的选择
 function back(): void {
   view.value = 'selector'
   ready.value = false
   baseName.value = ''
 }
 
-// use 关闭对话框并以创建好的声音打开对话
 function use(id: string): void {
   open.value = false
   emit('use', id)

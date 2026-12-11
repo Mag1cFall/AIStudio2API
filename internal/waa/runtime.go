@@ -28,20 +28,22 @@ type Options struct {
 	Pointer *Pointer
 	// Rhythm 是账户点击与粘贴的事件节奏
 	Rhythm rhythm.Rhythm
-	// Start 是页面 load 事件结束的时刻，晚于现在时真实等到这一时刻再新建 VM
+	// Start 是页面 load 事件结束的时刻，晚于现在时真实等到这一时刻再新建 VM，见 aistudio/waa/waa.md「不变量」
 	Start time.Time
 }
 
-// Pointer 是页面上可信指针与焦点所在的位置
+// Pointer 记录页面上可信指针与焦点所在位置，由同一页面先后新建的 VM 共用
+// 所有状态由内部 mu 保护，可跨 goroutine 安全访问；状态迁移见 aistudio/waa/waa.md「5. 提示词、事件与受保护请求 / 事件语义」
 type Pointer struct {
 	mu sync.Mutex
-	// at 是指针所在的位置（prompt、run、turn、rerun、content、result、submit），指针还没进入页面时为空
+	// at 是指针所在位置，未进入页面时为空
+	// 取值含 prompt/run/turn/rerun/content/answer/result/submit、newchat/backdrop/discard/category 及运行设置各控件
 	at string
-	// focus 是焦点所在的位置（prompt、run、rerun、result、submit），焦点不在页面元素上时为空
+	// focus 是焦点所在位置（含 prompt/run/rerun/result/submit、newchat/dialog 及运行设置各控件），不在页面元素上时为空
 	focus string
-	// rounds 是最近一次 Rerun 时对话的轮数，决定最后一轮与其 Rerun 按钮的位置
+	// rounds 是最近一次 Rerun 或提交函数结果时的对话轮数，决定最后一轮、Rerun 按钮与函数结果表单的纵向位置
 	rounds int
-	// edited 表示焦点进入提示词或函数响应输入框后粘贴过内容，焦点移出时 Firefox 派发 change
+	// edited 表示焦点进入输入框（prompt、result、instructions、declarations）后粘贴过内容，焦点移出时由 Firefox 派发 change
 	edited bool
 	// clicked 是最近一次派发可信 click 的时刻
 	clicked time.Time
@@ -49,7 +51,7 @@ type Pointer struct {
 	streamed time.Time
 }
 
-// Clicked 返回最近一次点击 Run 或 Rerun 时派发可信 click 的时刻
+// Clicked 返回最近一次派发可信 click 的时刻
 func (pointer *Pointer) Clicked() time.Time {
 	pointer.mu.Lock()
 	defer pointer.mu.Unlock()
@@ -61,7 +63,11 @@ func NewPointer() *Pointer {
 	return &Pointer{focus: "prompt"}
 }
 
-// Runtime 在嵌入的 SpiderMonkey 中持有一份与官网页面同形态的 BotGuard 生命周期
+// Runtime 在共享 SpiderMonkey 分片中持有一份与官网页面同形态的 BotGuard VM 生命周期
+// 并发约束：
+//   - operationMu 串行化同一 VM 的取 proof 与 RefreshSnapshot，锁序位于 pointer.mu 与 waaShard.mu 之前
+//   - results、nextResult、metrics 与句柄的使用和释放仅在所属分片线程；Close 可在调用方读 shutdown 与 agent.cx 以投递关闭和定向中断
+//   - 对外公开方法均可跨 goroutine 调用，经 eventLoop 投递至分片线程串行执行
 type Runtime struct {
 	loop       *eventLoop
 	agent      *agent
@@ -71,145 +77,143 @@ type Runtime struct {
 	mouse      mozjs.Handle
 	key        mozjs.Handle
 	clear      mozjs.Handle
-	options    mozjs.Handle
-	bind       mozjs.Handle
+	setStorage mozjs.Handle
+	runSnap    mozjs.Handle
 	deliver    mozjs.Handle
 	results    map[float64]func(string)
 	nextResult float64
 	// metrics 是上次取出以来按官网包装层记录的 BotGuard 指标，只在事件循环中读写
-	metrics     []BotGuardMetric
+	metrics []BotGuardMetric
+	// operationMu 串行化同一 VM 上的取 proof 与刷新 snapshot 操作
 	operationMu sync.Mutex
 	pointer     *Pointer
 	rhythm      rhythm.Rhythm
 	closeOnce   sync.Once
-	// idle 在最后一次操作 idleGCDelay 后执行普通 GC
-	idle *time.Timer
-	// longIdle 在最后一次操作 longIdleGCDelay 后执行收缩 GC，释放长期闲置账户的 JIT 代码与空闲堆内存
-	longIdle *time.Timer
 }
 
-// idleGCDelay 为 VM 最后一次操作后执行普通 GC 的空闲时长，普通 GC 回收空闲前的垃圾并保留 JIT 代码
+// idleGCDelay 为整条分片空闲后执行普通 GC（保留 JIT）的等待时长，见 aistudio/waa/waa.md「6. 生命周期、运行数据与失败处理 / VM 生命周期」
 const idleGCDelay = 5 * time.Minute
 
-// longIdleGCDelay 为 VM 长时间无请求后执行收缩 GC 回收 JIT 代码与空闲内存的空闲时长
+// longIdleGCDelay 为整条分片长时间无请求后执行收缩 GC 回收 JIT 代码与空闲内存的等待时长
 var longIdleGCDelay = 30 * time.Minute
 
-// pageControlsScript 一次编译返回顶层页面模拟输入框、鼠标、键盘与清空的四个操作函数，按需建出并缓存各组 DOM 节点，避免每次事件重复遍历 DOM 与重建全部 21 处布局
-const pageControlsScript = `(() => {
-  let promptBox = null, textarea = null, runBox = null, run = null, runLabel = null;
-  let funcChunk = null, form = null, fieldHost = null, fieldWrap1 = null, fieldWrap2 = null, field = null, send = null;
-  let settingsRoot = null, settingsNodes = null, settingsTargets = null;
-  let toolbarBox = null, toolbar = null, toolbarSpan = null, backdrop = null, dialog = null, discard = null, discardSpan = null, category = null;
-  let turnWrap = null, turn = null, turnP = null, turnDiv = null, rerun = null, rerunSvg = null, rerunG = null, rerunPath = null;
-  let textareaSetter = null;
+// pageControlsFactoryScript 在分片内仅编译一次，为每个顶层 Realm 生成提示词、鼠标、键盘、清空与 localStorage 操作函数
+// 元素布局与事件目标见 aistudio/waa/waa.md「5. 提示词、事件与受保护请求 / 事件语义」
+const pageControlsFactoryScript = `(() => {
+  'use strict';
   const typesCache = Object.create(null);
   const typesList = t => typeof t === 'string' ? (typesCache[t] || (typesCache[t] = t.split(','))) : t;
-  const valueSetter = () => textareaSetter || (textareaSetter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set);
   const settingsSpots = [['selector', 'button', 'span'], ['row', 'li', 'h3'], ['level', 'mat-select', 'span'], ['option', 'mat-option', 'span'], ['system', 'button', 'span'], ['instructions', 'textarea', ''], ['close', 'button', 'span'], ['grounding', 'button', 'span'], ['functions', 'button', 'span'], ['edit', 'button', 'span'], ['declarations', 'textarea', ''], ['save', 'button', 'span'], ['all', 'button', 'span']];
-  const ensurePrompt = () => {
-    if (promptBox) return;
-    promptBox = document.querySelector('ms-prompt-box');
-    if (!promptBox) {
-      promptBox = document.body.appendChild(document.createElement('ms-prompt-box'));
-      textarea = promptBox.appendChild(document.createElement('textarea'));
-      runBox = document.body.appendChild(document.createElement('ms-run-button'));
-      run = runBox.appendChild(document.createElement('button'));
-      runLabel = run.appendChild(document.createElement('span'));
+  const valueSetter = s => s.textareaSetter || (s.textareaSetter = s.g.Object.getOwnPropertyDescriptor(s.g.HTMLTextAreaElement.prototype, 'value').set);
+  const ensurePrompt = s => {
+    if (s.promptBox) return;
+    const document = s.g.document;
+    s.promptBox = document.querySelector('ms-prompt-box');
+    if (!s.promptBox) {
+      s.promptBox = document.body.appendChild(document.createElement('ms-prompt-box'));
+      s.textarea = s.promptBox.appendChild(document.createElement('textarea'));
+      s.runBox = document.body.appendChild(document.createElement('ms-run-button'));
+      s.run = s.runBox.appendChild(document.createElement('button'));
+      s.runLabel = s.run.appendChild(document.createElement('span'));
     } else {
-      textarea = promptBox.querySelector('textarea');
-      runBox = document.querySelector('ms-run-button');
-      run = runBox.querySelector('button');
-      runLabel = run.firstElementChild;
+      s.textarea = s.promptBox.querySelector('textarea');
+      s.runBox = document.querySelector('ms-run-button');
+      s.run = s.runBox.querySelector('button');
+      s.runLabel = s.run.firstElementChild;
     }
   };
-  const ensureFunc = () => {
-    if (funcChunk) return;
-    funcChunk = document.querySelector('ms-function-call-chunk');
-    if (!funcChunk) {
-      funcChunk = document.body.appendChild(document.createElement('ms-function-call-chunk'));
-      form = funcChunk.appendChild(document.createElement('form'));
-      fieldHost = form.appendChild(document.createElement('ms-input-field'));
-      fieldWrap1 = fieldHost.appendChild(document.createElement('div'));
-      fieldWrap2 = fieldWrap1.appendChild(document.createElement('div'));
-      field = fieldWrap2.appendChild(document.createElement('input'));
-      send = form.appendChild(document.createElement('button'));
+  const ensureFunc = s => {
+    if (s.funcChunk) return;
+    const document = s.g.document;
+    s.funcChunk = document.querySelector('ms-function-call-chunk');
+    if (!s.funcChunk) {
+      s.funcChunk = document.body.appendChild(document.createElement('ms-function-call-chunk'));
+      s.form = s.funcChunk.appendChild(document.createElement('form'));
+      s.fieldHost = s.form.appendChild(document.createElement('ms-input-field'));
+      s.fieldWrap1 = s.fieldHost.appendChild(document.createElement('div'));
+      s.fieldWrap2 = s.fieldWrap1.appendChild(document.createElement('div'));
+      s.field = s.fieldWrap2.appendChild(document.createElement('input'));
+      s.send = s.form.appendChild(document.createElement('button'));
     } else {
-      form = funcChunk.querySelector('form');
-      field = form.querySelector('input');
-      fieldWrap2 = field.parentElement;
-      fieldWrap1 = fieldWrap2.parentElement;
-      fieldHost = fieldWrap1.parentElement;
-      send = form.querySelector('button');
+      s.form = s.funcChunk.querySelector('form');
+      s.field = s.form.querySelector('input');
+      s.fieldWrap2 = s.field.parentElement;
+      s.fieldWrap1 = s.fieldWrap2.parentElement;
+      s.fieldHost = s.fieldWrap1.parentElement;
+      s.send = s.form.querySelector('button');
     }
   };
-  const ensureSettings = () => {
-    if (settingsRoot) return;
-    settingsRoot = document.querySelector('ms-run-settings');
-    settingsNodes = Object.create(null);
-    settingsTargets = Object.create(null);
-    if (!settingsRoot) {
-      settingsRoot = document.body.appendChild(document.createElement('ms-run-settings'));
+  const ensureSettings = s => {
+    if (s.settingsRoot) return;
+    const document = s.g.document;
+    s.settingsRoot = document.querySelector('ms-run-settings');
+    s.settingsNodes = Object.create(null);
+    s.settingsTargets = Object.create(null);
+    if (!s.settingsRoot) {
+      s.settingsRoot = document.body.appendChild(document.createElement('ms-run-settings'));
       for (let i = 0; i < settingsSpots.length; i++) {
         const [spot, tag, inner] = settingsSpots[i];
-        const node = settingsRoot.appendChild(document.createElement(tag));
+        const node = s.settingsRoot.appendChild(document.createElement(tag));
         const target = inner ? node.appendChild(document.createElement(inner)) : node;
-        settingsNodes[spot] = node;
-        settingsTargets[spot] = target;
+        s.settingsNodes[spot] = node;
+        s.settingsTargets[spot] = target;
       }
     } else {
-      const kids = settingsRoot.children;
+      const kids = s.settingsRoot.children;
       for (let i = 0; i < settingsSpots.length; i++) {
         const spot = settingsSpots[i][0];
         const node = kids[i];
-        settingsNodes[spot] = node;
-        settingsTargets[spot] = node.firstElementChild ?? node;
+        s.settingsNodes[spot] = node;
+        s.settingsTargets[spot] = node.firstElementChild ?? node;
       }
     }
   };
-  const ensureNewChat = () => {
-    if (toolbarBox) return;
-    toolbarBox = document.querySelector('ms-playground-toolbar');
-    if (!toolbarBox) {
-      toolbarBox = document.body.appendChild(document.createElement('ms-playground-toolbar'));
-      toolbar = toolbarBox.appendChild(document.createElement('button'));
-      toolbarSpan = toolbar.appendChild(document.createElement('span'));
+  const ensureNewChat = s => {
+    if (s.toolbarBox) return;
+    const document = s.g.document;
+    s.toolbarBox = document.querySelector('ms-playground-toolbar');
+    if (!s.toolbarBox) {
+      s.toolbarBox = document.body.appendChild(document.createElement('ms-playground-toolbar'));
+      s.toolbar = s.toolbarBox.appendChild(document.createElement('button'));
+      s.toolbarSpan = s.toolbar.appendChild(document.createElement('span'));
       const overlay = document.body.appendChild(document.createElement('ms-dialog-overlay'));
-      backdrop = overlay.appendChild(document.createElement('div'));
-      dialog = overlay.appendChild(document.createElement('mat-dialog-container'));
-      discard = dialog.appendChild(document.createElement('button'));
-      discardSpan = discard.appendChild(document.createElement('span'));
-      category = document.body.appendChild(document.createElement('ms-zero-state')).appendChild(document.createElement('button'));
+      s.backdrop = overlay.appendChild(document.createElement('div'));
+      s.dialog = overlay.appendChild(document.createElement('mat-dialog-container'));
+      s.discard = s.dialog.appendChild(document.createElement('button'));
+      s.discardSpan = s.discard.appendChild(document.createElement('span'));
+      s.category = document.body.appendChild(document.createElement('ms-zero-state')).appendChild(document.createElement('button'));
     } else {
-      toolbar = toolbarBox.querySelector('button');
-      toolbarSpan = toolbar.firstElementChild;
-      backdrop = document.querySelector('ms-dialog-overlay').firstElementChild;
-      dialog = document.querySelector('mat-dialog-container');
-      discard = dialog.querySelector('button');
-      discardSpan = discard.firstElementChild;
-      category = document.querySelector('ms-zero-state').querySelector('button');
+      s.toolbar = s.toolbarBox.querySelector('button');
+      s.toolbarSpan = s.toolbar.firstElementChild;
+      s.backdrop = document.querySelector('ms-dialog-overlay').firstElementChild;
+      s.dialog = document.querySelector('mat-dialog-container');
+      s.discard = s.dialog.querySelector('button');
+      s.discardSpan = s.discard.firstElementChild;
+      s.category = document.querySelector('ms-zero-state').querySelector('button');
     }
   };
-  const ensureTurn = () => {
-    if (turn) return;
-    turn = document.querySelector('ms-chat-turn');
-    if (!turn) {
-      turnWrap = document.body.appendChild(document.createElement('div'));
-      turn = turnWrap.appendChild(document.createElement('ms-chat-turn'));
-      turnP = turn.appendChild(document.createElement('p'));
+  const ensureTurn = s => {
+    if (s.turn) return;
+    const document = s.g.document;
+    s.turn = document.querySelector('ms-chat-turn');
+    if (!s.turn) {
+      s.turnWrap = document.body.appendChild(document.createElement('div'));
+      s.turn = s.turnWrap.appendChild(document.createElement('ms-chat-turn'));
+      s.turnP = s.turn.appendChild(document.createElement('p'));
       const svg = 'http://www.w3.org/2000/svg';
-      turnDiv = turn.appendChild(document.createElement('div'));
-      rerun = turnDiv.appendChild(document.createElement('button'));
-      rerunSvg = rerun.appendChild(document.createElementNS(svg, 'svg'));
-      rerunG = rerunSvg.appendChild(document.createElementNS(svg, 'g'));
-      rerunPath = rerunG.appendChild(document.createElementNS(svg, 'path'));
+      s.turnDiv = s.turn.appendChild(document.createElement('div'));
+      s.rerun = s.turnDiv.appendChild(document.createElement('button'));
+      s.rerunSvg = s.rerun.appendChild(document.createElementNS(svg, 'svg'));
+      s.rerunG = s.rerunSvg.appendChild(document.createElementNS(svg, 'g'));
+      s.rerunPath = s.rerunG.appendChild(document.createElementNS(svg, 'path'));
     } else {
-      turnWrap = turn.parentElement;
-      turnP = turn.firstElementChild;
-      rerun = turn.querySelector('button');
-      turnDiv = rerun.parentElement;
-      rerunSvg = rerun.querySelector('svg');
-      rerunG = rerun.querySelector('g');
-      rerunPath = rerun.querySelector('path');
+      s.turnWrap = s.turn.parentElement;
+      s.turnP = s.turn.firstElementChild;
+      s.rerun = s.turn.querySelector('button');
+      s.turnDiv = s.rerun.parentElement;
+      s.rerunSvg = s.rerun.querySelector('svg');
+      s.rerunG = s.rerun.querySelector('g');
+      s.rerunPath = s.rerun.querySelector('path');
     }
   };
   const settingRect = (name, iw, col) => {
@@ -230,129 +234,137 @@ const pageControlsScript = `(() => {
       default: return null;
     }
   };
-  const spotOf = (name, iw, ih, rounds) => {
+  const spotOf = (s, name, iw, ih, rounds) => {
     const section = Math.max(iw - 520, 220);
     const box = Math.min(section, 1000);
     const left = 220 + (section - box) / 2;
     switch (name) {
       case 'prompt':
-        return { target: textarea, point: [Math.round(left + box / 2), Math.round(ih - 94.5)], nodes: [textarea, promptBox], rects: [[left + 25, ih - 105, box - 50, 21], [left + 25, ih - 105, box - 50, 36]] };
+        return { target: s.textarea, point: [Math.round(left + box / 2), Math.round(ih - 94.5)], nodes: [s.textarea, s.promptBox], rects: [[left + 25, ih - 105, box - 50, 21], [left + 25, ih - 105, box - 50, 36]] };
       case 'run': {
         const x = Math.fround(left + box - 126.2);
         const y = ih - 59;
         const button = [x, y, Math.fround(101.2), 32];
-        return { target: runLabel, point: [Math.round(x + Math.fround(101.2) / 2), y + 16], nodes: [runLabel, run, runBox], rects: [[Math.fround(x + 45), y + 6, Math.fround(24.2), 20], button, button] };
+        return { target: s.runLabel, point: [Math.round(x + Math.fround(101.2) / 2), y + 16], nodes: [s.runLabel, s.run, s.runBox], rects: [[Math.fround(x + 45), y + 6, Math.fround(24.2), 20], button, button] };
       }
       case 'turn': {
         const top = Math.min(197.5 + 212 * (rounds - 1), ih - 307.5);
-        return { target: turnP, point: [Math.round(left + box / 2), Math.round(top + 62.75)], nodes: [turn], rects: [[left, top, box, 125.5]] };
+        return { target: s.turnP, point: [Math.round(left + box / 2), Math.round(top + 62.75)], nodes: [s.turn], rects: [[left, top, box, 125.5]] };
       }
       case 'rerun': {
         const top = Math.min(197.5 + 212 * (rounds - 1), ih - 307.5);
         const icon = [Math.fround(left + box - 81 + 25 / 60), Math.fround(top - 10.5 - 5 / 60), Math.fround(15 + 11 / 60), Math.fround(15 + 11 / 60)];
-        return { target: rerunPath, point: [Math.round(left + box - 73), Math.round(top - 3)], nodes: [rerunPath, rerunG, rerunSvg, rerun, turnDiv], rects: [icon, icon, [left + box - 83, top - 13, 20, 20], [left + box - 89, top - 19, 32, 32], [left + box - 133, top - 23, 120, 40]] };
+        return { target: s.rerunPath, point: [Math.round(left + box - 73), Math.round(top - 3)], nodes: [s.rerunPath, s.rerunG, s.rerunSvg, s.rerun, s.turnDiv], rects: [icon, icon, [left + box - 83, top - 13, 20, 20], [left + box - 89, top - 19, 32, 32], [left + box - 133, top - 23, 120, 40]] };
       }
       case 'content': {
         const top = Math.min(197.5 + 212 * (rounds - 1), ih - 307.5);
-        return { target: turnWrap, point: [Math.round(left + box - 73), Math.round(top - 3)], nodes: [turnWrap], rects: [[left, 88, box, top + 81.5]] };
+        return { target: s.turnWrap, point: [Math.round(left + box - 73), Math.round(top - 3)], nodes: [s.turnWrap], rects: [[left, 88, box, top + 81.5]] };
       }
       case 'answer': {
         const top = Math.min(197.5 + 212 * (rounds - 1), ih - 307.5);
-        return { target: turnP, point: [Math.round(left + box - 73), Math.round(top - 3)], nodes: [turnP, turnWrap], rects: [[left, 88, box, top + 81.5], [left, 88, box, top + 81.5]] };
+        return { target: s.turnP, point: [Math.round(left + box - 73), Math.round(top - 3)], nodes: [s.turnP, s.turnWrap], rects: [[left, 88, box, top + 81.5], [left, 88, box, top + 81.5]] };
       }
       case 'result': {
         const top = Math.min(197.5 + 212 * (rounds - 1), ih - 307.5);
         const fieldRect = [left + 26, top + 231.5, Math.fround(box - 120 - 1 / 3), 32];
         const formRect = [left + 14, top + 193.5, box - 28, 82];
-        return { target: field, point: [Math.round(left + 26 + (box - 120 - 1 / 3) / 2), Math.round(top + 247.5)], nodes: [field, fieldWrap2, fieldWrap1, fieldHost, form], rects: [fieldRect, fieldRect, fieldRect, [left + 26, top + 205.5, Math.fround(box - 120 - 1 / 3), 58], formRect] };
+        return { target: s.field, point: [Math.round(left + 26 + (box - 120 - 1 / 3) / 2), Math.round(top + 247.5)], nodes: [s.field, s.fieldWrap2, s.fieldWrap1, s.fieldHost, s.form], rects: [fieldRect, fieldRect, fieldRect, [left + 26, top + 205.5, Math.fround(box - 120 - 1 / 3), 58], formRect] };
       }
       case 'submit': {
         const top = Math.min(197.5 + 212 * (rounds - 1), ih - 307.5);
         const formRect = [left + 14, top + 193.5, box - 28, 82];
-        return { target: send, point: [Math.round(left + box - 86 - 1 / 3 + (60 + 1 / 3) / 2), Math.round(top + 247.5)], nodes: [send, form], rects: [[Math.fround(left + box - 86 - 1 / 3), top + 231.5, Math.fround(60 + 1 / 3), 32], formRect] };
+        return { target: s.send, point: [Math.round(left + box - 86 - 1 / 3 + (60 + 1 / 3) / 2), Math.round(top + 247.5)], nodes: [s.send, s.form], rects: [[Math.fround(left + box - 86 - 1 / 3), top + 231.5, Math.fround(60 + 1 / 3), 32], formRect] };
       }
       case 'newchat':
-        return { target: toolbarSpan, point: [iw - 372, 32], nodes: [toolbarSpan, toolbar], rects: [[iw - 384, 20, 24, 24], [iw - 392, 12, 40, 40]] };
+        return { target: s.toolbarSpan, point: [iw - 372, 32], nodes: [s.toolbarSpan, s.toolbar], rects: [[iw - 384, 20, 24, 24], [iw - 392, 12, 40, 40]] };
       case 'backdrop':
-        return { target: backdrop, point: [iw - 372, 32], nodes: [backdrop], rects: [[0, 0, iw, ih]] };
+        return { target: s.backdrop, point: [iw - 372, 32], nodes: [s.backdrop], rects: [[0, 0, iw, ih]] };
       case 'discard': {
         const dp = [Math.round(iw / 2 + 137), Math.round(ih / 2 + 33.5)];
-        return { target: discardSpan, point: dp, nodes: [discardSpan, discard, dialog], rects: [[dp[0] - 63, dp[1] - 10, 126, 20], [dp[0] - 75, dp[1] - 18, 150, 36], [iw / 2 - 280, ih / 2 - 110, 560, 220]] };
+        return { target: s.discardSpan, point: dp, nodes: [s.discardSpan, s.discard, s.dialog], rects: [[dp[0] - 63, dp[1] - 10, 126, 20], [dp[0] - 75, dp[1] - 18, 150, 36], [iw / 2 - 280, ih / 2 - 110, 560, 220]] };
       }
       case 'category': {
         const dp = [Math.round(iw / 2 + 137), Math.round(ih / 2 + 33.5)];
-        return { target: category, point: dp, nodes: [category], rects: [[dp[0] - 120, dp[1] - 40, 240, 80]] };
+        return { target: s.category, point: dp, nodes: [s.category], rects: [[dp[0] - 120, dp[1] - 40, 240, 80]] };
       }
       default: {
         const col = iw - 300;
         const rect = settingRect(name, iw, col);
-        const node = settingsNodes[name];
-        const target = settingsTargets[name];
-        return { target, point: [Math.round(rect[0] + rect[2] / 2), Math.round(rect[1] + rect[3] / 2)], nodes: target === node ? [node, settingsRoot] : [target, node, settingsRoot], rects: target === node ? [rect, [col, 0, 300, ih]] : [rect, rect, [col, 0, 300, ih]] };
+        const node = s.settingsNodes[name];
+        const target = s.settingsTargets[name];
+        return { target, point: [Math.round(rect[0] + rect[2] / 2), Math.round(rect[1] + rect[3] / 2)], nodes: target === node ? [node, s.settingsRoot] : [target, node, s.settingsRoot], rects: target === node ? [rect, [col, 0, 300, ih]] : [rect, rect, [col, 0, 300, ih]] };
       }
     }
   };
-  const focusableOf = name => {
+  const focusableOf = (s, name) => {
     switch (name) {
       case '': return null;
-      case 'prompt': return textarea;
-      case 'run': return run;
-      case 'rerun': return rerun;
-      case 'result': return field;
-      case 'submit': return send;
-      case 'newchat': return toolbar;
-      case 'dialog': return dialog;
-      default: return settingsNodes[name] ?? null;
+      case 'prompt': return s.textarea;
+      case 'run': return s.run;
+      case 'rerun': return s.rerun;
+      case 'result': return s.field;
+      case 'submit': return s.send;
+      case 'newchat': return s.toolbar;
+      case 'dialog': return s.dialog;
+      default: return s.settingsNodes[name] ?? null;
     }
   };
-  return {
-    prompt(text) {
-      ensurePrompt();
-      valueSetter().call(textarea, text);
-      textarea.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: text }));
-      textarea.dispatchEvent(new Event('change', { bubbles: true }));
-      return textarea.value === text;
-    },
-    mouse(input, from, to, blurred, focused, rounds, types) {
-      ensurePrompt();
-      ensureFunc();
-      ensureSettings();
-      ensureNewChat();
-      ensureTurn();
-      const iw = innerWidth, ih = innerHeight;
-      const spot = spotOf(to, iw, ih, rounds);
-      let leftTarget = null;
-      let movement;
-      if (from) {
-        const fromSpot = from === to ? spot : spotOf(from, iw, ih, rounds);
-        leftTarget = fromSpot.target;
-        movement = from === to ? [0, 0] : [spot.point[0] - fromSpot.point[0], spot.point[1] - fromSpot.point[1]];
-      } else {
-        movement = [0, 0];
-      }
-      input(spot.nodes, spot.rects, spot.target, leftTarget, spot.point, movement, focusableOf(blurred), focusableOf(focused), typesList(types));
-    },
-    key(input, text, types, target) {
-      ensurePrompt();
-      ensureFunc();
-      ensureSettings();
-      const element = target === 'result' ? field : target === 'prompt' ? textarea : settingsNodes[target];
-      input(element, text, typesList(types));
-      return element.value === text;
-    },
-    clear() {
-      if (!promptBox) {
-        promptBox = document.querySelector('ms-prompt-box');
-        if (!promptBox) return;
-        textarea = promptBox.querySelector('textarea');
-      }
-      valueSetter().call(textarea, '');
-    },
+  const doPrompt = (s, text) => {
+    ensurePrompt(s);
+    valueSetter(s).call(s.textarea, text);
+    s.textarea.dispatchEvent(new s.g.InputEvent('input', { bubbles: true, inputType: 'insertText', data: text }));
+    s.textarea.dispatchEvent(new s.g.Event('change', { bubbles: true }));
+    return s.textarea.value === text;
+  };
+  const doMouse = (s, input, from, to, blurred, focused, rounds, types) => {
+    ensurePrompt(s);
+    ensureFunc(s);
+    ensureSettings(s);
+    ensureNewChat(s);
+    ensureTurn(s);
+    const iw = s.g.innerWidth, ih = s.g.innerHeight;
+    const spot = spotOf(s, to, iw, ih, rounds);
+    let leftTarget = null;
+    let movement;
+    if (from) {
+      const fromSpot = from === to ? spot : spotOf(s, from, iw, ih, rounds);
+      leftTarget = fromSpot.target;
+      movement = from === to ? [0, 0] : [spot.point[0] - fromSpot.point[0], spot.point[1] - fromSpot.point[1]];
+    } else {
+      movement = [0, 0];
+    }
+    input(spot.nodes, spot.rects, spot.target, leftTarget, spot.point, movement, focusableOf(s, blurred), focusableOf(s, focused), typesList(types));
+  };
+  const doKey = (s, input, text, types, target) => {
+    ensurePrompt(s);
+    ensureFunc(s);
+    ensureSettings(s);
+    const element = target === 'result' ? s.field : target === 'prompt' ? s.textarea : s.settingsNodes[target];
+    input(element, text, typesList(types));
+    return element.value === text;
+  };
+  const doClear = s => {
+    if (!s.promptBox) {
+      s.promptBox = s.g.document.querySelector('ms-prompt-box');
+      if (!s.promptBox) return;
+      s.textarea = s.promptBox.querySelector('textarea');
+    }
+    valueSetter(s).call(s.textarea, '');
+  };
+  return g => {
+    const s = { g };
+    return {
+      prompt: text => doPrompt(s, text),
+      mouse: (input, from, to, blurred, focused, rounds, types) => doMouse(s, input, from, to, blurred, focused, rounds, types),
+      key: (input, text, types, target) => doKey(s, input, text, types, target),
+      clear: () => doClear(s),
+      setStorage: (k, v) => g.localStorage.setItem(k, v),
+    };
   };
 })()`
 
 // pointerScript 供测试直接调用页面鼠标布局计算函数
-const pointerScript = `(` + pageControlsScript + `).mouse`
+const pointerScript = `(` + pageControlsFactoryScript + `)(globalThis).mouse`
 
 // pointerStep 是一次可信指针操作与它之前的间隔
 // move 把指针移到 to，press 按下并把焦点移到指针下的按钮，release 抬起并点击
@@ -388,7 +400,8 @@ type keyStep struct {
 	types []string
 }
 
-// pasteKeys 返回按账户节奏的单次采样在官网输入框按 Ctrl+V 粘贴的各组事件：按下 Control，再按下 V 并粘贴，抬起 V，抬起 Control
+// pasteKeys 返回按账户节奏的单次采样在官网输入框按 Ctrl+V 粘贴的各组事件：按下 Control、按下 V 并粘贴、抬起 V、抬起 Control
+// 事件序列见 aistudio/waa/waa.md「5. 提示词、事件与受保护请求 / 事件语义」
 func (runtime *Runtime) pasteKeys() []keyStep {
 	step := runtime.rhythm.Sample()
 	return []keyStep{
@@ -403,6 +416,7 @@ func (runtime *Runtime) pasteKeys() []keyStep {
 // 按下时焦点移到指针下的元素，确认框的 Discard and continue 按钮不取得焦点
 // Run 按钮切换为 Stop 或切换回 Run 时指针下为新按钮
 // Rerun 后最后一轮被移除时指针下为对话区，焦点随按钮移除而不在页面元素上，不派发 focusout
+// 事件转移规则见 aistudio/waa/waa.md「5. 提示词、事件与受保护请求 / 事件语义」
 func (pointer *Pointer) events(step pointerStep, at time.Time) (from, to, blurred, focused string, rounds int, types []string) {
 	pointer.mu.Lock()
 	defer pointer.mu.Unlock()
@@ -483,14 +497,21 @@ func (pointer *Pointer) events(step pointerStep, at time.Time) (from, to, blurre
 	return
 }
 
-// helperScript 返回宿主在顶层 Realm 中新建数组、snapshot 选项与按序号回传结果的函数
-const helperScript = `({
-  array: (...items) => items,
-  options: digest => [digest === undefined ? undefined : { content: digest }, undefined, undefined, undefined],
-  bind: (deliver, id) => value => deliver(id, value),
+// runSnapScript 在各账户自己的顶层 Realm 中求值，使 snapshot 回调与 4 元素稠密选项数组均归属账户顶层 Realm
+// 调用约定见 aistudio/waa/waa.md「5. 提示词、事件与受保护请求 / snapshot、proof 与发送」
+const runSnapScript = `((snapshot, digest, deliver, id) => {
+  const arg = digest === undefined ? undefined : { content: digest };
+  const opts = [arg, undefined, undefined, undefined];
+  const box = { done: false, value: '', async: false };
+  snapshot(value => {
+    const text = typeof value === 'string' ? value : String(value);
+    if (!box.done) { box.done = true; box.value = text; }
+    if (box.async) deliver(id, text);
+  }, opts);
+  return box;
 })`
 
-// recorderScript 返回官网 BotGuard 包装层传给初始化函数的计时回调与四个记录函数：h、u 事件逐次计数并记录耗时，k 事件按随机计数约每 200 次记录一次
+// recorderScript 在各账户自己的顶层 Realm 中求值，返回传给初始化函数的计时回调与四个记录函数数组
 const recorderScript = `(record => {
   let skip = Math.floor(Math.random() * 200);
   return [
@@ -503,14 +524,17 @@ const recorderScript = `(record => {
         skip = Math.floor(Math.random() * 200);
       } else skip--;
     },
-    (u, w) => record('el', u, w),
-    u => record('cec', String(u), 1),
-    u => record('od/p', '', u),
-    (u, w) => record('od/n', u, w),
+    [
+      (u, w) => record('el', u, w),
+      u => record('cec', String(u), 1),
+      u => record('od/p', '', u),
+      (u, w) => record('od/n', u, w),
+    ],
   ];
 })`
 
-// BotGuardMetric 是官网 BotGuard 包装层记录的一条 client streamz 指标，Metric 为 ec 或 cec 时 Value 是计数增量，其余为分布取值
+// BotGuardMetric 是官网 BotGuard 包装层记录的一条 client streamz 指标
+// Metric 为 ec 或 cec 时 Value 是计数增量，其余为分布取值
 type BotGuardMetric struct {
 	Metric string
 	Label  string
@@ -518,11 +542,13 @@ type BotGuardMetric struct {
 }
 
 // NewRuntime 在 Firefox 宿主中加载解释器并初始化 challenge program
+// 若 Options.Start 晚于当前时刻则真实等待至该时刻；ctx 取消或初始化失败时自动释放分片登记
 func NewRuntime(ctx context.Context, options Options) (*Runtime, error) {
 	return newRuntime(ctx, options, "")
 }
 
-// newRuntime 创建 VM，prelude 在顶层宿主安装后、解释器执行前运行，VM 就绪后以保留 JIT 代码的完整 GC 回收初始化留下的对象
+// newRuntime 创建 VM，prelude 在顶层宿主安装后、解释器执行前运行
+// 就绪后经宿主维护任务预热热接口，并执行保留 JIT 的普通 GC 回收初始化残留
 func newRuntime(ctx context.Context, options Options, prelude string) (*Runtime, error) {
 	if options.Interpreter == "" {
 		return nil, errors.New("WAA 解释器为空")
@@ -551,7 +577,10 @@ func newRuntime(ctx context.Context, options Options, prelude string) (*Runtime,
 			return nil, ctx.Err()
 		}
 	}
-	loop := newEventLoop()
+	shard, loop, err := defaultShardPool.acquire()
+	if err != nil {
+		return nil, err
+	}
 	pointer := options.Pointer
 	if pointer == nil {
 		pointer = NewPointer()
@@ -561,16 +590,22 @@ func newRuntime(ctx context.Context, options Options, prelude string) (*Runtime,
 	var readyOnce sync.Once
 	complete := func(err error) { readyOnce.Do(func() { ready <- err }) }
 	if !loop.post(func() {
-		mozjs.SetCamouLocale(options.Profile.Locale)
-		cx, err := mozjs.NewContext(mozjs.Options{HeapBytes: 1 << 30, Locale: options.Profile.Locale})
-		if err != nil {
-			complete(err)
-			return
+		state := &agent{
+			shard:           shard,
+			cx:              shard.cx,
+			loop:            loop,
+			profile:         options.Profile,
+			loadImage:       options.LoadImage,
+			loadFrame:       options.LoadFrame,
+			timezone:        location.String(),
+			locale:          options.Profile.Locale,
+			navigationStart: options.Profile.NavigationStart,
 		}
-		state := &agent{cx: cx, loop: loop, profile: options.Profile, loadImage: options.LoadImage, loadFrame: options.LoadFrame, timezone: location.String(), navigationStart: options.Profile.NavigationStart}
 		runtime.agent = state
-		loop.cleanup = cx.Close
+		loop.activate = state.activateVM
 		loop.afterTask = state.afterTask
+		loop.cleanup = runtime.cleanupOnThread
+		state.activateVM()
 		if err := runtime.start(options, sourceName, prelude, complete); err != nil {
 			complete(err)
 		}
@@ -586,7 +621,7 @@ func newRuntime(ctx context.Context, options Options, prelude string) (*Runtime,
 			<-loop.exited
 			return nil, err
 		}
-		// 启动就绪后在宿主空闲中先预热请求路径热接口，再执行收缩 GC 回收一次性初始化 JIT 代码与空块，不推进 VM 时钟也不占用空闲区间
+		// 启动就绪后经宿主维护任务预热请求路径热接口，再执行保留 JIT 的普通 GC，见 aistudio/waa/waa.md「4. Firefox 宿主与键顺序」
 		loop.postHost(func() {
 			if runtime.agent.warm != 0 {
 				warm := runtime.agent.warm
@@ -598,10 +633,8 @@ func newRuntime(ctx context.Context, options Options, prelude string) (*Runtime,
 				}
 				runtime.agent.cx.Release(warm)
 			}
-			runtime.agent.cx.ShrinkGC()
+			shard.gcIfDue()
 		})
-		runtime.idle = time.AfterFunc(idleGCDelay, func() { loop.postHost(runtime.agent.cx.GC) })
-		runtime.longIdle = time.AfterFunc(longIdleGCDelay, func() { loop.postHost(runtime.agent.cx.ShrinkGC) })
 		return runtime, nil
 	case <-ctx.Done():
 		loop.close()
@@ -610,30 +643,21 @@ func newRuntime(ctx context.Context, options Options, prelude string) (*Runtime,
 	}
 }
 
-// start 安装顶层 Realm、执行解释器并调用 BotGuard 初始化函数，snapshot 函数就绪时调用 complete
+// start 仅在分片线程调用，安装顶层 Realm、执行解释器并调用 BotGuard 初始化函数，snapshot 就绪时调用 complete
+// 参数顺序见 aistudio/waa/waa.md「3. 解释器、VM 与 Realm / 初始化调用」
 func (runtime *Runtime) start(options Options, sourceName, prelude string, complete func(error)) error {
 	state := runtime.agent
 	cx := state.cx
-	top, err := state.installRealm("top", 0)
+	shard := state.shard
+	top, err := state.installRealm("top", shard.anchor)
 	if err != nil {
 		return err
 	}
 	state.top = top
-	helpers, err := handleOf(state.evaluate(top.global, helperScript, hostScriptName))
-	if err != nil {
+	if runtime.runSnap, err = handleOf(state.evaluate(top.global, runSnapScript, hostScriptName)); err != nil {
 		return fmt.Errorf("编译 WAA 宿主辅助函数: %w", err)
 	}
-	defer cx.Release(helpers)
-	if state.array, err = handleOf(cx.Get(helpers, "array")); err != nil {
-		return err
-	}
-	if runtime.options, err = handleOf(cx.Get(helpers, "options")); err != nil {
-		return err
-	}
-	if runtime.bind, err = handleOf(cx.Get(helpers, "bind")); err != nil {
-		return err
-	}
-	controls, err := handleOf(state.evaluate(top.global, pageControlsScript, hostScriptName))
+	controls, err := handleOf(state.invoke(shard.controlsFactory, 0, mozjs.Object(top.global)))
 	if err != nil {
 		return fmt.Errorf("编译 WAA 页面操作脚本: %w", err)
 	}
@@ -648,6 +672,9 @@ func (runtime *Runtime) start(options Options, sourceName, prelude string, compl
 		return err
 	}
 	if runtime.clear, err = handleOf(cx.Get(controls, "clear")); err != nil {
+		return err
+	}
+	if runtime.setStorage, err = handleOf(cx.Get(controls, "setStorage")); err != nil {
 		return err
 	}
 	if prelude != "" {
@@ -679,7 +706,7 @@ func (runtime *Runtime) start(options Options, sourceName, prelude string, compl
 	defer cx.ReleaseValue(signals)
 	initStarted := runtime.loop.now()
 	runtime.metrics = append(runtime.metrics, BotGuardMetric{Metric: "ec", Label: "t", Value: 1})
-	callback, err := cx.NewFunction(top.global, "", 2, func(call *mozjs.Call) error {
+	callback, cbSlot, err := cx.NewFunctionTracked(top.global, "", 2, func(call *mozjs.Call) error {
 		snapshot := call.Arg(0)
 		if snapshot.Kind != mozjs.KindHandle {
 			complete(errors.New("WAA 解释器未返回 snapshot 函数"))
@@ -696,11 +723,12 @@ func (runtime *Runtime) start(options Options, sourceName, prelude string, compl
 	if err != nil {
 		return err
 	}
+	state.nativeIDs = append(state.nativeIDs, cbSlot)
 	defer cx.Release(callback)
 	if runtime.deliver, err = runtime.newDeliver(); err != nil {
 		return err
 	}
-	record, err := cx.NewFunction(top.global, "", 3, func(call *mozjs.Call) error {
+	record, recSlot, err := cx.NewFunctionTracked(top.global, "", 3, func(call *mozjs.Call) error {
 		label := call.Arg(1)
 		cx.ReleaseValue(label)
 		text := label.String
@@ -713,10 +741,11 @@ func (runtime *Runtime) start(options Options, sourceName, prelude string, compl
 	if err != nil {
 		return err
 	}
+	state.nativeIDs = append(state.nativeIDs, recSlot)
 	defer cx.Release(record)
 	recorder, err := handleOf(state.evaluate(top.global, recorderScript, ""))
 	if err != nil {
-		return err
+		return fmt.Errorf("编译 WAA 宿主辅助函数: %w", err)
 	}
 	defer cx.Release(recorder)
 	recorded, err := handleOf(state.invoke(recorder, 0, mozjs.Object(record)))
@@ -724,20 +753,17 @@ func (runtime *Runtime) start(options Options, sourceName, prelude string, compl
 		return err
 	}
 	defer cx.Release(recorded)
-	callbacks := make([]mozjs.Value, 5)
-	for index := range callbacks {
-		callbacks[index], err = cx.Get(recorded, fmt.Sprint(index))
-		if err != nil {
-			return err
-		}
-		defer cx.ReleaseValue(callbacks[index])
+	eventCb, err := cx.Get(recorded, "0")
+	if err != nil {
+		return err
 	}
-	loggers, err := state.newArray(callbacks[1], callbacks[2], callbacks[3], callbacks[4])
+	defer cx.ReleaseValue(eventCb)
+	loggers, err := cx.Get(recorded, "1")
 	if err != nil {
 		return err
 	}
 	defer cx.ReleaseValue(loggers)
-	result, err := state.invoke(initialize, object, mozjs.String(options.Challenge.Program), mozjs.Object(callback), mozjs.Bool(true), mozjs.Undefined(), callbacks[0], signals, state0, mozjs.Bool(false), loggers)
+	result, err := state.invoke(initialize, object, mozjs.String(options.Challenge.Program), mozjs.Object(callback), mozjs.Bool(true), mozjs.Undefined(), eventCb, signals, state0, mozjs.Bool(false), loggers)
 	if err != nil {
 		return fmt.Errorf("初始化 WAA program: %w", err)
 	}
@@ -745,10 +771,10 @@ func (runtime *Runtime) start(options Options, sourceName, prelude string, compl
 	return nil
 }
 
-// newDeliver 新建把 (序号, 结果) 交给等待中的请求的原生函数
+// newDeliver 新建把 (序号, 结果) 交给等待中的请求的原生函数，仅处理异步完成的 snapshot 回调
 func (runtime *Runtime) newDeliver() (mozjs.Handle, error) {
 	state := runtime.agent
-	deliver, err := state.cx.NewFunction(state.top.global, "deliver", 2, func(call *mozjs.Call) error {
+	deliver, slot, err := state.cx.NewFunctionTracked(state.top.global, "deliver", 2, func(call *mozjs.Call) error {
 		id := call.ArgNumber(0)
 		value := call.Arg(1)
 		state.cx.ReleaseValue(value)
@@ -765,10 +791,12 @@ func (runtime *Runtime) newDeliver() (mozjs.Handle, error) {
 	if err != nil {
 		return 0, err
 	}
+	state.nativeIDs = append(state.nativeIDs, slot)
 	return deliver, nil
 }
 
 // experimentSignals 按官网规则从 client experiments blob 派生 signal lists 与持久状态
+// 派生规则见 aistudio/waa/waa.md「2. SpiderMonkey bootstrap 与网络输入 / client experiments」
 func experimentSignals(cx *mozjs.Context, global mozjs.Handle, blob string) (mozjs.Value, mozjs.Value, error) {
 	state := mozjs.Undefined()
 	if blob == "" {
@@ -780,6 +808,7 @@ func experimentSignals(cx *mozjs.Context, global mozjs.Handle, blob string) (moz
 		return mozjs.Value{}, state, fmt.Errorf("解析 client experiments blob: %w", err)
 	}
 	var low, high []float64
+	// 槽位 5 为 [value, key] 列表：按官网 BotGuard 规则以 key <= 53 分成第一组与第二组
 	if len(fields) > 5 {
 		var entries [][]json.RawMessage
 		_ = json.Unmarshal(fields[5], &entries)
@@ -798,12 +827,14 @@ func experimentSignals(cx *mozjs.Context, global mozjs.Handle, blob string) (moz
 			}
 		}
 	}
+	// 槽位 4 为非空字符串时作为持久状态传给初始化函数，否则保持 undefined
 	if len(fields) > 4 {
 		var stored string
 		if json.Unmarshal(fields[4], &stored) == nil && stored != "" {
 			state = mozjs.String(stored)
 		}
 	}
+	// 两组按序展平为 [list, types]：第一组（key <= 53）类型码为 1，第二组为 2
 	list := make([]float64, 0, len(low)+len(high))
 	types := make([]int, 0, len(low)+len(high))
 	for _, value := range low {
@@ -844,22 +875,30 @@ func (runtime *Runtime) Settle(ctx context.Context) error {
 	}
 }
 
-// action 是一次界面操作中的一步：after 为与上一步的 VM 时钟间隔，run 在事件循环中执行这一步，span 与 pace 见 timedJob，holds 与 frees 是这一步按下与抬起的指针或按键
+// action 是一次界面操作中的单步动作
 type action struct {
+	// after 是与上一步的 VM 时钟间隔
 	after time.Duration
-	run   func() error
-	span  float64
-	pace  float64
+	// run 在事件循环线程中执行本步
+	run func() error
+	// runTimed 非空时在单次 cgo 中完成设表、调用与收尾，返回结束 VM 时钟与错误
+	runTimed func(started, pace, limit float64) (float64, error)
+	// span 与 pace 含义见 timedJob
+	span float64
+	pace float64
+	// holds 与 frees 记录本步按下与抬起的指针或按键标识，用于中途出错或取消时成对释放
 	holds string
 	frees string
 }
 
-// perform 把 actions 按各自的间隔排进 VM 此前的空闲区间并等到最后一步执行完：VM 空闲足够长时各步不真实等待，不够时只等差额；一步出错或 ctx 结束后立即抬起已按下的指针与按键，其余各步不再执行，也不推进 VM 时钟
+// perform 把 actions 按间隔排进 VM 此前的空闲区间并等待执行完成，空闲不足时仅真实等待差额
+// 任一步出错或 ctx 取消时立即抬起已按下的指针与按键，后续步骤不再执行且不推进 VM 时钟
 func (runtime *Runtime) perform(ctx context.Context, actions []action) error {
 	return runtime.performFitted(ctx, func(float64) []action { return actions })
 }
 
 // performFitted 与 perform 相同，各步由 build 在事件循环中按此前空闲的 VM 时钟毫秒数给出
+// ctx 取消时立即返回 ctx.Err()，并在取消时刻投递任务抬起已按下的指针与按键
 func (runtime *Runtime) performFitted(ctx context.Context, build func(idle float64) []action) error {
 	result := make(chan error, 1)
 	failed := false
@@ -899,21 +938,47 @@ func (runtime *Runtime) performFitted(ctx context.Context, build func(idle float
 		actions = build(idle)
 		jobs := make([]timedJob, len(actions))
 		for index, item := range actions {
-			jobs[index] = timedJob{after: item.after, span: item.span, pace: item.pace, halt: &failed, job: func() {
-				if err := ctx.Err(); err != nil {
-					result <- errors.Join(err, stop())
-					return
-				}
-				err := item.run()
-				done = index + 1
-				if err != nil {
-					result <- errors.Join(err, stop())
-					return
-				}
-				if index == len(actions)-1 {
-					result <- nil
-				}
-			}}
+			if item.runTimed != nil {
+				jobs[index] = timedJob{after: item.after, span: item.span, pace: item.pace, halt: &failed, customRun: func(started, pace, limit float64) float64 {
+					if err := ctx.Err(); err != nil {
+						mozjs.SetClock(started, pace, limit)
+						stopErr := stop()
+						runtime.agent.afterTask()
+						clockEnd := mozjs.Clock()
+						result <- errors.Join(err, stopErr)
+						return clockEnd
+					}
+					clockEnd, err := item.runTimed(started, pace, limit)
+					done = index + 1
+					if err != nil {
+						stopErr := stop()
+						runtime.agent.afterTask()
+						clockEnd = mozjs.Clock()
+						result <- errors.Join(err, stopErr)
+						return clockEnd
+					}
+					if index == len(actions)-1 {
+						result <- nil
+					}
+					return clockEnd
+				}}
+			} else {
+				jobs[index] = timedJob{after: item.after, span: item.span, pace: item.pace, halt: &failed, job: func() {
+					if err := ctx.Err(); err != nil {
+						result <- errors.Join(err, stop())
+						return
+					}
+					err := item.run()
+					done = index + 1
+					if err != nil {
+						result <- errors.Join(err, stop())
+						return
+					}
+					if index == len(actions)-1 {
+						result <- nil
+					}
+				}}
+			}
 		}
 		return jobs
 	}) {
@@ -954,7 +1019,7 @@ func actionsNeed(actions []action) float64 {
 	return total
 }
 
-// fillPrompt 返回向页面提示词输入框写入文本并派发官网 Worker 相同事件的一步
+// fillPrompt 返回向页面提示词输入框写入文本并派发 input/change 的一步，见 aistudio/waa/waa.md「5. 提示词、事件与受保护请求 / 提示词写入」
 func (runtime *Runtime) fillPrompt(prompt string) []action {
 	prompt = textareaValue(prompt)
 	return []action{{run: func() error {
@@ -981,14 +1046,16 @@ func (runtime *Runtime) Proof(ctx context.Context, digest string, prompt string)
 	return runtime.proof(ctx, digest, prompt, func(text string, _ float64) []action { return runtime.fillPrompt(text) }, nil)
 }
 
-// RunProof 以可信键盘把文本粘贴进页面提示词输入框（输入框没有焦点时先以可信指针点击它）并点击 Run 后为 SHA-256 digest 生成 fresh proof，与官网用户粘贴提示词、点击 Run 后页面为 GenerateContent 取 proof 的顺序相同，返回前清空输入框
+// RunProof 按官网 GenerateContent 顺序粘贴提示词并点击 Run，随后为 SHA-256 digest 生成 fresh proof
+// 输入框无焦点时先以可信指针点击，返回前清空输入框
 func (runtime *Runtime) RunProof(ctx context.Context, digest string, prompt string) (string, error) {
 	return runtime.proof(ctx, digest, prompt, func(text string, _ float64) []action { return runtime.paste(text) }, runtime.click("run"))
 }
 
 // SettingStep 是点击 Run 之前在运行设置中的一次可信指针点击
 // Wait 为与上一步的间隔，Text 非空时点击后以可信键盘粘贴 Text
-// To 为点击的位置：selector、all、row、level、option、system、instructions、close、grounding、functions、edit、declarations、save
+// To 为点击位置：selector、all、row、level、option、system、instructions、close、
+// grounding、functions、edit、declarations、save
 // Clicked 在抬起后以 click 事件发生时的 VM 墙上时刻调用
 type SettingStep struct {
 	Wait    time.Duration
@@ -1001,8 +1068,8 @@ type SettingStep struct {
 // groups 按顺序做，放不下的一组与其后各组这次不做，步数计入 prooftime 的跳过步数
 // newChat 不为 nil 且连同运行设置与粘贴都放得下时先点顶栏 New chat 并在确认框点 Discard and continue
 // 放不下时这次不点 New chat，两次点击计入跳过步数；点击确认后以 click 事件发生时的 VM 墙上时刻调用 newChat
-// 做过运行设置时隔 back 以可信指针点击提示词输入框
-// 各步按 VM 时钟排进此前的空闲区间，空闲不够时只真实等待差额
+// 做过运行设置时隔 back 以可信指针点击提示词输入框；各步按 VM 时钟排进空闲区间，不足时仅真实等待差额
+// 操作顺序见 aistudio/waa/waa.md「3. 解释器、VM 与 Realm / 静置与 Run」
 func (runtime *Runtime) RunProofAfter(ctx context.Context, digest string, prompt string, newChat func(at time.Time), groups [][]SettingStep, back time.Duration) (string, error) {
 	return runtime.proof(ctx, digest, prompt, func(text string, idle float64) []action {
 		click := runtime.click("prompt")
@@ -1062,21 +1129,39 @@ const (
 	newChatUncover = 560 * time.Millisecond
 )
 
-// newChatActions 返回点顶栏 New chat、焦点移入确认框、遮罩出现在指针下、点 Discard and continue、新对话页提示词输入框取得焦点、确认框移除的各步，点击确认后以 click 事件发生时的 VM 墙上时刻调用 discarded
+// afterAction 在 action 正常完成后调用 fn，同时兼容普通 run 与单次 cgo 的 runTimed 路径
+func afterAction(a *action, fn func()) {
+	if a.runTimed != nil {
+		prev := a.runTimed
+		a.runTimed = func(started, pace, limit float64) (float64, error) {
+			clockEnd, err := prev(started, pace, limit)
+			if err == nil {
+				fn()
+			}
+			return clockEnd, err
+		}
+	}
+	if a.run != nil {
+		prev := a.run
+		a.run = func() error {
+			if err := prev(); err != nil {
+				return err
+			}
+			fn()
+			return nil
+		}
+	}
+}
+
+// newChatActions 返回点击 New chat 并通过确认框开启新对话的完整交互步骤
+// 含焦点移入确认框、遮罩覆盖、点 Discard and continue、新对话输入框获焦与遮罩移除；确认点击后以 VM 墙上时刻调用 discarded
 func (runtime *Runtime) newChatActions(discarded func(at time.Time)) []action {
 	actions := runtime.pointerActions(runtime.click("newchat"))
 	confirm := runtime.click("discard")
 	confirm[0].delay = newChatDiscardMove
 	actions = append(actions, runtime.pointerActions([]pointerStep{{newChatDialogFocus, "focus", "dialog"}, {newChatBackdrop, "cover", "backdrop"}})...)
 	confirmed := runtime.pointerActions(confirm)
-	release := confirmed[len(confirmed)-1].run
-	confirmed[len(confirmed)-1].run = func() error {
-		if err := release(); err != nil {
-			return err
-		}
-		discarded(runtime.pointer.Clicked())
-		return nil
-	}
+	afterAction(&confirmed[len(confirmed)-1], func() { discarded(runtime.pointer.Clicked()) })
 	actions = append(actions, confirmed...)
 	return append(actions, runtime.pointerActions([]pointerStep{{newChatPromptFocus, "refocus", "prompt"}, {newChatUncover, "uncover", "category"}})...)
 }
@@ -1089,14 +1174,8 @@ func (runtime *Runtime) settingActions(steps []SettingStep) []action {
 		click[0].delay = step.Wait
 		pointer := runtime.pointerActions(click)
 		if step.Clicked != nil {
-			release := pointer[len(pointer)-1].run
-			pointer[len(pointer)-1].run = func() error {
-				if err := release(); err != nil {
-					return err
-				}
-				step.Clicked(runtime.pointer.Clicked())
-				return nil
-			}
+			clicked := step.Clicked
+			afterAction(&pointer[len(pointer)-1], func() { clicked(runtime.pointer.Clicked()) })
 		}
 		actions = append(actions, pointer...)
 		if step.Text != "" {
@@ -1106,7 +1185,8 @@ func (runtime *Runtime) settingActions(steps []SettingStep) []action {
 	return actions
 }
 
-// SubmitProof 在 rounds 轮的对话上以可信指针点击最后一轮函数调用块中的函数响应输入框、以可信键盘粘贴 result，再点击提交后为 SHA-256 digest 生成 fresh proof，与官网用户提交函数结果后页面为 GenerateContent 取 proof 的顺序相同
+// SubmitProof 按官网提交函数结果的顺序点击函数响应输入框、粘贴 result 并提交，随后为 SHA-256 digest 生成 fresh proof
+// rounds 为当前对话轮数，用于定位最后一轮函数调用块；依据见 aistudio/waa/waa.md「5. 提示词、事件与受保护请求 / 事件语义」
 func (runtime *Runtime) SubmitProof(ctx context.Context, digest string, result string, rounds int) (string, error) {
 	runtime.pointer.mu.Lock()
 	runtime.pointer.rounds = rounds
@@ -1128,32 +1208,51 @@ func (runtime *Runtime) paste(prompt string) []action {
 	return append(actions, runtime.pasteInto("prompt", prompt)...)
 }
 
-// pasteInto 返回按 pasteKeys 以可信键盘把 text 粘贴进有焦点的 target 输入框（prompt 或 result）的各步
+// pasteInto 返回按 pasteKeys 以可信键盘把 text 粘贴进有焦点的 target 输入框（prompt、result 或运行设置输入框）的各步
 func (runtime *Runtime) pasteInto(target string, text string) []action {
 	prompt := textareaValue(text)
 	keys := runtime.pasteKeys()
 	actions := make([]action, len(keys))
 	for index, step := range keys {
 		pasted := step.types[len(step.types)-1] == "input"
-		actions[index] = action{after: step.delay, run: func() error {
-			text := ""
-			if pasted {
-				text = prompt
-			}
-			same, err := runtime.keyInput(target, text, step.types)
-			if err != nil {
-				return err
-			}
-			if pasted {
-				if !same {
-					return errors.New("页面提示词状态未同步")
+		typesJoined := strings.Join(step.types, ",")
+		text := ""
+		if pasted {
+			text = prompt
+		}
+		actions[index] = action{
+			after: step.delay,
+			run: func() error {
+				same, err := runtime.keyInput(target, text, typesJoined)
+				if err != nil {
+					return err
 				}
-				runtime.pointer.mu.Lock()
-				runtime.pointer.edited = true
-				runtime.pointer.mu.Unlock()
-			}
-			return nil
-		}}
+				if pasted {
+					if !same {
+						return errors.New("页面提示词状态未同步")
+					}
+					runtime.pointer.mu.Lock()
+					runtime.pointer.edited = true
+					runtime.pointer.mu.Unlock()
+				}
+				return nil
+			},
+			runTimed: func(started, pace, limit float64) (float64, error) {
+				same, clockEnd, err := runtime.keyInputTimed(started, pace, limit, target, text, typesJoined)
+				if err != nil {
+					return clockEnd, err
+				}
+				if pasted {
+					if !same {
+						return clockEnd, errors.New("页面提示词状态未同步")
+					}
+					runtime.pointer.mu.Lock()
+					runtime.pointer.edited = true
+					runtime.pointer.mu.Unlock()
+				}
+				return clockEnd, nil
+			},
+		}
 		if key, ok := strings.CutPrefix(step.types[0], "keydown:"); ok {
 			actions[index].holds = key
 		} else if key, ok := strings.CutPrefix(step.types[0], "keyup:"); ok {
@@ -1163,15 +1262,29 @@ func (runtime *Runtime) pasteInto(target string, text string) []action {
 	return actions
 }
 
-// keyInput 在事件循环中以可信键盘向 target 输入框（prompt 或 result）派发 types 中的事件，text 为粘贴与输入事件的正文，返回输入框的值是否与 text 相同
-func (runtime *Runtime) keyInput(target string, text string, types []string) (bool, error) {
+// keyInput 仅在事件循环线程调用，以可信键盘向 target（prompt、result 或运行设置输入框）派发 types 事件并返回输入框值是否等于 text
+func (runtime *Runtime) keyInput(target string, text string, typesJoined string) (bool, error) {
 	state := runtime.agent
-	returned, err := state.invoke(runtime.key, 0, mozjs.Object(state.keyInput), mozjs.String(text), mozjs.String(strings.Join(types, ",")), mozjs.String(target))
+	returned, err := state.invoke(runtime.key, 0, mozjs.Object(state.keyInput), mozjs.String(text), mozjs.String(typesJoined), mozjs.String(target))
 	if err != nil {
 		state.release(err)
 		return false, fmt.Errorf("派发键盘事件: %w", err)
 	}
 	return returned.Kind == mozjs.KindBool && returned.Bool, nil
+}
+
+// keyInputTimed 仅在分片线程调用，以单次 cgo 完成设表、可信键盘事件派发、任务后处理与读取结束时钟
+func (runtime *Runtime) keyInputTimed(started, pace, limit float64, target string, text string, typesJoined string) (bool, float64, error) {
+	state := runtime.agent
+	state.depth++
+	returned, clockEnd, err := state.cx.RunTimedCall(started, pace, limit, runtime.key, 0, state.track, state.notify, true,
+		mozjs.Object(state.keyInput), mozjs.String(text), mozjs.String(typesJoined), mozjs.String(target))
+	state.depth--
+	if err != nil {
+		state.release(err)
+		return false, clockEnd, fmt.Errorf("派发键盘事件: %w", err)
+	}
+	return returned.Kind == mozjs.KindBool && returned.Bool, clockEnd, nil
 }
 
 // RerunProof 在 rounds 轮的对话上点击最后一轮的 Rerun 后为 SHA-256 digest 生成 fresh proof，与官网 Rerun 一样不写入提示词
@@ -1182,15 +1295,15 @@ func (runtime *Runtime) RerunProof(ctx context.Context, digest string, rounds in
 	return runtime.proof(ctx, digest, "", nil, runtime.rerunClick())
 }
 
-// proof 以 write 返回的各步写入提示词，按 click 以可信鼠标点击，再按账户节奏在 click 后为 digest 生成 proof，各步按 VM 时钟排进此前的空闲区间，空闲不够时只真实等待差额，返回前清空输入框；write 在事件循环中调用，idle 为点击与取 proof 之外剩余的空闲 VM 时钟毫秒数
+// proof 按 write 写入输入、按 click 派发可信点击，随后按账户节奏为 digest 生成 proof，返回前清空输入框
+// 全部步骤排进此前的 VM 空闲区间，空闲不足时仅真实等待差额
+// write 在事件循环线程中调用，idle 为扣除点击与取 proof 所需时间后剩余的空闲毫秒数
 func (runtime *Runtime) proof(ctx context.Context, digest string, prompt string, write func(text string, idle float64) []action, click []pointerStep) (string, error) {
 	lockStarted := time.Now()
 	runtime.operationMu.Lock()
 	defer runtime.operationMu.Unlock()
 	locked := time.Now()
 	prooftime.Observe(ctx, prooftime.Lock, locked.Sub(lockStarted))
-	defer runtime.idle.Reset(idleGCDelay)
-	defer runtime.longIdle.Reset(longIdleGCDelay)
 	defer runtime.loop.post(func() {
 		if value, err := runtime.agent.invoke(runtime.clear, 0); err == nil {
 			runtime.agent.cx.ReleaseValue(value)
@@ -1207,9 +1320,9 @@ func (runtime *Runtime) proof(ctx context.Context, digest string, prompt string,
 	result := make(chan snapshotResult, 1)
 	var computeStarted time.Time
 	cost := newProofCost()
-	tail = append(tail, action{after: delay, span: cost, pace: proofPace(cost), run: func() error {
+	tail = append(tail, action{after: delay, span: cost, pace: proofPace(cost), runTimed: func(started, pace, limit float64) (float64, error) {
 		computeStarted = time.Now()
-		return runtime.startSnapshot(mozjs.String(digest), func(value string, err error) { result <- snapshotResult{value, err} })
+		return runtime.runSnapshotTimed(started, pace, limit, digest, true, func(value string, err error) { result <- snapshotResult{value, err} })
 	}})
 	if err := runtime.performFitted(ctx, func(idle float64) []action {
 		if write == nil {
@@ -1224,16 +1337,24 @@ func (runtime *Runtime) proof(ctx context.Context, digest string, prompt string,
 		prooftime.Observe(ctx, prooftime.Interaction, computeStarted.Sub(locked))
 		prooftime.Observe(ctx, prooftime.Compute, time.Since(computeStarted))
 		return output.value, output.err
+	case <-runtime.loop.done:
+		return "", errors.New("WAA runtime 已关闭")
 	case <-ctx.Done():
 		return "", ctx.Err()
 	}
 }
 
-// pointerActions 返回按 steps 的顺序与间隔以可信鼠标操作的各步
+// pointerActions 返回按 steps 的顺序与间隔以可信鼠标操作的各步，并为 press/release 配对标记 holds/frees 供取消时抬起
 func (runtime *Runtime) pointerActions(steps []pointerStep) []action {
 	actions := make([]action, len(steps))
 	for index, step := range steps {
-		actions[index] = action{after: step.delay, run: func() error { return runtime.pointerInput(step) }}
+		actions[index] = action{
+			after: step.delay,
+			run:   func() error { return runtime.pointerInput(step) },
+			runTimed: func(started, pace, limit float64) (float64, error) {
+				return runtime.pointerInputTimed(started, pace, limit, step)
+			},
+		}
 		switch step.action {
 		case "press":
 			actions[index].holds = "mouse"
@@ -1244,7 +1365,8 @@ func (runtime *Runtime) pointerActions(steps []pointerStep) []action {
 	return actions
 }
 
-// Replaced 在页面替换指针下的元素时派发 Firefox 的 pointerover 与 mouseover：点击 Run 后按钮切换为 Stop 与切换回 Run，点击 Rerun 后最后一轮被移除，提交函数结果后函数调用块被替换；指针不在这三处时不派发
+// Replaced 在页面替换指针下元素时派发 Firefox 的 pointerover 与 mouseover，指针不在目标处时不派发
+// 对应三种场景：Run/Stop 按钮切换、点击 Rerun 移除最后一轮、提交函数结果替换调用块
 func (runtime *Runtime) Replaced(ctx context.Context) error {
 	result := make(chan error, 1)
 	if !runtime.loop.post(func() { result <- runtime.pointerInput(pointerStep{action: "replace"}) }) {
@@ -1260,7 +1382,8 @@ func (runtime *Runtime) Replaced(ctx context.Context) error {
 	}
 }
 
-// Streamed 在回答正文流式渲染、对话区内容在静止的指针下移动时排入一组 Firefox 的 pointerout、pointerover、mouseout 与 mouseover：指针在对话区（Rerun 或提交函数结果之后）时指针下的元素在对话区与回答段落之间交替，同一帧内只派发一组，指针不在对话区时不派发；不等待派发
+// Streamed 在流式渲染使对话区内容于静止指针下移动时异步排入 pointerout/pointerover/mouseout/mouseover
+// 仅当指针在对话区（Rerun 或提交函数结果后）生效，在 content 与 answer 间交替且每帧最多派发一组
 func (runtime *Runtime) Streamed() {
 	runtime.loop.post(func() { _ = runtime.pointerInput(pointerStep{action: "stream"}) })
 }
@@ -1281,6 +1404,25 @@ func (runtime *Runtime) pointerInput(step pointerStep) error {
 	return nil
 }
 
+// pointerInputTimed 仅在分片线程调用，以单次 cgo 完成设表、可信鼠标事件派发、任务后处理与读取结束时钟
+func (runtime *Runtime) pointerInputTimed(started, pace, limit float64, step pointerStep) (float64, error) {
+	at := time.Now().Add(time.Duration((started - mozjs.Now()) * float64(time.Millisecond)))
+	from, to, blurred, focused, rounds, types := runtime.pointer.events(step, at)
+	if len(types) == 0 {
+		return started, nil
+	}
+	state := runtime.agent
+	state.depth++
+	_, clockEnd, err := state.cx.RunTimedCall(started, pace, limit, runtime.mouse, 0, state.track, state.notify, false,
+		mozjs.Object(state.mouseInput), mozjs.String(from), mozjs.String(to), mozjs.String(blurred), mozjs.String(focused), mozjs.Number(float64(rounds)), mozjs.String(strings.Join(types, ",")))
+	state.depth--
+	if err != nil {
+		state.release(err)
+		return clockEnd, fmt.Errorf("派发鼠标事件: %w", err)
+	}
+	return clockEnd, nil
+}
+
 // Activate 记录一次用户点击或按键：此后 navigator.userActivation 的 hasBeenActive 为 true，5 秒内 isActive 为 true
 func (runtime *Runtime) Activate(ctx context.Context) error {
 	result := make(chan error, 1)
@@ -1299,6 +1441,8 @@ func (runtime *Runtime) Activate(ctx context.Context) error {
 	select {
 	case err := <-result:
 		return err
+	case <-runtime.loop.done:
+		return errors.New("WAA runtime 已关闭")
 	case <-ctx.Done():
 		return ctx.Err()
 	}
@@ -1306,18 +1450,15 @@ func (runtime *Runtime) Activate(ctx context.Context) error {
 
 // SetLocalStorage 把页面外部写入的 localStorage 键值同步到当前活跃 VM 的顶层 Realm
 func (runtime *Runtime) SetLocalStorage(ctx context.Context, key, value string) error {
-	keyJSON, _ := json.Marshal(key)
-	valJSON, _ := json.Marshal(value)
-	script := `localStorage.setItem(` + string(keyJSON) + `,` + string(valJSON) + `); 'ok'`
 	done := make(chan error, 1)
 	if !runtime.loop.post(func() {
-		value, err := runtime.agent.evaluate(runtime.agent.top.global, script, hostScriptName)
+		res, err := runtime.agent.invoke(runtime.setStorage, 0, mozjs.String(key), mozjs.String(value))
 		if err != nil {
 			runtime.agent.release(err)
 			done <- err
 			return
 		}
-		runtime.agent.cx.ReleaseValue(value)
+		runtime.agent.cx.ReleaseValue(res)
 		done <- nil
 	}) {
 		return errors.New("WAA runtime 已关闭")
@@ -1332,70 +1473,71 @@ func (runtime *Runtime) SetLocalStorage(ctx context.Context, key, value string) 
 	}
 }
 
-// RefreshSnapshot 生成官网刷新 Waa/Create 时携带的无绑定 snapshot，与取 proof 一样从官网取 proof 耗时中抽值并排进此前的空闲区间
+// RefreshSnapshot 生成官网刷新 Waa/Create 时携带的无绑定 snapshot
+// 按官网取 proof 耗时抽值并排进此前空闲区间，见 aistudio/waa/waa.md「6. 生命周期、运行数据与失败处理 / VM 生命周期」
 func (runtime *Runtime) RefreshSnapshot(ctx context.Context) (string, error) {
 	runtime.operationMu.Lock()
 	defer runtime.operationMu.Unlock()
-	defer runtime.idle.Reset(idleGCDelay)
-	defer runtime.longIdle.Reset(longIdleGCDelay)
 	result := make(chan snapshotResult, 1)
 	cost := newProofCost()
-	if err := runtime.perform(ctx, []action{{span: cost, pace: proofPace(cost), run: func() error {
-		return runtime.startSnapshot(mozjs.Undefined(), func(value string, err error) { result <- snapshotResult{value, err} })
+	if err := runtime.perform(ctx, []action{{span: cost, pace: proofPace(cost), runTimed: func(started, pace, limit float64) (float64, error) {
+		return runtime.runSnapshotTimed(started, pace, limit, "", false, func(value string, err error) { result <- snapshotResult{value, err} })
 	}}}); err != nil {
 		return "", err
 	}
 	select {
 	case output := <-result:
 		return output.value, output.err
+	case <-runtime.loop.done:
+		return "", errors.New("WAA runtime 已关闭")
 	case <-ctx.Done():
 		return "", ctx.Err()
 	}
 }
 
-// snapshotResult 是一次 snapshot 的输出与错误
 type snapshotResult struct {
 	value string
 	err   error
 }
 
-// startSnapshot 在事件循环中为 digest 调用 snapshot，snapshot 交回结果时以结果调用 finish；调用失败时返回错误、不调用 finish
-func (runtime *Runtime) startSnapshot(digest mozjs.Value, finish func(string, error)) error {
+// runSnapshotTimed 仅在分片线程调用，在单次 cgo 中完成设表、调用 snapshot、排空微任务与处理拒绝
+// 同步返回时当场记录指标并调用 finish；异步完成时暂存同步阶段 CPU 耗时，待 deliver 回调再结算
+func (runtime *Runtime) runSnapshotTimed(started, pace, limit float64, digest string, hasDigest bool, finish func(string, error)) (float64, error) {
 	state := runtime.agent
 	runtime.nextResult++
 	id := runtime.nextResult
 	runtime.metrics = append(runtime.metrics, BotGuardMetric{Metric: "ec", Label: "n", Value: 1})
-	started, cpu := runtime.loop.now(), mozjs.CPU()
+	var syncCPU float64
 	runtime.results[id] = func(value string) {
-		recordSnapshotCost(mozjs.CPU() - cpu)
+		recordSnapshotCost(syncCPU)
 		runtime.metrics = append(runtime.metrics,
 			BotGuardMetric{Metric: "el", Label: "n", Value: math.Floor(runtime.loop.now() - started)},
 			BotGuardMetric{Metric: "frs", Value: float64(len(value))})
 		finish(value, nil)
 	}
-	callback, err := handleOf(state.invoke(runtime.bind, 0, mozjs.Object(runtime.deliver), mozjs.Number(id)))
-	if err != nil {
-		delete(runtime.results, id)
-		return err
-	}
-	defer state.cx.Release(callback)
-	options, err := handleOf(state.invoke(runtime.options, 0, digest))
-	if err != nil {
-		delete(runtime.results, id)
-		return err
-	}
-	defer state.cx.Release(options)
-	value, err := state.invoke(runtime.snapshot, 0, mozjs.Object(callback), mozjs.Object(options))
+	state.depth++
+	res, err := state.cx.RunSnapshot(started, pace, limit, runtime.runSnap, runtime.snapshot, digest, hasDigest, runtime.deliver, id, state.track, state.notify)
+	state.depth--
 	if err != nil {
 		delete(runtime.results, id)
 		state.release(err)
-		return fmt.Errorf("执行 WAA snapshot: %w", err)
+		return res.ClockEnd, fmt.Errorf("执行 WAA snapshot: %w", err)
 	}
-	state.cx.ReleaseValue(value)
-	return nil
+	if res.Done {
+		delete(runtime.results, id)
+		recordSnapshotCost(res.CPUMS)
+		runtime.metrics = append(runtime.metrics,
+			BotGuardMetric{Metric: "el", Label: "n", Value: math.Floor(res.ClockEnd - started)},
+			BotGuardMetric{Metric: "frs", Value: float64(len(res.Proof))})
+		finish(res.Proof, nil)
+	} else {
+		syncCPU = res.CPUMS
+	}
+	return res.ClockEnd, nil
 }
 
-// TakeMetrics 在事件循环中取出上次以来记录的 BotGuard 指标，排在已排队的任务之后执行，与官网包装层以 setTimeout(0) 上报的时机相同
+// TakeMetrics 以宿主维护任务取出上次以来记录的 BotGuard 指标，不推进 VM 时钟且不占用空闲区间
+// 排在当前时刻之前已入队的任务之后执行，对应官网包装层以 setTimeout(0) 上报的时机
 func (runtime *Runtime) TakeMetrics(ctx context.Context) ([]BotGuardMetric, error) {
 	result := make(chan []BotGuardMetric, 1)
 	if !runtime.loop.postHost(func() {
@@ -1415,15 +1557,31 @@ func (runtime *Runtime) TakeMetrics(ctx context.Context) ([]BotGuardMetric, erro
 	}
 }
 
-// Close 结束 VM 生命周期并停止事件循环，关闭超时时中断仍在执行的脚本
+// cleanupOnThread 仅在分片线程调用，释放本 VM 全部根表句柄与原生回调，保留同分片共享资产与兄弟 VM
+func (runtime *Runtime) cleanupOnThread() {
+	if runtime.agent == nil || runtime.agent.cx == nil {
+		return
+	}
+	cx := runtime.agent.cx
+	cx.Release(runtime.snapshot)
+	cx.Release(runtime.shutdown)
+	cx.Release(runtime.prompt)
+	cx.Release(runtime.mouse)
+	cx.Release(runtime.key)
+	cx.Release(runtime.clear)
+	cx.Release(runtime.setStorage)
+	cx.Release(runtime.runSnap)
+	cx.Release(runtime.deliver)
+	runtime.snapshot, runtime.shutdown, runtime.prompt, runtime.mouse, runtime.key, runtime.clear, runtime.setStorage, runtime.runSnap, runtime.deliver = 0, 0, 0, 0, 0, 0, 0, 0, 0
+	clear(runtime.results)
+	runtime.agent.close()
+}
+
+// Close 幂等结束 VM 生命周期并停止事件循环，可跨 goroutine 调用
+// 先尝试执行 shutdown 回调（最多等 1 秒），再关闭循环并等待退出（最多等 1 秒）
+// 超时仍未退出时按 vmID 调用 InterruptVM 定向中断，见 aistudio/waa/waa.md「6. 生命周期、运行数据与失败处理 / VM 生命周期」
 func (runtime *Runtime) Close() {
 	runtime.closeOnce.Do(func() {
-		if runtime.idle != nil {
-			runtime.idle.Stop()
-		}
-		if runtime.longIdle != nil {
-			runtime.longIdle.Stop()
-		}
 		if runtime.shutdown != 0 {
 			done := make(chan struct{})
 			if runtime.loop.post(func() {
@@ -1445,7 +1603,7 @@ func (runtime *Runtime) Close() {
 		case <-runtime.loop.exited:
 		case <-time.After(time.Second):
 			if runtime.agent != nil {
-				runtime.agent.cx.Interrupt()
+				runtime.agent.cx.InterruptVM(runtime.loop.vmID)
 			}
 		}
 	})

@@ -8,7 +8,7 @@ RUN npx vp build
 FROM --platform=$BUILDPLATFORM golang:1.27-bookworm AS build
 ARG TARGETARCH
 ARG ZIG=0.16.0
-ARG SPIDERMONKEY=v159.0-aistudio2api.4
+ARG SPIDERMONKEY=v159.0-aistudio2api.7
 ARG LIBWEBP=v1.6.0-aistudio2api.1
 RUN apt-get update && apt-get install -y --no-install-recommends xz-utils && rm -rf /var/lib/apt/lists/* \
     && mkdir /opt/spidermonkey /opt/libwebp \

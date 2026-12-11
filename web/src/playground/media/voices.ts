@@ -16,7 +16,6 @@ const customVoices = ref<CustomVoice[]>([])
 // samples 是声音 ID 到试听音频 data 地址的缓存，创建与首次播放时写入，删除声音时清除
 const samples = ref<Record<string, string>>({})
 
-// headers 返回带本服务 API key 的请求头
 function headers(): Headers {
   const result = new Headers({ 'Content-Type': 'application/json' })
   const key = apiKey()
@@ -24,19 +23,16 @@ function headers(): Headers {
   return result
 }
 
-// request 调用 /v1beta/voices，非 2xx 时抛出服务说明
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   const response = await fetch(`/v1beta/voices${path}`, { ...init, headers: headers() })
   if (!response.ok) throw new Error(await errorMessage(response))
   return (await response.json()) as T
 }
 
-// sampleURL 返回声音试听音频的 data 地址
 function sampleURL(voice: CustomVoice): string {
   return `data:${voice.sample_audio!.mime_type};base64,${voice.sample_audio!.data}`
 }
 
-// loadVoices 读取已保存的自定义声音
 async function loadVoices(): Promise<void> {
   const result = await request<{ voices?: CustomVoice[] }>(
     '?type=prompted&type=replicated&page_size=1000',
@@ -44,7 +40,6 @@ async function loadVoices(): Promise<void> {
   customVoices.value = result.voices ?? []
 }
 
-// addVoice 把新创建的声音写入列表与试听缓存
 function addVoice(voice: CustomVoice): CustomVoice {
   samples.value[voice.id] = sampleURL(voice)
   customVoices.value = [voice, ...customVoices.value.filter((item) => item.id !== voice.id)]
@@ -101,7 +96,6 @@ async function replicateVoice(
   )
 }
 
-// improvePrompt 把声音描述改写得更具体
 async function improvePrompt(input: string): Promise<string> {
   return (
     await request<{ input: string }>(':improvePrompt', {
@@ -111,25 +105,21 @@ async function improvePrompt(input: string): Promise<string> {
   ).input
 }
 
-// deleteVoice 删除一个自定义声音
 async function deleteVoice(id: string): Promise<void> {
   await request(`/${encodeURIComponent(id)}`, { method: 'DELETE' })
   delete samples.value[id]
   customVoices.value = customVoices.value.filter((voice) => voice.id !== id)
 }
 
-// voiceSample 返回自定义声音试听音频的 data 地址，缓存中没有时读取
 async function voiceSample(id: string): Promise<string> {
   samples.value[id] ??= sampleURL(await request<CustomVoice>(`/${encodeURIComponent(id)}`))
   return samples.value[id]!
 }
 
-// customVoice 返回 ID 对应的自定义声音
 function customVoice(id: string): CustomVoice | undefined {
   return customVoices.value.find((voice) => voice.id === id)
 }
 
-// useCustomVoices 返回自定义声音列表、试听地址缓存与操作
 export function useCustomVoices() {
   return {
     customVoices,

@@ -28,7 +28,6 @@ function togglePasswordShown(): void {
   }
 }
 
-// login 提交管理员凭据并清理密码输入，登录失败时焦点回到密码框
 async function login(): Promise<void> {
   busy.value = true
   error.value = ''

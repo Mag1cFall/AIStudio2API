@@ -12,10 +12,8 @@ const histogramBase = 1.01
 // histogramLimit 是分桶数，约 1 天以上的耗时计入最后一个分桶
 const histogramLimit = 1840
 
-// histogramLogBase 是 histogramBase 的自然对数
 var histogramLogBase = math.Log(histogramBase)
 
-// bucketCount 是一个分桶及其计数
 type bucketCount struct {
 	bucket int32
 	count  int64
@@ -24,7 +22,6 @@ type bucketCount struct {
 // counts 是按分桶升序的稀疏耗时分布，0 号分桶保存不大于 0 的值
 type counts []bucketCount
 
-// histogramBucket 返回毫秒值所在的分桶
 func histogramBucket(milliseconds int64) int32 {
 	if milliseconds <= 0 {
 		return 0
@@ -40,12 +37,10 @@ func histogramValue(bucket int32) float64 {
 	return math.Exp((float64(bucket) - 0.5) * histogramLogBase)
 }
 
-// single 返回只含一个毫秒值的分布
 func single(milliseconds int64) counts {
 	return counts{{bucket: histogramBucket(milliseconds), count: 1}}
 }
 
-// mergeCounts 合并两个有序稀疏分布
 func mergeCounts(left, right counts) counts {
 	merged := make(counts, 0, len(left)+len(right))
 	for len(left) > 0 && len(right) > 0 {
@@ -74,7 +69,6 @@ func (values counts) encode() []byte {
 	return data
 }
 
-// decodeCounts 解析 encode 生成的分布
 func decodeCounts(data []byte) (counts, error) {
 	values := make(counts, 0, len(data)/2)
 	bucket := int32(0)
@@ -101,7 +95,6 @@ type dense struct {
 	counts []int64
 }
 
-// add 累加一个稀疏分布
 func (distribution *dense) add(values counts) {
 	if len(values) == 0 {
 		return

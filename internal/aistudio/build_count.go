@@ -8,7 +8,8 @@ import (
 	"strings"
 )
 
-// EncodeBuildCountTokensRequest 编码 countTokens 的 Gemini API 路径与请求体，内容、系统指令、工具与媒体分辨率放在 generateContentRequest
+// EncodeBuildCountTokensRequest 按 docs/build.md「countTokens」编码 countTokens 路径与请求体
+// 内容、系统指令、工具与媒体分辨率封装在 generateContentRequest 中
 func EncodeBuildCountTokensRequest(request TokenCountRequest) (string, []byte, error) {
 	model := strings.TrimPrefix(strings.TrimSpace(request.Model), "models/")
 	contents, err := encodeBuildContents(request.Contents)

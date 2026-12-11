@@ -9,21 +9,16 @@ const emit = defineEmits<{ starter: [item: ZeroStarter] }>()
 const { t } = useI18n()
 const { currentModel } = usePlayground()
 
-// config 是所选模型系列的官网空态配置
 const config = computed(() => zeroConfigFor(currentModel.value))
-// configTitle 是官网空态标题，模型名缺失时用系列名
 const configTitle = computed(() =>
   config.value!.title.replace('{model}', currentModel.value!.name || config.value!.family),
 )
-// configStarters 是带参考图缩略图的示例提示词
 const configStarters = computed(() =>
   config.value!.starters.map((item) =>
     item.images?.[0] ? { ...item, thumb: item.images[0] } : item,
   ),
 )
-// starters 是没有系列配置时的示例提示
 const starters = computed(() => [t('pg.starter1'), t('pg.starter2'), t('pg.starter3')])
-// heading 是没有系列配置时的空态标题
 const heading = computed(() =>
   currentModel.value
     ? t('pg.startBuilding').replace('{model}', currentModel.value.name)

@@ -50,12 +50,11 @@ type githubRelease struct {
 	PublishedAt time.Time
 }
 
-// updateConflictError 表示当前状态不能安装更新
+// updateConflictError 表示当前状态不能安装更新，对外映射为 HTTP 409
 type updateConflictError string
 
 func (err updateConflictError) Error() string { return string(err) }
 
-// HTTPStatus 返回更新冲突的 HTTP 状态码
 func (updateConflictError) HTTPStatus() int { return http.StatusConflict }
 
 // updateHTTPError 表示访问 GitHub 返回了非预期 HTTP 状态
@@ -76,6 +75,7 @@ func (err *updateHTTPError) Error() string {
 }
 
 // selfUpdater 读取最新发行版本并替换当前可执行文件
+// 除 mu 及之后的字段外均在构造后只读；mu 保护版本缓存、重查时刻、更新标志与下载进度
 type selfUpdater struct {
 	version    string
 	mode       string
@@ -95,7 +95,6 @@ type selfUpdater struct {
 	progress   api.UpdateProgress
 }
 
-// newSelfUpdater 按构建版本与运行环境创建替换 executable 的更新器
 func newSelfUpdater(version, executable string, proxy func() string, requests *requestRegistry, restart func()) *selfUpdater {
 	return &selfUpdater{
 		version: version, mode: updateMode(version), releaseURL: releaseRepo, executable: executable,
@@ -130,7 +129,8 @@ func updateMode(version string) string {
 	return platformUpdateMode()
 }
 
-// UpdateStatus 返回当前版本与最新发行版本，refresh 为 true、成功缓存过期或到达失败重查时刻时重新读取
+// UpdateStatus 返回当前版本与最新发行版本，managed 模式不请求 GitHub
+// refresh 为 true、成功缓存超过 releaseCheckInterval 或到达失败重查时刻时在锁外重新拉取
 func (u *selfUpdater) UpdateStatus(ctx context.Context, refresh bool) (api.UpdateStatus, error) {
 	now := u.currentTime()
 	u.mu.Lock()
@@ -174,7 +174,8 @@ func (u *selfUpdater) UpdateStatus(ctx context.Context, refresh bool) (api.Updat
 	return u.statusLocked(), nil
 }
 
-// ApplyUpdate 下载最新发行包，替换当前可执行文件并重启管理进程
+// ApplyUpdate 下载最新发行包、替换当前可执行文件并触发管理进程重启
+// 仅 binary 模式可用，并发调用返回 HTTP 409；网络拉取与安装在 u.mu 锁外执行
 func (u *selfUpdater) ApplyUpdate(ctx context.Context) (api.UpdateStatus, error) {
 	u.mu.Lock()
 	if u.mode == "managed" {
@@ -215,7 +216,7 @@ func (u *selfUpdater) ApplyUpdate(ctx context.Context) (api.UpdateStatus, error)
 	return status, nil
 }
 
-// statusLocked 在持有锁时生成更新状态
+// statusLocked 生成更新状态快照，调用方须持有 u.mu
 func (u *selfUpdater) statusLocked() api.UpdateStatus {
 	status := api.UpdateStatus{Current: u.version, Mode: u.mode, ManagedBy: managedBy, CheckedAt: u.checked, Updating: u.updating}
 	status.LogDir, _ = filepath.Abs(filepath.Join("runtime", "logs"))
@@ -237,7 +238,8 @@ func (u *selfUpdater) statusLocked() api.UpdateStatus {
 	return status
 }
 
-// fetchRelease 经 releases/latest 跳转与 releases.atom 读取最新正式发行版本，总时限 releaseCheckTimeout，不调用 api.github.com
+// fetchRelease 在 releaseCheckTimeout 内经 releases/latest 跳转与 releases.atom 读取最新正式版
+// 不走 api.github.com；失败时返回错误分类与建议重查时刻（UTC）
 func (u *selfUpdater) fetchRelease(ctx context.Context) (*githubRelease, string, time.Time, error) {
 	fetchCtx, cancel := context.WithTimeout(ctx, releaseCheckTimeout)
 	defer cancel()
@@ -279,7 +281,8 @@ func (u *selfUpdater) fetchRelease(ctx context.Context) (*githubRelease, string,
 	return &githubRelease{TagName: tag, Body: notes, HTMLURL: htmlURL, PublishedAt: publishedAt}, "", time.Time{}, nil
 }
 
-// fetchLatestTag 请求 releases/latest 跳转并从 Location 提取最新正式版版本号与页面地址
+// fetchLatestTag 请求 releases/latest（禁用自动跳转）并从 Location 提取正式版 tag 与页面地址
+// HEAD 返回 405 时改用 GET
 func (u *selfUpdater) fetchLatestTag(ctx context.Context, client *http.Client) (string, string, error) {
 	address := u.repoURL() + "/releases/latest"
 	response, err := u.doRequest(ctx, client, http.MethodHead, address, "text/html")
@@ -309,7 +312,7 @@ func (u *selfUpdater) fetchLatestTag(ctx context.Context, client *http.Client) (
 	return "", "", readUpdateHTTPError(response, u.currentTime())
 }
 
-// fetchReleaseNotes 从 releases.atom 中精确匹配 tag 条目，原样返回 GitHub 渲染后的 HTML 说明与发布时间
+// fetchReleaseNotes 从 releases.atom（上限 4 MiB）精确匹配 tag 条目，原样返回 HTML 说明与发布时间
 func (u *selfUpdater) fetchReleaseNotes(ctx context.Context, client *http.Client, tag string) (string, time.Time, error) {
 	response, err := u.doRequest(ctx, client, http.MethodGet, u.repoURL()+"/releases.atom", "application/atom+xml, application/xml;q=0.9")
 	if err != nil {
@@ -326,7 +329,7 @@ func (u *selfUpdater) fetchReleaseNotes(ctx context.Context, client *http.Client
 	return parseReleaseAtom(body, tag)
 }
 
-// download 经 releases/download 直链下载目标发行包
+// download 经 releases/download 直链将目标发行包读入内存，同时按字节更新下载进度
 func (u *selfUpdater) download(ctx context.Context, release *githubRelease, name string) ([]byte, error) {
 	transport, err := u.newTransport()
 	if err != nil {
@@ -355,17 +358,15 @@ func (u *selfUpdater) download(ctx context.Context, release *githubRelease, name
 	return archive.Bytes(), nil
 }
 
-// setStage 记录在线更新进入的阶段
 func (u *selfUpdater) setStage(stage string) {
 	u.mu.Lock()
 	u.progress.Stage = stage
 	u.mu.Unlock()
 }
 
-// downloadCounter 把流经的字节数计入在线更新的已下载字节数
+// downloadCounter 把流经的字节数累加到 u.progress.Downloaded
 type downloadCounter struct{ updater *selfUpdater }
 
-// Write 累加 p 的字节数
 func (c downloadCounter) Write(p []byte) (int, error) {
 	c.updater.mu.Lock()
 	c.updater.progress.Downloaded += int64(len(p))
@@ -536,7 +537,8 @@ func openArchiveExecutable(archive []byte, name, binary string) (io.ReadCloser, 
 	}
 }
 
-// removeReplacedExecutables 删除在线更新替换后留在可执行文件旁的旧版本：先解析符号链接定位真实可执行文件，再清理 Wails 更新器改名的 <文件名>.old.<时间> 与隐藏的 .<文件名>.old
+// removeReplacedExecutables 删除在线更新后遗留在真实可执行文件旁的旧版本
+// 先解析符号链接定位目录，再清理 Wails 更新器生成的 <文件名>.old.<时间> 与隐藏的 .<文件名>.old
 func removeReplacedExecutables(executable string) error {
 	if resolved, err := filepath.EvalSymlinks(executable); err == nil {
 		executable = resolved
@@ -567,7 +569,8 @@ func removeReplacedExecutables(executable string) error {
 	return errors.Join(errs...)
 }
 
-// relaunch 以原参数启动替换后的可执行文件：Windows 上新进程沿用当前控制台，其他系统原地替换进程
+// relaunch 追加 -open-ui=false 后以原参数重启替换后的可执行文件
+// Windows 启动沿用当前控制台的子进程，其他系统以 syscall.Exec 原地替换进程
 func relaunch(executable string, args []string) error {
 	args = append(slices.Clone(args), "-open-ui=false")
 	if runtime.GOOS == "windows" {

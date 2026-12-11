@@ -9,7 +9,7 @@ import (
 // Output 按上游顺序累积一次生成的内容 Part，同一 Part 的流式正文与 PCM 音频分块合并
 type Output struct {
 	Parts []Part
-	// tail 是最后一个 Part 正文所在的字节缓冲，续写的正文追加在末尾
+	// tail 是最后一个 Part.Text 经 unsafe.String 共享的底层字节缓冲，连续文本块原地追加
 	tail []byte
 }
 
@@ -92,7 +92,6 @@ func (part Part) SignatureOnly() bool {
 	return part.ThoughtSignature != "" && !part.payload()
 }
 
-// content 表示事件携带内容 Part
 func (kind EventKind) content() bool {
 	switch kind {
 	case EventText, EventReasoning, EventToolCall, EventServerToolCall, EventServerToolResponse,
@@ -102,19 +101,17 @@ func (kind EventKind) content() bool {
 	return false
 }
 
-// empty 表示 Part 既没有内容也没有签名
 func (part Part) empty() bool {
 	return part.ThoughtSignature == "" && !part.payload()
 }
 
-// payload 表示 Part 携带正文或其他内容
 func (part Part) payload() bool {
 	return part.Text != "" || part.InlineData != nil || part.ExternalMedia != nil || part.File != nil || part.Upload != nil ||
 		part.FunctionCall != nil || part.FunctionResult != nil || part.ExecutableCode != nil || part.CodeExecutionResult != nil ||
 		part.ToolCall != nil || part.ToolResponse != nil || part.Transcript != nil
 }
 
-// textOnly 表示 Part 只携带正文
+// textOnly 表示 Part 除文本外无其他内容载荷（允许附带 Thought 与 ThoughtSignature）
 func (part Part) textOnly() bool {
 	text := part.Text
 	part.Text, part.Thought, part.ThoughtSignature = "", false, ""
@@ -131,14 +128,17 @@ func MergePCM(last *Part, next Part) bool {
 		last.InlineData.MIME != next.InlineData.MIME || !strings.HasPrefix(strings.ToLower(next.InlineData.MIME), "audio/l16") {
 		return false
 	}
-	last.InlineData.Data = append(last.InlineData.Data, next.InlineData.Data...)
+	last.InlineData.Data = append(last.InlineData.Bytes(), next.InlineData.Bytes()...)
 	return true
 }
 
 func clonePart(part Part) Part {
 	if part.InlineData != nil {
 		blob := *part.InlineData
-		blob.Data = append([]byte(nil), blob.Data...)
+		// 限制切片容量避免 MergePCM 的 append 覆盖上游原始数据，大媒体无需立即整块拷贝
+		if len(blob.Data) > 0 {
+			blob.Data = blob.Data[:len(blob.Data):len(blob.Data)]
+		}
 		part.InlineData = &blob
 	}
 	if part.FunctionCall != nil {

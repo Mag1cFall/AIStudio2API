@@ -6,7 +6,6 @@ const revealInterval = 1000 / 60
 // useReveal 与官网一致逐帧揭示流式文本：每次前进 step 个字符，step 向未显示长度的 1/80 平滑收敛；生成中开始揭示，生成结束且全部揭示后显示全文
 export function useReveal(text: () => string, live: () => boolean): ComputedRef<string> {
   const shown = ref(0)
-  // animating 表示正在逐帧揭示
   const animating = ref(live())
   let step = 1
   let ticks = 0
@@ -21,7 +20,6 @@ export function useReveal(text: () => string, live: () => boolean): ComputedRef<
     return index
   }
 
-  // tick 揭示下一段并按剩余长度调整步长
   function tick(): void {
     const current = text()
     const length = current.length

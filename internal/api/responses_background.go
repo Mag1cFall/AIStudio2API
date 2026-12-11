@@ -13,7 +13,7 @@ import (
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
 )
 
-// backgroundRun 是进行中后台响应的取消函数与生成结束信号
+// backgroundRun 是进行中后台响应的取消函数与结束信号，done 在移除登记后关闭
 type backgroundRun struct {
 	cancel context.CancelFunc
 	done   chan struct{}
@@ -83,7 +83,7 @@ func (s *server) respondBackground(w http.ResponseWriter, r *http.Request, reque
 	}
 	var response map[string]any
 	if err == nil {
-		response, err = buildResponsesObject(id, created, request, result, outputPrefix(compaction, prepared))
+		response, err = buildResponsesObjectWithContext(ctx, id, created, request, result, outputPrefix(compaction, prepared))
 	}
 	if err == nil && ctx.Err() == nil {
 		s.storeResponse(id, request, prepared, result, response)
@@ -92,7 +92,8 @@ func (s *server) respondBackground(w http.ResponseWriter, r *http.Request, reque
 	s.storeBackgroundEnd(ctx, id, created, request, prepared, err)
 }
 
-// streamBackground 以后台模式发送流式响应，事件写入事件记录，客户端断开后生成继续；被 cancel 接口终止时保存为 cancelled，其他错误写出 response.failed
+// streamBackground 以后台模式发送流式响应，事件写入 streamLog 供跟随与续传，客户端断开后生成继续
+// 被 cancel 接口终止时仅保存为 cancelled，其他错误写出 response.failed 并保存为 failed
 func (s *server) streamBackground(w http.ResponseWriter, r *http.Request, request responsesRequest, prepared responsesPreparation, id string) {
 	ctx, finish := s.startBackground(r, id)
 	stream := newStreamLog()
@@ -115,6 +116,7 @@ func (s *server) streamBackground(w http.ResponseWriter, r *http.Request, reques
 	queued := responseShell(id, created, "queued", request)
 	s.storeResponse(id, request, prepared, generationResult{}, queued)
 	writer := newResponsesWriter(stream, id, created, request)
+	writer.output.ctx = ctx
 	_ = writer.emit("response.created", map[string]any{"response": queued})
 	_ = writer.emit("response.queued", map[string]any{"response": queued})
 
@@ -140,7 +142,8 @@ func (s *server) streamBackground(w http.ResponseWriter, r *http.Request, reques
 	}
 }
 
-// streamLog 是后台流式响应写出的事件帧，下标即 sequence_number；作为 http.ResponseWriter 接收写出器的帧
+// streamLog 保存后台流式响应写出的事件帧，下标对应 sequence_number，实现 http.ResponseWriter 接收写出器输出
+// 约束：mu 保护 frames、done 与 wake；frames 只追加不改元素，wake 每次写入关闭并重建以广播跟随者，finish 置 done 并关闭 wake 且仅调用一次
 type streamLog struct {
 	header http.Header
 	mu     sync.Mutex
@@ -149,21 +152,16 @@ type streamLog struct {
 	wake   chan struct{}
 }
 
-// newStreamLog 返回空的事件记录
 func newStreamLog() *streamLog {
 	return &streamLog{header: http.Header{}, wake: make(chan struct{})}
 }
 
-// Header 返回不发送的响应头
 func (l *streamLog) Header() http.Header { return l.header }
 
-// WriteHeader 忽略状态码
 func (l *streamLog) WriteHeader(int) {}
 
-// Flush 满足写出器的刷新调用
 func (l *streamLog) Flush() {}
 
-// Write 记录一个事件帧并唤醒跟随者
 func (l *streamLog) Write(frame []byte) (int, error) {
 	l.mu.Lock()
 	l.frames = append(l.frames, bytes.Clone(frame))
@@ -173,7 +171,6 @@ func (l *streamLog) Write(frame []byte) (int, error) {
 	return len(frame), nil
 }
 
-// finish 标记事件已全部写出并唤醒跟随者
 func (l *streamLog) finish() {
 	l.mu.Lock()
 	l.done = true
@@ -181,7 +178,7 @@ func (l *streamLog) finish() {
 	l.mu.Unlock()
 }
 
-// follow 把序号 after 之后的事件帧写给客户端并跟随到事件写完、客户端断开或写出失败
+// follow 从序号 after+1 起回放事件帧并持续跟随，直到事件写完、客户端断开或写出失败（after 为 -1 时从首帧开始）
 func (l *streamLog) follow(ctx context.Context, w http.ResponseWriter, after int) error {
 	next := after + 1
 	for {

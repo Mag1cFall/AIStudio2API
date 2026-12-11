@@ -14,15 +14,15 @@ type pageLoad struct {
 	started time.Time
 	// connection 是文档请求建立连接的实测时刻，复用连接时 dialed 为 false
 	connection *connectionTiming
-	// end 是读完文档正文时距导航开始的时长
+	// end 是读完文档正文时距导航开始的时长，decoded 为解压后的正文字节数
 	end     time.Duration
 	decoded int
 }
 
-// firefoxEncodedRatio 是 Firefox 158 经同一代理载入官网新对话页时压缩正文与解压正文的字节比
+// firefoxEncodedRatio 是 Firefox 159 载入官网新对话页的压缩与解压正文字节比
 const firefoxEncodedRatio = 0.1943
 
-// navigationTiming 按一次页面载入的实测时刻生成 Firefox 158 的 PerformanceNavigationTiming 网络阶段
+// navigationTiming 按页面载入实测时刻生成 Firefox 159 的 PerformanceNavigationTiming 网络阶段
 // 各时刻为以导航开始为零点的毫秒数，第二个返回值为 performance.timing 的 domLoading
 func navigationTiming(load pageLoad) (map[string]any, int) {
 	at := func(moment time.Time) int { return int(moment.Sub(load.started).Milliseconds()) }
@@ -60,7 +60,8 @@ func navigationTiming(load pageLoad) (map[string]any, int) {
 	return entry, response + pick(0, 0, 1, 1, 1, 1, 1, 1, 2, 2, 2, 3)
 }
 
-// documentTiming 补全导航条目的文档解析与 load 阶段：domInteractive 不早于读完正文与文档子资源实测载入完成（resources，距导航开始）的较晚者，其后执行脚本与页面应用的时长按 Firefox 158 现场分布抽样
+// documentTiming 补全导航条目的文档解析与 load 阶段（单位毫秒，零点为导航开始）
+// domInteractive 不早于 responseEnd 与文档子资源载入完成（resources），后续阶段按 Firefox 159 分布抽样
 func documentTiming(entry map[string]any, resources time.Duration) {
 	ready := max(entry["responseEnd"].(int), int(resources.Milliseconds()))
 	interactive := ready + max(200, lognormal(6.13, 0.62))
@@ -90,7 +91,7 @@ func lognormal(mu, sigma float64) int {
 	return int(math.Round(math.Exp(mu + sigma*rand.NormFloat64())))
 }
 
-// pick 返回等概率取出的一个现场值
+// pick 从非空切片 values 中等概率返回一个元素
 func pick(values ...int) int {
 	return values[rand.IntN(len(values))]
 }

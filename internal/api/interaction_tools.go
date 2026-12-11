@@ -43,7 +43,6 @@ type codeExecutionIDs struct {
 	last string
 }
 
-// assign 返回补全代码执行 ID 后的 Part
 func (ids *codeExecutionIDs) assign(part aistudio.Part) aistudio.Part {
 	switch {
 	case part.ExecutableCode != nil:
@@ -135,7 +134,8 @@ func mcpToolName(value string) (string, string) {
 	return server, name
 }
 
-// mcpToolResult 把 toolResponse.response.call_tool_result_json 中的 MCP 内容转为 Interactions 内容数组，无法解析时返回原始文本
+// mcpToolResult 将 toolResponse 中 call_tool_result_json 转为 Interactions 内容数组
+// 无法解析或内容为空时回退原始文本
 func mcpToolResult(raw json.RawMessage) any {
 	var response struct {
 		Result string `json:"call_tool_result_json"`
@@ -166,7 +166,8 @@ func mcpToolResult(raw json.RawMessage) any {
 	return contents
 }
 
-// mcpCallToolResult 把 Interactions mcp_server_tool_result 的结果还原为 MCP CallToolResult：字符串与内容数组为 content，其余 JSON 值为 structuredContent
+// mcpCallToolResult 将 Interactions mcp_server_tool_result 的 result 还原为 MCP CallToolResult
+// 字符串与内容数组写入 content（mime_type 转 mimeType），其余 JSON 值写入 structuredContent
 func mcpCallToolResult(raw json.RawMessage) (json.RawMessage, error) {
 	var text string
 	var content []map[string]any

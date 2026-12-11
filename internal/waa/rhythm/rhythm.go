@@ -1,4 +1,5 @@
 // Package rhythm 生成并描述一个账户在官网页面上点击与粘贴时各组可信事件之间的间隔
+// 采样区间与节奏规则见 aistudio/waa/waa.md「5. 提示词、事件与受保护请求 / 事件语义」
 package rhythm
 
 import (
@@ -28,7 +29,10 @@ type Rhythm struct {
 	RerunHover float64 `json:"rerun_hover,omitempty"`
 }
 
-// official 是 Firefox 158 官网新对话页现场中各间隔的毫秒取值，click 到取 proof 只取页面在点击后 100 ms 内取 proof 的 10 次；键盘快捷键基线分布结合官网采样（control 28/31、key 101/108、release 27/29）与人类打字键时分布（Dhakal et al., CHI 2018），总均值不高于原 162 ms
+// official 保存官网新对话页现场采样的事件毫秒间隔与分布参数
+// press、hold、proof 为官网点击实测值（proof 取点击后 100 ms 内触发的 10 次样本）
+// controlDist、keyDist、relDist 结合官网 Ctrl+V 采样与人类打字键时分布（Dhakal et al., CHI 2018）设定
+// 采样依据见 aistudio/waa/waa.md「5. 提示词、事件与受保护请求 / 事件语义」
 var official = struct {
 	press, hold, proof              []float64
 	controlDist, keyDist, relDist   logNormalRange
@@ -49,7 +53,8 @@ type logNormalRange struct {
 	median, sigma, low, high float64
 }
 
-// New 为一个账户生成一套节奏基线：点击间隔按官网现场分布采样，键盘快捷键间隔按有界对数正态分布采样且总均值不增加，焦点到粘贴与悬停 Rerun 按账户在真实区间内取值
+// New 为账户生成一套事件节奏基线
+// 点击间隔按官网现场样本采样，键盘快捷键按有界对数正态分布采样，焦点到粘贴与悬停 Rerun 在区间内均匀取值
 func New() Rhythm {
 	return Rhythm{
 		Press:      sample(official.press),
@@ -63,7 +68,7 @@ func New() Rhythm {
 	}
 }
 
-// FillMissing 为旧指纹中尚未保存的账户节奏字段按真实分布补齐，返回是否有字段被补齐
+// FillMissing 为缺失（<= 0）的 PasteLead 与 RerunHover 字段按分布补齐，返回是否有字段被更新
 func (value *Rhythm) FillMissing() bool {
 	changed := false
 	if value.PasteLead <= 0 {
@@ -77,7 +82,9 @@ func (value *Rhythm) FillMissing() bool {
 	return changed
 }
 
-// Sample 围绕账户基线为单次操作采样各间隔，使同一账户连续操作落在基线附近的真实分布内而非零方差
+// Sample 围绕账户基线为单次操作按三角分布采样各毫秒间隔，并钳位在官网现场范围内
+// PasteLead、RerunHover 非正时分别回退为 10 ms 与 1000 ms
+// 依据见 aistudio/waa/waa.md「5. 提示词、事件与受保护请求 / 事件语义」
 func (value Rhythm) Sample() Rhythm {
 	pasteLead := value.PasteLead
 	if pasteLead <= 0 {
@@ -106,7 +113,7 @@ func sample(values []float64) float64 {
 	return low + rand.Float64()*(high-low)
 }
 
-// sampleLogNormal 在开区间 (low, high) 内按对数正态分布拒绝采样，避免区间端点堆积
+// sampleLogNormal 在开区间 (low, high) 内按对数正态分布拒绝采样，避免端点堆积；64 次未命中时回退 median
 func sampleLogNormal(spec logNormalRange) float64 {
 	mu := math.Log(spec.median)
 	for range 64 {
@@ -118,12 +125,11 @@ func sampleLogNormal(spec logNormalRange) float64 {
 	return spec.median
 }
 
-// uniform 返回 [low, high) 内的均匀随机数
 func uniform(low, high float64) float64 {
 	return low + rand.Float64()*(high-low)
 }
 
-// jitter 在 base ± spread 与 [min(base, lower), max(base, upper)] 的交集内做三角分布采样，零值保持为 0
+// jitter 在 base ± spread 与 [min(base, lower), max(base, upper)] 的交集内做三角分布采样，非正值返回 0
 func jitter(base, spread, lower, upper float64) float64 {
 	if base <= 0 {
 		return 0
@@ -136,7 +142,6 @@ func jitter(base, spread, lower, upper float64) float64 {
 	return low + (rand.Float64()+rand.Float64())/2*(high-low)
 }
 
-// Duration 返回毫秒间隔对应的时长
 func Duration(milliseconds float64) time.Duration {
 	return time.Duration(milliseconds * float64(time.Millisecond))
 }

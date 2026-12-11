@@ -19,10 +19,10 @@ import (
 // ErrInvalidEncoding 表示编码名无效或解码遇到非法字节序列
 var ErrInvalidEncoding = errors.New("mozjs: invalid text encoding or sequence")
 
-// decodeTextBuffers 是 DecodeText 复用的 UTF-8 输出缓冲区
 var decodeTextBuffers sync.Pool
 
-// EncodingName 按 WHATWG Encoding 标准把 label 规范为小写编码名，不支持或 replacement 编码返回空串
+// EncodingName 按 WHATWG Encoding 标准经 libjsrust 内置 encoding_rs 将 label 规范为小写编码名
+// 不支持的标签或 replacement 编码返回空串，可并发调用；依据见 aistudio/waa/waa.md「4. Firefox 宿主与键顺序 / 宿主对象行为」
 func EncodingName(label string) string {
 	var out [32]byte
 	var ptr *C.uint8_t
@@ -36,7 +36,9 @@ func EncodingName(label string) string {
 	return string(out[:n])
 }
 
-// DecodeText 以 SpiderMonkey 内置的 encoding_rs 按 WHATWG 编码把 data 解码为 UTF-8 字符串，不剥离 BOM，fatal 时遇到非法序列返回错误
+// DecodeText 经 libjsrust 内置 encoding_rs 按 WHATWG 编码 name 将 data 解码为 UTF-8 字符串
+// 不剥离 BOM，fatal 为真时遇到非法字节序列返回 ErrInvalidEncoding，可并发调用
+// 依据见 aistudio/waa/waa.md「7. 上游变化定位与引擎对照 / SpiderMonkey 构建与补丁」
 func DecodeText(name string, data []byte, fatal bool) (string, error) {
 	if len(name) == 0 {
 		return "", ErrInvalidEncoding

@@ -56,7 +56,6 @@ type anthropicOutputFormat struct {
 	Schema json.RawMessage `json:"schema"`
 }
 
-// thinkingOmitted 判断请求是否要求思考块不带正文
 func (request anthropicRequest) thinkingOmitted() bool {
 	return request.Thinking != nil && request.Thinking.Display == "omitted"
 }
@@ -187,7 +186,7 @@ func (s *server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 			return
 		}
 		writer := &anthropicStreamWriter{
-			send: sseSender(out), id: messageID, model: request.Model,
+			send: sseSender(out), sseOut: out, id: messageID, model: request.Model,
 			inputTokens: <-estimate, startUsage: startUsage,
 			searchKey: s.config.APIKeys(), omitted: request.thinkingOmitted(),
 			media: media, context: contextResult, search: declaredSearch,
@@ -226,14 +225,15 @@ func (s *server) writeAnthropicCompactionPause(w http.ResponseWriter, request an
 	if err := streamHeaders(w); err != nil {
 		return
 	}
-	writer := &anthropicStreamWriter{send: sseSender(w), id: id, model: request.Model, context: contextResult}
+	writer := &anthropicStreamWriter{send: sseSender(w), sseOut: w, id: id, model: request.Model, context: contextResult}
 	if err := writer.start(); err != nil {
 		return
 	}
 	_ = writer.finish(result)
 }
 
-// writeAnthropicPrefill 处理 max_tokens 为 0 的只写入提示缓存请求：上游以 1 个输出 token 处理提示词，响应不含内容块，停止原因为 max_tokens
+// writeAnthropicPrefill 处理 max_tokens 为 0 的提示缓存预热请求
+// 上游以 1 个输出 token 处理提示词，对外响应不含内容块，停止原因为 max_tokens
 func (s *server) writeAnthropicPrefill(w http.ResponseWriter, r *http.Request, request anthropicRequest, id string, generateRequest aistudio.GenerateRequest, contextResult anthropicContextResult) {
 	one := int64(1)
 	generateRequest.Config.MaxOutputTokens = &one
@@ -259,7 +259,7 @@ func (s *server) writeAnthropicPrefill(w http.ResponseWriter, r *http.Request, r
 	if err := streamHeaders(w); err != nil {
 		return
 	}
-	writer := &anthropicStreamWriter{send: sseSender(w), id: id, model: request.Model, context: contextResult}
+	writer := &anthropicStreamWriter{send: sseSender(w), sseOut: w, id: id, model: request.Model, context: contextResult}
 	if result.usage != nil {
 		writer.inputTokens = inputTokens(result.usage)
 	}
@@ -475,14 +475,16 @@ func anthropicSystemText(raw json.RawMessage) (string, error) {
 	return strings.Join(texts, "\n"), nil
 }
 
-// anthropicToolChange 是 tool_addition 与 tool_removal 块中的一个工具：tool_definition 带定义，tool_reference 与移除只带名称
+// anthropicToolChange 表示 tool_addition 或 tool_removal 块中的单个工具项
+// tool_definition 携带完整定义，tool_reference 与移除仅携带名称
 type anthropicToolChange struct {
 	Type       string        `json:"type"`
 	Name       string        `json:"name"`
 	Definition anthropicTool `json:"definition"`
 }
 
-// anthropicToolChanges 按消息内容中的 tool_addition 与 tool_removal 块更新声明的工具并返回其余内容块，块以 tool 给出一个工具或以 tools 给出多个；按定义加入的工具记入 known，按名称引用的工具从 known 恢复，已声明的工具不重复声明
+// anthropicToolChanges 按消息中的 tool_addition 与 tool_removal 块更新工具列表并返回剩余内容块
+// 块可通过 tool 指定单个工具或通过 tools 指定多个；tool_definition 记入 known，tool_reference 从 known 恢复，已声明工具不重复加入
 func anthropicToolChanges(raw json.RawMessage, tools []anthropicTool, known map[string]anthropicTool) (json.RawMessage, []anthropicTool, error) {
 	if !bytes.Contains(raw, []byte("tool_addition")) && !bytes.Contains(raw, []byte("tool_removal")) && !bytes.Contains(raw, []byte(`\u`)) {
 		return raw, tools, nil
@@ -543,7 +545,6 @@ func anthropicRole(role string) (aistudio.Role, error) {
 	}
 }
 
-// anthropicPartBlock 是 anthropicParts 读取的消息块字段
 type anthropicPartBlock struct {
 	Type      string          `json:"type"`
 	Text      string          `json:"text"`
@@ -646,6 +647,9 @@ func anthropicParts(raw json.RawMessage) ([]aistudio.Part, error) {
 				data, err := decodeBase64Bytes(rawData)
 				if err != nil {
 					return nil, fmt.Errorf("%s source data: %w", block.Type, err)
+				}
+				if len(data) == 0 {
+					return nil, fmt.Errorf("%s source data must not be empty", block.Type)
 				}
 				mediaType, data := normalizeImagePayload(attachmentMIME(source.MediaType, block.Title, data), data)
 				parts = append(parts, aistudio.Part{InlineData: aistudio.NewBlob(mediaType, data), DisplayName: block.Title})
@@ -893,7 +897,9 @@ func mapAnthropicTools(tools []anthropicTool, choice json.RawMessage) (aistudio.
 	return mapped, nil
 }
 
-// anthropicMCPServers 把 mcp_servers 映射为上游连接并调用的 MCP 服务器：authorization_token 写为 Bearer 授权头，mcp_toolset 引用的服务器按其启用设置允许或排除工具，其余按 tool_configuration
+// anthropicMCPServers 将 mcp_servers 映射为上游直连的 MCP 服务器列表
+// authorization_token 写为 Bearer 授权头
+// 被 mcp_toolset 引用的服务器按 default_config 与 configs 过滤工具，其余按 tool_configuration 处理
 func anthropicMCPServers(servers []anthropicMCPServer, tools []anthropicTool) ([]aistudio.MCPServer, error) {
 	type toolConfig struct {
 		Enabled *bool `json:"enabled"`
@@ -969,7 +975,6 @@ func validateAnthropicServerTool(tool anthropicTool, name string) error {
 	return nil
 }
 
-// anthropicDomains 读取服务端工具的域名列表选项，省略或 null 时为空
 func anthropicDomains(raw json.RawMessage) ([]string, error) {
 	if !rawJSONConfigured(raw) {
 		return nil, nil
@@ -1013,7 +1018,8 @@ func anthropicClientTool(tool anthropicTool, typeName string) (aistudio.Function
 	return declaration, nil
 }
 
-// anthropicComputerTool 返回 computer 工具的函数说明与参数 Schema：20241022 为十个基础动作，之后的版本加点击坐标与修饰键、滚动、按住与等待，enable_zoom 时加 zoom
+// anthropicComputerTool 返回 computer 工具的函数说明与参数 Schema
+// computer_20241022 仅含十个基础动作，后续版本追加点击坐标与修饰键、滚动、按住与等待；enable_zoom 为真时追加 zoom
 func anthropicComputerTool(typeName string, width, height int64, zoom bool) (string, json.RawMessage) {
 	actions := []string{"key", "type", "mouse_move", "left_click", "left_click_drag", "right_click", "middle_click", "double_click", "screenshot", "cursor_position"}
 	point := map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "minItems": 2, "maxItems": 2}
@@ -1129,7 +1135,7 @@ func buildAnthropicResponse(id string, model string, result generationResult, se
 // anthropicBlocks 用流式状态机生成非流式 Message 的内容块，返回内容块、搜索次数与网址读取次数
 func anthropicBlocks(result generationResult, omitted bool, media mediaOutput, searchKey string) ([]map[string]any, int, int) {
 	collected := anthropicBlockCollector{blocks: []map[string]any{}, inputs: map[int]string{}}
-	writer := &anthropicStreamWriter{send: collected.collect, searchKey: searchKey, omitted: omitted, media: media, search: true}
+	writer := &anthropicStreamWriter{send: collected.collect, collector: &collected, searchKey: searchKey, omitted: omitted, media: media, search: true}
 	for _, event := range result.events {
 		_ = writer.live(event)
 	}
@@ -1137,7 +1143,6 @@ func anthropicBlocks(result generationResult, omitted bool, media mediaOutput, s
 	return collected.blocks, searchCount, len(writer.fetched)
 }
 
-// sseSender 返回把流式事件写成 SSE 的发送函数
 func sseSender(w http.ResponseWriter) func(string, any) error {
 	return func(eventType string, payload any) error {
 		if frame, ok := anthropicDelta(eventType, payload); ok {
@@ -1147,7 +1152,21 @@ func sseSender(w http.ResponseWriter) func(string, any) error {
 	}
 }
 
-// anthropicDelta 返回正文 text_delta 或思考 thinking_delta 的 content_block_delta SSE 帧，字节与按官方字段顺序编码的同一事件相同；其他事件返回 false
+// appendAnthropicDeltaFrame 将 text_delta 或 thinking_delta 拼装为 content_block_delta SSE 帧追加到 dst
+func appendAnthropicDeltaFrame(dst []byte, index int, kind, field, value string) []byte {
+	dst = append(dst, "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":"...)
+	dst = strconv.AppendInt(dst, int64(index), 10)
+	dst = append(dst, `,"delta":{"type":"`...)
+	dst = append(dst, kind...)
+	dst = append(dst, `","`...)
+	dst = append(dst, field...)
+	dst = append(dst, `":`...)
+	dst = appendJSONString(dst, value)
+	return append(dst, "}}\n\n"...)
+}
+
+// anthropicDelta 为正文 text_delta 或思考 thinking_delta 直接拼装 content_block_delta SSE 帧
+// 输出字节与按官方字段顺序编码的同一事件逐字节等价；其他事件返回 false
 func anthropicDelta(eventType string, payload any) ([]byte, bool) {
 	event, _ := payload.(map[string]any)
 	delta, _ := event["delta"].(map[string]any)
@@ -1164,30 +1183,124 @@ func anthropicDelta(eventType string, payload any) ([]byte, bool) {
 	if eventType != "content_block_delta" || field == "" || len(event) != 3 || len(delta) != 2 || !indexed || !valued {
 		return nil, false
 	}
-	frame := strconv.AppendInt(append(sseFrameStart(eventType, 96+len(value)), `{"type":"content_block_delta","index":`...), int64(index), 10)
-	frame = append(append(append(append(frame, `,"delta":{"type":"`...), kind...), `","`...), field...)
-	frame = appendJSONString(append(frame, `":`...), value)
-	return append(frame, "}}\n\n"...), true
+	return appendAnthropicDeltaFrame(make([]byte, 0, 128+len(value)), index, kind, field, value), true
 }
 
 // anthropicBlockCollector 把流式内容块事件累积为非流式 Message 的内容块
 type anthropicBlockCollector struct {
-	blocks []map[string]any
-	inputs map[int]string
+	blocks    []map[string]any
+	inputs    map[int]string
+	texts     map[int]*strings.Builder
+	thinkings map[int]*strings.Builder
+	inputBufs map[int]*strings.Builder
 }
 
-// collect 按 content_block_start、content_block_delta 与 content_block_stop 更新内容块
+// cloneAnthropicBlock 深拷贝内容块；map[string]any 直接递归克隆，其余类型经 JSON 编解码转为动态映射
+func cloneAnthropicBlock(value any) (map[string]any, error) {
+	source, ok := value.(map[string]any)
+	if !ok {
+		encoded, err := json.Marshal(value)
+		if err != nil {
+			return nil, err
+		}
+		var block map[string]any
+		if err := json.Unmarshal(encoded, &block); err != nil {
+			return nil, err
+		}
+		return block, nil
+	}
+	return cloneBlockMap(source), nil
+}
+
+func cloneBlockMap(source map[string]any) map[string]any {
+	if source == nil {
+		return nil
+	}
+	out := make(map[string]any, len(source))
+	for k, v := range source {
+		out[k] = cloneBlockItem(v)
+	}
+	return out
+}
+
+func cloneBlockItem(value any) any {
+	switch v := value.(type) {
+	case map[string]any:
+		return cloneBlockMap(v)
+	case []any:
+		if v == nil {
+			return v
+		}
+		out := make([]any, len(v))
+		for i, item := range v {
+			out[i] = cloneBlockItem(item)
+		}
+		return out
+	case []map[string]any:
+		if v == nil {
+			return v
+		}
+		out := make([]map[string]any, len(v))
+		for i, item := range v {
+			out[i] = cloneBlockMap(item)
+		}
+		return out
+	default:
+		return value
+	}
+}
+
+func (collector *anthropicBlockCollector) appendDelta(index int, kind, text string) {
+	switch kind {
+	case "text_delta":
+		if collector.texts == nil {
+			collector.texts = make(map[int]*strings.Builder)
+		}
+		b := collector.texts[index]
+		if b == nil {
+			b = &strings.Builder{}
+			if init, _ := collector.blocks[index]["text"].(string); init != "" {
+				b.WriteString(init)
+			}
+			collector.texts[index] = b
+		}
+		b.WriteString(text)
+	case "thinking_delta":
+		if collector.thinkings == nil {
+			collector.thinkings = make(map[int]*strings.Builder)
+		}
+		b := collector.thinkings[index]
+		if b == nil {
+			b = &strings.Builder{}
+			if init, _ := collector.blocks[index]["thinking"].(string); init != "" {
+				b.WriteString(init)
+			}
+			collector.thinkings[index] = b
+		}
+		b.WriteString(text)
+	case "input_json_delta":
+		if collector.inputBufs == nil {
+			collector.inputBufs = make(map[int]*strings.Builder)
+		}
+		b := collector.inputBufs[index]
+		if b == nil {
+			b = &strings.Builder{}
+			if init := collector.inputs[index]; init != "" {
+				b.WriteString(init)
+			}
+			collector.inputBufs[index] = b
+		}
+		b.WriteString(text)
+	}
+}
+
 func (collector *anthropicBlockCollector) collect(eventType string, payload any) error {
 	event := payload.(map[string]any)
 	index := event["index"].(int)
 	switch eventType {
 	case "content_block_start":
-		encoded, err := json.Marshal(event["content_block"])
+		block, err := cloneAnthropicBlock(event["content_block"])
 		if err != nil {
-			return err
-		}
-		var block map[string]any
-		if err := json.Unmarshal(encoded, &block); err != nil {
 			return err
 		}
 		collector.blocks = append(collector.blocks, block)
@@ -1196,19 +1309,32 @@ func (collector *anthropicBlockCollector) collect(eventType string, payload any)
 		delta := event["delta"].(map[string]any)
 		switch delta["type"] {
 		case "text_delta":
-			block["text"] = block["text"].(string) + delta["text"].(string)
+			collector.appendDelta(index, "text_delta", delta["text"].(string))
 		case "thinking_delta":
-			block["thinking"] = block["thinking"].(string) + delta["thinking"].(string)
+			collector.appendDelta(index, "thinking_delta", delta["thinking"].(string))
 		case "signature_delta":
 			block["signature"] = delta["signature"]
 		case "input_json_delta":
-			collector.inputs[index] += delta["partial_json"].(string)
+			collector.appendDelta(index, "input_json_delta", delta["partial_json"].(string))
 		case "citations_delta":
 			citations, _ := block["citations"].([]any)
 			block["citations"] = append(citations, delta["citation"])
 		}
 	case "content_block_stop":
-		if input := collector.inputs[index]; input != "" {
+		if b := collector.texts[index]; b != nil {
+			collector.blocks[index]["text"] = b.String()
+			delete(collector.texts, index)
+		}
+		if b := collector.thinkings[index]; b != nil {
+			collector.blocks[index]["thinking"] = b.String()
+			delete(collector.thinkings, index)
+		}
+		if b := collector.inputBufs[index]; b != nil {
+			if input := b.String(); input != "" {
+				collector.blocks[index]["input"] = json.RawMessage(input)
+			}
+			delete(collector.inputBufs, index)
+		} else if input := collector.inputs[index]; input != "" {
 			collector.blocks[index]["input"] = json.RawMessage(input)
 		}
 	}
@@ -1306,7 +1432,6 @@ func anthropicCapabilities(model aistudio.Model) map[string]any {
 	}
 }
 
-// anthropicTokenLimit 将目录缺失的 token 上限投影为 null
 func anthropicTokenLimit(limit int64) any {
 	if limit <= 0 {
 		return nil
@@ -1316,6 +1441,9 @@ func anthropicTokenLimit(limit int64) any {
 
 type anthropicStreamWriter struct {
 	send        func(eventType string, payload any) error
+	sseOut      http.ResponseWriter
+	sseScratch  []byte
+	collector   *anthropicBlockCollector
 	id          string
 	model       string
 	inputTokens int64
@@ -1329,7 +1457,8 @@ type anthropicStreamWriter struct {
 	media             mediaOutput
 	codeIDs           codeExecutionIDs
 	context           anthropicContextResult
-	// search 为 true 时思考之后的事件推迟到搜索块之后写出，流式请求只在客户端声明 web_search 工具时为 true，全局搜索与搜索型号的正文实时写出、搜索块写在其后
+	// search 为 true 时将思考之后的事件暂存至 deferred，待搜索块就绪后再按序写出
+	// 流式请求仅在客户端声明 web_search 时置为 true；全局搜索与搜索型号的正文实时写出，搜索块附在其后
 	search bool
 	// deferred 是等待搜索块写出的事件
 	deferred []aistudio.Event
@@ -1341,7 +1470,6 @@ type anthropicStreamWriter struct {
 	source    int
 }
 
-// streamAnthropic 写出流式事件
 func (s *server) streamAnthropic(r *http.Request, writer *anthropicStreamWriter, events eventStream) {
 	result, err := collectStreamEvents(r.Context(), events, writer.live, false)
 	if err != nil {
@@ -1380,6 +1508,22 @@ func (writer *anthropicStreamWriter) start() error {
 	return writer.send("content_block_stop", map[string]any{"type": "content_block_stop", "index": 0})
 }
 
+// sendDelta 复用 sseScratch 写出 text_delta 或 thinking_delta 的 SSE 帧，非流式收集直接写入 builder
+func (writer *anthropicStreamWriter) sendDelta(kind, field, text string) error {
+	if writer.sseOut != nil {
+		writer.sseScratch = appendAnthropicDeltaFrame(writer.sseScratch[:0], writer.blockIndex, kind, field, text)
+		return writeSSEFrame(writer.sseOut, writer.sseScratch)
+	}
+	if writer.collector != nil {
+		writer.collector.appendDelta(writer.blockIndex, kind, text)
+		return nil
+	}
+	return writer.send("content_block_delta", map[string]any{
+		"type": "content_block_delta", "index": writer.blockIndex,
+		"delta": map[string]any{"type": kind, field: text},
+	})
+}
+
 func (writer *anthropicStreamWriter) live(event aistudio.Event) error {
 	if writer.search && (len(writer.deferred) > 0 || event.Kind != aistudio.EventReasoning) {
 		writer.deferred = append(writer.deferred, event)
@@ -1393,10 +1537,7 @@ func (writer *anthropicStreamWriter) live(event aistudio.Event) error {
 		if err := writer.ensureBlock("text"); err != nil {
 			return err
 		}
-		return writer.send("content_block_delta", map[string]any{
-			"type": "content_block_delta", "index": writer.blockIndex,
-			"delta": map[string]any{"type": "text_delta", "text": event.Text},
-		})
+		return writer.sendDelta("text_delta", "text", event.Text)
 	case aistudio.EventReasoning:
 		if err := writer.ensureBlock("thinking"); err != nil {
 			return err
@@ -1407,10 +1548,7 @@ func (writer *anthropicStreamWriter) live(event aistudio.Event) error {
 		if writer.omitted || event.Text == "" {
 			return nil
 		}
-		return writer.send("content_block_delta", map[string]any{
-			"type": "content_block_delta", "index": writer.blockIndex,
-			"delta": map[string]any{"type": "thinking_delta", "thinking": event.Text},
-		})
+		return writer.sendDelta("thinking_delta", "thinking", event.Text)
 	case aistudio.EventThoughtSignature:
 		if writer.currentBlock == "text" || writer.currentBlock == anthropicCitedBlock {
 			return nil
@@ -1514,7 +1652,8 @@ func (writer *anthropicStreamWriter) live(event aistudio.Event) error {
 	return nil
 }
 
-// anthropicFetchContent 返回 web_fetch_tool_result 的 content：上游只给出网址与读取状态，读取成功为正文为空的 web_fetch_result，失败按读取状态给出错误码
+// anthropicFetchContent 构造 web_fetch_tool_result 的 content 字段
+// 上游仅返回网址与读取状态，成功时返回正文为空的 web_fetch_result，失败时映射为对应 error_code
 func anthropicFetchContent(page aistudio.URLMetadata) map[string]any {
 	code := "unavailable"
 	switch page.Status {
@@ -1553,7 +1692,8 @@ func (writer *anthropicStreamWriter) toolBlock(block map[string]any, input strin
 	return writer.closeBlock()
 }
 
-// anthropicMCPToolResult 把上游 MCP 工具结果投影为 mcp_tool_result 块：content 只含文本块，is_error 取自 call_tool_result_json 的 isError，无法解析时 content 为结果原文
+// anthropicMCPToolResult 将上游 MCP 工具结果投影为 mcp_tool_result 块
+// is_error 取自 call_tool_result_json 的 isError；content 仅保留 text 项，为空或无法解析时保留结果原文
 func anthropicMCPToolResult(step *aistudio.ServerToolStep) map[string]any {
 	block := map[string]any{"type": "mcp_tool_result", "tool_use_id": "mcptoolu_" + step.ID, "is_error": false, "content": string(step.Data)}
 	var response struct {
@@ -1657,7 +1797,8 @@ func (writer *anthropicStreamWriter) closeBlock() error {
 	return nil
 }
 
-// finishContent 写出推迟的事件，各查询的搜索工具块写在其搜索调用步骤之后，没有调用步骤的查询写在最前，被来源支撑的正文写成带 citations 的 text 块，再追加其余来源并关闭当前块，返回搜索次数
+// finishContent 排空 deferred 事件并关闭最后一个内容块，返回搜索次数
+// 无对应调用步骤的搜索块先于正文写出，其余紧跟各自搜索调用步骤之后；命中来源区间的正文写成带 citations 的 text 块，末尾追加其余来源
 func (writer *anthropicStreamWriter) finishContent(result *generationResult) (int, error) {
 	queries, searches := anthropicSearchBlocks(result.events, writer.searchKey)
 	if len(queries) > 0 {

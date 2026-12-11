@@ -13,7 +13,7 @@ import (
 // loginTimeout 是隔离登录从启动浏览器到导出认证状态的期限
 const loginTimeout = 30 * time.Minute
 
-// NativeLoginDriver 通过纯 Go WebDriver BiDi 完成隔离登录
+// NativeLoginDriver 通过纯 Go WebDriver BiDi 完成隔离登录与账户验证
 type NativeLoginDriver struct {
 	camoufox string
 }
@@ -21,7 +21,7 @@ type NativeLoginDriver struct {
 var _ IsolatedLoginDriver = (*NativeLoginDriver)(nil)
 var _ AccountVerifyDriver = (*NativeLoginDriver)(nil)
 
-// NewNativeLoginDriver 创建纯 Go Camoufox 登录驱动
+// NewNativeLoginDriver 将 camoufoxPath 归一为绝对路径后创建登录驱动
 func NewNativeLoginDriver(camoufoxPath string) (*NativeLoginDriver, error) {
 	absolute, err := filepath.Abs(camoufoxPath)
 	if err != nil {

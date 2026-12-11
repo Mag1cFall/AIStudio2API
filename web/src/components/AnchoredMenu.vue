@@ -30,7 +30,6 @@ function onInteractOutside(event: Event): void {
   else outside = true
 }
 
-// onCloseAutoFocus 以键盘或菜单项关闭时焦点回到触发按钮
 function onCloseAutoFocus(event: Event): void {
   event.preventDefault()
   if (!outside) props.anchor?.focus()

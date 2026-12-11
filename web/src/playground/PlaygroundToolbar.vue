@@ -32,7 +32,6 @@ const handset = useMediaQuery('(max-width: 768px)')
 const editing = ref(false)
 const confirmDelete = ref(false)
 
-// hasPrompt 表示对话已有内容或附件，标题可编辑
 const hasPrompt = computed(
   () =>
     session.turns.length > 0 ||
@@ -40,7 +39,6 @@ const hasPrompt = computed(
     session.id !== null ||
     session.settings.systemInstruction.trim() !== '',
 )
-// temporaryLabel 与官网一样在临时对话不可用时显示原因
 const temporaryLabel = computed(() =>
   isOmniModel(playground.currentModel.value)
     ? t('pg.temporaryOmni')
@@ -53,7 +51,6 @@ const title = computed(() =>
   hasPrompt.value ? session.title || t('pg.untitled') : t('nav.playground'),
 )
 
-// makeCopy 复制当前对话并打开副本
 async function makeCopy(): Promise<void> {
   try {
     const id = await playground.copyPrompt()
@@ -63,7 +60,6 @@ async function makeCopy(): Promise<void> {
   }
 }
 
-// removePrompt 删除当前对话并回到新对话
 async function removePrompt(): Promise<void> {
   confirmDelete.value = false
   try {

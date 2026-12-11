@@ -18,7 +18,6 @@ const text = defineModel<string>('text', { required: true })
 const props = defineProps<{ kind: 'schema' | 'functions' }>()
 const { t } = useI18n()
 
-// links 是说明文字中的链接
 const links = {
   schema: 'https://spec.openapis.org/oas/v3.0.3#schema',
   schemaDocs: 'https://ai.google.dev/gemini-api/docs/structured-output',
@@ -33,7 +32,6 @@ const saveError = ref('')
 const title = computed(() =>
   props.kind === 'schema' ? t('pg.structuredOutput') : t('pg.functionDeclarations'),
 )
-// description 把说明拆成文字与链接片段
 const description = computed(() => {
   const source = props.kind === 'schema' ? t('pg.schemaDescription') : t('pg.functionsDescription')
   return source.split(/(\{schema\}|\{docs\})/).map((part) => {
@@ -47,7 +45,6 @@ const description = computed(() => {
   })
 })
 
-// parseError 返回代码编辑器中的草稿不是有效 schema 或函数声明数组时的说明
 const parseError = computed(() => {
   if (mode.value === 'visual') return visualError.value
   try {
@@ -59,12 +56,10 @@ const parseError = computed(() => {
   }
 })
 
-// visualText 把可视化编辑结果写为文本，函数声明缺少名称或描述时抛出说明
 function visualText(): string {
   return props.kind === 'schema' ? draft.value : functionsText(functions.value)
 }
 
-// enterVisual 切到可视化编辑器，草稿无法解析时留在代码编辑器
 function enterVisual(): void {
   try {
     if (props.kind === 'schema') parseSchema(draft.value)
@@ -76,7 +71,6 @@ function enterVisual(): void {
   }
 }
 
-// switchMode 在代码与可视化编辑器之间切换并同步内容
 function switchMode(next: 'code' | 'visual'): void {
   if (next === mode.value) return
   saveError.value = ''
@@ -92,7 +86,6 @@ function switchMode(next: 'code' | 'visual'): void {
   }
 }
 
-// save 校验并保存编辑结果
 function save(): void {
   saveError.value = ''
   try {
@@ -115,7 +108,6 @@ function save(): void {
   open.value = false
 }
 
-// reset 清空编辑内容
 function reset(): void {
   draft.value = ''
   functions.value = []
@@ -123,7 +115,6 @@ function reset(): void {
   saveError.value = ''
 }
 
-// addFunction 添加一个空函数声明
 function addFunction(): void {
   functions.value.push({ name: '', description: '' })
 }

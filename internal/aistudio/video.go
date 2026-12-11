@@ -322,13 +322,12 @@ func AspectRatioLog(value string) (float64, bool) {
 	return math.Log(width) - math.Log(height), true
 }
 
-// videoDurationSeconds 解析视频时长选项的秒数
 func videoDurationSeconds(value string) (float64, bool) {
 	seconds, err := strconv.Atoi(strings.TrimSpace(value))
 	return float64(seconds), err == nil
 }
 
-// videoResolutionHeight 返回 720p、4k 等视频分辨率的像素高度
+// videoResolutionHeight 返回 720p、4k 等视频分辨率的像素高度（k 后缀按 540 像素折算，如 4k=2160）
 func videoResolutionHeight(value string) (float64, bool) {
 	value = strings.ToLower(strings.TrimSpace(value))
 	scale := 0

@@ -38,55 +38,46 @@ const { loadVoices } = useCustomVoices()
 const voiceSpeaker = ref(0)
 const blockCards = ref<InstanceType<typeof SpeechBlockCard>[]>([])
 const zero = computed(() => state.blocks.length === 0)
-// templates 与 voices 是当前界面语言的示例对话与示例声音
 const templates = computed(speechTemplates)
 const voices = computed(speechVoices)
 
-// sampleIcon 返回试听按钮在加载、播放与停止时的图标
 function sampleIcon(url: string): 'spinner' | 'stop' | 'play' {
   if (loadingSample.value === url) return 'spinner'
   return playingSample.value === url ? 'stop' : 'play'
 }
 
-// openCreate 打开新建声音对话框
 function openCreate(start: VoiceDialogStart): void {
   stopSample()
   createStart.value = start
   createOpen.value = true
 }
 
-// useVoice 以新建的声音打开空白对话并聚焦第一段台词
 function useVoice(id: string): void {
   speech.useVoice(id)
   void nextTick(() => blockCards.value[0]!.focus())
 }
 
-// openVoice 打开说话人的音色库
 function openVoice(speaker: number): void {
   voiceSpeaker.value = speaker
   voiceOpen.value = true
 }
 
-// newDialog 打开空白对话并聚焦第一段台词
 function newDialog(): void {
   stopSample()
   speech.newDialog()
   void nextTick(() => blockCards.value[0]!.focus())
 }
 
-// useTemplate 载入官网示例对话
 function useTemplate(template: SpeechTemplate): void {
   stopSample()
   speech.useTemplate(template)
 }
 
-// addBlock 加入一段台词并聚焦
 function addBlock(): void {
   speech.addBlock()
   void nextTick(() => blockCards.value.at(-1)!.focus())
 }
 
-// onBlockKeydown 按提交键运行
 function onBlockKeydown(event: KeyboardEvent): void {
   if (submits(event)) {
     event.preventDefault()
@@ -94,7 +85,6 @@ function onBlockKeydown(event: KeyboardEvent): void {
   }
 }
 
-// code 按语言生成当前台词与设置的语音示例代码
 function code(language: MediaCodeLanguage): string {
   return speechCode(language, {
     baseURL: window.location.origin,

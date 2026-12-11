@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/waa/prooftime"
@@ -30,13 +31,11 @@ const promptReadyExpression = `(() => {` + pageDOMHelpers + `
   return Boolean(uniqueVisible('ms-prompt-box textarea', '提示词输入框'));
 })()`
 
-// workerPageReadyExpression 等待输入框出现或页面跳转到登录入口
 const workerPageReadyExpression = `(location.hostname === 'accounts.google.com' || ` + promptReadyExpression + `)`
 
 // loggingContextReadyExpression 检查官网页面已收到 GetLoggingContext 响应，此后页面 RPC 才带 x-goog-ext-519733851-bin
 const loggingContextReadyExpression = `performance.getEntriesByType('resource').some(entry => entry.name.endsWith('/GetLoggingContext'))`
 
-// normalizePromptNewlines 把 CRLF/CR 统一成 LF
 func normalizePromptNewlines(value string) string {
 	return strings.ReplaceAll(strings.ReplaceAll(value, "\r\n", "\n"), "\r", "\n")
 }
@@ -46,7 +45,8 @@ func normalizePromptForPaste(value string) string {
 	return normalizePromptNewlines(strings.ReplaceAll(value, "\x00", ""))
 }
 
-// fillPromptStatements 向当前可见提示框写入参数 prompt，只通过原生 value setter 同步值、不派发非可信合成输入事件，textarea 为该输入框，setValue 为 value 的原生 setter，synced 表示页面值与 prompt 相同
+// fillPromptStatements 仅经原生 HTMLTextAreaElement.value setter 同步可见提示框，不派发合成输入事件
+// 向后续语句暴露 textarea、setValue 与 synced（页面值是否与 prompt 一致）
 const fillPromptStatements = pageDOMHelpers + `
   const textarea = uniqueVisible('ms-prompt-box textarea', '提示词输入框');
   if (!textarea) throw new Error('提示词输入框不存在');
@@ -55,7 +55,9 @@ const fillPromptStatements = pageDOMHelpers + `
   const synced = textarea.value === prompt;
 `
 
-// proofTimingFunction 是在调用官网高层 proof 函数之前开始计时的函数声明：参数为官网 WAA service，service 自身与其 VM 管理对象上的初始化与到期重建 Promise 每完成一个记下一次时刻，先于官网函数对同一 Promise 的等待；返回的函数给出等待初始化与重建、生成 proof 的毫秒数
+// proofTimingFunction 在调用官网高层 proof 函数前挂载计时器，区分等待初始化/重建与实际计算耗时
+// 监听 WAA service 及其 VM 管理对象上所有待决 Promise 的完成时刻，先于官网函数对同一 Promise 的等待记录分界点
+// 返回的无参函数给出 {refresh, compute} 毫秒数
 const proofTimingFunction = `service => {
   const started = performance.now();
   let refreshed = started;
@@ -84,7 +86,8 @@ func (timing pageProofTiming) observe(ctx context.Context, started time.Time) {
 	prooftime.Observe(ctx, prooftime.Interaction, time.Since(started)-refresh-compute)
 }
 
-// proofFunction 写入提示词后以保存的官方 WAA service 为 digest 调用官网 snapshot 函数，返回 proof 与 pageProofTiming 分项的 JSON，之后清空输入框（不派发非可信合成输入事件）；页面值与提示词不同时不调用 snapshot，返回 null
+// proofFunction 写入提示词并调用官网 snapshot(digest)，返回 {proof, refresh, compute} JSON 后清空输入框
+// 写入与清空均不派发合成输入事件；页面值与 prompt 不一致时跳过 snapshot 并返回 null
 const proofFunction = `async (page, prompt, digest) => {
   if (!page.service) throw new Error('官方 WAA service 尚未就绪');` + fillPromptStatements + `  try {
     if (!synced) return null;
@@ -113,17 +116,15 @@ const pastePauseArmFunction = `page => {
   return true;
 }`
 
-// pastePauseReleaseFunction 取消未触发的剪贴板 Pause 键拦截，避免残留状态
 const pastePauseReleaseFunction = `page => {
   page?.pause?.release();
 }`
 
-// pause 返回让 Firefox 派发的两组事件相隔 interval 毫秒的 BiDi 停顿动作
 func pause(interval float64) map[string]any {
 	return map[string]any{"type": "pause", "duration": int(math.Round(interval))}
 }
 
-// pasteKeyActions 返回按账户节奏在官网输入框按 Ctrl+V 的可信键盘动作：按下 Control 与 V，按住后依次抬起；shift 为真时在 Control 之后按下 Shift、抬起 V 之后抬起 Shift，以 Ctrl+Shift+V 粘贴
+// pasteKeyActions 按账户节奏生成 Ctrl+V（shift 为真时为 Ctrl+Shift+V）的可信键盘动作，\uE009=Ctrl、\uE008=Shift
 func pasteKeyActions(account rhythm.Rhythm, shift bool) []map[string]any {
 	if !shift {
 		return []map[string]any{
@@ -143,10 +144,10 @@ func pasteKeyActions(account rhythm.Rhythm, shift bool) []map[string]any {
 	}
 }
 
-// pasteLinkPattern 匹配官网提示词输入框按 Ctrl+V 粘贴时取出为附件的 Google 文档与云端硬盘、YouTube 与 Figma 链接（官网对 YouTube 链接不要求协议头）；按住 Shift 粘贴时页面不取出
+// pasteLinkPattern 匹配官网输入框按 Ctrl+V 时会自动提取为附件的链接（Google Docs/Drive、YouTube、Figma）
+// 官网对 YouTube 链接不要求协议头；改按 Ctrl+Shift+V 粘贴可避免提取为附件
 var pasteLinkPattern = regexp.MustCompile(`(?i)(?:docs\.google\.com|drive\.google\.com|youtube(?:-nocookie)?\.com|youtu\.be|figma\.com)/`)
 
-// promptValueFunction 返回可见提示框的当前值
 const promptValueFunction = `() => {` + pageDOMHelpers + `
   const textarea = uniqueVisible('ms-prompt-box textarea', '提示词输入框');
   if (!textarea) throw new Error('提示词输入框不存在');
@@ -156,7 +157,10 @@ const promptValueFunction = `() => {` + pageDOMHelpers + `
 // clipboardSandbox 是写入剪贴板使用的独立 BiDi sandbox，避免带用户激活的调用污染主世界激活态
 const clipboardSandbox = "aistudio2api-clipboard"
 
-// writeClipboard 在独立 sandbox 中把 text 写入剪贴板：先不带 userActivation 直接写入（已有瞬时激活时单次完成），瞬时激活过期报 NotAllowedError 时优先借早期捕获零泄露 Pause 键刷新激活，未装 preload 的页面再回退至 sandbox userActivation
+// writeClipboard 在独立 sandbox 中写入剪贴板，按以下顺序获取瞬时用户激活：
+//  1. 不带 userActivation 直接写入（已有瞬时激活时单次完成）
+//  2. 遇 NotAllowedError 时优先借早期捕获的 Pause 键刷新激活并重试
+//  3. 未装 preload 或仍被拒时回退至 sandbox userActivation
 func writeClipboard(ctx context.Context, client *bidiClient, contextID, text string) error {
 	writeOnce := func(activate bool) (string, error) {
 		params := map[string]any{"sandbox": clipboardSandbox}
@@ -214,15 +218,29 @@ func writeClipboard(ctx context.Context, client *bidiClient, contextID, text str
 	return fmt.Errorf("%s", status)
 }
 
-// pasteText 在独立 sandbox 中把 text 写入剪贴板，再以可信键盘按 Ctrl+V 粘贴到有焦点的输入框，shift 为真时按 Ctrl+Shift+V
+// headedClipboardMu 在有头模式下跨全进程串行化“写系统剪贴板加 Ctrl+V”临界区，避免多个独立浏览器窗口同时覆盖系统剪贴板
+var headedClipboardMu sync.Mutex
+
 func pasteText(ctx context.Context, client *bidiClient, contextID, text string, shift bool) error {
+	step := client.rhythmFor(contextID).Sample()
+	if step.PasteLead > 0 {
+		if err := waitContext(ctx, time.Duration(math.Round(step.PasteLead))*time.Millisecond); err != nil {
+			return err
+		}
+	}
+	if client.headed {
+		headedClipboardMu.Lock()
+		defer headedClipboardMu.Unlock()
+	} else {
+		client.actionsMu.Lock()
+		defer client.actionsMu.Unlock()
+	}
 	if err := writeClipboard(ctx, client, contextID, text); err != nil {
 		return fmt.Errorf("写入剪贴板: %w", err)
 	}
-	return pressKeys(ctx, client, contextID, pasteKeyActionsWithLead(client.rhythm.Sample(), shift))
+	return pressKeys(ctx, client, contextID, pasteKeyActions(step, shift))
 }
 
-// pressKeys 以可信键盘依次执行 actions
 func pressKeys(ctx context.Context, client *bidiClient, contextID string, actions []map[string]any) error {
 	_, err := client.command(ctx, "input.performActions", map[string]any{
 		"context": contextID,
@@ -231,7 +249,7 @@ func pressKeys(ctx context.Context, client *bidiClient, contextID string, action
 	return err
 }
 
-// pastePrompt 把按 Firefox 剪贴板粘贴规则规范化的提示词写入剪贴板，再以可信键盘按 Ctrl+V 粘贴到有焦点的官网提示框，提示词含页面会取出为附件的链接时按 Ctrl+Shift+V，页面值与之不同时返回错误
+// pastePrompt 规范化并粘贴提示词到已聚焦的官网提示框，命中附件链接时改用 Ctrl+Shift+V 并校验页面值一致
 func pastePrompt(ctx context.Context, client *bidiClient, contextID, prompt string) error {
 	prompt = normalizePromptForPaste(prompt)
 	if err := pasteText(ctx, client, contextID, prompt, pasteLinkPattern.MatchString(prompt)); err != nil {
@@ -247,7 +265,7 @@ func pastePrompt(ctx context.Context, client *bidiClient, contextID, prompt stri
 	return nil
 }
 
-// runStateFunction 是等页面执行完已排队的任务后读取官网 Run 按钮状态的函数声明，页面忙于处理时随之等待；参数为 Worker 页面对象与界面运行的请求 ID，返回 runState 的 JSON
+// runStateFunction 先经 setTimeout 让出宏任务等待页面排空已排队任务，再采集官网 Run 按钮、遮挡与弹窗状态 JSON
 const runStateFunction = `async (page, id) => {` + pageDOMHelpers + `
   await new Promise(resolve => setTimeout(resolve));
   const describe = node => (node?.getAttribute('aria-describedby') || '').split(' ').map(name => document.getElementById(name)?.textContent.trim()).filter(Boolean).join(' ');
@@ -289,7 +307,6 @@ type runState struct {
 	Prompt int `json:"prompt"`
 }
 
-// readRunState 读取页面空闲时官网 Run 按钮的状态，id 为界面运行的请求 ID
 func readRunState(ctx context.Context, client *bidiClient, contextID string, page pageHandle, id string) (runState, error) {
 	var state runState
 	value, err := client.callFunctionString(ctx, contextID, runStateFunction, page, id)
@@ -302,7 +319,6 @@ func readRunState(ctx context.Context, client *bidiClient, contextID string, pag
 	return state, nil
 }
 
-// reason 返回官网页面给出的 Run 按钮不可点或点击后没有运行的原因
 func (state runState) reason() string {
 	var parts []string
 	if !state.Found {
@@ -339,14 +355,12 @@ const generationRunningExpression = `(() => {` + pageDOMHelpers + `
 // promptFocusedExpression 检查输入框已获得焦点，官网新开对话后焦点在输入框中
 const promptFocusedExpression = `Boolean(document.activeElement && document.activeElement.matches('` + promptBoxSelector + `'))`
 
-// chatEmptyExpression 检查页面没有对话轮次
 const chatEmptyExpression = `document.querySelectorAll('ms-chat-turn').length === 0`
 
 // temporaryChatExpression 检查页面显示临时对话标识
 const temporaryChatExpression = `[...document.querySelectorAll('ms-incognito-mode-indicator')].some(node => node.checkVisibility({visibilityProperty: true}))`
 
 const (
-	// promptBoxSelector 是提示词输入框
 	promptBoxSelector = "ms-prompt-box textarea"
 	// runButtonSelector 是生成前显示 Run、生成中显示 Stop 的按钮
 	runButtonSelector = "ms-run-button button"
@@ -355,12 +369,12 @@ const (
 	// discardButtonSelector 是 New chat 确认弹窗中丢弃当前对话的按钮
 	discardButtonSelector = `ms-confirm-clear-dialog mat-dialog-actions button:not([variant="borderless"]), ms-confirm-clear-dialog button[cdkfocusinitial]`
 	// lastTurnSelector 是最后一个对话轮次，指针悬停其上时显示 Rerun 按钮
-	lastTurnSelector = "ms-chat-turn:last-of-type"
-	// rerunButtonSelector 是最后一个对话轮次的 Rerun 按钮
+	lastTurnSelector    = "ms-chat-turn:last-of-type"
 	rerunButtonSelector = `ms-chat-turn:last-of-type button[name="rerun-button"], ms-chat-turn:last-of-type button.rerun-button, ms-chat-turn:last-of-type button[aria-label^="Rerun" i], ms-chat-turn:last-of-type button[aria-label="Run the prompt" i]`
 )
 
-// pointerTargetFunction 把 selector 匹配且文字或 aria-label 匹配 pattern 的第一个可见元素滚动到视口内，返回其在视口内可见边界框与视口尺寸的 JSON；传入 checkX/checkY 时一并检查该点是否仍落在该元素可见矩形内且命中该元素，没有时返回空字符串
+// pointerTargetFunction 查找首个可见且文本/aria-label 匹配 pattern 的元素，滚入视口并返回可见边界框与视口尺寸 JSON
+// 传入 checkX/checkY 时同时校验该点是否仍命中元素可见矩形（elementFromPoint），无匹配时返回空串
 const pointerTargetFunction = `(selector, pattern, checkX, checkY) => {
   const expression = new RegExp(pattern, 'i');
   const item = [...document.querySelectorAll(selector)].find(node => node.checkVisibility({visibilityProperty: true}) && expression.test((node.innerText || node.getAttribute('aria-label') || '').trim()));
@@ -392,7 +406,8 @@ func (client *bidiClient) pointer(ctx context.Context, contextID, selector, patt
 	return client.pointerAction(ctx, contextID, selector, pattern, click, false, move)
 }
 
-// clickHovered 在指针当前位置仍命中目标元素可见矩形时直接原地按下抬起，不重抽落点也不发送 pointerMove；若目标移位或指针已不在元素内，则按 fallbackMove 毫秒沿自然微弧移动后再点击
+// clickHovered 在当前指针仍命中目标可见矩形时直接原地点击，不发送 pointerMove
+// 若目标移位或指针已离开元素，则按 fallbackMove 毫秒沿微弧移动后再点击
 func (client *bidiClient) clickHovered(ctx context.Context, contextID, selector, pattern string, fallbackMove int) (bool, error) {
 	return client.pointerAction(ctx, contextID, selector, pattern, true, true, fallbackMove)
 }
@@ -408,7 +423,6 @@ type pointerRect struct {
 	Hit    bool    `json:"hit"`
 }
 
-// pointerAction 查找目标可见元素并执行指针移动与点击；inPlaceIfHovered 为真且上次落点仍命中该元素时跳过移动原地点击
 func (client *bidiClient) pointerAction(ctx context.Context, contextID, selector, pattern string, click, inPlaceIfHovered bool, move int) (bool, error) {
 	prev, hasPrev := client.lastPointer(contextID)
 	var located string
@@ -428,7 +442,6 @@ func (client *bidiClient) pointerAction(ctx context.Context, contextID, selector
 	return true, client.pointerToRect(ctx, contextID, target, click, inPlaceIfHovered, move)
 }
 
-// pointerToRect 按已知可见矩形执行指针移动与可选点击，不向页面 DOM 写入临时标记属性
 func (client *bidiClient) pointerToRect(ctx context.Context, contextID string, target pointerRect, click, inPlaceIfHovered bool, move int) error {
 	prev, hasPrev := client.lastPointer(contextID)
 	var actions []map[string]any
@@ -439,12 +452,13 @@ func (client *bidiClient) pointerToRect(ctx context.Context, contextID string, t
 		if !hasPrev {
 			startX, startY = initialPointerPosition(target.VW, target.VH)
 		}
-		x, y = sampledLandingPoint(target.Left, target.Top, target.Width, target.Height, client.pointerStyle)
-		actions = curvedMoveActionsWithStyle(startX, startY, x, y, move, target.VW-1, target.VH-1, client.pointerStyle)
+		style := client.pointerStyleFor(contextID)
+		x, y = sampledLandingPoint(target.Left, target.Top, target.Width, target.Height, style)
+		actions = curvedMoveActionsWithStyle(startX, startY, x, y, move, target.VW-1, target.VH-1, style)
 		moved = true
 	}
 	if click {
-		step := client.rhythm.Sample()
+		step := client.rhythmFor(contextID).Sample()
 		actions = append(actions, pause(step.Press), map[string]any{"type": "pointerDown", "button": 0}, pause(step.Hold), map[string]any{"type": "pointerUp", "button": 0})
 	}
 	_, err := client.command(ctx, "input.performActions", map[string]any{
@@ -457,7 +471,8 @@ func (client *bidiClient) pointerToRect(ctx context.Context, contextID string, t
 	return err
 }
 
-// dismissOverlaysExpression 返回当前可见且可交互的官网已知启动弹层按钮选择器列表：G1 欢迎对话框、引导浏览浮层与 Cookie 提示条，提示条有拒绝按钮时拒绝，只有确认按钮时确认
+// dismissOverlaysExpression 返回当前可见且可交互的官网已知启动弹层按钮选择器列表
+// 覆盖 G1 欢迎对话框、引导浏览浮层与 Cookie 提示条（有拒绝按钮时优先拒绝，只有确认按钮时确认）
 const dismissOverlaysExpression = `(() => {` + pageDOMHelpers + `
   const selectors = [
     'ms-g1-welcome-dialog button',
@@ -475,7 +490,6 @@ const dismissOverlaysExpression = `(() => {` + pageDOMHelpers + `
   return JSON.stringify(targets);
 })()`
 
-// findKnownOverlays 查找官网已知启动弹层中当前可见且可点的按钮选择器
 func findKnownOverlays(ctx context.Context, client *bidiClient, contextID string) ([]string, error) {
 	raw, err := client.evaluateString(ctx, contextID, dismissOverlaysExpression)
 	if err != nil {
@@ -488,7 +502,6 @@ func findKnownOverlays(ctx context.Context, client *bidiClient, contextID string
 	return selectors, nil
 }
 
-// dismissKnownOverlays 以可信指针点击关闭官网已知启动弹层，返回点击的按钮数
 func dismissKnownOverlays(ctx context.Context, client *bidiClient, contextID string) (int, error) {
 	selectors, err := findKnownOverlays(ctx, client, contextID)
 	if err != nil {

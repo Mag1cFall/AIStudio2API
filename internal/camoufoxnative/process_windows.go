@@ -22,7 +22,7 @@ var (
 	browserJobAccess = uint32(windows.PROCESS_SET_QUOTA | windows.PROCESS_TERMINATE | windows.PROCESS_SUSPEND_RESUME)
 )
 
-// configureBrowserProcess 将 Camoufox 隔离到独立 Windows 进程组并挂起启动
+// configureBrowserProcess 以挂起态启动 Camoufox，确保 attachBrowserProcess 在子进程派生前将其纳入 Job
 func configureBrowserProcess(command *exec.Cmd, headless bool) {
 	attributes := &syscall.SysProcAttr{CreationFlags: windows.CREATE_NEW_PROCESS_GROUP | windows.CREATE_SUSPENDED}
 	if headless {
@@ -57,7 +57,7 @@ func serviceBrowserJob() (windows.Handle, error) {
 // browserTree 是只含一个 Camoufox 及其全部子孙进程的嵌套 Job
 type browserTree windows.Handle
 
-// jobAccountingInformation 是 JOBOBJECT_BASIC_ACCOUNTING_INFORMATION
+// jobAccountingInformation 对应 Win32 JOBOBJECT_BASIC_ACCOUNTING_INFORMATION 布局
 type jobAccountingInformation struct {
 	TotalUserTime             int64
 	TotalKernelTime           int64
@@ -98,7 +98,33 @@ func attachBrowserProcess(command *exec.Cmd) (browserTree, error) {
 	return browserTree(tree), nil
 }
 
-// terminateBrowserProcess 结束 Camoufox 嵌套 Job 中的全部进程并等待它们退出
+// waitBrowserTreeExited 在主进程已自行退出后短暂等待嵌套 Job 内剩余子进程释放文件句柄，超时则终止进程树
+func waitBrowserTreeExited(ctx context.Context, process *browserProcess) error {
+	tree := windows.Handle(process.tree)
+	if tree == 0 {
+		return nil
+	}
+	for {
+		var info jobAccountingInformation
+		if err := windows.QueryInformationJobObject(
+			tree, windows.JobObjectBasicAccountingInformation, uintptr(unsafe.Pointer(&info)), uint32(unsafe.Sizeof(info)), nil,
+		); err != nil {
+			return fmt.Errorf("查询 Camoufox 进程树: %w", err)
+		}
+		if info.ActiveProcesses == 0 {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			termCtx, cancel := context.WithTimeout(context.Background(), browserProcessCloseTimeout)
+			defer cancel()
+			return terminateBrowserProcess(termCtx, process)
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+}
+
+// terminateBrowserProcess 终止嵌套 Job 并轮询至 ActiveProcesses 归零（TerminateJobObject 本身异步）
 func terminateBrowserProcess(ctx context.Context, process *browserProcess) error {
 	tree := windows.Handle(process.tree)
 	if err := windows.TerminateJobObject(tree, 1); err != nil {
@@ -122,12 +148,10 @@ func terminateBrowserProcess(ctx context.Context, process *browserProcess) error
 	}
 }
 
-// releaseBrowserTree 关闭嵌套 Job 句柄
 func releaseBrowserTree(tree browserTree) {
 	windows.CloseHandle(windows.Handle(tree))
 }
 
-// foreignUserPath 在 Windows 上恒为 false
 func foreignUserPath(string) bool {
 	return false
 }

@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
-	"crypto/sha256"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -21,6 +20,7 @@ import (
 	"github.com/Mag1cFall/AIStudio2API/internal/camoufoxnative"
 )
 
+// 与官网对齐的 Firefox 159 默认 UA 与编码头，见 docs/protocol.md「协议范围、入口与公共头」
 const (
 	publicDiscoveryUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:159.0) Gecko/20100101 Firefox/159.0"
 	defaultAcceptLanguage    = "en-US,en;q=0.9"
@@ -47,7 +47,6 @@ type ProtocolHeaderProvider interface {
 // ProtocolHeaderProviderFunc 将函数适配为 ProtocolHeaderProvider
 type ProtocolHeaderProviderFunc func(context.Context, string) (http.Header, error)
 
-// ProtocolHeaders 调用动态公共头函数
 func (f ProtocolHeaderProviderFunc) ProtocolHeaders(ctx context.Context, accountID string) (http.Header, error) {
 	return f(ctx, accountID)
 }
@@ -66,7 +65,11 @@ type accountHTTPClient struct {
 	client   *http.Client
 }
 
-// MakerSuiteHTTPTransport 使用账户固定出口发送普通 RPC
+// MakerSuiteHTTPTransport 使用账户固定出口发送普通 MakerSuite RPC，可跨 goroutine 并发使用
+// 锁归属（各锁彼此独立、不嵌套）：
+// - clientsMu：clients 与 accountClients（按代理/账户隔离的 HTTP 客户端）
+// - driveMu：driveDiscovered 与 driveStarting；gapiFpMu：gapiFp
+// - globalProxy 经 atomic.Pointer 无锁读写
 type MakerSuiteHTTPTransport struct {
 	pool           *AccountPool
 	signer         *Signer
@@ -105,7 +108,8 @@ type flightAccountContextKey struct{}
 type flightPageContextKey struct{}
 type accountSelectionObserverContextKey struct{}
 
-// contextWithFlightAccount 剥离单个请求的账户租约并注入共享内部调用使用的只读账户指针，避免取消方扣住并发槽位；该租约此刻已持有页面时同时注入这个页面，共享调用由发起请求的页面发出
+// contextWithFlightAccount 剥离单请求租约并注入只读账户指针，供共享内部调用在取消方退出后继续执行
+// 若该租约此刻已持有 WAA 页面，一并注入页面以复用发起请求的页面发出共享调用
 func contextWithFlightAccount(ctx context.Context, account *Account) context.Context {
 	stripped := contextWithoutAccountLease{Context: ctx}
 	if account == nil {
@@ -134,7 +138,6 @@ func flightPageFromContext(ctx context.Context) (workerRuntime, bool) {
 	return page, ok
 }
 
-// residentCatalogContextKey 是 context 中要求账户目录读取在常驻 Worker 的页面上进行的键
 type residentCatalogContextKey struct{}
 
 // ContextWithResidentCatalog 返回要求账户目录读取在常驻 Worker 的页面上进行、不临时载入页面的 ctx
@@ -153,7 +156,7 @@ func ContextWithAccountLease(ctx context.Context, lease *AccountLease) context.C
 	return context.WithValue(ctx, accountLeaseContextKey{}, lease)
 }
 
-// AccountLeaseFromContext 返回当前请求唯一的账户租约
+// AccountLeaseFromContext 返回当前请求上下文携带的账户租约（缺失或账户为空时返回 false）
 func AccountLeaseFromContext(ctx context.Context) (*AccountLease, bool) {
 	lease, ok := ctx.Value(accountLeaseContextKey{}).(*AccountLease)
 	return lease, ok && lease != nil && lease.Account() != nil
@@ -170,7 +173,7 @@ func observeAccountSelection(ctx context.Context, lease *AccountLease) {
 	}
 }
 
-// NewMakerSuiteHTTPTransport 创建普通 MakerSuite RPC 传输
+// NewMakerSuiteHTTPTransport 初始化普通 MakerSuite 传输并校验 GlobalProxy 可建立客户端
 func NewMakerSuiteHTTPTransport(options HTTPTransportOptions) (*MakerSuiteHTTPTransport, error) {
 	signer := options.Signer
 	if signer == nil {
@@ -221,7 +224,7 @@ func sendHTTP(client *http.Client, request *http.Request) (*http.Response, error
 	return response, err
 }
 
-// DiscoverPublicHeaders 从 AI Studio 首页读取普通 RPC 所需的公开头
+// DiscoverPublicHeaders 从 AI Studio 首页提取 WIu0Nc 等公开头，见 docs/protocol.md「协议范围、入口与公共头」
 func DiscoverPublicHeaders(ctx context.Context, client *http.Client) (http.Header, error) {
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, aiStudioOrigin+"/", nil)
 	if err != nil {
@@ -288,7 +291,8 @@ func NewProxyHTTPClient(proxyURL string) (*http.Client, error) {
 	return &http.Client{Transport: roundTripper}, nil
 }
 
-// UploadAssistantFile 以账户身份按官网对话面板的 /_/upload 可续传协议上传附件，返回上传路径
+// UploadAssistantFile 按官网对话面板的 /_/upload 可续传协议上传附件并返回上传路径
+// 两阶段协议（start → upload, finalize）见 docs/build.md「附件上传」
 func (t *MakerSuiteHTTPTransport) UploadAssistantFile(ctx context.Context, accountID string, blob Blob) (string, error) {
 	lease, owned, err := resolveAccountLease(ctx, t.pool, AccountSelection{AccountID: accountID})
 	if err != nil {
@@ -306,7 +310,8 @@ func (t *MakerSuiteHTTPTransport) UploadAssistantFile(ctx context.Context, accou
 	if err != nil {
 		return "", err
 	}
-	digest := sha256.Sum256(blob.Data)
+	rawData := blob.Bytes()
+	digest := blob.SHA256()
 	hash := "sha256=" + base64.StdEncoding.EncodeToString(digest[:])
 	send := func(address string, header http.Header, body []byte) (http.Header, []byte, error) {
 		state, err := lease.ReloadStorageState()
@@ -356,7 +361,7 @@ func (t *MakerSuiteHTTPTransport) UploadAssistantFile(ctx context.Context, accou
 	}
 	header, _, err := send(aiStudioOrigin+"/_/upload", http.Header{
 		"Content-Type":                        {"application/x-www-form-urlencoded;charset=utf-8"},
-		"X-Goog-Upload-Header-Content-Length": {strconv.Itoa(len(blob.Data))},
+		"X-Goog-Upload-Header-Content-Length": {strconv.Itoa(len(rawData))},
 		"X-Goog-Upload-Header-Content-Type":   {blob.MIME},
 		"X-Goog-Hash":                         {hash},
 		"X-Goog-Upload-Protocol":              {"resumable"},
@@ -374,7 +379,7 @@ func (t *MakerSuiteHTTPTransport) UploadAssistantFile(ctx context.Context, accou
 		"X-Goog-Hash":           {hash},
 		"X-Goog-Upload-Command": {"upload, finalize"},
 		"X-Goog-Upload-Offset":  {"0"},
-	}, blob.Data)
+	}, rawData)
 	if err != nil {
 		return "", err
 	}
@@ -385,7 +390,8 @@ func (t *MakerSuiteHTTPTransport) UploadAssistantFile(ctx context.Context, accou
 	return path, nil
 }
 
-// Do 发送普通 MakerSuite RPC 并让响应 body 持有租约，账户有 WAA Worker 时 pageIssuedRPCs 中的方法与 issuedByPage 上下文中的请求由页面发出
+// Do 发送普通 MakerSuite RPC 并由响应 Body 持有账户租约直到读完或关闭
+// 账户存在 WAA Worker 时，pageIssuedRPCs 与页面上下文标记的请求改经页面发出
 func (t *MakerSuiteHTTPTransport) Do(ctx context.Context, rpc RPCRequest) (*RPCResponse, error) {
 	var lease *AccountLease
 	var owned bool
@@ -431,9 +437,21 @@ func (t *MakerSuiteHTTPTransport) Do(ctx context.Context, rpc RPCRequest) (*RPCR
 	if err != nil {
 		return nil, releaseOnError(err)
 	}
-	request, err := http.NewRequestWithContext(ctx, http.MethodPost, rpc.URL, bytes.NewReader(rpc.Body))
+	var reqBody io.Reader
+	var pb protectedBody
+	if len(rpc.BodyParts) > 0 {
+		pb = protectedBody{parts: rpc.BodyParts}
+		reqBody = pb.Reader()
+	} else {
+		reqBody = bytes.NewReader(rpc.Body)
+	}
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, rpc.URL, reqBody)
 	if err != nil {
 		return nil, releaseOnError(fmt.Errorf("创建 MakerSuite %s 请求: %w", rpc.Method, err))
+	}
+	if len(rpc.BodyParts) > 0 {
+		request.ContentLength = int64(pb.Len())
+		request.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(pb.Reader()), nil }
 	}
 	request.Header = headers
 	client, err := t.clientForAccount(account)
@@ -544,7 +562,8 @@ func (t *MakerSuiteHTTPTransport) InvalidateAccountDrive(accountID string) {
 	t.gapiFpMu.Unlock()
 }
 
-// PrewarmDriveUpload 在后台同时预拨 content.googleapis.com 与 clients6.google.com 的匿名连接（供预检）与凭据连接（供上传与 discovery），隐藏首次冷上传的 TLS 握手耗时
+// PrewarmDriveUpload 后台预拨 content.googleapis.com 与 clients6.google.com 的匿名及凭据连接
+// 匿名连接供 CORS 预检，凭据连接供上传与 discovery，降低首次冷上传的 TLS 握手延迟
 func (t *MakerSuiteHTTPTransport) PrewarmDriveUpload(ctx context.Context, accountID string) {
 	var account *Account
 	if lease, ok := AccountLeaseFromContext(ctx); ok && lease.Account() != nil && lease.Account().ID == accountID {
@@ -679,7 +698,8 @@ func buildProtocolHeaders(
 // CooldownQueueLimit 为全部候选账户冷却时一个请求排队等待恢复的累计上限，覆盖分钟限额窗口
 const CooldownQueueLimit = time.Minute
 
-// QueuedCoolingError 返回全部候选账户冷却时的排队结果：最早恢复的冷却在已排队 queued 之后的上限内、不晚于 ctx 的期限且不是权限拒绝冷却时为 nil，否则为 AllCoolingError
+// QueuedCoolingError 判断全部候选账户冷却时是否继续排队：返回 nil 表示可等待，否则返回 AllCoolingError
+// 仅当最早恢复时刻在剩余排队额度（CooldownQueueLimit - queued）与 ctx 期限内、且非权限拒绝冷却时允许等待
 func QueuedCoolingError(ctx context.Context, modelID string, cooldown CooldownState, queued time.Duration) error {
 	deadline, bounded := ctx.Deadline()
 	if time.Until(cooldown.Until) <= CooldownQueueLimit-queued && !(bounded && cooldown.Until.After(deadline)) &&
@@ -697,7 +717,8 @@ func resourceOwnerError(resourceID, owner, accountID string) error {
 // queueRecheck 是排队取得租约时重新判断候选账户是否全部冷却的间隔
 const queueRecheck = time.Second
 
-// acquireQueuedLease 与 resolveAccountLease 一样取得租约，每隔 queueRecheck 重新判断候选账户，全部冷却时累计排队时间，超过 QueuedCoolingError 的上限时返回它的错误
+// acquireQueuedLease 类似 resolveAccountLease 取得租约，每间隔 queueRecheck 重评候选账户状态
+// 全部候选处于冷却时累计排队时长，超出 QueuedCoolingError 允许上限时返回 AllCoolingError
 func acquireQueuedLease(ctx context.Context, pool *AccountPool, selection AccountSelection) (*AccountLease, bool, error) {
 	if _, ok := AccountLeaseFromContext(ctx); ok {
 		return resolveAccountLease(ctx, pool, selection)
@@ -803,6 +824,7 @@ func validateLeaseSelection(lease *AccountLease, selection AccountSelection) err
 	return nil
 }
 
+// leaseResponseBody 包装上游响应体，在读到 EOF 或 Close 时通过 once 恰好释放一次账户租约
 type leaseResponseBody struct {
 	body      io.ReadCloser
 	finish    func() error

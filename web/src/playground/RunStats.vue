@@ -1,23 +1,50 @@
 <script setup lang="ts">
 import { HoverCardContent, HoverCardPortal, HoverCardRoot, HoverCardTrigger } from 'reka-ui'
 import { computed } from 'vue'
-import { useI18n } from '@/i18n'
+import { useI18n, type TranslationKey } from '@/i18n'
 import { formatDuration } from './duration'
+import { computeRequestSpeed } from './speed'
 
 const props = defineProps<{
   duration: number
   latency?: number | undefined
+  lastOutput?: number | undefined
   tokens?: number | undefined
+  thoughtTokens?: number | undefined
+  firstOutputTokens?: number | undefined
+  outputChunks?: number | undefined
+  reasoningChunks?: number | undefined
+  maxChunkGap?: number | undefined
+  toolCalls?: number | undefined
+  nonStream?: boolean | undefined
 }>()
 const { t, locale } = useI18n()
 
 const label = computed(() => formatDuration(props.duration / 1000))
-// tokensPerSecond 是首字之后每秒输出的 token 数
-const tokensPerSecond = computed(() =>
-  props.tokens !== undefined && props.latency !== undefined && props.duration > props.latency
-    ? props.tokens / ((props.duration - props.latency) / 1000)
-    : undefined,
-)
+// speed 与请求日志使用同一公式与异常警示判据
+const speed = computed(() => {
+  if (props.tokens === undefined) return {}
+  const reasoning = props.thoughtTokens ?? 0
+  return computeRequestSpeed({
+    durationMs: props.duration,
+    firstEventMs: props.latency,
+    lastOutputMs: props.lastOutput,
+    reasoningTokens: reasoning,
+    replyTokens: Math.max(0, props.tokens - reasoning),
+    firstOutputTokens: props.firstOutputTokens,
+    outputChunks: props.outputChunks,
+    reasoningChunks: props.reasoningChunks,
+    maxChunkGapMs: props.maxChunkGap,
+    toolCalls: props.toolCalls,
+    nonStream: props.nonStream,
+  })
+})
+const tokensPerSecond = computed(() => speed.value.tokensPerSecond)
+const speedTooltipText = computed(() => {
+  if (speed.value.warning) return t(`logs.speedWarn.${speed.value.warning}` as TranslationKey)
+  if (speed.value.note) return t(`logs.speedNote.${speed.value.note}` as TranslationKey)
+  return ''
+})
 // stats 与官网 ms-model-run-stats 一样，有首字时间或每秒 token 数时悬停耗时显示运行统计
 const stats = computed(() => props.latency !== undefined || tokensPerSecond.value !== undefined)
 const numberFormat = computed(() => new Intl.NumberFormat(locale.value))
@@ -46,7 +73,9 @@ const numberFormat = computed(() => new Intl.NumberFormat(locale.value))
             </li>
             <li v-if="tokensPerSecond !== undefined" class="stat-item">
               <span>{{ t('pg.tokensPerSecond') }}</span>
-              <span>{{ Math.round(tokensPerSecond * 10) / 10 }}</span>
+              <span v-tooltip="speedTooltipText" :class="{ 'stat-warn': Boolean(speed.warning) }">{{
+                Math.round(tokensPerSecond * 10) / 10
+              }}</span>
             </li>
             <li v-if="tokens !== undefined" class="stat-item">
               <span>{{ t('pg.outputTokens') }}</span>
@@ -106,5 +135,9 @@ const numberFormat = computed(() => new Intl.NumberFormat(locale.value))
   display: flex;
   justify-content: space-between;
   gap: 16px;
+}
+
+.model-run-stats .stat-warn {
+  color: var(--color-yellow-400);
 }
 </style>

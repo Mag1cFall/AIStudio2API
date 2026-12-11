@@ -85,12 +85,10 @@ function setSession(value: AdminSession): void {
   }
 }
 
-// expireSession 卸载控制台及其事件订阅
 function expireSession(): void {
   setSession({ enabled: true, authenticated: false, username: '' })
 }
 
-// loadSession 在加载管理数据前确认会话
 async function loadSession(request = api.session()): Promise<void> {
   error.value = ''
   try {
@@ -100,7 +98,7 @@ async function loadSession(request = api.session()): Promise<void> {
   }
 }
 
-// performLogout 提交等待中的账户删除并撤销当前会话
+// performLogout 须先提交撤销倒计时中的账户删除再撤销管理会话，避免登出后失去删除权限
 async function performLogout(): Promise<void> {
   try {
     await commitDelete()

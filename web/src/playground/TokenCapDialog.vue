@@ -8,34 +8,28 @@ const open = defineModel<boolean>('open', { required: true })
 const cap = defineModel<number | null>('cap', { required: true })
 const { t } = useI18n()
 
-// presets 是官网的常用上限
 const presets = [
   { label: '500K', value: 500_000 },
   { label: '750K', value: 750_000 },
   { label: '1000K', value: 1_000_000 },
 ]
-// draft 是对话框中尚未保存的上限
 const draft = ref<number | null>(null)
 watch(open, (value) => {
   if (value) draft.value = cap.value
 })
-// invalid 与官网一致，上限为空或不是正数时不能保存
 const invalid = computed(() => draft.value === null || draft.value <= 0)
 
-// save 保存上限并关闭对话框
 function save(): void {
   if (invalid.value) return
   cap.value = Math.round(draft.value!)
   open.value = false
 }
 
-// remove 去掉上限并关闭对话框
 function remove(): void {
   cap.value = null
   open.value = false
 }
 
-// input 把输入框内容换为上限，清空时为 null
 function input(event: Event): void {
   const value = (event.target as HTMLInputElement).value
   draft.value = value === '' ? null : Number(value)
@@ -107,7 +101,7 @@ function input(event: Event): void {
 </template>
 
 <style scoped>
-/* dialog-description、input-container、preset-chips-row 与 remove-cap-button 取官网 ms-token-cap-dialog */
+/* 对话框说明、输入框、预设芯片与移除上限按钮样式取官网 ms-token-cap-dialog */
 .dialog-description {
   margin: 0 0 12px;
   color: var(--color-v3-text-var);

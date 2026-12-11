@@ -13,7 +13,6 @@ defineProps<{
   badge?: string | undefined
 }>()
 
-// onKey 以回车或空格展开与收起
 function onKey(event: KeyboardEvent): void {
   if (event.key !== 'Enter' && event.key !== ' ') return
   event.preventDefault()

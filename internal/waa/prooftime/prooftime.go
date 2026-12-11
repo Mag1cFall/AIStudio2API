@@ -22,7 +22,8 @@ const (
 	phases
 )
 
-// Timing 累计一次请求各次取 proof 的分项耗时与空闲不够而没有做的界面操作步数
+// Timing 累计一次请求各次取 proof 的分项耗时与空闲不足跳过的界面操作步数
+// 所有方法均并发安全，内部以原子操作累加
 type Timing struct {
 	phases  [phases]atomic.Int64
 	skipped atomic.Int64
@@ -45,14 +46,14 @@ func With(ctx context.Context, timing *Timing) context.Context {
 	return context.WithValue(ctx, timingKey{}, timing)
 }
 
-// Observe 把 duration 累计进 ctx 所带 Timing 的 phase 分项，ctx 没有 Timing 时不记录
+// Observe 把 duration 累计进 ctx 所带 Timing 的 phase 分项
 func Observe(ctx context.Context, phase Phase, duration time.Duration) {
 	if timing, ok := ctx.Value(timingKey{}).(*Timing); ok {
 		timing.phases[phase].Add(int64(duration))
 	}
 }
 
-// Skip 把 steps 累计进 ctx 所带 Timing 的跳过步数，ctx 没有 Timing 时不记录
+// Skip 把 steps 累计进 ctx 所带 Timing 的跳过步数
 func Skip(ctx context.Context, steps int) {
 	if timing, ok := ctx.Value(timingKey{}).(*Timing); ok {
 		timing.skipped.Add(int64(steps))

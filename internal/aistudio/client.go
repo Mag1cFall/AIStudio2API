@@ -35,9 +35,14 @@ type RPCRequest struct {
 	RequestID string
 	Header    http.Header
 	Body      []byte
-	// ProofAt 是受保护请求编码 Body 时给出的 WAA proof 字段占位 null 的起始字节
+	BodyParts [][]byte
+	// ProofAt 是 Body 中 WAA proof 占位 null 的起始字节偏移
+	// BodyParts 非空时改为由 ProofPart 指定占位段下标（未分段时为 -1）
 	ProofAt   int
+	ProofPart int
 	Streaming bool
+	// Meta 保存编码阶段提取的 GenerateContent 轻量元数据，供运行时直接读取
+	Meta *GenerateBodyMeta
 }
 
 // RPCResponse 描述认证传输层返回的响应头和实时正文，Proof 为受保护请求写入的 WAA proof
@@ -49,7 +54,7 @@ type RPCResponse struct {
 	finishCall func(error)
 }
 
-// finish 以本次上游调用的读取或解码结果结算调用终态，已结算过时无操作
+// finish 以本次读取或解码结果结算上游调用终态，幂等
 func (r *RPCResponse) finish(err error) {
 	if r != nil && r.finishCall != nil {
 		r.finishCall(err)
@@ -115,7 +120,10 @@ type ClientOptions struct {
 	Static          StaticFetcher
 }
 
-// Client 实现 AI Studio 私有协议核心
+// Client 实现 AI Studio 私有协议核心，可跨 goroutine 并发使用
+// 锁归属（各锁彼此独立、不嵌套）：
+// - catalogMu：catalogs；tierMu：tiers；termsMu：termsAccepted、disclaimers
+// - frontendMu：frontend；driveCacheMu：Drive 缓存与在途去重表；inlineUploadMu：inlineUploads
 type Client struct {
 	transport       RPCTransport
 	protected       ProtectedTransport
@@ -169,7 +177,7 @@ type inlineUploadFlightKey struct {
 	key       inlineMediaKey
 }
 
-// NewClient 创建协议客户端
+// NewClient 初始化协议客户端并分配按账户隔离的目录、权益、Drive 与上传去重缓存
 func NewClient(options ClientOptions) *Client {
 	return &Client{
 		transport:       options.Transport,
@@ -226,7 +234,8 @@ func (e *RPCError) ContextOverflow() bool {
 	return e.StatusCode == http.StatusBadRequest && strings.Contains(e.Message, "input token count exceeds the maximum number of tokens allowed")
 }
 
-// accessDenial 返回官网对该 403、协议错误码 7 的消息跳转的拒绝原因，生成请求以 400、协议错误码 9 报告出口地区不受支持时返回地区原因，其他错误返回 nil
+// accessDenial 将上游拒绝错误映射为官网对应的 AccessDenial，未匹配时返回 nil
+// 识别 403/code 7 的账号拒绝消息，以及 400/code 9 的出口地区不支持错误
 func (e *RPCError) accessDenial() *camoufoxnative.AccessDenial {
 	if e.StatusCode == http.StatusBadRequest && e.Code == 9 && e.Message == "User location is not supported for the API use." {
 		return &camoufoxnative.AccessDenial{Err: camoufoxnative.ErrRegionNotSupported, URL: camoufoxnative.AvailableRegionsURL}
@@ -237,7 +246,6 @@ func (e *RPCError) accessDenial() *camoufoxnative.AccessDenial {
 	return camoufoxnative.DenialForMessage(e.Message)
 }
 
-// Error 返回结构化上游错误
 func (e *RPCError) Error() string {
 	if denial := e.accessDenial(); denial != nil {
 		return fmt.Sprintf("AI Studio %s 返回 HTTP %d、协议错误码 %d: %s（%v）", e.Method, e.StatusCode, e.Code, e.Message, denial)
@@ -288,7 +296,7 @@ func (c *Client) do(ctx context.Context, method string, accountID string, reques
 	return c.send(ctx, newRPCRequest(method, accountID, requestID, body, streaming))
 }
 
-// send 发送 RPC 请求并校验响应状态与媒体类型
+// send 附加账户权益头后经普通传输发送 RPC，并校验响应状态与 Content-Type
 func (c *Client) send(ctx context.Context, rpc RPCRequest) (*RPCResponse, error) {
 	c.applyBenefitTier(rpc.Method, rpc.AccountID, rpc.Header)
 	response, err := c.transport.Do(ctx, rpc)
@@ -299,8 +307,15 @@ func (c *Client) send(ctx context.Context, rpc RPCRequest) (*RPCResponse, error)
 }
 
 func (c *Client) doProtected(ctx context.Context, request GenerateRequest, body []byte, proofAt int) (*RPCResponse, error) {
+	return c.doProtectedParts(ctx, request, body, proofAt, nil, -1, nil)
+}
+
+func (c *Client) doProtectedParts(ctx context.Context, request GenerateRequest, body []byte, proofAt int, parts [][]byte, proofPart int, meta *GenerateBodyMeta) (*RPCResponse, error) {
 	rpc := newRPCRequest("GenerateContent", request.AccountID, request.ID, body, true)
 	rpc.ProofAt = proofAt
+	rpc.BodyParts = parts
+	rpc.ProofPart = proofPart
+	rpc.Meta = meta
 	c.applyBenefitTier(rpc.Method, request.AccountID, rpc.Header)
 	response, err := c.protected.DoProtected(ctx, request, rpc)
 	if err != nil {
@@ -328,12 +343,10 @@ type ResponseReadError struct {
 	Err error
 }
 
-// Error 返回错误文本
 func (e *ResponseReadError) Error() string {
 	return e.Err.Error()
 }
 
-// Unwrap 返回底层读取错误
 func (e *ResponseReadError) Unwrap() error {
 	return e.Err
 }
@@ -367,7 +380,8 @@ func validateRPCResponse(method string, response *RPCResponse) (*RPCResponse, er
 	return response, nil
 }
 
-// DecodeRPCError 解析独立状态和流式封装中的上游错误
+// DecodeRPCError 解析独立状态 [code, msg, details] 与流式封装 [null, [...]] 中的上游错误
+// 优先取 RetryInfo 重试时长，缺失时解析消息中的 retry in；见 docs/protocol.md「Finish 与错误」
 func DecodeRPCError(method string, statusCode int, raw []byte) *RPCError {
 	rpcError := &RPCError{
 		Method:     method,
@@ -413,6 +427,7 @@ func messageRetryDelay(message string) time.Duration {
 	return delay
 }
 
+// decodeRPCErrorMetadata 从状态 details 数组解析 RetryInfo 重试时长与 ErrorInfo 元数据键值对
 func decodeRPCErrorMetadata(rpcError *RPCError, raw json.RawMessage) {
 	var details [][]json.RawMessage
 	if err := json.Unmarshal(raw, &details); err != nil {

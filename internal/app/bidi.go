@@ -10,7 +10,8 @@ import (
 	"github.com/Mag1cFall/AIStudio2API/internal/api"
 )
 
-// OpenBidi 将实时会话绑定到当前生成服务生命周期
+// OpenBidi 调度候选账户建立实时会话，挂载 WAA 恢复回调并将生命周期绑定到当前生成服务
+// 协议帧与建连约定见 docs/protocol.md「Live 与 Robotics WebSocket」
 func (service *trackedService) OpenBidi(ctx context.Context, request aistudio.BidiRequest) (*aistudio.BidiSession, error) {
 	request.Model = service.mappedModel(request.Model)
 	api.SetAccessLogTarget(ctx, request.Model, "")
@@ -72,7 +73,7 @@ func (service *trackedService) OpenBidi(ctx context.Context, request aistudio.Bi
 	return session, nil
 }
 
-// WorkerGeneration 返回当前 preparer 对应的 Worker 版本号
+// WorkerGeneration 返回当前 preparer 对应账户的 Worker 代次，供 aistudio 按可选接口记录观测代次
 func (preparer *accountWorkerPreparer) WorkerGeneration() uint64 {
 	return preparer.account.generation.Load()
 }
@@ -132,6 +133,8 @@ func (service *trackedService) preferBidiAccounts(accountIDs []string, modelID s
 	return append(verified, unverified...)
 }
 
+// bidiRequestContext 在 lifecycleMu 下校验生成服务运行态，并将实时会话 ctx 绑定到 service.dataContext
+// 生成服务停止取消 dataContext 时联动取消会话；调用方须在失败或结束时执行返回的取消函数以注销监听
 func (service *trackedService) bidiRequestContext(ctx context.Context) (context.Context, context.CancelFunc, error) {
 	service.lifecycleMu.Lock()
 	if service.state.Load() != serviceRunning || service.dataContext == nil {

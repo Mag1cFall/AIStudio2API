@@ -6,7 +6,6 @@ import UiIcon from '@/playground/ui/UiIcon.vue'
 import type { MediaKind } from '../attachment'
 
 const open = defineModel<boolean>('open', { required: true })
-// src 是媒体地址，text 是文本附件的全文
 const props = withDefaults(
   defineProps<{ title: string; src: string; kind?: MediaKind; text?: string }>(),
   { kind: 'video', text: '' },
@@ -14,7 +13,7 @@ const props = withDefaults(
 const emit = defineEmits<{ download: [] }>()
 const { t } = useI18n()
 
-// width 与官网 ms-view-media-dialog 一致：图片按图片宽度，音频最宽 560 px，文本最宽 800 px，视频与 PDF 占视口 80%
+// width 按官网 ms-view-media-dialog 区分各媒体弹窗宽度
 const width = computed(
   () =>
     ({ image: 'fit-content', audio: '560px', text: '800px', video: '80vw', pdf: '80vw' })[

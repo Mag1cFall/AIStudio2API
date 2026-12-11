@@ -2,18 +2,17 @@ package app
 
 import (
 	"net"
+	"net/http"
 	"net/url"
 	"strings"
-
-	"golang.org/x/net/http/httpproxy"
 )
 
 // systemProxyTarget 是判断系统代理是否作用于上游时使用的地址
 var systemProxyTarget = &url.URL{Scheme: "https", Host: "aistudio.google.com"}
 
-// systemProxy 返回环境变量或操作系统设置中作用于上游的代理 URL，没有设置时返回空
+// systemProxy 优先从环境变量、其次从操作系统设置读取作用于上游的代理 URL，未设置时返回空
 func systemProxy() string {
-	if proxy, err := httpproxy.FromEnvironment().ProxyFunc()(systemProxyTarget); err == nil && proxy != nil {
+	if proxy, err := http.ProxyFromEnvironment(&http.Request{URL: systemProxyTarget}); err == nil && proxy != nil {
 		return proxy.String()
 	}
 	return osProxy()
@@ -65,7 +64,6 @@ func scutilProxyURL(output string) string {
 	return ""
 }
 
-// redactedProxy 返回隐去密码的代理 URL
 func redactedProxy(proxy string) string {
 	parsed, err := url.Parse(proxy)
 	if err != nil {

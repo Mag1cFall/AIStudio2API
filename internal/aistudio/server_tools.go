@@ -12,13 +12,15 @@ var serverToolTypes = map[string]int64{"": 0, "CUSTOM": 1, "GOOGLE_SEARCH_WEB": 
 // playgroundToolTypes 是 Playground 没有单独编号的工具类型在 Playground 中的表示：图片搜索步骤为网页搜索，File Search 不带类型
 var playgroundToolTypes = map[string]string{"GOOGLE_SEARCH_IMAGE": "GOOGLE_SEARCH_WEB", "FILE_SEARCH": ""}
 
-// serverSideInvocations 表示请求要开启 include_server_side_tool_invocations：客户端要求或内置工具与函数调用同时使用，图片模型的上游不支持该设置
+// serverSideInvocations 判断请求是否开启 include_server_side_tool_invocations
+// 客户端显式要求，或同时声明内置工具与函数调用时开启；图片模型上游不支持该设置
 func serverSideInvocations(tools Tools, imageRoute bool) bool {
 	builtin := len(tools.Google) > 0 || tools.GoogleSearch != nil || len(tools.MCPServers) > 0 || len(tools.FileSearch) > 0
 	return builtin && !imageRoute && tools.ToolConfig.Mode != "none" && (tools.ToolConfig.ServerSideInvocations || len(tools.Functions) > 0)
 }
 
-// playgroundServerSteps 表示 Playground 请求开启 include_server_side_tool_invocations：serverSideInvocations 成立或声明了 URL context，Playground 只在 URL context 工具步骤中给出各网址的读取结果
+// playgroundServerSteps 判断 Playground 请求是否开启 include_server_side_tool_invocations
+// 除 serverSideInvocations 外，声明 url_context 时也必须开启，否则 Playground 不返回各网址的读取结果
 func playgroundServerSteps(tools Tools, imageRoute bool) bool {
 	return serverSideInvocations(tools, imageRoute) || !imageRoute && tools.ToolConfig.Mode != "none" && slices.Contains(tools.Google, "url_context")
 }
@@ -82,7 +84,6 @@ func encodeServerToolStep(step *ServerToolStep) ([]any, error) {
 	return wire, nil
 }
 
-// decodeServerToolStep 解码 ToolCall 或 ToolResponse
 func decodeServerToolStep(raw json.RawMessage, path string, evidence json.RawMessage) (*ServerToolStep, error) {
 	fields, err := rawArray(raw, path, evidence)
 	if err != nil {

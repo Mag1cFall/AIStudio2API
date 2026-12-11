@@ -1,0 +1,358 @@
+//go:build amd64
+
+#include "textflag.h"
+
+// shufEnc 将每 128 位通道前 12 字节按 (b1,b0,b2,b1) 排列为 4 组 32 位字
+DATA shufEnc<>+0(SB)/8, $0x0405030401020001
+DATA shufEnc<>+8(SB)/8, $0x0a0b090a07080607
+DATA shufEnc<>+16(SB)/8, $0x0405030401020001
+DATA shufEnc<>+24(SB)/8, $0x0a0b090a07080607
+GLOBL shufEnc<>(SB), RODATA|NOPTR, $32
+
+DATA maskT0<>+0(SB)/8, $0x0fc0fc000fc0fc00
+DATA maskT0<>+8(SB)/8, $0x0fc0fc000fc0fc00
+DATA maskT0<>+16(SB)/8, $0x0fc0fc000fc0fc00
+DATA maskT0<>+24(SB)/8, $0x0fc0fc000fc0fc00
+GLOBL maskT0<>(SB), RODATA|NOPTR, $32
+
+DATA mulT0<>+0(SB)/8, $0x0400004004000040
+DATA mulT0<>+8(SB)/8, $0x0400004004000040
+DATA mulT0<>+16(SB)/8, $0x0400004004000040
+DATA mulT0<>+24(SB)/8, $0x0400004004000040
+GLOBL mulT0<>(SB), RODATA|NOPTR, $32
+
+DATA maskT2<>+0(SB)/8, $0x003f03f0003f03f0
+DATA maskT2<>+8(SB)/8, $0x003f03f0003f03f0
+DATA maskT2<>+16(SB)/8, $0x003f03f0003f03f0
+DATA maskT2<>+24(SB)/8, $0x003f03f0003f03f0
+GLOBL maskT2<>(SB), RODATA|NOPTR, $32
+
+DATA mulT2<>+0(SB)/8, $0x0100001001000010
+DATA mulT2<>+8(SB)/8, $0x0100001001000010
+DATA mulT2<>+16(SB)/8, $0x0100001001000010
+DATA mulT2<>+24(SB)/8, $0x0100001001000010
+GLOBL mulT2<>(SB), RODATA|NOPTR, $32
+
+DATA k51<>+0(SB)/8, $0x3333333333333333
+DATA k51<>+8(SB)/8, $0x3333333333333333
+DATA k51<>+16(SB)/8, $0x3333333333333333
+DATA k51<>+24(SB)/8, $0x3333333333333333
+GLOBL k51<>(SB), RODATA|NOPTR, $32
+
+DATA k26<>+0(SB)/8, $0x1a1a1a1a1a1a1a1a
+DATA k26<>+8(SB)/8, $0x1a1a1a1a1a1a1a1a
+DATA k26<>+16(SB)/8, $0x1a1a1a1a1a1a1a1a
+DATA k26<>+24(SB)/8, $0x1a1a1a1a1a1a1a1a
+GLOBL k26<>(SB), RODATA|NOPTR, $32
+
+DATA k13<>+0(SB)/8, $0x0d0d0d0d0d0d0d0d
+DATA k13<>+8(SB)/8, $0x0d0d0d0d0d0d0d0d
+DATA k13<>+16(SB)/8, $0x0d0d0d0d0d0d0d0d
+DATA k13<>+24(SB)/8, $0x0d0d0d0d0d0d0d0d
+GLOBL k13<>(SB), RODATA|NOPTR, $32
+
+// lutEnc 映射 6-bit 索引到标准 Base64 ASCII 偏移量
+DATA lutEnc<>+0(SB)/8, $0xfcfcfcfcfcfcfc47
+DATA lutEnc<>+8(SB)/8, $0x000041f0edfcfcfc
+DATA lutEnc<>+16(SB)/8, $0xfcfcfcfcfcfcfc47
+DATA lutEnc<>+24(SB)/8, $0x000041f0edfcfcfc
+GLOBL lutEnc<>(SB), RODATA|NOPTR, $32
+
+// Base64 解码与校验表
+DATA k0f<>+0(SB)/8, $0x0f0f0f0f0f0f0f0f
+DATA k0f<>+8(SB)/8, $0x0f0f0f0f0f0f0f0f
+DATA k0f<>+16(SB)/8, $0x0f0f0f0f0f0f0f0f
+DATA k0f<>+24(SB)/8, $0x0f0f0f0f0f0f0f0f
+GLOBL k0f<>(SB), RODATA|NOPTR, $32
+
+DATA k2f<>+0(SB)/8, $0x2f2f2f2f2f2f2f2f
+DATA k2f<>+8(SB)/8, $0x2f2f2f2f2f2f2f2f
+DATA k2f<>+16(SB)/8, $0x2f2f2f2f2f2f2f2f
+DATA k2f<>+24(SB)/8, $0x2f2f2f2f2f2f2f2f
+GLOBL k2f<>(SB), RODATA|NOPTR, $32
+
+DATA lutHi<>+0(SB)/8, $0x0804080402011010
+DATA lutHi<>+8(SB)/8, $0x1010101010101010
+DATA lutHi<>+16(SB)/8, $0x0804080402011010
+DATA lutHi<>+24(SB)/8, $0x1010101010101010
+GLOBL lutHi<>(SB), RODATA|NOPTR, $32
+
+DATA lutLo<>+0(SB)/8, $0x1111111111111115
+DATA lutLo<>+8(SB)/8, $0x1a1b1b1b1a131111
+DATA lutLo<>+16(SB)/8, $0x1111111111111115
+DATA lutLo<>+24(SB)/8, $0x1a1b1b1b1a131111
+GLOBL lutLo<>(SB), RODATA|NOPTR, $32
+
+DATA lutRoll<>+0(SB)/8, $0xb9b9bfbf04131000
+DATA lutRoll<>+8(SB)/8, $0x0000000000000000
+DATA lutRoll<>+16(SB)/8, $0xb9b9bfbf04131000
+DATA lutRoll<>+24(SB)/8, $0x0000000000000000
+GLOBL lutRoll<>(SB), RODATA|NOPTR, $32
+
+DATA mulPack1<>+0(SB)/8, $0x0140014001400140
+DATA mulPack1<>+8(SB)/8, $0x0140014001400140
+DATA mulPack1<>+16(SB)/8, $0x0140014001400140
+DATA mulPack1<>+24(SB)/8, $0x0140014001400140
+GLOBL mulPack1<>(SB), RODATA|NOPTR, $32
+
+DATA mulPack2<>+0(SB)/8, $0x0001100000011000
+DATA mulPack2<>+8(SB)/8, $0x0001100000011000
+DATA mulPack2<>+16(SB)/8, $0x0001100000011000
+DATA mulPack2<>+24(SB)/8, $0x0001100000011000
+GLOBL mulPack2<>(SB), RODATA|NOPTR, $32
+
+DATA shufDec<>+0(SB)/8, $0x090a040506000102
+DATA shufDec<>+8(SB)/8, $0x808080800c0d0e08
+DATA shufDec<>+16(SB)/8, $0x090a040506000102
+DATA shufDec<>+24(SB)/8, $0x808080800c0d0e08
+GLOBL shufDec<>(SB), RODATA|NOPTR, $32
+
+// JSON 安全 ASCII 扫描常数
+DATA k20<>+0(SB)/8, $0x2020202020202020
+DATA k20<>+8(SB)/8, $0x2020202020202020
+DATA k20<>+16(SB)/8, $0x2020202020202020
+DATA k20<>+24(SB)/8, $0x2020202020202020
+GLOBL k20<>(SB), RODATA|NOPTR, $32
+
+DATA kQuote<>+0(SB)/8, $0x2222222222222222
+DATA kQuote<>+8(SB)/8, $0x2222222222222222
+DATA kQuote<>+16(SB)/8, $0x2222222222222222
+DATA kQuote<>+24(SB)/8, $0x2222222222222222
+GLOBL kQuote<>(SB), RODATA|NOPTR, $32
+
+DATA kSlash<>+0(SB)/8, $0x5c5c5c5c5c5c5c5c
+DATA kSlash<>+8(SB)/8, $0x5c5c5c5c5c5c5c5c
+DATA kSlash<>+16(SB)/8, $0x5c5c5c5c5c5c5c5c
+DATA kSlash<>+24(SB)/8, $0x5c5c5c5c5c5c5c5c
+GLOBL kSlash<>(SB), RODATA|NOPTR, $32
+
+DATA kLT<>+0(SB)/8, $0x3c3c3c3c3c3c3c3c
+DATA kLT<>+8(SB)/8, $0x3c3c3c3c3c3c3c3c
+DATA kLT<>+16(SB)/8, $0x3c3c3c3c3c3c3c3c
+DATA kLT<>+24(SB)/8, $0x3c3c3c3c3c3c3c3c
+GLOBL kLT<>(SB), RODATA|NOPTR, $32
+
+DATA kGT<>+0(SB)/8, $0x3e3e3e3e3e3e3e3e
+DATA kGT<>+8(SB)/8, $0x3e3e3e3e3e3e3e3e
+DATA kGT<>+16(SB)/8, $0x3e3e3e3e3e3e3e3e
+DATA kGT<>+24(SB)/8, $0x3e3e3e3e3e3e3e3e
+GLOBL kGT<>(SB), RODATA|NOPTR, $32
+
+DATA kAmp<>+0(SB)/8, $0x2626262626262626
+DATA kAmp<>+8(SB)/8, $0x2626262626262626
+DATA kAmp<>+16(SB)/8, $0x2626262626262626
+DATA kAmp<>+24(SB)/8, $0x2626262626262626
+GLOBL kAmp<>(SB), RODATA|NOPTR, $32
+
+// func encodeAVX2(dst, src *byte, n int) int
+// 每轮处理 24 字节源数据输出 32 字节 Base64，要求剩余至少 28 字节避免越界读取
+TEXT ·encodeAVX2(SB), NOSPLIT, $0-32
+	MOVQ dst+0(FP), DI
+	MOVQ src+8(FP), SI
+	MOVQ n+16(FP), CX
+	XORQ AX, AX
+
+	VMOVDQU shufEnc<>(SB), Y8
+	VMOVDQU maskT0<>(SB), Y9
+	VMOVDQU mulT0<>(SB), Y10
+	VMOVDQU maskT2<>(SB), Y11
+	VMOVDQU mulT2<>(SB), Y12
+	VMOVDQU k51<>(SB), Y13
+	VMOVDQU k26<>(SB), Y14
+	VMOVDQU lutEnc<>(SB), Y15
+	VMOVDQU k13<>(SB), Y7
+
+	SUBQ $28, CX
+	JL   encDone
+
+encLoop:
+	VMOVDQU     (SI), X0
+	VINSERTI128 $1, 12(SI), Y0, Y0
+	VPSHUFB     Y8, Y0, Y0
+
+	VPAND    Y9, Y0, Y1
+	VPMULHUW Y10, Y1, Y1
+	VPAND    Y11, Y0, Y2
+	VPMULLW  Y12, Y2, Y2
+	VPOR     Y2, Y1, Y0
+
+	VPSUBUSB Y13, Y0, Y3
+	VPCMPGTB Y0, Y14, Y4
+	VPAND    Y7, Y4, Y4
+	VPOR     Y4, Y3, Y3
+	VPSHUFB  Y3, Y15, Y5
+	VPADDB   Y5, Y0, Y0
+
+	VMOVDQU Y0, (DI)
+	ADDQ    $24, SI
+	ADDQ    $32, DI
+	ADDQ    $24, AX
+	SUBQ    $24, CX
+	JGE     encLoop
+
+encDone:
+	VZEROUPPER
+	MOVQ AX, ret+24(FP)
+	RET
+
+// func decodeAVX2(dst, src *byte, n int) int
+// 每轮校验并解码 32 字节标准 Base64 为 24 字节，要求剩余至少 40 字节保证写出 28 字节不越界；遇非法字符或填充立即停止
+TEXT ·decodeAVX2(SB), NOSPLIT, $0-32
+	MOVQ dst+0(FP), DI
+	MOVQ src+8(FP), SI
+	MOVQ n+16(FP), CX
+	XORQ AX, AX
+
+	VMOVDQU k0f<>(SB), Y8
+	VMOVDQU k2f<>(SB), Y9
+	VMOVDQU lutLo<>(SB), Y10
+	VMOVDQU lutHi<>(SB), Y11
+	VMOVDQU lutRoll<>(SB), Y12
+	VMOVDQU mulPack1<>(SB), Y13
+	VMOVDQU mulPack2<>(SB), Y14
+	VMOVDQU shufDec<>(SB), Y15
+
+	SUBQ $40, CX
+	JL   decDone
+
+decLoop:
+	VMOVDQU (SI), Y0
+	VPSRLD  $4, Y0, Y1
+	VPAND   Y8, Y1, Y1
+	VPAND   Y8, Y0, Y2
+	VPSHUFB Y2, Y10, Y3
+	VPSHUFB Y1, Y11, Y4
+	VPAND   Y4, Y3, Y3
+	VPTEST  Y3, Y3
+	JNZ     decDone
+
+	VPCMPEQB Y9, Y0, Y5
+	VPADDB   Y5, Y1, Y1
+	VPSHUFB  Y1, Y12, Y6
+	VPADDB   Y6, Y0, Y0
+
+	VPMADDUBSW Y13, Y0, Y0
+	VPMADDWD   Y14, Y0, Y0
+	VPSHUFB    Y15, Y0, Y0
+
+	VMOVDQU      X0, (DI)
+	VEXTRACTI128 $1, Y0, X1
+	VMOVDQU      X1, 12(DI)
+
+	ADDQ $32, SI
+	ADDQ $24, DI
+	ADDQ $32, AX
+	SUBQ $32, CX
+	JGE  decLoop
+
+decDone:
+	VZEROUPPER
+	MOVQ AX, ret+24(FP)
+	RET
+
+// func validateAVX2(src *byte, n int) int
+// 按 32 字节块校验标准 Base64 正文字符集，全合法返回已校验字节数，发现非法字符返回 -1
+TEXT ·validateAVX2(SB), NOSPLIT, $0-24
+	MOVQ src+0(FP), SI
+	MOVQ n+8(FP), CX
+	XORQ AX, AX
+
+	VMOVDQU k0f<>(SB), Y8
+	VMOVDQU lutLo<>(SB), Y10
+	VMOVDQU lutHi<>(SB), Y11
+	VPXOR   Y7, Y7, Y7
+
+	SUBQ $32, CX
+	JL   valCheck
+
+valLoop:
+	VMOVDQU (SI), Y0
+	VPSRLD  $4, Y0, Y1
+	VPAND   Y8, Y1, Y1
+	VPAND   Y8, Y0, Y2
+	VPSHUFB Y2, Y10, Y3
+	VPSHUFB Y1, Y11, Y4
+	VPAND   Y4, Y3, Y3
+	VPOR    Y3, Y7, Y7
+	ADDQ    $32, SI
+	ADDQ    $32, AX
+	SUBQ    $32, CX
+	JGE     valLoop
+
+valCheck:
+	VPTEST Y7, Y7
+	JZ     valOK
+	MOVQ   $-1, AX
+
+valOK:
+	VZEROUPPER
+	MOVQ AX, ret+16(FP)
+	RET
+
+// func scanJSONSafeAVX2(src *byte, n int) int
+// 返回第一个 <0x20、>=0x80 或属于 " \ < > & 的字节偏移，全部安全返回 n
+TEXT ·scanJSONSafeAVX2(SB), NOSPLIT, $0-24
+	MOVQ src+0(FP), SI
+	MOVQ n+8(FP), CX
+	XORQ AX, AX
+
+	VMOVDQU k20<>(SB), Y8
+	VMOVDQU kQuote<>(SB), Y9
+	VMOVDQU kSlash<>(SB), Y10
+	VMOVDQU kLT<>(SB), Y11
+	VMOVDQU kGT<>(SB), Y12
+	VMOVDQU kAmp<>(SB), Y13
+
+	MOVQ CX, R8
+	SUBQ $32, R8
+	JL   scanTail
+
+scanLoop:
+	VMOVDQU  (SI)(AX*1), Y0
+	VPCMPGTB Y0, Y8, Y1
+	VPCMPEQB Y9, Y0, Y2
+	VPOR     Y2, Y1, Y1
+	VPCMPEQB Y10, Y0, Y2
+	VPOR     Y2, Y1, Y1
+	VPCMPEQB Y11, Y0, Y2
+	VPOR     Y2, Y1, Y1
+	VPCMPEQB Y12, Y0, Y2
+	VPOR     Y2, Y1, Y1
+	VPCMPEQB Y13, Y0, Y2
+	VPOR     Y2, Y1, Y1
+	VPMOVMSKB Y1, DX
+	TESTL    DX, DX
+	JNZ      scanFound
+	ADDQ     $32, AX
+	CMPQ     AX, R8
+	JLE      scanLoop
+
+scanTail:
+	CMPQ  AX, CX
+	JGE   scanDone
+	MOVBQZX (SI)(AX*1), DX
+	CMPB  DL, $0x20
+	JB    scanDone
+	CMPB  DL, $0x80
+	JAE   scanDone
+	CMPB  DL, $'"'
+	JE    scanDone
+	CMPB  DL, $'\\'
+	JE    scanDone
+	CMPB  DL, $'<'
+	JE    scanDone
+	CMPB  DL, $'>'
+	JE    scanDone
+	CMPB  DL, $'&'
+	JE    scanDone
+	INCQ  AX
+	JMP   scanTail
+
+scanFound:
+	BSFL DX, DX
+	ADDQ DX, AX
+
+scanDone:
+	VZEROUPPER
+	MOVQ AX, ret+16(FP)
+	RET

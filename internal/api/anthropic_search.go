@@ -14,7 +14,6 @@ import (
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
 )
 
-// anthropicSearchResult 保存可回传的搜索来源
 type anthropicSearchResult struct {
 	Type             string  `json:"type"`
 	URL              string  `json:"url"`
@@ -23,7 +22,7 @@ type anthropicSearchResult struct {
 	PageAge          *string `json:"page_age"`
 }
 
-// anthropicSearchCipher 将来源上下文绑定到当前服务凭证
+// anthropicSearchCipher 从当前服务 API key 派生 AES-256-GCM 密钥，用于密封与验证回传的搜索来源
 func anthropicSearchCipher(apiKey string) cipher.AEAD {
 	key := sha256.Sum256([]byte("aistudio-anthropic-search\x00" + apiKey))
 	block, _ := aes.NewCipher(key[:])
@@ -31,7 +30,8 @@ func anthropicSearchCipher(apiKey string) cipher.AEAD {
 	return aead
 }
 
-// anthropicSearchBlocks 将上游搜索调用步骤与 grounding 中的查询和来源投影为服务端工具块，返回各查询按首次出现顺序对应的一组 server_tool_use 与 web_search_tool_result
+// anthropicSearchBlocks 将上游搜索调用步骤与 grounding 投影为服务端工具块
+// 返回按首次出现顺序去重的查询列表，以及各查询对应的 server_tool_use 与 web_search_tool_result 块组
 func anthropicSearchBlocks(events []aistudio.Event, apiKey string) ([]string, map[string][]anthropicContentBlock) {
 	queries := make([]string, 0)
 	sources := make([]aistudio.GroundingChunk, 0)
@@ -175,7 +175,7 @@ func anthropicSearchResultText(aead cipher.AEAD, content json.RawMessage) (strin
 	return text, nil
 }
 
-// anthropicSearchSnippet 用当前凭证解出来源摘要，来源来自其他服务或凭证时返回空
+// anthropicSearchSnippet 用当前服务密钥解出来源摘要，密文无效或 URL 不匹配时返回空
 func anthropicSearchSnippet(aead cipher.AEAD, result anthropicSearchResult) string {
 	sealed, err := base64.StdEncoding.DecodeString(result.EncryptedContent)
 	if err != nil {
@@ -201,7 +201,8 @@ type anthropicCitationGroup struct {
 	citations  []any
 }
 
-// anthropicCitationGroups 把 grounding 中带区间的来源按区间合并并按起点排序，cited_text 为该区间的回答正文，encrypted_index 为加密的来源
+// anthropicCitationGroups 将 grounding 中带区间的来源按区间合并并按起点稳定排序
+// cited_text 取该区间的回答正文，encrypted_index 为密封后的来源信息
 func anthropicCitationGroups(events []aistudio.Event, apiKey string) []anthropicCitationGroup {
 	var text strings.Builder
 	var citations []aistudio.Citation

@@ -34,6 +34,7 @@ type mcpTool struct {
 }
 
 // mcpClient 是基于标准库 HTTP/SSE 的 MCP Streamable HTTP 会话客户端
+// sessionID 与 protocol 仅在 initialize 握手阶段写入，后续请求通过 nextID 原子递增分配 JSON-RPC ID
 type mcpClient struct {
 	endpoint  string
 	host      string
@@ -357,7 +358,7 @@ func (s *server) listMCPTools(ctx context.Context, server aistudio.MCPServer) ([
 	return tools, nil
 }
 
-// callMCPTool 以 JSON 参数调用 MCP 服务器上的工具，返回文本内容拼接的输出与工具是否报告错误
+// callMCPTool 以 JSON 参数调用 MCP 工具，返回文本拼接结果（无文本时回退 structuredContent 的 JSON）与 isError 标志
 func (s *server) callMCPTool(ctx context.Context, server aistudio.MCPServer, name string, arguments string) (string, bool, error) {
 	var values map[string]any
 	if err := json.Unmarshal([]byte(arguments), &values); err != nil {
@@ -411,7 +412,8 @@ func (filter *mcpApprovalFilter) matches(tool *mcpTool) bool {
 	return (len(filter.ToolNames) == 0 || slices.Contains(filter.ToolNames, tool.Name)) && (filter.ReadOnly == nil || *filter.ReadOnly == readOnly)
 }
 
-// mcpApproval 是 mcp 工具的 require_approval：省略与 always 时全部工具需要批准，never 时全部不需要，对象按 always 与 never 过滤，两者都不匹配的工具需要批准
+// mcpApproval 表示 MCP 工具的 require_approval 策略
+// 省略或 always 表示全部需批准，never 表示均免批；对象过滤时 always 优先于 never，均未命中时仍需批准
 type mcpApproval struct {
 	never  bool
 	always *mcpApprovalFilter
@@ -443,7 +445,6 @@ func parseMCPApproval(raw json.RawMessage) (mcpApproval, error) {
 	return mcpApproval{always: filter.Always, skip: filter.Never}, nil
 }
 
-// required 返回调用该工具前是否需要批准
 func (approval mcpApproval) required(tool *mcpTool) bool {
 	return !approval.never && (approval.always.matches(tool) || !approval.skip.matches(tool))
 }
@@ -453,7 +454,8 @@ func mcpApprovalFunction(label string, tool string) string {
 	return "mcp__" + label + "__" + tool
 }
 
-// mcpApprovalTools 把需要批准的 MCP 工具声明为函数，由服务在批准后调用；同一服务器上不需要批准的工具仍交给上游直接调用；tool_choice 为 none 或指定函数时不展开，限定工具时只展开限定的服务器与工具
+// mcpApprovalTools 将需批准的 MCP 工具展开为函数声明由服务代执行，同服务器免批工具仍交上游直调
+// tool_choice 为 none 或指向普通函数时不展开，限定工具列表时仅展开命中的服务器与工具
 func (s *server) mcpApprovalTools(ctx context.Context, tools []responsesTool, choice json.RawMessage, request aistudio.GenerateRequest) (aistudio.GenerateRequest, error) {
 	config, allowed, err := openAIToolChoice(choice)
 	if err != nil || config.Mode == "none" || allowed == nil && len(config.AllowedFunctionNames) > 0 {
@@ -542,7 +544,8 @@ func mcpApprovalTarget(tools []responsesTool, name string) (string, string, bool
 	return "", "", false
 }
 
-// applyMCPApprovals 把输入中的批准请求改写为函数调用、批准响应改写为函数结果：execute 为真时批准的调用由服务执行，已有 mcp_call 结果的不再执行；返回改写后的输入与排在输出首位的 mcp_call 项
+// applyMCPApprovals 将输入中的批准请求与批准响应改写为函数调用及函数结果
+// execute 为真且尚无对应 mcp_call 时由服务执行已批准调用，返回改写后输入与前置输出的 mcp_call 项
 func (s *server) applyMCPApprovals(ctx context.Context, previousID string, tools []responsesTool, input json.RawMessage, execute bool) (json.RawMessage, []map[string]any, error) {
 	var heads []responsesItemHead
 	if json.Unmarshal(input, &heads) == nil && !slices.ContainsFunc(heads, func(head responsesItemHead) bool { return head.Type == "mcp_approval_response" }) {
@@ -615,7 +618,8 @@ func (s *server) applyMCPApprovals(ctx context.Context, previousID string, tools
 	return encoded, calls, err
 }
 
-// approvedMCPCall 在请求声明的同名 MCP 服务器上执行批准的调用，返回 mcp_call 输出项；连接与协议错误记为 mcp_protocol_error，工具报告的错误记为 mcp_tool_execution_error
+// approvedMCPCall 在请求声明的同名 MCP 服务器上执行已批准调用并返回 mcp_call 输出项
+// 连接或协议错误记为 mcp_protocol_error（-32603），工具自身报错记为 mcp_tool_execution_error
 func (s *server) approvedMCPCall(ctx context.Context, tools []responsesTool, approval mcpApprovalItem) (map[string]any, error) {
 	index := slices.IndexFunc(tools, func(tool responsesTool) bool { return tool.Type == "mcp" && tool.ServerLabel == approval.ServerLabel })
 	if index < 0 {

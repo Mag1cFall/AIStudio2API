@@ -21,7 +21,7 @@ import (
 	"golang.org/x/sys/windows/registry"
 )
 
-// Supported 表示本平台能从 Chrome 导入账户
+// Supported 表示当前平台是否支持从本机 Chrome 导入账户（仅 Windows amd64 为 true）
 const Supported = true
 
 const (
@@ -58,7 +58,6 @@ var (
 //go:embed native/abe_helper_amd64.bin
 var abeHelperDLL []byte
 
-// retrieveV20Key 读取 Chrome App-Bound v20 主密钥
 func retrieveV20Key(chromeRoot string) ([]byte, error) {
 	encrypted, err := readAppBoundCiphertext(chromeRoot)
 	if err != nil {
@@ -71,7 +70,6 @@ func retrieveV20Key(chromeRoot string) ([]byte, error) {
 	return decryptAppBoundCiphertext(chromePath, encrypted)
 }
 
-// readAppBoundCiphertext 从 Local State 提取 APPB 密文
 func readAppBoundCiphertext(chromeRoot string) ([]byte, error) {
 	data, err := os.ReadFile(filepath.Join(chromeRoot, "Local State"))
 	if err != nil {
@@ -99,12 +97,10 @@ func readAppBoundCiphertext(chromeRoot string) ([]byte, error) {
 	return decoded[len(appBoundPrefix):], nil
 }
 
-// findChromeExecutable 定位官方稳定版 Google Chrome 可执行文件
 func findChromeExecutable() (string, error) {
 	return findChromeExecutableWith(chromeExecutableFromRegistry, chromeExecutableFallbacks())
 }
 
-// findChromeExecutableWith 依次从 HKCU、HKLM 注册表与常见安装目录查找官方 Google Chrome 可执行文件
 func findChromeExecutableWith(fromRegistry func(registry.Key) (string, error), fallbacks []string) (string, error) {
 	for _, root := range []registry.Key{registry.CURRENT_USER, registry.LOCAL_MACHINE} {
 		path, err := fromRegistry(root)
@@ -120,7 +116,6 @@ func findChromeExecutableWith(fromRegistry func(registry.Key) (string, error), f
 	return "", fmt.Errorf("找不到官方 Google Chrome chrome.exe")
 }
 
-// isGoogleChromeExecutable 通过 Windows PE 版本信息核对可执行文件为官方 Google Chrome
 func isGoogleChromeExecutable(path string) bool {
 	if fileInfo, err := os.Stat(path); err != nil || fileInfo.IsDir() {
 		return false
@@ -158,7 +153,7 @@ func isGoogleChromeExecutable(path string) bool {
 	return false
 }
 
-// versionTranslations 读取版本资源中的语言与代码页列表，缺失时回退到英文 Unicode 表
+// versionTranslations 解析 PE 翻译表 (lang, codePage) 对，缺失时回退到 040904b0（en-US / Unicode）
 func versionTranslations(block []byte) []string {
 	subBlock, err := windows.UTF16PtrFromString(`\VarFileInfo\Translation`)
 	if err != nil {
@@ -193,7 +188,7 @@ func versionTranslations(block []byte) []string {
 	return translations
 }
 
-// versionStringValue 从 PE 版本资源块中读取指定字符串项
+// versionStringValue 读取 PE 版本字符串；VerQueryValueW 对字符串项返回的 length 为 UTF-16 码元数而非字节数
 func versionStringValue(block []byte, path string) string {
 	subBlock, err := windows.UTF16PtrFromString(path)
 	if err != nil {
@@ -225,7 +220,6 @@ func versionStringValue(block []byte, path string) string {
 	return windows.UTF16ToString(units)
 }
 
-// chromeExecutableFromRegistry 读取 Windows App Paths
 func chromeExecutableFromRegistry(root registry.Key) (string, error) {
 	key, err := registry.OpenKey(root, `SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\chrome.exe`, registry.QUERY_VALUE)
 	if err != nil {
@@ -246,7 +240,6 @@ func chromeExecutableFromRegistry(root registry.Key) (string, error) {
 	return value, nil
 }
 
-// chromeExecutableFallbacks 返回常见安装位置
 func chromeExecutableFallbacks() []string {
 	paths := make([]string, 0, 3)
 	if programFiles := strings.TrimSpace(os.Getenv("ProgramFiles")); programFiles != "" {
@@ -261,7 +254,8 @@ func chromeExecutableFallbacks() []string {
 	return paths
 }
 
-// decryptAppBoundCiphertext 在独立 Chrome 进程内解密主密钥
+// decryptAppBoundCiphertext 拉起挂起的官方 Chrome 进程并注入内置 helper DLL，在 chrome.exe 身份下调用 IElevator 解密主密钥
+// 通过环境变量传入 base64 密文与输出文件路径，轮询结果文件（成功为 32 字节明文密钥，失败以 "ERR " 开头）
 func decryptAppBoundCiphertext(chromePath string, encrypted []byte) ([]byte, error) {
 	tempDir, err := os.MkdirTemp("", "aistudio2api-abe-*")
 	if err != nil {
@@ -311,7 +305,7 @@ func decryptAppBoundCiphertext(chromePath string, encrypted []byte) ([]byte, err
 	return nil, fmt.Errorf("Chrome ABE helper 超时")
 }
 
-// createKillOnCloseJob 将临时 Chrome 进程树绑定到独立 Job
+// createKillOnCloseJob 将临时 Chrome 绑定到 Kill-on-Close Job，确保关闭或异常退出时一并终止其子进程
 func createKillOnCloseJob(process windows.Handle) (windows.Handle, error) {
 	job, err := windows.CreateJobObject(nil, nil)
 	if err != nil {
@@ -335,7 +329,6 @@ func createKillOnCloseJob(process windows.Handle) (windows.Handle, error) {
 	return job, nil
 }
 
-// closeChromeProcess 终止临时 Chrome 进程树并释放句柄
 func closeChromeProcess(job windows.Handle, process windows.Handle, thread windows.Handle) {
 	_ = windows.TerminateJobObject(job, 0)
 	_, _ = windows.WaitForSingleObject(process, uint32((5 * time.Second).Milliseconds()))
@@ -344,7 +337,8 @@ func closeChromeProcess(job windows.Handle, process windows.Handle, thread windo
 	windows.CloseHandle(process)
 }
 
-// startHiddenChrome 创建隐藏的独立临时 Chrome，env 追加在本进程环境变量之后
+// startHiddenChrome 以挂起状态（CREATE_SUSPENDED）启动隐藏的独立 Chrome，将 env 追加至继承环境
+// 调用方需自行绑定 Job 并调用 ResumeThread
 func startHiddenChrome(chromePath string, profileDir string, env []string) (windows.Handle, windows.Handle, error) {
 	commandLine := strings.Join([]string{
 		quoteWindowsArg(chromePath),
@@ -396,7 +390,6 @@ func startHiddenChrome(chromePath string, profileDir string, env []string) (wind
 	return processInfo.Process, processInfo.Thread, nil
 }
 
-// injectDLL 通过 LoadLibraryW 载入 helper
 func injectDLL(process windows.Handle, dllPath string) error {
 	encodedPath, err := windows.UTF16FromString(dllPath)
 	if err != nil {
@@ -440,7 +433,6 @@ func injectDLL(process windows.Handle, dllPath string) error {
 	return nil
 }
 
-// quoteWindowsArg 包裹 Windows 命令行参数
 func quoteWindowsArg(value string) string {
 	return `"` + strings.ReplaceAll(value, `"`, `\"`) + `"`
 }

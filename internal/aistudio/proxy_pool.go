@@ -12,7 +12,9 @@ import (
 // proxyFailureThreshold 为代理判定不可用前允许的连续网络错误次数
 const proxyFailureThreshold = 3
 
-// ProxyPool 把未固定代理的账户按绑定数分配到代理池，代理不可用时改绑到其他可用代理
+// ProxyPool 把未固定代理的账户按绑定数均衡分配到代理池，代理连续出错后改绑其他可用代理
+// 全部导出方法并发安全且接受 nil 接收者；mu 保护 entries 及各条目的健康状态，*Locked 方法须持有 mu
+// 加锁顺序：ProxyPool.mu -> AccountPool.mu / Account.runtimeMu；Probe 在锁外并发执行探活
 type ProxyPool struct {
 	mu      sync.Mutex
 	pool    *AccountPool
@@ -131,6 +133,7 @@ func (p *ProxyPool) SetProxies(previousGlobal string, proxies []string) ([]strin
 	return changed, errors.Join(errs...)
 }
 
+// assignLocked 按当前可用代理重新分配未固定代理的账户并写回运行状态；调用方须持有 p.mu
 func (p *ProxyPool) assignLocked() ([]string, error) {
 	if len(p.entries) == 0 {
 		return nil, nil

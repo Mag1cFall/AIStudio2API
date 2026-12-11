@@ -257,10 +257,8 @@ export const icons = {
   verified: symbol_verified,
 } as const
 
-// IconName 是界面可用的图标语义名
 export type IconName = keyof typeof icons
 
-// iconTemplates 是各图标解析一次后的 SVG
 const iconTemplates = new Map<IconName, DocumentFragment>()
 
 // iconNode 返回图标 SVG 的副本，每个图标只解析一次

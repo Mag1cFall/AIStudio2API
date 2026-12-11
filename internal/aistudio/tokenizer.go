@@ -17,7 +17,8 @@ import (
 // tokenizerIdleTimeout 是本地分词词表在无计数请求后的空闲回收时长
 var tokenizerIdleTimeout = 5 * time.Minute
 
-// compactBPE 是 Gemma 3 SentencePiece BPE 词表的紧凑计数结构，不保存解码表
+// compactBPE 是 Gemma 3 SentencePiece BPE 词表的紧凑计数结构，构建后只读且并发安全
+// offs/lens 索引拼接字节串 blob；hashTable 为 2 的幂长度线性探测表，槽值存 pieceID+1（0 表示空槽）
 type compactBPE struct {
 	blob          string
 	offs          []uint32
@@ -62,6 +63,8 @@ func (c *compactBPE) lookup(s string) (uint32, bool) {
 	}
 }
 
+// tokenizerState 管理分词器按需加载与空闲回收
+// mu 保护 bpe、lastUsed 与 timer；loadMu 串行化词表冷加载；加锁顺序须为 loadMu -> mu，持 mu 期间不做加载
 var tokenizerState struct {
 	mu       sync.Mutex
 	loadMu   sync.Mutex
@@ -135,7 +138,9 @@ func readProtoVarint(b []byte, i int) (uint64, int) {
 	return v, i
 }
 
-// loadGeminiTokenizer 直接解码 SentencePiece ModelProto 二进制线格式，不依赖 protobuf 运行时
+// loadGeminiTokenizer 直接解码 SentencePiece ModelProto 二进制线格式
+// 顶层 field 1 为 SentencePiece（1=piece、2=score float32、3=type，默认 1=NORMAL）
+// 顶层 field 2 为 TrainerSpec（35=byte_fallback）；type 1/4/5 写入哈希表，除 2(UNKNOWN) 外其余写入 reserved
 func loadGeminiTokenizer() *compactBPE {
 	decoder, err := zstd.NewReader(nil, zstd.WithDecoderConcurrency(1))
 	if err != nil {
@@ -286,7 +291,8 @@ func loadGeminiTokenizer() *compactBPE {
 	}
 }
 
-// Count 返回 text 经 Gemma 3 SentencePiece BPE 分词后的 Token 数
+// Count 返回 text 经 Gemma 3 SentencePiece BPE 分词后的 Token 数，并发安全
+// 空格归一为 U+2581，按最大堆（高分优先、同分靠左优先）合并，userDefined 词元不参与合并
 func (c *compactBPE) Count(text string) int {
 	if text == "" {
 		return 0
@@ -414,7 +420,8 @@ type tokenCountEntry struct {
 	count int64
 }
 
-// tokenCountCache 按文本的 maphash 缓存长文本的本地 Token 数，order 从最近使用到最久未用排列
+// tokenCountCache 按 maphash 缓存长文本（>= tokenCountCacheMinBytes 字节）的本地 Token 数
+// 采用 LRU 淘汰（上限 tokenCountCacheLimit），内嵌 Mutex 保护 entries 与 order；锁外调用 segmentedTokens
 var tokenCountCache = struct {
 	sync.Mutex
 	seed    maphash.Seed
@@ -454,13 +461,15 @@ func localTextTokens(value string) int64 {
 // tokenSegmentLimit 是分段 Token 数缓存每一代的条目上限
 const tokenSegmentLimit = 1 << 16
 
-// tokenSegments 缓存文本分段的 Token 数：current 满时整体转为 previous，previous 中命中的分段移回 current
+// tokenSegments 为两代分段 Token 数缓存（每代上限 tokenSegmentLimit 条），内嵌 Mutex 保护 current 与 previous
+// current 满时整体转为 previous，previous 命中项提升回 current；缺失分段在锁外分词
 var tokenSegments = struct {
 	sync.Mutex
 	current, previous map[string]int32
 }{current: map[string]int32{}}
 
-// textSegments 在每个跟在非空格字符之后的空格处切分文本，"> </" 与原文 “▁” 之后的空格不切；Gemma 3 词表中只有 ">▁</" 一个片段在非空白字符之后含空格，空格归一化为 “▁” 后与原文的 “▁” 相连，各段分词的 Token 数之和与整段分词相同
+// textSegments 在跟在非空格字符后的空格处切分文本，"> </" 与原文 “▁” 后的空格不切
+// Gemma 3 词表仅 ">▁</" 在非空白后含空格，且空格归一为 “▁” 后与原文 “▁” 相连，故各段分词总数与整段相同
 func textSegments(text string) []string {
 	var segments []string
 	start := 0

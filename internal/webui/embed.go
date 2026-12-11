@@ -4,24 +4,51 @@ package webui
 import (
 	"bytes"
 	"compress/gzip"
-	"io"
+	"crypto/sha256"
+	"encoding/hex"
 	"io/fs"
 	"mime"
 	"net/http"
 	"path"
 	"strconv"
 	"strings"
+	"sync"
+
+	"github.com/klauspost/compress/zstd"
 )
 
 type embeddedAsset struct {
 	plainName   string
-	gzName      string
+	zstName     string
 	contentType string
+	etag        string
+	gzipOnce    sync.Once
+	gzipData    []byte
+	gzipErr     error
 }
 
-// Handler 返回管理端静态文件处理器，gzip 构建产物直接返回给接受 gzip 的客户端，其余客户端收到解压后的内容
+var (
+	zstdDecoderOnce sync.Once
+	zstdDecoderInst *zstd.Decoder
+)
+
+func sharedZstdDecoder() *zstd.Decoder {
+	zstdDecoderOnce.Do(func() {
+		dec, err := zstd.NewReader(nil, zstd.WithDecoderConcurrency(1))
+		if err != nil {
+			panic(err)
+		}
+		zstdDecoderInst = dec
+	})
+	return zstdDecoderInst
+}
+
+// Handler 返回管理端静态文件处理器，优先透传预压缩的 zstd 产物，仅接受 gzip 时按需压缩并缓存，非哈希资源提供 ETag 条件缓存
 func Handler() http.Handler {
-	root := assetFS()
+	return newHandler(assetFS())
+}
+
+func newHandler(root fs.FS) http.Handler {
 	index, err := fs.ReadFile(root, "dist/index.html")
 	if err != nil {
 		panic(err)
@@ -32,19 +59,22 @@ func Handler() http.Handler {
 			return walkErr
 		}
 		urlPath := "/" + strings.TrimPrefix(name, "dist/")
-		isGz := strings.HasSuffix(urlPath, ".gz")
-		key := strings.TrimSuffix(urlPath, ".gz")
+		isZst := strings.HasSuffix(urlPath, ".zst")
+		key := urlPath
+		if isZst {
+			key = strings.TrimSuffix(urlPath, ".zst")
+		}
 		asset := assets[key]
 		if asset == nil {
-			ct, ctErr := assetContentType(root, name, key, isGz)
+			ct, ctErr := assetContentType(root, name, key, isZst)
 			if ctErr != nil {
 				return ctErr
 			}
 			asset = &embeddedAsset{contentType: ct}
 			assets[key] = asset
 		}
-		if isGz {
-			asset.gzName = name
+		if isZst {
+			asset.zstName = name
 		} else {
 			asset.plainName = name
 		}
@@ -53,17 +83,33 @@ func Handler() http.Handler {
 	if err != nil {
 		panic(err)
 	}
+	for key, asset := range assets {
+		if strings.HasPrefix(key, "/assets/") {
+			continue
+		}
+		if asset.zstName != "" {
+			if data, readErr := fs.ReadFile(root, asset.zstName); readErr == nil {
+				asset.etag = WeakETag(data)
+			}
+		} else if asset.plainName != "" {
+			if data, readErr := fs.ReadFile(root, asset.plainName); readErr == nil {
+				asset.etag = StrongETag(data)
+			}
+		}
+	}
 	return &spaHandler{
-		root:   root,
-		assets: assets,
-		index:  index,
+		root:      root,
+		assets:    assets,
+		index:     index,
+		indexETag: StrongETag(index),
 	}
 }
 
 type spaHandler struct {
-	root   fs.FS
-	assets map[string]*embeddedAsset
-	index  []byte
+	root      fs.FS
+	assets    map[string]*embeddedAsset
+	index     []byte
+	indexETag string
 }
 
 // ServeHTTP 服务静态资源并为普通页面路径返回 SPA 入口
@@ -83,7 +129,7 @@ func (handler *spaHandler) ServeHTTP(writer http.ResponseWriter, request *http.R
 		lookup = "/index.html"
 	}
 	if asset, ok := handler.assets[lookup]; ok {
-		serveAsset(handler.root, writer, request, requestPath, asset)
+		serveAsset(handler.root, writer, request, lookup, asset)
 		return
 	}
 	if request.Method == http.MethodHead {
@@ -91,8 +137,15 @@ func (handler *spaHandler) ServeHTTP(writer http.ResponseWriter, request *http.R
 		return
 	}
 
-	writer.Header().Set("Cache-Control", "no-store")
-	writer.Header().Set("Content-Type", "text/html; charset=utf-8")
+	header := writer.Header()
+	header.Set("Cache-Control", "no-cache")
+	header.Set("ETag", handler.indexETag)
+	header.Set("Content-Type", "text/html; charset=utf-8")
+	if ETagMatches(request.Header.Get("If-None-Match"), handler.indexETag) {
+		writer.WriteHeader(http.StatusNotModified)
+		return
+	}
+	header.Set("Content-Length", strconv.Itoa(len(handler.index)))
 	writer.WriteHeader(http.StatusOK)
 	_, _ = writer.Write(handler.index)
 }
@@ -101,43 +154,43 @@ func serveAsset(root fs.FS, writer http.ResponseWriter, request *http.Request, r
 	header := writer.Header()
 	header.Set("Cache-Control", cacheControl(requestPath))
 	header.Set("Content-Type", asset.contentType)
-
-	if asset.gzName != "" {
+	if asset.zstName != "" {
 		header.Add("Vary", "Accept-Encoding")
-		gzData, err := fs.ReadFile(root, asset.gzName)
+	}
+	if asset.etag != "" {
+		header.Set("ETag", asset.etag)
+		if ETagMatches(request.Header.Get("If-None-Match"), asset.etag) {
+			writer.WriteHeader(http.StatusNotModified)
+			return
+		}
+	}
+
+	if asset.zstName != "" {
+		zstData, err := fs.ReadFile(root, asset.zstName)
 		if err != nil {
 			http.Error(writer, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
 			return
 		}
-		if AcceptsGzip(request.Header.Get("Accept-Encoding")) {
-			header.Set("Content-Encoding", "gzip")
-			header.Set("Content-Length", strconv.Itoa(len(gzData)))
-			writer.WriteHeader(http.StatusOK)
-			if request.Method != http.MethodHead {
-				_, _ = writer.Write(gzData)
-			}
+		acceptEncoding := request.Header.Get("Accept-Encoding")
+		if AcceptsEncoding(acceptEncoding, "zstd") {
+			writePayload(writer, request.Method, "zstd", zstData)
 			return
 		}
-		var plain []byte
-		if asset.plainName != "" {
-			plain, err = fs.ReadFile(root, asset.plainName)
-		} else {
-			var reader *gzip.Reader
-			reader, err = gzip.NewReader(bytes.NewReader(gzData))
-			if err == nil {
-				plain, err = io.ReadAll(reader)
-				_ = reader.Close()
+		if AcceptsEncoding(acceptEncoding, "gzip") {
+			gzData, err := asset.gzipPayload(root, zstData)
+			if err != nil {
+				http.Error(writer, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
+				return
 			}
+			writePayload(writer, request.Method, "gzip", gzData)
+			return
 		}
+		plain, err := decodeAssetPlain(root, asset, zstData)
 		if err != nil {
 			http.Error(writer, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
 			return
 		}
-		header.Set("Content-Length", strconv.Itoa(len(plain)))
-		writer.WriteHeader(http.StatusOK)
-		if request.Method != http.MethodHead {
-			_, _ = writer.Write(plain)
-		}
+		writePayload(writer, request.Method, "", plain)
 		return
 	}
 
@@ -146,18 +199,86 @@ func serveAsset(root fs.FS, writer http.ResponseWriter, request *http.Request, r
 		http.Error(writer, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
 		return
 	}
-	header.Set("Content-Length", strconv.Itoa(len(plain)))
+	writePayload(writer, request.Method, "", plain)
+}
+
+func decodeAssetPlain(root fs.FS, asset *embeddedAsset, zstData []byte) ([]byte, error) {
+	if asset.plainName != "" {
+		return fs.ReadFile(root, asset.plainName)
+	}
+	return sharedZstdDecoder().DecodeAll(zstData, nil)
+}
+
+// gzipPayload 首次请求时将解开的原文压缩为 gzip 并缓存在内存中，供只接受 gzip 的客户端复用
+func (asset *embeddedAsset) gzipPayload(root fs.FS, zstData []byte) ([]byte, error) {
+	asset.gzipOnce.Do(func() {
+		plain, err := decodeAssetPlain(root, asset, zstData)
+		if err != nil {
+			asset.gzipErr = err
+			return
+		}
+		var buf bytes.Buffer
+		zw := gzip.NewWriter(&buf)
+		if _, err := zw.Write(plain); err != nil {
+			_ = zw.Close()
+			asset.gzipErr = err
+			return
+		}
+		if err := zw.Close(); err != nil {
+			asset.gzipErr = err
+			return
+		}
+		asset.gzipData = buf.Bytes()
+	})
+	return asset.gzipData, asset.gzipErr
+}
+
+func writePayload(writer http.ResponseWriter, method, encoding string, data []byte) {
+	header := writer.Header()
+	if encoding != "" {
+		header.Set("Content-Encoding", encoding)
+	}
+	header.Set("Content-Length", strconv.Itoa(len(data)))
 	writer.WriteHeader(http.StatusOK)
-	if request.Method != http.MethodHead {
-		_, _ = writer.Write(plain)
+	if method != http.MethodHead {
+		_, _ = writer.Write(data)
 	}
 }
 
-// AcceptsGzip 判断 Accept-Encoding 是否允许返回 gzip（显式 q=0 时拒绝）
-func AcceptsGzip(header string) bool {
+// StrongETag 根据字节内容生成强 ETag（带双引号的 16 位十六进制 SHA-256 前缀）
+func StrongETag(data []byte) string {
+	sum := sha256.Sum256(data)
+	return `"` + hex.EncodeToString(sum[:8]) + `"`
+}
+
+// WeakETag 根据字节内容生成弱 ETag（W/"..."），用于随 Content-Encoding 变化但语义等价的响应
+func WeakETag(data []byte) string {
+	return "W/" + StrongETag(data)
+}
+
+// ETagMatches 按 RFC 9110 弱比较规则判断 If-None-Match 是否命中目标 ETag
+func ETagMatches(ifNoneMatch, etag string) bool {
+	if ifNoneMatch == "" || etag == "" {
+		return false
+	}
+	target := strings.TrimPrefix(strings.TrimSpace(etag), "W/")
+	for item := range strings.SplitSeq(ifNoneMatch, ",") {
+		candidate := strings.TrimSpace(item)
+		if candidate == "*" {
+			return true
+		}
+		if strings.TrimPrefix(candidate, "W/") == target {
+			return true
+		}
+	}
+	return false
+}
+
+// AcceptsEncoding 判断 Accept-Encoding 是否允许返回指定编码（显式 q=0 时拒绝）
+func AcceptsEncoding(header, target string) bool {
 	for part := range strings.SplitSeq(header, ",") {
 		coding, params, _ := strings.Cut(strings.TrimSpace(part), ";")
-		if !strings.EqualFold(strings.TrimSpace(coding), "gzip") {
+		if !strings.EqualFold(strings.TrimSpace(coding), target) {
 			continue
 		}
 		for param := range strings.SplitSeq(params, ";") {
@@ -175,7 +296,7 @@ func AcceptsGzip(header string) bool {
 }
 
 // assetContentType 根据未压缩扩展名返回 MIME 类型，避免系统注册表缺少 .mjs/.woff2 等映射
-func assetContentType(root fs.FS, name, urlPath string, isGz bool) (string, error) {
+func assetContentType(root fs.FS, name, urlPath string, compressed bool) (string, error) {
 	switch strings.ToLower(path.Ext(urlPath)) {
 	case ".js", ".mjs":
 		return "text/javascript; charset=utf-8", nil
@@ -199,7 +320,7 @@ func assetContentType(root fs.FS, name, urlPath string, isGz bool) (string, erro
 	if ct := mime.TypeByExtension(path.Ext(urlPath)); ct != "" {
 		return ct, nil
 	}
-	if !isGz {
+	if !compressed {
 		data, err := fs.ReadFile(root, name)
 		if err != nil {
 			return "", err
@@ -209,15 +330,14 @@ func assetContentType(root fs.FS, name, urlPath string, isGz bool) (string, erro
 	return "application/octet-stream", nil
 }
 
-// cacheControl 返回静态文件的缓存策略：assets 下文件名带内容哈希，长期缓存且不重新验证，其余文件不进入缓存
+// cacheControl 返回静态文件的缓存策略：assets 下文件名带内容哈希，长期缓存且不重新验证，其余文件经 ETag 条件缓存
 func cacheControl(requestPath string) string {
 	if strings.HasPrefix(requestPath, "/assets/") {
 		return "public, max-age=31536000, immutable"
 	}
-	return "no-store"
+	return "no-cache"
 }
 
-// reservedPath 判断路径是否属于服务 API
 func reservedPath(requestPath string) bool {
 	for _, prefix := range []string{"/api", "/v1", "/v1beta", "/ws", "/health"} {
 		if requestPath == prefix || strings.HasPrefix(requestPath, prefix+"/") {

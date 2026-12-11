@@ -6,7 +6,6 @@ import UiSwitch from '@/playground/ui/UiSwitch.vue'
 import type { Part } from '../types'
 
 const open = defineModel<boolean>('open', { required: true })
-// part 是正在设置的视频附件，src 是它的播放地址，name 是它的文件名，agentic 表示所选模型支持 Agentic video understanding
 const props = defineProps<{ part: Part; src: string; name: string; agentic: boolean }>()
 const emit = defineEmits<{
   save: [settings: Pick<Part, 'videoMetadata' | 'mediaProcessing' | 'fileName'>]
@@ -72,10 +71,8 @@ const rangeErrors = computed(() => {
   return list
 })
 
-// valid 表示可以保存：Agentic 模式要求模型支持，静态模式要求没有范围错误
 const valid = computed(() => (agenticOn.value ? props.agentic : rangeErrors.value.length === 0))
 
-// clampPlayback 让预览只在截取的起止时间之间播放
 function clampPlayback(): void {
   const video = player.value
   if (!video) return
@@ -85,7 +82,6 @@ function clampPlayback(): void {
     video.currentTime = from
 }
 
-// stopAtEnd 在播放到截取终点时暂停
 function stopAtEnd(): void {
   const video = player.value
   if (video && endSeconds.value !== undefined && video.currentTime >= endSeconds.value)

@@ -15,10 +15,11 @@ const interactionModelsFlagID = 45898955
 // interactionBackgroundFlagID 是名单中的模型是否走后台任务的标志号
 const interactionBackgroundFlagID = 45898956
 
-// pageWIZScriptPattern 匹配官网页面以 application/json 脚本内联的 WIZ 数据
+// defaultPromptModelFlagID 是官网新对话页没有用户偏好时选用的默认对话模型标志号
+const defaultPromptModelFlagID = 45863024
+
 var pageWIZScriptPattern = regexp.MustCompile(`(?s)<script type="application/json"[^>]*>(\{.*?\})</script>`)
 
-// pageTSDtVExpression 从官网页面读取 WIZ 数据中的 TSDtV 字符串，与官网前端读取 TSDtV 的方式相同
 const pageTSDtVExpression = `(() => {
   if (window.WIZ_global_data && typeof window.WIZ_global_data.TSDtV === "string") return window.WIZ_global_data.TSDtV;
   for (const script of document.querySelectorAll('script[type="application/json"]')) {
@@ -31,7 +32,7 @@ const pageTSDtVExpression = `(() => {
 })()`
 
 // pageFlag 返回 TSDtV 中标志 id 的条目，没有该标志时为 nil
-// TSDtV 以 %.@. 开头，其后是数组，root[0][0][1] 的每一项为 [标志号, null, 布尔取值, null, null, null, 键名, [消息取值]]
+// TSDtV 以 %.@. 开头，其后是数组，root[0][0][1] 的每一项为 [标志号, null, 布尔取值, null, 字符串取值, null, 键名, [消息取值]]
 func pageFlag(tsdtv string, id int64) []json.RawMessage {
 	rest, ok := strings.CutPrefix(strings.TrimSpace(tsdtv), "%.@.")
 	if !ok {
@@ -54,7 +55,6 @@ func pageFlag(tsdtv string, id int64) []json.RawMessage {
 	return nil
 }
 
-// pageTSDtV 返回官网页面 HTML 内联的 WIZ 数据中的 TSDtV 字符串
 func pageTSDtV(body []byte) string {
 	for _, match := range pageWIZScriptPattern.FindAllSubmatch(body, -1) {
 		var data struct {
@@ -77,7 +77,8 @@ func BuildAgencyFromTSDtV(tsdtv string) *bool {
 	return &value
 }
 
-// InteractionModelsFromTSDtV 读取 TSDtV 中标志 45898955 列出的模型名（models/<ID>）与标志 45898956 的布尔取值，名单缺失时返回 nil
+// InteractionModelsFromTSDtV 读取 TSDtV 中标志 45898955 的模型名（models/<ID>）与标志 45898956 的布尔取值
+// 名单缺失时返回 nil
 func InteractionModelsFromTSDtV(tsdtv string) ([]string, bool) {
 	flag := pageFlag(tsdtv, interactionModelsFlagID)
 	if len(flag) < 8 {
@@ -95,12 +96,30 @@ func InteractionModelsFromTSDtV(tsdtv string) ([]string, bool) {
 	return message[0], background
 }
 
-// BuildAgencyFromHTML 读取官网页面 HTML 内联的 WIZ 数据 TSDtV 中标志 45831005 的布尔取值，缺失或取值不是布尔时返回 nil
+// DefaultPromptModelFromTSDtV 读取 TSDtV 中标志 45863024 的默认对话模型名（models/<ID>），缺失或非字符串时为空
+func DefaultPromptModelFromTSDtV(tsdtv string) string {
+	flag := pageFlag(tsdtv, defaultPromptModelFlagID)
+	if len(flag) < 5 {
+		return ""
+	}
+	var value string
+	if json.Unmarshal(flag[4], &value) != nil {
+		return ""
+	}
+	return strings.TrimSpace(value)
+}
+
+// BuildAgencyFromHTML 从官网页面 HTML 内联的 TSDtV 中读取标志 45831005，缺失或非布尔时返回 nil
 func BuildAgencyFromHTML(body []byte) *bool {
 	return BuildAgencyFromTSDtV(pageTSDtV(body))
 }
 
-// InteractionModelsFromHTML 读取官网页面 HTML 内联的 WIZ 数据 TSDtV 中标志 45898955 的模型名单与标志 45898956 的布尔取值
+// InteractionModelsFromHTML 从官网页面 HTML 内联的 TSDtV 中读取标志 45898955 的模型名单与标志 45898956 的布尔取值
 func InteractionModelsFromHTML(body []byte) ([]string, bool) {
 	return InteractionModelsFromTSDtV(pageTSDtV(body))
+}
+
+// DefaultPromptModelFromHTML 从官网页面 HTML 内联的 TSDtV 中读取标志 45863024 的默认对话模型名（models/<ID>）
+func DefaultPromptModelFromHTML(body []byte) string {
+	return DefaultPromptModelFromTSDtV(pageTSDtV(body))
 }

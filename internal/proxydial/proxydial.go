@@ -18,7 +18,9 @@ import (
 // connectTimeout 是代理握手与 CONNECT 响应的最长等待时间
 const connectTimeout = 30 * time.Second
 
-// connectDialer 通过 HTTP 或 HTTPS 代理的 CONNECT 隧道拨号
+// ContextDialer 为 golang.org/x/net/proxy.ContextDialer 的别名
+type ContextDialer = proxy.ContextDialer
+
 type connectDialer struct {
 	proxyURL    *url.URL
 	proxyTarget string
@@ -40,7 +42,7 @@ func Address(proxyURL *url.URL) string {
 }
 
 // Dialer 返回经代理建立 TCP 连接的拨号器，支持 HTTP、HTTPS CONNECT 与 SOCKS5 及其账号密码
-func Dialer(proxyURL *url.URL) (proxy.ContextDialer, error) {
+func Dialer(proxyURL *url.URL) (ContextDialer, error) {
 	direct := &net.Dialer{Timeout: connectTimeout, KeepAlive: 30 * time.Second}
 	proxyTarget := Address(proxyURL)
 	if proxyURL.Port() == "" && strings.EqualFold(proxyURL.Scheme, "socks5") {
@@ -125,12 +127,13 @@ func (dialer *connectDialer) DialContext(ctx context.Context, network, address s
 	if err := request.Write(connection); err != nil {
 		return nil, err
 	}
-	response, err := http.ReadResponse(bufio.NewReader(connection), request)
+	reader := bufio.NewReader(connection)
+	response, err := http.ReadResponse(reader, request)
 	if err != nil {
 		return nil, err
 	}
+	_ = response.Body.Close()
 	if response.StatusCode != http.StatusOK {
-		_ = response.Body.Close()
 		return nil, fmt.Errorf("代理 CONNECT 返回 %s", response.Status)
 	}
 	if err := connection.SetDeadline(time.Time{}); err != nil {

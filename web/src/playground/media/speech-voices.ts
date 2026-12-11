@@ -2,7 +2,6 @@ import type { OrbState } from 'thinking-orbs/engine'
 import { useI18n, type TranslationKey } from '@/i18n'
 import type { VoiceDetail } from '@/types'
 
-// SpeechVoice 是官网语音页 Voice Design 的一个示例声音：标题、描述、试听音频与卡片动画
 interface SpeechVoice {
   id: string
   title: string
@@ -30,13 +29,11 @@ const valueKeys: Partial<Record<string, TranslationKey>> = {
   Feminine: 'pg.gender.feminine',
 }
 
-// voiceValue 返回音色音高或性别取值在界面语言下的文字
 export function voiceValue(value: string): string {
   const key = valueKeys[value]
   return key ? t(key) : value
 }
 
-// voiceTraits 返回目录音色的官网描述与音高
 export function voiceTraits(voice: VoiceDetail): string[] {
   return [
     ...(voice.descriptions ?? []),
@@ -44,7 +41,6 @@ export function voiceTraits(voice: VoiceDetail): string[] {
   ]
 }
 
-// speechVoices 返回当前界面语言的官网语音页“Explore thousands of voices”示例声音
 export function speechVoices(): SpeechVoice[] {
   return [
     {

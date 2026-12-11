@@ -21,11 +21,11 @@ const voicePickModel = "gemini-flash-lite-latest"
 // voiceSampleText 是挑选试听台词失败时使用的官网语音页试听台词
 const voiceSampleText = "Hello! I'm ready to bring your story to life."
 
-// errVoiceNotFound 表示自定义声音不存在
 var errVoiceNotFound = errors.New("voice not found")
 
 // storedVoice 是本地保存的一个自定义声音：描述作为风格提示，在 BaseVoice 预置音色上生成语音
-// 约束：Type 为空表示 prompted，复刻声音为 replicated，两者的描述都是生成时的风格；RemixBase 为 Remix 请求在 prompted.base_voice 指定的基础声音
+// 约束：Type 为空表示 prompted，复刻声音为 replicated，Input 均作为生成时的风格描述
+// RemixBase 记录 Remix 请求在 prompted.base_voice 或 base_voice 中指定的基础声音
 type storedVoice struct {
 	ID           string    `json:"id"`
 	Type         string    `json:"type,omitempty"`
@@ -59,7 +59,6 @@ type voiceMetadata struct {
 	Context      string `json:"context"`
 }
 
-// newStoredVoice 构造待保存的自定义声音记录
 func newStoredVoice(voiceType, input, base, remixBase, modelID string, meta voiceMetadata) storedVoice {
 	return storedVoice{
 		ID: newCustomVoiceID(), Type: voiceType, DisplayName: cmp.Or(strings.TrimSpace(meta.DisplayName), "Custom Voice"),
@@ -87,7 +86,6 @@ type voiceRankings struct {
 	entries map[string]*voiceRanking
 }
 
-// voiceID 去掉声音资源名的 voices/ 前缀
 func voiceID(name string) string {
 	return strings.TrimPrefix(strings.TrimSpace(name), "voices/")
 }
@@ -109,7 +107,9 @@ func (s *server) generate(ctx context.Context, request aistudio.GenerateRequest)
 	return s.service.Generate(ctx, request)
 }
 
-// resolveVoices 把单人与多人语音配置中的自定义声音换成它的预置音色，多人的“说话人: 台词”文本在支持分段风格的模型上先拆成分段，再把声音描述写入对应台词的风格；其余 voice_ 与 voicekey_ 标识照官网写入 VoiceConfig.voice
+// resolveVoices 把单人与多人语音配置中的自定义声音替换为对应预置音色并注入风格描述
+// 多人场景下，支持 speech_metadata 的模型会先拆分“说话人: 台词”分段再写入各段风格
+// 未命中本地自定义声音的 voice_ 与 voicekey_ 标识照官网写入 VoiceConfig.voice
 func (s *server) resolveVoices(ctx context.Context, request aistudio.GenerateRequest) (aistudio.GenerateRequest, error) {
 	speech := *request.Config.SpeechConfig
 	speech.Speakers = slices.Clone(speech.Speakers)
@@ -211,13 +211,11 @@ type promptedVoice struct {
 	BaseVoice string `json:"base_voice,omitempty"`
 }
 
-// voiceAudioData 是 Gemini API AudioData
 type voiceAudioData struct {
 	Data     []byte `json:"data"`
 	MIMEType string `json:"mime_type"`
 }
 
-// customVoiceObject 返回自定义声音的 Voice 资源，sample 非空时带试听音频
 func customVoiceObject(voice storedVoice, sample []byte) voiceObject {
 	object := voiceObject{
 		ID: voice.ID, Type: cmp.Or(voice.Type, "prompted"), DisplayName: voice.DisplayName, Description: voice.Description,
@@ -239,7 +237,6 @@ var voicePitches = map[string]string{
 	"medium-high": "high", "high": "high", "higher": "high", "very high": "high",
 }
 
-// prebuiltVoiceObject 返回目录音色的 Voice 资源
 func prebuiltVoiceObject(voice aistudio.VoiceDetail) voiceObject {
 	gender := strings.ToLower(voice.Gender)
 	switch gender {
@@ -325,7 +322,6 @@ func (s *server) handleVoiceList(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, response)
 }
 
-// handleVoiceGet 返回一个自定义声音与它的试听音频
 func (s *server) handleVoiceGet(w http.ResponseWriter, r *http.Request) {
 	id := voiceID(r.PathValue("voice"))
 	voice, sample, err := s.voices.getWithSample(id)
@@ -336,7 +332,6 @@ func (s *server) handleVoiceGet(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, customVoiceObject(voice, sample))
 }
 
-// handleVoiceDelete 删除一个自定义声音
 func (s *server) handleVoiceDelete(w http.ResponseWriter, r *http.Request) {
 	id := voiceID(r.PathValue("voice"))
 	if err := s.voices.remove(id); err != nil {
@@ -346,7 +341,6 @@ func (s *server) handleVoiceDelete(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{})
 }
 
-// writeVoiceError 写入声音查询与删除的错误，声音不存在时返回 404
 func writeVoiceError(w http.ResponseWriter, id string, err error) {
 	if errors.Is(err, errVoiceNotFound) {
 		writeGeminiError(w, http.StatusNotFound, "NOT_FOUND", fmt.Sprintf("Voice voices/%s was not found.", id))
@@ -355,7 +349,8 @@ func writeVoiceError(w http.ResponseWriter, id string, err error) {
 	writeGeminiError(w, http.StatusInternalServerError, "INTERNAL", err.Error())
 }
 
-// handleVoiceCreate 按 Gemini API CreateVoice 创建 prompted 或 replicated 声音：prompted 挑选最贴近描述的预置音色，以描述为风格生成试听音频后保存；指定 voice.prompted.base_voice 时在该基础声音上改编
+// handleVoiceCreate 按 Gemini API CreateVoice 创建 prompted 或 replicated 声音
+// prompted 挑选贴近描述的预置音色并生成试听音频后保存；指定 base_voice 时在该基础声音上改编
 func (s *server) handleVoiceCreate(w http.ResponseWriter, r *http.Request) {
 	var request struct {
 		Store *bool `json:"store"`

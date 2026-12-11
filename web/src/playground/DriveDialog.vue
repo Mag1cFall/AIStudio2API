@@ -25,13 +25,11 @@ watch(open, async (visible) => {
   }
 })
 
-// size 把字节数写为 KB 或 MB
 function size(file: DriveFile): string {
   const bytes = Number(file.sizeBytes ?? 0)
   return bytes >= 1048576 ? `${(bytes / 1048576).toFixed(1)} MB` : `${Math.ceil(bytes / 1024)} KB`
 }
 
-// choose 选中文件并关闭对话框
 function choose(file: DriveFile): void {
   emit('select', file)
   open.value = false

@@ -41,7 +41,8 @@ type pageSurvey struct {
 	model bool
 }
 
-// chatSurveys 是前端主程序 HaTS 配置中在 /prompts 页面回答结束时参与抽取的问卷：前两项不限路径，第三项限 /prompts 且需要模型名
+// chatSurveys 是 /prompts 页面回答结束时参与抽取的 HaTS 问卷，见 aistudio/waa/waa.md「与官网会话的差异」
+// 前两项不限路径，第三项限 /prompts 且仅在对话单模型时参与
 var chatSurveys = []pageSurvey{
 	{id: "aDN5do7X05EkxwRzbsZ80SRWcZYV", weight: 50},
 	{id: "rtXjx6tD05EkxwRzbsZ80Q7A5Ahj", weight: 50},
@@ -51,7 +52,9 @@ var chatSurveys = []pageSurvey{
 // gapiClientModulePattern 匹配 gapi client 模块地址中的模块版本路径与 rs 参数
 var gapiClientModulePattern = regexp.MustCompile(`^https://apis\.google\.com(/_/scs/abc-static/_/js/k=[^/]+)/m=client/rt=j/sv=1/d=1/ed=1/rs=([^/]+)/`)
 
-// pageSurveys 是页面 HaTS 问卷的状态：triggered 为本页已请求过的问卷，models 为当前对话用过的模型，timer 为等待中的延迟请求，frame 载入问卷代理 iframe 后 framed 为其地址，载入失败时为空
+// pageSurveys 维护页面 HaTS 问卷的抽取与请求状态
+// mu 保护 triggered（已请求问卷）、models（当前对话用过的模型）与 timer（延迟请求定时器）
+// frame（sync.Once）保证代理 iframe 仅载入一次并写入 framed（失败时为空）；锁序：mu -> bgMu
 type pageSurveys struct {
 	mu        sync.Mutex
 	triggered map[string]bool
@@ -88,7 +91,9 @@ func (runtime *goWAARuntime) surveyStarted(turn *pageTurn) {
 	surveys.models[turn.model] = true
 }
 
-// surveyEnded 在 GenerateContent 响应正文关闭时按官网页面处理问卷：回答正常结束（completed）时从本页尚未请求过的问卷中按权重抽取一份，需要模型名的问卷只在对话只用过一个模型时参与、抽中后延迟 surveyModelDelay 请求，其余立即请求；回答被取消或出错时只取消等待中的请求
+// surveyEnded 在 GenerateContent 响应正文关闭时取消等待中的问卷并按结果抽取
+// completed 为真时从未请求问卷中按权重抽一份：需模型名的仅单模型对话参与且延迟 surveyModelDelay，其余立即请求
+// completed 为假时仅取消等待中的延迟请求
 func (runtime *goWAARuntime) surveyEnded(completed bool) {
 	surveys := &runtime.surveys
 	surveys.mu.Lock()
@@ -148,7 +153,8 @@ func (surveys *pageSurveys) trigger(id string) {
 	surveys.triggered[id] = true
 }
 
-// requestSurvey 像页面的反馈服务一样请求问卷 id：约 25 ms 后开始，本页第一次请求时先载入问卷代理 iframe；读取问卷启动配置，配置开启问卷时请求问卷；失败或页面关闭时中止，不影响页面
+// requestSurvey 延迟 20–34 ms 后按反馈服务流程请求问卷 id（单次超时 30 s）
+// 首次请求先载入问卷代理 iframe，读取 startup_config 确认开启后再发 trigger
 func (runtime *goWAARuntime) requestSurvey(parent context.Context, id string) {
 	ctx, cancel := context.WithTimeout(parent, 30*time.Second)
 	defer cancel()
@@ -174,7 +180,8 @@ func (runtime *goWAARuntime) requestSurvey(parent context.Context, id string) {
 	_, _ = runtime.surveyRPC(ctx, surveys.framed, "trigger", runtime.headers.Get("x-goog-api-key"), surveyTriggerBodyForLang(id, runtime.pageLang, time.Now().In(runtime.location())))
 }
 
-// loadSurveyFrame 以 iframe 导航载入 feedback-pa 的 gapi 代理页，再按代理页的顺序载入 googleapis.proxy.js 与其中的代理模块，返回代理页地址
+// loadSurveyFrame 以 iframe 导航载入 feedback-pa 的 gapi 代理页，返回代理页地址
+// 按代理页顺序载入 googleapis.proxy.js 与对应 googleapis_proxy 模块
 func (runtime *goWAARuntime) loadSurveyFrame(ctx context.Context) (string, error) {
 	match := gapiClientModulePattern.FindStringSubmatch(runtime.pageCache.notes(gapiLoaderScript).Gapi)
 	if match == nil {
@@ -237,7 +244,7 @@ func (runtime *goWAARuntime) surveyRPC(ctx context.Context, frame, method, key, 
 	return data, nil
 }
 
-// surveyEnabled 返回问卷启动配置是否开启问卷：第 1 字段消息的第 1 字段为真
+// surveyEnabled 判断问卷启动配置是否开启问卷（0-based 字段 fields[0][0] 为 1 或 true）
 func surveyEnabled(config []byte) bool {
 	var fields []json.RawMessage
 	if json.Unmarshal(config, &fields) != nil || len(fields) == 0 {
@@ -251,7 +258,8 @@ func surveyEnabled(config []byte) bool {
 	return value == "1" || value == "true"
 }
 
-// surveyTriggerBodyForLang 返回请求问卷 id 的 JSPB 正文：触发上下文为问卷 ID 与页面文档语言（为空时回退 surveyLanguage），客户端上下文为 at 所在时区相对 UTC 的秒数（为 0 时不写）与问卷库的平台、支持的问卷形式和版本
+// surveyTriggerBodyForLang 返回请求问卷 id 的 JSPB 正文
+// 含问卷 ID、文档语言（为空回退 surveyLanguage）、at 时区相对 UTC 秒数（0 时为空数组）及库平台/形式/版本
 func surveyTriggerBodyForLang(id string, lang string, at time.Time) string {
 	if lang == "" {
 		lang = surveyLanguage
@@ -265,7 +273,8 @@ func surveyTriggerBodyForLang(id string, lang string, at time.Time) string {
 	return `[["` + id + `",[` + string(encodedLang) + `]],[[null,null,` + timezone + `],[1,null,[1,2],` + strconv.Itoa(surveyLibraryVersion) + `]]]`
 }
 
-// gapiProxyExtensions 返回 googleapis.proxy.js 配置中声明的 le 列表，以逗号相连；代理页按地址中的 jsh 载入代理模块时不带脚本末尾追加的扩展
+// gapiProxyExtensions 返回 googleapis.proxy.js 配置中声明的逗号分隔 le 列表
+// 按地址 jsh 载入代理模块时不附带脚本末尾追加的扩展
 func gapiProxyExtensions(script []byte) (string, error) {
 	names, ok := gapiExtensions(script)
 	if !ok {

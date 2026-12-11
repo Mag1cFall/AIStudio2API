@@ -10,7 +10,8 @@ import (
 	"strings"
 )
 
-// FrameDecoder 将 field 1 repeated 帧转换为规范事件
+// FrameDecoder 将 GenerateContent 流的 field 1 repeated 帧转换为规范事件
+// 非并发安全，每个生成流独占一个实例；帧结构见 docs/protocol.md「增量流、思考、usage、来源与错误」
 type FrameDecoder struct {
 	usage     *Usage
 	finished  bool
@@ -36,9 +37,15 @@ type FrameDecoder struct {
 	turnTokenRaw []byte
 	turnToken    string
 	responseID   string
+	// 复用切分缓冲以消除每帧临时切片的堆逃逸
+	frameFields     [10]json.RawMessage
+	candidateFields [10]json.RawMessage
+	candidateList   [1]json.RawMessage
+	contentFields   [2]json.RawMessage
+	partList        [4]json.RawMessage
+	partFields      [27]json.RawMessage
 }
 
-// NewFrameDecoder 创建单次 GenerateContent 的有状态解码器
 func NewFrameDecoder() *FrameDecoder {
 	return &FrameDecoder{}
 }
@@ -53,13 +60,13 @@ func (d *FrameDecoder) Decode(raw json.RawMessage) ([]Event, error) {
 	return d.decodeValid(raw)
 }
 
-// decodeValid 解码已确认是合法 JSON 的帧
+// decodeValid 解码已确认合法的 JSON 流帧，见 docs/protocol.md「增量流、思考、usage、来源与错误」
+// 帧槽位：0 candidates、1 promptFeedback、2 usage、4 generation 标识、7 turnToken
+// 候选槽位：0 content、1 finishReason、3 finishMessage、4 safetyRatings、
+// 6 citations、7 grounding、8 continuationToken
 func (d *FrameDecoder) decodeValid(raw json.RawMessage) ([]Event, error) {
 	d.frames++
-	d.lastFrame = raw
-	var frameFields, candidateFields [10]json.RawMessage
-	var candidateList [1]json.RawMessage
-	frame, err := splitArray(raw, "$[0][]", raw, frameFields[:0])
+	frame, err := splitArray(raw, "$[0][]", raw, d.frameFields[:0])
 	if err != nil {
 		return nil, withMethod(err, "GenerateContent")
 	}
@@ -96,14 +103,14 @@ func (d *FrameDecoder) decodeValid(raw json.RawMessage) ([]Event, error) {
 			}
 		}
 	}
-	candidates, err := splitArray(frame[0], "$[0][][0]", raw, candidateList[:0])
+	candidates, err := splitArray(frame[0], "$[0][][0]", raw, d.candidateList[:0])
 	if err != nil {
 		return nil, withMethod(err, "GenerateContent")
 	}
 	if len(candidates) != 1 {
 		return nil, d.protocolError("$[0][][0]", "候选数量不是现场确认的 1", raw)
 	}
-	candidate, err := splitArray(candidates[0], "$[0][][0][0]", raw, candidateFields[:0])
+	candidate, err := splitArray(candidates[0], "$[0][][0][0]", raw, d.candidateFields[:0])
 	if err != nil {
 		return nil, withMethod(err, "GenerateContent")
 	}
@@ -174,6 +181,9 @@ func (d *FrameDecoder) decodeValid(raw json.RawMessage) ([]Event, error) {
 		if d.continuable && (finishCode == 22 || finishCode == 2 && frameToken != "" && d.continueAtMaxTokens) {
 			d.continuationRequired = true
 			d.continuation = d.latestToken
+			if d.continuation == "" {
+				d.lastFrame = append(json.RawMessage(nil), raw...)
+			}
 			d.finished = true
 			return withFrame(events, turnToken, responseID, frameUsage), nil
 		}
@@ -272,6 +282,7 @@ func decodePromptBlockReason(reason int64) string {
 	return fmt.Sprintf("provider_%d", reason)
 }
 
+// finishReasons 映射 GenerateContent candidate[1] 完成码到规范结束原因（22 为自动续写）
 var finishReasons = map[int64]string{
 	0: "unspecified", 1: "stop", 2: "max_tokens", 3: "safety", 4: "recitation",
 	5: "other", 6: "language", 7: "blocklist", 8: "prohibited_content", 9: "spii",
@@ -301,64 +312,92 @@ func (d *FrameDecoder) End() error {
 
 // decodeContent 把候选内容各 part 的事件追加到 events
 func (d *FrameDecoder) decodeContent(events []Event, raw json.RawMessage, evidence json.RawMessage) ([]Event, error) {
-	var contentFields [2]json.RawMessage
-	var partList [4]json.RawMessage
-	content, err := splitArray(raw, "$[0][][0][0][0]", evidence, contentFields[:0])
+	content, err := splitArray(raw, "$[0][][0][0][0]", evidence, d.contentFields[:0])
 	if err != nil {
 		return nil, withMethod(err, "GenerateContent")
 	}
 	if len(content) == 0 {
 		return events, nil
 	}
-	role, err := rawString(rawAt(content, 1), "$[0][][0][0][0][1]", evidence)
-	if err != nil {
-		return nil, withMethod(err, "GenerateContent")
-	}
-	if role != "model" {
-		return nil, d.protocolError("$[0][][0][0][0][1]", "响应角色不是 model", rawAt(content, 1))
+	roleRaw := rawAt(content, 1)
+	if !bytes.Equal(bytes.TrimSpace(roleRaw), []byte(`"model"`)) {
+		role, err := rawString(roleRaw, "$[0][][0][0][0][1]", evidence)
+		if err != nil {
+			return nil, withMethod(err, "GenerateContent")
+		}
+		if role != "model" {
+			return nil, d.protocolError("$[0][][0][0][0][1]", "响应角色不是 model", roleRaw)
+		}
 	}
 	partsRaw := rawAt(content, 0)
 	if isJSONNull(partsRaw) {
 		return events, nil
 	}
-	parts, err := splitArray(partsRaw, "$[0][][0][0][0][0]", evidence, partList[:0])
+	parts, err := splitArray(partsRaw, "$[0][][0][0][0][0]", evidence, d.partList[:0])
 	if err != nil {
 		return nil, withMethod(err, "GenerateContent")
 	}
 	for index, partRaw := range parts {
-		if events, err = d.decodePart(events, partRaw, fmt.Sprintf("$[0][][0][0][0][0][%d]", index), evidence); err != nil {
+		if events, err = d.decodePartAt(events, partRaw, "", index, evidence); err != nil {
 			return nil, err
 		}
 	}
 	return events, nil
 }
 
+func partPath(path string, index int) string {
+	if path != "" {
+		return path
+	}
+	if index == 0 {
+		return "$[0][][0][0][0][0][0]"
+	}
+	return fmt.Sprintf("$[0][][0][0][0][0][%d]", index)
+}
+
 // decodePart 把一个 part 的事件追加到 events
 func (d *FrameDecoder) decodePart(events []Event, raw json.RawMessage, path string, evidence json.RawMessage) ([]Event, error) {
-	var fields [16]json.RawMessage
-	part, err := splitArray(raw, path, evidence, fields[:0])
+	return d.decodePartAt(events, raw, path, 0, evidence)
+}
+
+// decodePartAt 解码响应 Part 数组：1 text、2 inlineMedia、7 executableCode、8 codeExecutionResult、
+// 10 functionCall、12 thought、14 thoughtSignature、22 transcript、25/26 serverToolCall/Response
+func (d *FrameDecoder) decodePartAt(events []Event, raw json.RawMessage, path string, index int, evidence json.RawMessage) ([]Event, error) {
+	part, err := splitArray(raw, "$[0][][0][0][0][0][0]", evidence, d.partFields[:0])
 	if err != nil {
+		if pe, ok := err.(*ProtocolEvidenceError); ok && (path != "" || index != 0) {
+			pe.Path = partPath(path, index)
+		}
 		return nil, withMethod(err, "GenerateContent")
 	}
 	thought := false
 	if thoughtRaw := rawAt(part, 12); !isJSONNull(thoughtRaw) {
-		thought, err = rawBool(thoughtRaw, path+"[12]", raw)
+		thought, err = rawBool(thoughtRaw, "", raw)
 		if err != nil {
+			if pe, ok := err.(*ProtocolEvidenceError); ok {
+				pe.Path = partPath(path, index) + "[12]"
+			}
 			return nil, withMethod(err, "GenerateContent")
 		}
 	}
 	signature := ""
 	if signatureRaw := rawAt(part, 14); !isJSONNull(signatureRaw) {
-		signature, err = rawString(signatureRaw, path+"[14]", raw)
+		signature, err = rawString(signatureRaw, "", raw)
 		if err != nil {
+			if pe, ok := err.(*ProtocolEvidenceError); ok {
+				pe.Path = partPath(path, index) + "[14]"
+			}
 			return nil, withMethod(err, "GenerateContent")
 		}
 	}
 	start := len(events)
 	textEvent := -1
 	if textRaw := rawAt(part, 1); !isJSONNull(textRaw) {
-		text, err := rawString(textRaw, path+"[1]", raw)
+		text, err := rawString(textRaw, "", raw)
 		if err != nil {
+			if pe, ok := err.(*ProtocolEvidenceError); ok {
+				pe.Path = partPath(path, index) + "[1]"
+			}
 			return nil, withMethod(err, "GenerateContent")
 		}
 		if text != "" {
@@ -373,28 +412,28 @@ func (d *FrameDecoder) decodePart(events []Event, raw json.RawMessage, path stri
 		}
 	}
 	if inlineRaw := rawAt(part, 2); !isJSONNull(inlineRaw) {
-		media, err := decodeInlineMedia(inlineRaw, path+"[2]", raw)
+		media, err := decodeInlineMedia(inlineRaw, partPath(path, index)+"[2]", raw)
 		if err != nil {
 			return nil, err
 		}
 		events = append(events, mediaEvent(Part{InlineData: &media, Thought: thought, ThoughtSignature: signature}))
 	}
 	if codeRaw := rawAt(part, 7); !isJSONNull(codeRaw) {
-		code, err := decodeExecutableCode(codeRaw, path+"[7]", raw)
+		code, err := decodeExecutableCode(codeRaw, partPath(path, index)+"[7]", raw)
 		if err != nil {
 			return nil, err
 		}
 		events = append(events, Event{Kind: EventExecutableCode, ExecutableCode: &code, ThoughtSignature: signature})
 	}
 	if resultRaw := rawAt(part, 8); !isJSONNull(resultRaw) {
-		result, err := decodeCodeExecutionResult(resultRaw, path+"[8]", raw)
+		result, err := decodeCodeExecutionResult(resultRaw, partPath(path, index)+"[8]", raw)
 		if err != nil {
 			return nil, err
 		}
 		events = append(events, Event{Kind: EventCodeExecutionResult, CodeExecutionResult: &result, ThoughtSignature: signature})
 	}
 	if callRaw := rawAt(part, 10); !isJSONNull(callRaw) {
-		call, err := decodeFunctionCall(callRaw, path+"[10]", raw)
+		call, err := decodeFunctionCall(callRaw, partPath(path, index)+"[10]", raw)
 		if err != nil {
 			return nil, err
 		}
@@ -402,7 +441,7 @@ func (d *FrameDecoder) decodePart(events []Event, raw json.RawMessage, path stri
 		events = append(events, Event{Kind: EventToolCall, FunctionCall: &call, ThoughtSignature: signature})
 	}
 	if transcriptRaw := rawAt(part, 22); !isJSONNull(transcriptRaw) {
-		transcript, err := decodeTranscriptMetadata(transcriptRaw, path+"[22]", raw)
+		transcript, err := decodeTranscriptMetadata(transcriptRaw, partPath(path, index)+"[22]", raw)
 		if err != nil {
 			return nil, err
 		}
@@ -414,28 +453,31 @@ func (d *FrameDecoder) decodePart(events []Event, raw json.RawMessage, path stri
 			})
 		}
 	}
-	for _, field := range []struct {
-		index int
-		kind  EventKind
-	}{{25, EventServerToolCall}, {26, EventServerToolResponse}} {
-		if value := rawAt(part, field.index); !isJSONNull(value) {
-			step, err := decodeServerToolStep(value, fmt.Sprintf("%s[%d]", path, field.index), raw)
-			if err != nil {
-				return nil, err
-			}
-			event := Event{Kind: field.kind, ThoughtSignature: signature}
-			if field.kind == EventServerToolCall {
-				event.ToolCall = step
-			} else {
-				event.ToolResponse = step
-			}
-			events = append(events, event)
-			if field.kind == EventServerToolResponse && step.Type == "URL_CONTEXT" {
-				grounding, err := urlContextGrounding(step, fmt.Sprintf("%s[%d]", path, field.index), raw)
+	if len(part) > 25 {
+		p := partPath(path, index)
+		for _, field := range [2]struct {
+			index int
+			kind  EventKind
+		}{{25, EventServerToolCall}, {26, EventServerToolResponse}} {
+			if value := rawAt(part, field.index); !isJSONNull(value) {
+				step, err := decodeServerToolStep(value, fmt.Sprintf("%s[%d]", p, field.index), raw)
 				if err != nil {
 					return nil, err
 				}
-				events = append(events, Event{Kind: EventGrounding, Grounding: grounding})
+				event := Event{Kind: field.kind, ThoughtSignature: signature}
+				if field.kind == EventServerToolCall {
+					event.ToolCall = step
+				} else {
+					event.ToolResponse = step
+				}
+				events = append(events, event)
+				if field.kind == EventServerToolResponse && step.Type == "URL_CONTEXT" {
+					grounding, err := urlContextGrounding(step, fmt.Sprintf("%s[%d]", path, field.index), raw)
+					if err != nil {
+						return nil, err
+					}
+					events = append(events, Event{Kind: EventGrounding, Grounding: grounding})
+				}
 			}
 		}
 	}
@@ -481,6 +523,8 @@ func decodeCitations(raw json.RawMessage, evidence json.RawMessage) ([]Citation,
 	return citations, nil
 }
 
+// decodeUsage 解码 frame[2] 用量数组：0 input、1 output、2 total、3 cached、7 tool、9 reasoning
+// 索引 4/5/6/8 为各模态细分；缺少 input 或 total 时返回 complete=false，见 docs/protocol.md「Usage」
 func decodeUsage(raw json.RawMessage, evidence json.RawMessage) (Usage, bool, error) {
 	var fields [10]json.RawMessage
 	values, err := splitArray(raw, "$[0][][2]", evidence, fields[:0])

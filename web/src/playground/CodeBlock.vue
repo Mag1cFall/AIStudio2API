@@ -64,15 +64,12 @@ const downloadTypes: Record<string, [string, string]> = {
 
 const expanded = ref(true)
 const previewing = ref(false)
-// frame 是预览框，指向预览来源的 shim 页
 const frame = ref<HTMLIFrameElement>()
-// preview 是 HTML 预览的独立来源
 const preview = computed(() => previewOrigin(config.value?.active_preview_listen_addr ?? ''))
 const shim = computed(
   () => `${preview.value}/shim.html?origin=${encodeURIComponent(location.origin)}`,
 )
 const trimmed = computed(() => props.code.trim())
-// title 是标题栏文字：语言显示名，为空时为 Code
 const title = computed(() => {
   const language = props.language
   const name =
@@ -131,12 +128,10 @@ onUnmounted(() => {
   window.removeEventListener('message', sendPreview)
 })
 
-// toggle 展开或折叠代码
 function toggle(): void {
   expanded.value = !expanded.value
 }
 
-// download 以官网文件名 ai_studio_code 加语言扩展名下载代码
 function download(): void {
   const [extension, type] = downloadTypes[props.language] ?? ['.txt', 'text/plain']
   const url = URL.createObjectURL(new Blob([props.code], { type }))

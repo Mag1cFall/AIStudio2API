@@ -48,7 +48,7 @@ func (s *PooledService) GenerateImage(ctx context.Context, request ImageRequest)
 	})
 }
 
-// GenerateImage 按官网 Imagen 页发送 GenerateImage 并返回图片
+// GenerateImage 按 docs/protocol.md「Imagen」发送 GenerateImage 并返回图片
 func (c *Client) GenerateImage(ctx context.Context, request ImageRequest) ([]GeneratedImage, error) {
 	entry, err := c.modelEntry(ctx, request.AccountID, request.Model)
 	if err != nil {
@@ -82,7 +82,8 @@ func (t *WorkerProtectedTransport) DoProtectedImage(ctx context.Context, request
 	}, rpc)
 }
 
-// EncodeGenerateImageRequest 编码官网 GenerateImage 数组协议：模型、提示词、proof 位与图片数、反向提示词、宽高比、输出分辨率配置，返回正文与 proof 位在正文中的起始字节
+// EncodeGenerateImageRequest 按 docs/protocol.md「Imagen」编码 GenerateImage 数组请求
+// 槽位：field 1 模型、field 2 提示词、field 3 proof、field 4 配置 [数量, 反向提示词, 宽高比, 分辨率]，返回正文与 proof 起始字节偏移
 func EncodeGenerateImageRequest(request ImageRequest) ([]byte, int) {
 	config := []any{nullableInt(request.SampleCount), emptyNil(request.NegativePrompt), emptyNil(request.AspectRatio), emptyNil(request.ImageSize)}
 	for len(config) > 0 && config[len(config)-1] == nil {

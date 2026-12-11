@@ -3,7 +3,6 @@ import { newTurnID } from '../session'
 import { openLiveSocket, type LiveServerMessage } from './live-socket'
 import { createPcmPlayer } from './pcm-player'
 
-// WeightedPrompt 是实时音乐的一条带权重提示词
 interface WeightedPrompt {
   id: string
   text: string
@@ -26,7 +25,6 @@ export interface MusicConfig {
   musicGenerationMode: string
 }
 
-// RealtimeStatus 是实时音乐会话状态
 type RealtimeStatus = 'idle' | 'connecting' | 'loading' | 'playing' | 'paused'
 
 // musicScales 是 LiveMusicGenerationConfig.scale 的取值
@@ -68,7 +66,6 @@ export const promptSuggestions = [
   'Thrash',
 ]
 
-// defaultConfig 返回 Lyria RealTime 的默认生成参数
 function defaultConfig(): MusicConfig {
   return {
     temperature: 1.1,
@@ -99,19 +96,16 @@ let configTimer = 0
 let sentConfig = ''
 const player = createPcmPlayer(1)
 
-// send 发送一帧客户端消息
 function send(frame: Record<string, unknown>): void {
   if (ready && socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify(frame))
 }
 
-// activePrompts 返回非空提示词
 function activePrompts(): { text: string; weight: number }[] {
   return state.prompts
     .filter((prompt) => prompt.text.trim() !== '')
     .map((prompt) => ({ text: prompt.text.trim(), weight: prompt.weight }))
 }
 
-// configFrame 返回只含已设置字段的 music_config
 function configFrame(): Record<string, unknown> {
   const config: Record<string, unknown> = {}
   for (const [key, value] of Object.entries(state.config))
@@ -119,7 +113,6 @@ function configFrame(): Record<string, unknown> {
   return config
 }
 
-// sendPrompts 发送当前提示词
 function sendPrompts(): void {
   const prompts = activePrompts()
   if (prompts.length > 0) send({ type: 'music_prompts', weighted_prompts: prompts })
@@ -139,19 +132,16 @@ function sendConfig(): void {
   }
 }
 
-// promptsChanged 在提示词编辑后短暂合并再发送
 function promptsChanged(): void {
   window.clearTimeout(promptTimer)
   promptTimer = window.setTimeout(sendPrompts, 300)
 }
 
-// configChanged 在参数编辑后短暂合并再发送
 function configChanged(): void {
   window.clearTimeout(configTimer)
   configTimer = window.setTimeout(sendConfig, 300)
 }
 
-// onMessage 处理服务端帧
 function onMessage(message: LiveServerMessage): void {
   if (message.type === 'setup_complete') {
     ready = true
@@ -169,7 +159,6 @@ function onMessage(message: LiveServerMessage): void {
   }
 }
 
-// connect 打开实时音乐会话
 function connect(model: string): void {
   state.error = ''
   state.status = 'connecting'
@@ -194,7 +183,6 @@ function connect(model: string): void {
   }
 }
 
-// play 开始或继续播放；没有提示词时不连接
 async function play(model: string): Promise<void> {
   if (activePrompts().length === 0) return
   await player.resume()
@@ -214,7 +202,6 @@ async function pause(): Promise<void> {
   await player.suspend()
 }
 
-// stop 停止播放并关闭会话
 function stop(): void {
   window.clearTimeout(promptTimer)
   window.clearTimeout(configTimer)
@@ -227,31 +214,26 @@ function stop(): void {
   state.status = 'idle'
 }
 
-// resetContext 清空模型已生成的上下文，从当前提示词重新开始
 function resetContext(): void {
   player.interrupt()
   send({ type: 'playback', playback_control: 'reset_context' })
 }
 
-// addPrompt 加入一条提示词
 function addPrompt(text = ''): void {
   state.prompts.push({ id: newTurnID(), text, weight: 1 })
   promptsChanged()
 }
 
-// removePrompt 删除一条提示词
 function removePrompt(index: number): void {
   state.prompts.splice(index, 1)
   promptsChanged()
 }
 
-// resetConfig 恢复默认生成参数
 function resetConfig(): void {
   state.config = defaultConfig()
   configChanged()
 }
 
-// useRealtimeMusic 返回实时音乐状态与操作
 export function useRealtimeMusic() {
   return {
     state,

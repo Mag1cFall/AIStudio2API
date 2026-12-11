@@ -8,7 +8,7 @@ import (
 	"time"
 )
 
-// bidiDisclaimer 是 UserPreferences 中一类首次使用确认的字段序号与 field mask 名称
+// bidiDisclaimer 描述 UserPreferences 中一类首次使用确认的 0 基数组下标（field N-1）与 field mask 名称
 type bidiDisclaimer struct {
 	index int
 	mask  string
@@ -20,7 +20,8 @@ var bidiDisclaimers = map[BidiMode]bidiDisclaimer{
 	BidiModeRobotics: {index: 3, mask: "robotics_model_disclaimer_ack"},
 }
 
-// EnsureDisclaimerAcknowledged 读取账户的官网用户偏好，账户尚未确认该模式的首次使用提示时与官网对话框的 Acknowledge 一样发送 UpdateUserPreferences
+// EnsureDisclaimerAcknowledged 检查账户是否已确认该模式的首次使用提示
+// 未确认时按官网确认对话框发送 UpdateUserPreferences；结果按账户与模式缓存在 c.disclaimers（受 c.termsMu 保护）
 func (c *Client) EnsureDisclaimerAcknowledged(ctx context.Context, accountID string, mode BidiMode) error {
 	disclaimer, ok := bidiDisclaimers[mode]
 	if !ok {
@@ -64,9 +65,24 @@ func disclaimerBody(disclaimer bidiDisclaimer, now time.Time) []any {
 	return []any{preferences, []any{[]any{disclaimer.mask}}}
 }
 
-// readRPC 发送一次非流式 MakerSuite RPC 并读出完整响应正文
 func (c *Client) readRPC(ctx context.Context, method string, accountID string, body []byte) ([]byte, error) {
 	response, err := c.do(ctx, method, accountID, "", body, false)
+	if err != nil {
+		return nil, err
+	}
+	defer response.Body.Close()
+	raw, err := io.ReadAll(response.Body)
+	if err != nil {
+		return nil, fmt.Errorf("读取 %s: %w", method, err)
+	}
+	return raw, nil
+}
+
+// readRPCParts 以零拷贝分段正文发送普通 MakerSuite RPC 并读取完整响应正文
+func (c *Client) readRPCParts(ctx context.Context, method string, accountID string, parts [][]byte) ([]byte, error) {
+	rpc := newRPCRequest(method, accountID, "", nil, false)
+	rpc.BodyParts = parts
+	response, err := c.send(ctx, rpc)
 	if err != nil {
 		return nil, err
 	}

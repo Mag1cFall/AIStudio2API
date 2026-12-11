@@ -150,7 +150,7 @@ func dropUnsupportedAssistantMedia(contents []Content, trackCount bool) ([]Conte
 		var kept []int
 		for partIndex, part := range content.Parts {
 			blob := part.InlineData
-			if blob == nil || (len(blob.Data) > 0 && supportedAssistantMediaMIME(blob.MIME)) {
+			if blob == nil || (!blob.Empty() && supportedAssistantMediaMIME(blob.MIME)) {
 				if parts != nil {
 					parts = append(parts, part)
 					if trackCount {
@@ -219,7 +219,10 @@ func dropUnsupportedAssistantMedia(contents []Content, trackCount bool) ([]Conte
 	}), countMap
 }
 
-// normalizeTurns 按 clientSystem 改写客户端系统提示，按 dropUserRejected 删去 user 轮中的客户端身份句，按 DropUnsupportedAssistantMedia 丢弃模型历史轮中上游不接受的内联媒体；在 rewrite 时改写末尾连续 assistant 轮：prompt 非空时正文作为续写前缀连同 prompt 写入系统指令，为空时正文作为最后一轮 user；没有对话内容时以系统提示作为 user 轮
+// normalizeTurns 规整系统指令与对话轮次：
+// 1. 过滤客户端特征系统提示、user 轮客户端身份句与模型历史中上游不支持的内联媒体
+// 2. rewrite 为 true 时处理末尾连续 assistant 轮：prompt 非空则并入系统指令作续写前缀，否则转为末轮 user
+// 3. 对话轮为空且系统指令非空时，将系统指令作为单轮 user 提交
 func normalizeTurns(system []string, contents []Content, rewrite bool, prompt string) ([]string, []Content) {
 	system = clientSystem(system)
 	contents = DropUnsupportedAssistantMedia(dropUserRejected(contents))
@@ -248,7 +251,7 @@ func normalizeTurns(system []string, contents []Content, rewrite bool, prompt st
 	return system, contents
 }
 
-// SystemText 返回系统指令各段文本按顺序连接的结果
+// SystemText 将系统指令各段按顺序无分隔符直接拼接
 func SystemText(system []string) string {
 	return strings.Join(system, "")
 }

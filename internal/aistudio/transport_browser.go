@@ -2,6 +2,7 @@ package aistudio
 
 import (
 	"context"
+	"crypto/x509"
 	"encoding/binary"
 	"fmt"
 	"io"
@@ -17,13 +18,12 @@ import (
 	"time"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/proxydial"
+	"golang.org/x/sync/singleflight"
 	fhttp "github.com/Mag1cFall/fhttp"
 	"github.com/Mag1cFall/fhttp/http2"
 	fhttptrace "github.com/Mag1cFall/fhttp/httptrace"
 	tls "github.com/bogdanfinn/utls"
 	"github.com/bogdanfinn/utls/dicttls"
-	"golang.org/x/net/proxy"
-	"golang.org/x/sync/singleflight"
 )
 
 const (
@@ -31,7 +31,7 @@ const (
 	firefoxPingThreshold = 58 * time.Second
 	// firefoxPingTimeout 是 Firefox network.http.http2.ping-timeout，PING 超过该时长未应答时关闭连接
 	firefoxPingTimeout = 8 * time.Second
-	// nssTLSGREASEECHInner 是 NSS 为 TCP ClientHello 的 GREASE ECH 估算的内层 ClientHello 基础长度
+	// nssTLSGREASEECHInner 是 NSS 为 TCP ClientHello GREASE ECH 估算的内层 ClientHello 基础字节长度
 	nssTLSGREASEECHInner = 217
 	// firefoxConnectionTimeout 是 Firefox network.http.connection-timeout，直连 TCP 拨号在系统未先放弃时的上限
 	firefoxConnectionTimeout = 90 * time.Second
@@ -47,14 +47,15 @@ const (
 	firefoxStreamWindowUpdate = 12451840
 	// firefoxWindowUpdateThreshold 是 Firefox 累计未确认字节达到后才归还接收窗口的阈值
 	firefoxWindowUpdateThreshold = 4 << 20
-	// firefoxMaxPersistentConns 是 Firefox network.http.max-persistent-connections-per-server：一类请求对一个主机的已建立与建立中连接数上限
+	// firefoxMaxPersistentConns 对应 network.http.max-persistent-connections-per-server
+	// 限制单类请求对同一主机的已建立与建立中连接总数
 	firefoxMaxPersistentConns = 6
 )
 
 // firefoxDirectDialer 是直连拨号器，按 Firefox network.http.connection-timeout 设置 90 秒上限
 var firefoxDirectDialer = &net.Dialer{Timeout: firefoxConnectionTimeout}
 
-// firefoxHTTP2Settings 是 Firefox 158 在每条 HTTP/2 连接开头发送的 SETTINGS
+// firefoxHTTP2Settings 是 Firefox 159 在每条 HTTP/2 连接开头发送的 SETTINGS，见 aistudio/waa/waa.md「网络形状」
 var firefoxHTTP2Settings = map[http2.SettingID]uint32{
 	http2.SettingHeaderTableSize:   65536,
 	http2.SettingEnablePush:        0,
@@ -92,7 +93,7 @@ func firefoxStreamPriority(header fhttp.Header) http2.PriorityParam {
 	return http2.PriorityParam{Weight: 21}
 }
 
-// firefoxRequestHeaderOrder 是 Firefox 158 发出官网页面请求的请求头顺序
+// firefoxRequestHeaderOrder 是 Firefox 159 发出官网页面请求的请求头顺序
 var firefoxRequestHeaderOrder = []string{
 	"user-agent",
 	"accept",
@@ -132,7 +133,7 @@ const waaHost = "waa-pa.clients6.google.com"
 // clearcutHost 是官网 clearcut 上报的主机，2712 上报脚本同样先写 authorization 再写 x-goog-authuser
 const clearcutHost = "play.google.com"
 
-// gapiRequestHeaderOrder 是 Firefox 158 发出官网页面 gapi 请求（Drive discovery 与上传）的请求头顺序
+// gapiRequestHeaderOrder 是 Firefox 159 发出官网页面 gapi 请求（Drive discovery 与上传）的请求头顺序
 var gapiRequestHeaderOrder = []string{
 	"user-agent",
 	"accept",
@@ -159,7 +160,7 @@ var gapiRequestHeaderOrder = []string{
 	"te",
 }
 
-// uploadStartHeaderOrder 是 Firefox 158 发出官网 /_/upload 可续传上传 start 请求的请求头顺序
+// uploadStartHeaderOrder 是 Firefox 159 发出官网 /_/upload 可续传上传 start 请求的请求头顺序
 var uploadStartHeaderOrder = []string{
 	"user-agent",
 	"accept",
@@ -182,7 +183,7 @@ var uploadStartHeaderOrder = []string{
 	"te",
 }
 
-// uploadFinalizeHeaderOrder 是 Firefox 158 发出官网 /_/upload 上传 finalize 请求的请求头顺序
+// uploadFinalizeHeaderOrder 是 Firefox 159 发出官网 /_/upload 上传 finalize 请求的请求头顺序
 var uploadFinalizeHeaderOrder = []string{
 	"user-agent",
 	"accept",
@@ -203,7 +204,8 @@ var uploadFinalizeHeaderOrder = []string{
 	"te",
 }
 
-// noStoreFetchHeaderOrder 是 Firefox 158 发出页面脚本以 fetch 的 cache: "no-store" 发出的请求（带 Pragma 与 Cache-Control）的请求头顺序，没有正文的 POST 把 content-length 写在 te 之前
+// noStoreFetchHeaderOrder 是 Firefox 159 以 fetch cache:"no-store" 发出请求的头顺序（带 Pragma/Cache-Control）
+// 无正文的 POST 在 orderedHeaderNames 中将 content-length 移到 te 之前
 var noStoreFetchHeaderOrder = []string{
 	"user-agent",
 	"accept",
@@ -224,7 +226,8 @@ var noStoreFetchHeaderOrder = []string{
 	"te",
 }
 
-// rotateCookiesHeaderOrder 是 Firefox 159 在 RotateCookiesPage iframe 中以 XMLHttpRequest 发出 POST /RotateCookies（带 Pragma 与 Cache-Control）的请求头顺序，referer 在 content-type 之前
+// rotateCookiesHeaderOrder 是 Firefox 159 在 RotateCookiesPage iframe 发 POST /RotateCookies 的头顺序
+// 带 Pragma 与 Cache-Control，且 referer 位于 content-type 之前
 var rotateCookiesHeaderOrder = []string{
 	"user-agent",
 	"accept",
@@ -250,7 +253,7 @@ var gapiHosts = map[string]bool{"clients6.google.com": true, "content.googleapis
 // feedbackHost 是页面 HaTS 问卷代理 iframe 与问卷请求的主机
 const feedbackHost = "feedback-pa.clients6.google.com"
 
-// feedbackRequestHeaderOrder 是 Firefox 158 载入问卷代理 iframe、从中发出问卷请求的请求头顺序
+// feedbackRequestHeaderOrder 是 Firefox 159 载入问卷代理 iframe 并从中发出问卷请求的请求头顺序
 var feedbackRequestHeaderOrder = []string{
 	"user-agent",
 	"accept",
@@ -285,6 +288,8 @@ var browserManagedHeaders = map[string]struct{}{
 	"sec-fetch-user": {}, "sec-fetch-storage-access": {}, "priority": {}, "te": {},
 }
 
+// browserRoundTripper 以 Firefox 159 网络形状执行 HTTP/2 请求并管理 CORS 预检缓存
+// mu 保护 preflights，不跨网络 I/O 持有，与 pool.mu 无嵌套加锁关系
 type browserRoundTripper struct {
 	transport *http2.Transport
 	pool      *firefoxConnPool
@@ -326,11 +331,11 @@ type browserResponseBody struct {
 	trailer stdhttp.Header
 }
 
-// newBrowserRoundTripper 创建与当前 Camoufox 网络形状一致的 HTTP/2 传输
+// newBrowserRoundTripper 创建 Firefox 159 网络形状的 HTTP/2 传输，见 aistudio/waa/waa.md「网络形状」
 func newBrowserRoundTripper(proxyURL string) (stdhttp.RoundTripper, error) {
 	proxyURL = strings.TrimSpace(proxyURL)
-	var proxyDialer proxy.ContextDialer = firefoxDirectDialer
-	sessions := &firefoxSessionCache{sessions: map[firefoxSessionPeer][]*tls.ClientSessionState{}}
+	var proxyDialer proxydial.ContextDialer = firefoxDirectDialer
+	sessions := &firefoxSessionCache{compact: map[firefoxSessionPeer][]compactSession{}}
 	if proxyURL != "" {
 		parsed, err := url.Parse(proxyURL)
 		if err != nil || parsed.Hostname() == "" {
@@ -379,7 +384,8 @@ func newBrowserRoundTripper(proxyURL string) (stdhttp.RoundTripper, error) {
 // connectionTimingKey 是请求 context 中记录该请求自己建立连接各阶段时刻的 *connectionTiming
 type connectionTimingKey struct{}
 
-// connectionTiming 是一次请求自己建立连接时各阶段的时刻，请求复用已有连接时 dialed 为 false
+// connectionTiming 记录单次请求自行建连各阶段时刻，复用连接时 dialed 为 false
+// mu 保护由 httptrace 回调写入的时刻字段；dialed 在拨号前设置
 type connectionTiming struct {
 	mu     sync.Mutex
 	dialed bool
@@ -392,14 +398,13 @@ type connectionTiming struct {
 }
 
 // dialer 返回记录各阶段时刻的拨号器，tunnel 表示经 HTTP 代理的 CONNECT 隧道，timing 为 nil 时原样返回
-func (timing *connectionTiming) dialer(dialer proxy.ContextDialer, tunnel bool) proxy.ContextDialer {
+func (timing *connectionTiming) dialer(dialer proxydial.ContextDialer, tunnel bool) proxydial.ContextDialer {
 	if timing == nil {
 		return dialer
 	}
 	return tracedDialer{ContextDialer: dialer, timing: timing, tunnel: tunnel}
 }
 
-// mark 在 timing 的锁内记下一个时刻
 func (timing *connectionTiming) mark(at *time.Time) {
 	timing.mu.Lock()
 	*at = time.Now()
@@ -408,7 +413,7 @@ func (timing *connectionTiming) mark(at *time.Time) {
 
 // tracedDialer 以 httptrace 记下拨号的 DNS 与 TCP 起止时刻，经 HTTP 代理时记下 CONNECT 应答时刻
 type tracedDialer struct {
-	proxy.ContextDialer
+	proxydial.ContextDialer
 	timing *connectionTiming
 	tunnel bool
 }
@@ -428,7 +433,8 @@ func (dialer tracedDialer) DialContext(ctx context.Context, network, address str
 	return conn, err
 }
 
-// firefoxConnPool 按 Firefox 选择 HTTP/2 连接，匿名请求与携带凭据的请求分开建连
+// firefoxConnPool 按 Firefox 规则选择与复用 HTTP/2 连接，匿名与携带凭据请求分池建连
+// mu 保护 conns、experienced、dialing 与 added，不在拨号等网络 I/O 期间持有
 type firefoxConnPool struct {
 	transport *http2.Transport
 	dial      func(ctx context.Context, address string, anonymous bool, timing *connectionTiming) (net.Conn, error)
@@ -458,7 +464,6 @@ func requestClassOf(ctx context.Context) requestClass {
 	return class
 }
 
-// poolKey 是地址与请求类别组成的连接池键
 func poolKey(address string, class requestClass) string {
 	if class.anonymous {
 		address += "|anonymous"
@@ -470,7 +475,8 @@ func (pool *firefoxConnPool) GetClientConn(request *fhttp.Request, address strin
 	return pool.get(request.Context(), address)
 }
 
-// get 返回 context 所标类别下能接受新请求的连接，没有时取另一类已复用过的连接，仍没有时拨号并使用自己拨出的连接
+// get 返回本类可用连接，无则复用另一类已复用连接，仍无则自行拨号（gapiHosts 在途建连时合并等待）
+// 单类连接与拨号总数达到 firefoxMaxPersistentConns 时等待池变化或 ctx 取消
 func (pool *firefoxConnPool) get(ctx context.Context, address string) (*http2.ClientConn, error) {
 	class := requestClassOf(ctx)
 	key := poolKey(address, class)
@@ -548,7 +554,7 @@ func (pool *firefoxConnPool) speculate(address string, class requestClass) {
 	go func() { _, _ = pool.connect(context.Background(), address, class, nil) }()
 }
 
-// availableLocked 返回本类能接受新请求的最早连接并把它记为已复用，没有时返回另一类已复用过的连接
+// availableLocked 返回本类最早可用连接并记为已复用，无则返回另一类已复用可用连接；调用方持有 mu
 func (pool *firefoxConnPool) availableLocked(key string, inverted string) *http2.ClientConn {
 	for _, conn := range pool.conns[key] {
 		if conn.CanTakeNewRequest() {
@@ -574,7 +580,7 @@ func (pool *firefoxConnPool) MarkDead(dead *http2.ClientConn) {
 	pool.notifyLocked()
 }
 
-// notifyLocked 唤醒等待连接的请求
+// notifyLocked 唤醒等待连接的请求；调用方持有 mu
 func (pool *firefoxConnPool) notifyLocked() {
 	close(pool.added)
 	pool.added = make(chan struct{})
@@ -595,7 +601,7 @@ func (pool *firefoxConnPool) shutdown() {
 	}
 }
 
-// firefoxSessionsPerPeer 是 Firefox network.ssl_tokens_cache_records_per_entry 的默认值，即每个 peer 最多保存的会话票据张数
+// firefoxSessionsPerPeer 对应 network.ssl_tokens_cache_records_per_entry，每 peer 最多保存票据张数
 const firefoxSessionsPerPeer = 10
 
 // firefoxSessionPeer 是 Firefox 区分 TLS 会话票据的 peer：主机与连接是否匿名
@@ -604,45 +610,128 @@ type firefoxSessionPeer struct {
 	anonymous bool
 }
 
-// firefoxSessionCache 按 peer 保存服务器下发的 TLS 会话票据，与 Firefox 一样先用最早收到的票据，每张只用于一次握手
+// compactSession 以扁平字节保存 TLS 会话票据与序列化状态，证书链段经 internSessionCerts 进程内共享
+type compactSession struct {
+	ticket []byte
+	prefix []byte
+	certs  string
+	suffix []byte
+}
+
+// splitSessionCerts 按 utls SessionState.Bytes 格式切分前缀、证书与已验证链段、尾部，解析失败时返回 ok=false
+func splitSessionCerts(raw []byte) (prefix []byte, certs string, suffix []byte, ok bool) {
+	// 头部定长：version(2) + typ(1) + cipherSuite(2) + createdAt(8) = 13 字节
+	if len(raw) < 13+1 {
+		return nil, "", nil, false
+	}
+	pos := 13
+	secretLen := int(raw[pos])
+	pos += 1 + secretLen
+	if pos+3 > len(raw) {
+		return nil, "", nil, false
+	}
+	extraLen := int(raw[pos])<<16 | int(raw[pos+1])<<8 | int(raw[pos+2])
+	pos += 3 + extraLen
+	// extMasterSecret(1 字节) + earlyData(1 字节)
+	if pos+2 > len(raw) {
+		return nil, "", nil, false
+	}
+	pos += 2
+	certStart := pos
+	// certList（3 字节大端长度前缀）
+	if pos+3 > len(raw) {
+		return nil, "", nil, false
+	}
+	certListLen := int(raw[pos])<<16 | int(raw[pos+1])<<8 | int(raw[pos+2])
+	pos += 3 + certListLen
+	// verifiedChains（3 字节大端长度前缀）
+	if pos+3 > len(raw) {
+		return nil, "", nil, false
+	}
+	chainListLen := int(raw[pos])<<16 | int(raw[pos+1])<<8 | int(raw[pos+2])
+	pos += 3 + chainListLen
+	if pos > len(raw) || pos <= certStart {
+		return nil, "", nil, false
+	}
+	tailStart := pos
+	prefix = make([]byte, certStart)
+	copy(prefix, raw[:certStart])
+	suffix = make([]byte, len(raw)-tailStart)
+	copy(suffix, raw[tailStart:])
+	return prefix, internSessionCerts(raw[certStart:tailStart]), suffix, true
+}
+
+// bytes 把去重保存的 compactSession 还原为与 utls SessionState.Bytes 逐字节一致的编码
+func (entry compactSession) bytes() []byte {
+	if len(entry.certs) == 0 && len(entry.suffix) == 0 {
+		return entry.prefix
+	}
+	out := make([]byte, len(entry.prefix)+len(entry.certs)+len(entry.suffix))
+	n := copy(out, entry.prefix)
+	n += copy(out[n:], entry.certs)
+	copy(out[n:], entry.suffix)
+	return out
+}
+
+// pskLength 直接按序列化字节判断票据是否仍可用于 TLS 1.3 恢复并返回 pre_shared_key 扩展字节长度
+// 读取 prefix[0:2] 版本、prefix[3:5] 密码套件及尾部倒数 12..4 字节的过期秒数，不可用时返回 0
+func (entry compactSession) pskLength() int {
+	if len(entry.prefix) < 5 {
+		return 0
+	}
+	tail := entry.suffix
+	if len(tail) < 12 {
+		if len(entry.certs) == 0 && len(entry.prefix) >= 12 {
+			tail = entry.prefix
+		} else {
+			return 0
+		}
+	}
+	if binary.BigEndian.Uint16(entry.prefix) != tls.VersionTLS13 || time.Now().After(time.Unix(int64(binary.BigEndian.Uint64(tail[len(tail)-12:])), 0)) {
+		return 0
+	}
+	binder := 32
+	if binary.BigEndian.Uint16(entry.prefix[3:]) == tls.TLS_AES_256_GCM_SHA384 {
+		binder = 48
+	}
+	return 2 + 2 + len(entry.ticket) + 4 + 2 + 1 + binder
+}
+
+// firefoxSessionCache 按 peer 保存服务器下发的 TLS 会话票据（FIFO、单次使用），mu 保护 compact
 type firefoxSessionCache struct {
-	mu       sync.Mutex
-	sessions map[firefoxSessionPeer][]*tls.ClientSessionState
+	mu      sync.Mutex
+	compact map[firefoxSessionPeer][]compactSession
 	// tunnel 表示连接经 HTTP 代理的 CONNECT 隧道建立，Firefox 此时建 socket 时取出的票据在隧道建立后的握手重置中丢弃，再取下一张
-	tunnel bool
+	tunnel  bool
+	rootCAs *x509.CertPool
 }
 
 // take 取出 peer 最早收到且仍能用于 TLS 1.3 恢复的票据与恢复时 pre_shared_key 扩展的长度，途经的不可用票据一并丢弃
 func (cache *firefoxSessionCache) take(peer firefoxSessionPeer) (*tls.ClientSessionState, int) {
 	cache.mu.Lock()
 	defer cache.mu.Unlock()
-	for len(cache.sessions[peer]) > 0 {
-		session := cache.sessions[peer][0]
-		cache.sessions[peer] = cache.sessions[peer][1:]
-		if ticket, state, _ := session.ResumptionState(); state != nil {
-			if encoded, err := state.Bytes(); err == nil {
-				if psk := resumptionPSKLength(encoded, len(ticket)); psk > 0 {
-					return session, psk
-				}
-			}
+	for len(cache.compact[peer]) > 0 {
+		entry := cache.compact[peer][0]
+		cache.compact[peer] = cache.compact[peer][1:]
+		psk := entry.pskLength()
+		if psk <= 0 {
+			continue
 		}
+		state, err := tls.ParseSessionState(entry.bytes())
+		if err != nil {
+			continue
+		}
+		session, err := tls.NewResumptionState(entry.ticket, state)
+		if err != nil {
+			continue
+		}
+		return session, psk
 	}
 	return nil, 0
 }
 
-// resumptionPSKLength 返回以编码为 raw（utls SessionState.Bytes）的 TLS 1.3 客户端会话恢复时 pre_shared_key 扩展的长度，会话不是 TLS 1.3 或票据已过期时为 0
-func resumptionPSKLength(raw []byte, ticket int) int {
-	if binary.BigEndian.Uint16(raw) != tls.VersionTLS13 || time.Now().After(time.Unix(int64(binary.BigEndian.Uint64(raw[len(raw)-12:])), 0)) {
-		return 0
-	}
-	binder := 32
-	if binary.BigEndian.Uint16(raw[3:]) == tls.TLS_AES_256_GCM_SHA384 {
-		binder = 48
-	}
-	return 2 + 2 + ticket + 4 + 2 + 1 + binder
-}
-
-// nssGREASEECHPayload 是 NSS 按内层基础长度 inner 与 pre_shared_key 扩展长度 psk 算出的 GREASE ECH 密文长度（不含 AEAD 标签），按 RFC 9849 补齐到 32 字节的整数倍
+// nssGREASEECHPayload 按内层基础长度 inner 与 psk 长度计算 GREASE ECH 密文长度（不含 AEAD 标签，单位字节）
+// 按 RFC 9849 向上补齐到 32 字节整数倍
 func nssGREASEECHPayload(inner int, psk int) uint16 {
 	if psk > 0 {
 		inner += 4 + psk
@@ -650,15 +739,32 @@ func nssGREASEECHPayload(inner int, psk int) uint16 {
 	return uint16(inner + 31 - (inner-1)%32)
 }
 
-// put 把服务器下发的票据存到 peer 名下，已满时丢弃最早收到的一张
+// put 把服务器下发的票据以去重扁平字节存到 peer 名下，已满时丢弃最早收到的一张
 func (cache *firefoxSessionCache) put(peer firefoxSessionPeer, session *tls.ClientSessionState) {
-	cache.mu.Lock()
-	defer cache.mu.Unlock()
-	sessions := append(cache.sessions[peer], session)
-	if len(sessions) > firefoxSessionsPerPeer {
-		sessions = sessions[1:]
+	ticket, state, err := session.ResumptionState()
+	if err != nil || state == nil {
+		return
 	}
-	cache.sessions[peer] = sessions
+	encoded, err := state.Bytes()
+	if err != nil || len(encoded) == 0 {
+		return
+	}
+	var entry compactSession
+	if prefix, certs, suffix, ok := splitSessionCerts(encoded); ok {
+		entry = compactSession{ticket: ticket, prefix: prefix, certs: certs, suffix: suffix}
+	} else {
+		entry = compactSession{ticket: ticket, prefix: encoded}
+	}
+	cache.mu.Lock()
+	if cache.compact == nil {
+		cache.compact = map[firefoxSessionPeer][]compactSession{}
+	}
+	list := append(cache.compact[peer], entry)
+	if len(list) > firefoxSessionsPerPeer {
+		list = list[1:]
+	}
+	cache.compact[peer] = list
+	cache.mu.Unlock()
 }
 
 // handshakeSessions 是一次握手所用的会话缓存：Get 返回为这次握手取出的票据，服务器下发的新票据存到这条连接的 peer 名下
@@ -678,8 +784,9 @@ func (sessions handshakeSessions) Put(_ string, session *tls.ClientSessionState)
 	}
 }
 
-// dialBrowserTLS 以 Firefox ClientHello 建立 TLS 连接并要求协商 HTTP/2，拨号与 TLS 握手随 ctx 取消而中止（握手另套 30 秒上限），按 Firefox 取票据的时机在建 socket 时与 CONNECT 隧道建立后取用会话票据
-func dialBrowserTLS(ctx context.Context, dialer proxy.ContextDialer, sessions *firefoxSessionCache, address string, anonymous bool) (net.Conn, error) {
+// dialBrowserTLS 以 Firefox 159 ClientHello 建立 TLS 连接并要求协商 HTTP/2，握手另设 30 s 超时
+// 按 Firefox 时机在建 socket 时取票据；经 HTTP CONNECT 隧道时重置后再取下一张，见 aistudio/waa/waa.md「网络形状」
+func dialBrowserTLS(ctx context.Context, dialer proxydial.ContextDialer, sessions *firefoxSessionCache, address string, anonymous bool) (net.Conn, error) {
 	host, _, _ := net.SplitHostPort(address)
 	peer := firefoxSessionPeer{host: host, anonymous: anonymous}
 	session, psk := sessions.take(peer)
@@ -697,7 +804,7 @@ func dialBrowserTLS(ctx context.Context, dialer proxy.ContextDialer, sessions *f
 	if sessions.tunnel {
 		session, psk = sessions.take(peer)
 	}
-	connection := tls.UClient(raw, &tls.Config{ServerName: host, OmitEmptyPsk: true, ClientSessionCache: handshakeSessions{sessions, peer, session}}, firefox159ClientHello(psk), false, false, false)
+	connection := tls.UClient(raw, &tls.Config{ServerName: host, RootCAs: sessions.rootCAs, OmitEmptyPsk: true, ClientSessionCache: handshakeSessions{sessions, peer, session}}, firefox159ClientHello(psk), false, false, false)
 	handshakeCtx, cancel := context.WithTimeout(ctx, firefoxTLSHandshakeTimeout)
 	defer cancel()
 	if err := connection.HandshakeContext(handshakeCtx); err != nil {
@@ -711,7 +818,10 @@ func dialBrowserTLS(ctx context.Context, dialer proxy.ContextDialer, sessions *f
 		_ = connection.Close()
 		return nil, fmt.Errorf("%s 未协商 HTTP/2，实际协议为 %q", address, protocol)
 	}
-	return connection, nil
+	// 握手完成后清空 UConn 的握手态与扩展列表（Conn.handshakeFn 仍间接引用 UConn），释放 ClientHello、扩展与 ML-KEM 私钥等握手态对象
+	connection.HandshakeState = tls.PubClientHandshakeState{}
+	connection.Extensions = nil
+	return connection.Conn, nil
 }
 
 type requestWroteHeadersKey struct{}
@@ -733,7 +843,8 @@ func withBeforeActualRequest(ctx context.Context, wait func(context.Context)) co
 	return context.WithValue(ctx, beforeActualRequestKey{}, wait)
 }
 
-// RoundTrip 按缓存先发 CORS 预检再发送请求，context 标为匿名类别的请求经不带凭据的连接发送，请求在收到响应头前失败时清除它的预检缓存
+// RoundTrip 按缓存先发 CORS 预检再发送主请求，匿名类别经不带凭据的连接发送
+// 收到响应头前失败时清除预检缓存（gapiHosts 在 ctx 取消时保留缓存）
 func (transport *browserRoundTripper) RoundTrip(request *stdhttp.Request) (*stdhttp.Response, error) {
 	err := transport.ensurePreflight(request)
 	if err == nil {
@@ -799,7 +910,8 @@ func (transport *browserRoundTripper) RoundTrip(request *stdhttp.Request) (*stdh
 	}, nil
 }
 
-// roundTrip 经 HTTP/2 以 Firefox 的 HEADERS 帧优先级执行上游请求，anonymous 表示不携带凭据的请求（CORS 预检与 CSP 报告），请求 context 结束时中止拨号并立即返回
+// roundTrip 经 HTTP/2 按 Firefox HEADERS 帧优先级执行请求，anonymous 标记无凭据连接（如预检与 CSP 报告）
+// ctx 结束时立即返回取消并在后台关闭迟到的响应体
 func (transport *browserRoundTripper) roundTrip(request *fhttp.Request, anonymous bool) (*fhttp.Response, error) {
 	ctx := withRequestClass(request.Context(), requestClass{anonymous: anonymous})
 	request = request.WithContext(http2.WithHeaderPriority(ctx, firefoxStreamPriority(request.Header)))
@@ -869,7 +981,9 @@ func preflightKey(request *stdhttp.Request) string {
 	return request.URL.String()
 }
 
-// ensurePreflight 为带 Origin 的跨域 cors 请求按 Firefox 的流程先发 CORS 预检：携带凭据的请求先在后台预先拨出带凭据的连接，预检走匿名连接，预检响应允许的方法与请求头按 Access-Control-Max-Age（上限 24 小时）逐个缓存；no-cors 请求与只带安全头的 GET、HEAD、POST 不预检
+// ensurePreflight 为带 Origin 的跨域 cors 请求按 Firefox 流程检查并发送 CORS 预检
+// 携带凭据请求在发匿名预检的同时后台预拨带凭据连接；no-cors 及仅含安全头的 GET/HEAD/POST 不预检
+// 预检结果按 Access-Control-Max-Age（默认 5 s，上限 24 h）缓存；gapiHosts 并发预检经 gapiPreflights 合并（30 s 超时）
 func (transport *browserRoundTripper) ensurePreflight(request *stdhttp.Request) error {
 	origin, err := url.Parse(request.Header.Get("Origin"))
 	if request.Method == stdhttp.MethodOptions || request.Header.Get("Sec-Fetch-Mode") == "no-cors" || err != nil || origin.Host == "" || origin.Host == request.URL.Host {
@@ -966,7 +1080,8 @@ func (transport *browserRoundTripper) sendPreflight(ctx context.Context, request
 	return nil
 }
 
-// corsRequestHeaders 返回页面脚本设置、需要写入预检 access-control-request-headers 的小写请求头名，按字母排序；值为 text/plain、multipart/form-data 或 application/x-www-form-urlencoded 的 content-type 属于 CORS 安全头，不列出
+// corsRequestHeaders 返回需写入预检 access-control-request-headers 的小写非安全请求头名（按字母排序）
+// text/plain、multipart/form-data、application/x-www-form-urlencoded 的 content-type 视为安全头
 func corsRequestHeaders(headers stdhttp.Header) []string {
 	names := make([]string, 0, len(headers))
 	for name, values := range headers {
@@ -987,7 +1102,7 @@ func corsRequestHeaders(headers stdhttp.Header) []string {
 	return names
 }
 
-// requestHeaderOrder 返回目标主机的请求头顺序
+// requestHeaderOrder 返回目标主机的请求头顺序，waaHost 与 clearcutHost 将 authorization 置于 x-goog-authuser 之前
 func requestHeaderOrder(host string) []string {
 	if gapiHosts[host] {
 		return gapiRequestHeaderOrder
@@ -1004,7 +1119,8 @@ func requestHeaderOrder(host string) []string {
 	return order
 }
 
-// orderedHeaderNames 返回按 Firefox 顺序排列的全部请求头名，顺序表之外的头按字母序排在最后；可续传上传的 start 与 finalize 请求各用一张顺序表，跨源样式表引用的字体在 CORS 加上 origin 之后才写入 referer
+// orderedHeaderNames 返回按 Firefox 159 顺序排列的全部请求头名，顺序表外按字母序排在末尾
+// 上传 start/finalize 与带 Pragma 的请求使用对应专用顺序表；跨源字体将 origin 排在 referer 之前
 func orderedHeaderNames(headers fhttp.Header, host string) []string {
 	order := requestHeaderOrder(host)
 	switch headers.Get("X-Goog-Upload-Command") {
@@ -1044,8 +1160,8 @@ func orderedHeaderNames(headers fhttp.Header, host string) []string {
 	return append(slices.Clone(order), remaining...)
 }
 
-// firefox159ClientHello 返回 Firefox 159 的 ClientHello
-// psk 为 pre_shared_key 扩展长度，非 0 时去掉 session_ticket、末尾加 pre_shared_key
+// firefox159ClientHello 返回 Firefox 159 的 TLS ClientHello，见 aistudio/waa/waa.md「网络形状」
+// psk 为 pre_shared_key 扩展字节长度，非 0 时省略 session_ticket 并在末尾附加 pre_shared_key
 func firefox159ClientHello(psk int) tls.ClientHelloID {
 	return tls.ClientHelloID{
 		Client:  "Firefox",

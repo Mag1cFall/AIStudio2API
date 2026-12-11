@@ -33,7 +33,8 @@ type modelTurnEntry struct {
 	turn modelTurn
 }
 
-// modelTurnHistory 按 API key 与对话摘要保存本进程生成的模型轮，order 从最近使用到最久未用排列，客户端回传同一回复时与官网一样带回思考 Part、签名 Part 与轮次令牌
+// modelTurnHistory 按 API key 与对话摘要以 LRU 方式保存本进程生成的模型轮（上限 modelTurnLimit）
+// 客户端回传同一回复时与官网一致带回思考 Part、签名 Part 与轮次令牌；mu 保护 entries 与 order，并发安全
 type modelTurnHistory struct {
 	mu      sync.Mutex
 	entries map[modelTurnKey]*list.Element
@@ -159,7 +160,9 @@ func turnLinks(contents []Content) []turnLink {
 	return links
 }
 
-// turnLinkDigest 返回在 previous 之后接上一组轮次的摘要：正文 Part 直接连接后去掉首尾空白，函数调用计入名称与规范参数，函数结果计入规范内容，其余 Part 去掉签名、内联数据以其 SHA-256 计入；思考与调用 ID 不计入，客户端回传的模型轮与服务输出的同一回复得到同一摘要
+// turnLinkDigest 返回在 previous 之后接上一组轮次的累积 SHA-256 摘要
+// 正文 Part 直接连接并去首尾空白，函数调用计入名称与规范参数，函数结果计入规范内容，其余 Part 去签名且内联数据取 SHA-256
+// 思考与调用 ID 不计入，确保客户端回传的模型轮与服务原输出得到相同摘要
 func turnLinkDigest(previous string, model bool, parts []Part) string {
 	key, cacheable := turnDigestKey(previous, model, parts)
 	if cacheable {
@@ -205,6 +208,11 @@ func encodeTurnLinkDigest(previous string, model bool, parts []Part, encodeCall 
 			if part.InlineData != nil {
 				sum := part.InlineData.SHA256()
 				part.InlineData = &Blob{MIME: part.InlineData.MIME, Data: sum[:]}
+			} else if part.File != nil && part.File.inlineMIME != "" {
+				sum := part.File.inlineSHA256
+				mime := part.File.inlineMIME
+				part.File = nil
+				part.InlineData = &Blob{MIME: mime, Data: sum[:]}
 			}
 			items = append(items, part)
 		}
@@ -217,7 +225,7 @@ func encodeTurnLinkDigest(previous string, model bool, parts []Part, encodeCall 
 // turnDigestLimit 是本进程缓存的轮次摘要条数上限
 const turnDigestLimit = 4096
 
-// turnDigestCache 是轮次摘要缓存，键为前序摘要与轮次原始内容的 SHA-256，超过上限时丢弃最早的一条
+// turnDigestCache 是 FIFO 轮次摘要缓存（上限 turnDigestLimit），键为前序摘要与轮次原文的 SHA-256；mu 保护内部字段，并发安全
 type turnDigestCache struct {
 	mu      sync.Mutex
 	entries map[[sha256.Size]byte]string
@@ -227,7 +235,6 @@ type turnDigestCache struct {
 // turnDigests 是本进程的轮次摘要缓存，同一对话的后续请求与同一请求的多次计算沿用已算出的摘要
 var turnDigests = &turnDigestCache{entries: make(map[[sha256.Size]byte]string)}
 
-// get 返回缓存中键对应的摘要
 func (cache *turnDigestCache) get(key [sha256.Size]byte) (string, bool) {
 	cache.mu.Lock()
 	defer cache.mu.Unlock()
@@ -235,7 +242,7 @@ func (cache *turnDigestCache) get(key [sha256.Size]byte) (string, bool) {
 	return digest, ok
 }
 
-// put 保存键对应的摘要，超过上限时丢弃最早的一条
+// put 保存未缓存的键，达到 turnDigestLimit 时淘汰最早写入的条目
 func (cache *turnDigestCache) put(key [sha256.Size]byte, digest string) {
 	cache.mu.Lock()
 	defer cache.mu.Unlock()

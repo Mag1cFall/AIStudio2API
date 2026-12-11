@@ -6,7 +6,8 @@ import (
 	"image/draw"
 )
 
-// YCbCrToRGBA 把 m 转为不透明的 *image.RGBA，与 draw.Draw 以 draw.Src 画到 *image.RGBA 的结果逐字节相同；没有 SIMD 内核、子采样比不受支持或起点不在原点时由 draw.Draw 转换
+// YCbCrToRGBA 把 m 转为不透明 *image.RGBA，结果与 draw.Draw(draw.Src) 逐字节相同
+// 无 SIMD 内核、子采样比不受支持或起点不在原点时回退到 draw.Draw
 func YCbCrToRGBA(m *image.YCbCr) *image.RGBA {
 	bounds := m.Bounds()
 	dst := image.NewRGBA(bounds)
@@ -33,7 +34,6 @@ func YCbCrToRGBA(m *image.YCbCr) *image.RGBA {
 	return dst
 }
 
-// chromaLayout 返回子采样比的色度水平与垂直位移
 func chromaLayout(ratio image.YCbCrSubsampleRatio) (shift, vertical int, ok bool) {
 	switch ratio {
 	case image.YCbCrSubsampleRatio444:

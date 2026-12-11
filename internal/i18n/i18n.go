@@ -30,7 +30,6 @@ var wrappers = []string{": ", "："}
 // halfWidth 是全角切分符在不用全角标点的语言中的写法
 var halfWidth = map[string]string{"；": "; ", "：": ": "}
 
-// verbKind 表示格式串中占位符对应的匹配类别
 type verbKind uint8
 
 const (
@@ -187,7 +186,6 @@ func parseTemplate(template string) ([]string, []verbKind, string, int) {
 	return lits, verbs, anchor, weight
 }
 
-// load 读取并解析 locale 的翻译表，不支持的语言返回 nil
 func load(locale string) *catalog {
 	catalogMu.Lock()
 	defer catalogMu.Unlock()
@@ -470,7 +468,6 @@ func (current *catalog) translate(text string) string {
 	return text
 }
 
-// punctuation 返回切分符在译文中的写法，不用全角标点的语言把全角分号与冒号写成半角加空格
 func (current *catalog) punctuation(separator string) string {
 	if half, ok := halfWidth[separator]; ok && !current.wide {
 		return half
@@ -478,7 +475,6 @@ func (current *catalog) punctuation(separator string) string {
 	return separator
 }
 
-// hasHan 判断文案是否含汉字
 func hasHan(text string) bool {
 	return strings.ContainsFunc(text, func(r rune) bool { return unicode.Is(unicode.Han, r) })
 }

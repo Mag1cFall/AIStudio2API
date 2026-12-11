@@ -10,11 +10,10 @@ const props = defineProps<{ accounts: Account[]; value: string }>()
 const emit = defineEmits<{ change: [value: string] }>()
 
 const { t } = useI18n()
-// dragging 与 over 是拖动中的账户序号和指针所在的账户序号
+// dragging 与 over 为拖动源和悬停目标序号，-1 表示无
 const dragging = ref(-1)
 const over = ref(-1)
 
-// label 返回账户 ID 对应的显示名称
 function label(id: string): string {
   return props.accounts.find((account) => account.id === id)?.label ?? id
 }
@@ -35,7 +34,6 @@ const priority = computed(() => {
 // rest 是未列出的账户数，这些账户按 ID 排在优先账户之后
 const rest = computed(() => props.accounts.length - priority.value.length)
 
-// write 写回优先账户顺序
 function write(ids: string[]): void {
   emit('change', ids.join(','))
 }
@@ -48,14 +46,12 @@ function select(ids: string[]): void {
   ])
 }
 
-// move 把序号 from 的账户移到序号 to
 function move(from: number, to: number): void {
   const ids = [...priority.value]
   ids.splice(to, 0, ...ids.splice(from, 1))
   write(ids)
 }
 
-// drop 把拖动中的账户放到指针所在的位置
 function drop(index: number): void {
   if (dragging.value !== -1 && dragging.value !== index) move(dragging.value, index)
   endDrag()
@@ -68,7 +64,6 @@ watch(
   (count, before) => count > before && reveal(false),
 )
 
-// endDrag 结束拖动
 function endDrag(): void {
   dragging.value = -1
   over.value = -1

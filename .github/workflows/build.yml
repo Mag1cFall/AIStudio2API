@@ -380,11 +380,23 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: false
       - uses: actions/download-artifact@v8
         with:
           path: dist
           pattern: '{packages-*,desktop-*}'
           merge-multiple: true
+      - name: Generate Zstd Packages And Cross-Version Deltas
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        shell: bash
+        run: bash build/delta/release_deltas.sh "$RELEASE_TAG" dist
       - name: Publish Release
         env:
           GH_TOKEN: ${{ github.token }}

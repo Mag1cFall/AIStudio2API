@@ -38,7 +38,8 @@ func buildModelDefaults(model Model) GenerationDefaults {
 	}
 }
 
-// EncodeBuildGenerateRequest 编码 Build 代理转发的 Gemini API 路径与 JSON 请求体，unary 使用 generateContent
+// EncodeBuildGenerateRequest 编码 Build 代理的 Gemini API 路径与请求体，见 docs/build.md「9.4 Gemini API 请求映射」
+// unary 为 true 时走 :generateContent，否则走 :streamGenerateContent
 func EncodeBuildGenerateRequest(request GenerateRequest, defaults GenerationDefaults, imageRoute bool, unary bool) (string, []byte, error) {
 	model := strings.TrimPrefix(strings.TrimSpace(request.Model), "models/")
 	if model == "" {
@@ -143,7 +144,8 @@ func buildSystemInstruction(system []string) map[string]any {
 	return map[string]any{"parts": parts}
 }
 
-// EncodeBuildProxyRequest 编码代理请求：ProxyStreamedCall 为 [路径, 请求体, WAA proof]，ProxyUnaryCall 追加 HTTP 方法；返回正文与 WAA proof 字段在正文中的起始字节
+// EncodeBuildProxyRequest 编码代理外层，见 docs/build.md「9.2 代理 RPC 与 WAA」
+// ProxyStreamedCall 为 [路径, 请求体, WAA proof]，ProxyUnaryCall 追加 "POST"；返回正文与 proof 占位起始字节
 func EncodeBuildProxyRequest(path string, body []byte, unary bool) ([]byte, int, error) {
 	if unary {
 		return marshalWAAArray([]any{path, string(body), nil, http.MethodPost}, buildProofField)
@@ -221,10 +223,10 @@ func encodeBuildPart(part Part) (map[string]any, error) {
 			wire["thought"] = true
 		}
 	case part.InlineData != nil:
-		if part.InlineData.MIME == "" || len(part.InlineData.Data) == 0 {
+		if part.InlineData.MIME == "" || part.InlineData.Empty() {
 			return nil, fmt.Errorf("inline data 缺少 MIME 或数据")
 		}
-		inline := map[string]any{"mimeType": part.InlineData.MIME, "data": base64.StdEncoding.EncodeToString(part.InlineData.Data)}
+		inline := map[string]any{"mimeType": part.InlineData.MIME, "data": BlobBase64JSON{blob: part.InlineData}}
 		if part.DisplayName != "" {
 			inline["displayName"] = part.DisplayName
 		}
@@ -257,6 +259,7 @@ func encodeBuildPart(part Part) (map[string]any, error) {
 			signature = part.FunctionCall.ThoughtSignature
 		}
 		if signature == "" {
+			// 上游校验历史函数调用的思考签名，缺失时写入官网约定跳过校验的占位串
 			signature = "skip_thought_signature_validator"
 		}
 	case part.FunctionResult != nil:
@@ -684,7 +687,8 @@ type buildGrounding struct {
 // buildChunkSources 把 Gemini API grounding chunk 字段映射为规范来源
 var buildChunkSources = map[string]string{"web": "web", "image": "image", "retrievedContext": "retrieved_context", "maps": "maps"}
 
-// BuildStreamDecoder 把 Build 代理返回的 Gemini API 响应块转换为规范事件
+// BuildStreamDecoder 将 Build 代理返回的 Gemini API 响应块转为规范事件，见 docs/build.md「9.5 响应、终止与 usage」
+// 非并发安全，每个响应流独占一个实例
 type BuildStreamDecoder struct {
 	usage    *Usage
 	finished bool
@@ -1036,7 +1040,8 @@ func buildProxyResponseBody(raw json.RawMessage, path string) ([]byte, error) {
 	return nil, &ProtocolEvidenceError{Method: buildProxyStreamedMethod, Path: path, Detail: "代理响应缺少正文", Raw: cloneRaw(raw)}
 }
 
-// sendBuild 编码并发送 Build 代理请求，返回响应与含 finishReason 校验的解码
+// sendBuild 编码并发送 Build 代理请求，返回响应与含 finishReason 校验的解码函数
+// 非强制单次模型遇上游不支持原生 unary（405/501/code 12）时切回流式代理重试一次
 func (c *Client) sendBuild(ctx context.Context, request GenerateRequest, entry modelEntry) (*RPCResponse, func(io.Reader, func(Event) error) error, error) {
 	unary := request.Unary || buildUsesUnary(entry.model)
 	response, decoder, err := c.sendBuildMode(ctx, request, entry, unary, "")

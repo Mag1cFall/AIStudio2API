@@ -70,7 +70,6 @@ const groups = computed(() => {
     )
 })
 
-// summaryParts 是出口总数与共用、查询失败的出口数，tone 是该段文字的颜色，help 为悬停说明
 const summaryParts = computed(() => {
   if (groups.value.length === 0) return []
   const shared = groups.value.filter((group) => !group.error && group.accounts > 1).length
@@ -95,9 +94,7 @@ const summaryParts = computed(() => {
 const summary = computed(() => summaryParts.value.map((part) => part.text).join(' · '))
 
 const list = useTemplateRef<HTMLElement>('list')
-// expanded 表示全部标签显示在限高的面板中
 const expanded = ref(false)
-// hidden 是收起时一行放不下的标签数，排在最后的这些标签不显示
 const hidden = ref(0)
 
 // measure 统计收起时一行放不下的标签数：第一个标签之后换到第一行以外或在第一行被截断的标签及其后的标签
@@ -127,7 +124,6 @@ function toggleFromRow(event: MouseEvent): void {
   if (expanded.value && list.value!.contains(event.target as Node)) return
   expanded.value = !expanded.value
 }
-// proxyText 返回出口所用代理的显示文字
 function proxyText(proxies: string[]): string {
   return proxies.map((proxy) => (proxy ? maskedProxy(proxy) : t('accounts.direct'))).join(', ')
 }

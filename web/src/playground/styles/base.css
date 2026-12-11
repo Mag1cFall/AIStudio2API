@@ -342,7 +342,7 @@ textarea[ms-input] {
   bottom: 0;
   left: 0;
   height: 32px;
-  /* 1×32 纵向透明位图遮罩替代 linear-gradient，视觉等价且避免首次进入试用页触发 4x MSAA 线性渐变着色器编译 */
+  /* 1×32 纵向透明位图遮罩，避免首次进入试用页触发 4x MSAA 线性渐变着色器编译 */
   background-color: var(--color-v3-surface);
   mask-image: url('data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAAgCAYAAADT5RIaAAAAVklEQVR42hXEERTCAAAFwA/DcDgMw+FwGIbDMBzOhsMwHIZhGA7DcBgOk94dXJL8kmTTV6s+emvRS089dNesm66aNGpQr4vO6nTSUa0a1Tpor0qldir+i9IP8aUHzykAAAAASUVORK5CYII=');
   mask-size: 100% 100%;

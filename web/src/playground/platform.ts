@@ -1,4 +1,3 @@
-// UserAgentData 是 navigator.userAgentData 中用到的字段
 interface UserAgentData {
   mobile: boolean
   platform: string

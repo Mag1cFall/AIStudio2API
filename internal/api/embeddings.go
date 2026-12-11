@@ -13,7 +13,6 @@ import (
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
 )
 
-// openAIEmbeddingRequest 表示 OpenAI Embeddings 请求
 type openAIEmbeddingRequest struct {
 	Model          string          `json:"model"`
 	Input          json.RawMessage `json:"input"`
@@ -21,7 +20,6 @@ type openAIEmbeddingRequest struct {
 	EncodingFormat string          `json:"encoding_format"`
 }
 
-// geminiEmbedContentRequest 表示 Gemini EmbedContentRequest
 type geminiEmbedContentRequest struct {
 	Model                string         `json:"model"`
 	Content              *geminiContent `json:"content"`
@@ -30,7 +28,6 @@ type geminiEmbedContentRequest struct {
 	OutputDimensionality *int64         `json:"outputDimensionality"`
 }
 
-// openAIEmbeddingInputs 把 input 的字符串或字符串数组转换为 embedding 输入
 func openAIEmbeddingInputs(raw json.RawMessage) ([]string, error) {
 	if len(raw) == 0 || bytes.Equal(raw, []byte("null")) {
 		return nil, fmt.Errorf("input is required")
@@ -120,7 +117,7 @@ func embeddingBase64(values []float64) string {
 	return base64.StdEncoding.EncodeToString(encoded)
 }
 
-// handleGeminiEmbed 处理 Gemini embedContent 与 batchEmbedContents，两者都以 batchEmbedContents 经 Build 通道发送
+// handleGeminiEmbed 处理 embedContent 与 batchEmbedContents，统一经 Build 通道调用 batchEmbedContents
 func (s *server) handleGeminiEmbed(w http.ResponseWriter, r *http.Request, model string, batch bool) {
 	var single geminiEmbedContentRequest
 	var multiple struct {
@@ -182,7 +179,6 @@ func (s *server) handleGeminiEmbed(w http.ResponseWriter, r *http.Request, model
 	writeJSON(w, http.StatusOK, officialOrder("gemini", response))
 }
 
-// embed 调用支持 embedding 的服务
 func (s *server) embed(r *http.Request, model string, requests []aistudio.EmbedContentRequest) (aistudio.EmbeddingResult, error) {
 	service, ok := s.service.(aistudio.EmbeddingService)
 	if !ok {

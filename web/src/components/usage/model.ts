@@ -1,7 +1,6 @@
 import { onActivated, onUnmounted, reactive, watch } from 'vue'
 import type { UsageDimension, UsageFilters, UsageStats } from '@/types'
 
-// relativePresets 与 calendarPresets 是相对时间与日历两类快捷范围
 export const relativePresets = ['1h', '6h', '24h', '7d', '30d', '90d'] as const
 export const calendarPresets = [
   'today',
@@ -59,10 +58,9 @@ const defaults: UsageViewState = {
   search: '',
 }
 
-// rememberedState 保存当前会话的用量视图状态
+// rememberedState 在当前会话内保留视图状态，切出再返回且地址栏无参数时恢复
 let rememberedState: UsageViewState | undefined
 
-// readState 从地址栏读取视图状态，非法取值使用默认值
 function readState(): UsageViewState {
   const query = new URLSearchParams(window.location.search)
   const range = query.get('range') as RangePreset | null
@@ -101,10 +99,8 @@ function writeState(state: UsageViewState): void {
   if (url.href !== window.location.href) window.history.replaceState(null, '', url)
 }
 
-// viewKeys 是视图状态在地址栏中的参数名
 const viewKeys = ['range', 'from', 'to', 'stack', ...dimensions, 'status', 'q']
 
-// hasViewQuery 判断地址栏是否带有视图状态
 function hasViewQuery(): boolean {
   const query = new URLSearchParams(window.location.search)
   return viewKeys.some((key) => query.has(key))
@@ -143,7 +139,6 @@ const pacificParts = new Intl.DateTimeFormat('en-US', {
   hourCycle: 'h23',
 })
 
-// pacificWall 返回指定时刻在太平洋时区的年月日时分秒
 function pacificWall(date: Date): Record<string, number> {
   const parts: Record<string, number> = {}
   for (const part of pacificParts.formatToParts(date)) {
@@ -152,7 +147,8 @@ function pacificWall(date: Date): Record<string, number> {
   return parts
 }
 
-// quotaDayStart 返回不晚于 now 的最近一次太平洋时间零点
+// quotaDayStart 返回不晚于 now 的最近一次太平洋时间零点（Google 每日配额重置起点）
+// 先按 UTC-8 估算再按实际太平洋壁钟偏差修正，兼容夏令时与冬令时切换
 export function quotaDayStart(now: Date): Date {
   const { year, month, day } = pacificWall(now)
   const wallMidnight = Date.UTC(year!, month! - 1, day!)
@@ -170,7 +166,7 @@ export function quotaDayStart(now: Date): Date {
   return new Date(guess - delta)
 }
 
-// resolveRange 把视图状态解析为具体的起止时间，自定义范围无效时返回 null
+// resolveRange 解析起止时间（week 自周一起算），自定义范围无效时返回 null
 export function resolveRange(
   state: Pick<UsageViewState, 'range' | 'from' | 'to'>,
   now: Date,
@@ -210,7 +206,6 @@ export function resolveRange(
   }
 }
 
-// validRange 校验自定义范围，返回错误的翻译键或空字符串
 export function validRange(from: Date, to: Date): '' | 'usage.rangeInvalid' | 'usage.rangeTooLong' {
   if (Number.isNaN(from.getTime()) || Number.isNaN(to.getTime()) || from >= to)
     return 'usage.rangeInvalid'
@@ -229,7 +224,6 @@ export function successRate(stats: UsageStats): number | null {
   return counted > 0 ? stats.succeeded / counted : null
 }
 
-// palette 是分类序列使用的颜色，按取值哈希分配
 const palette = [
   '#60a5fa',
   '#34d399',
@@ -260,7 +254,6 @@ export function assignColors(keys: string[]): Map<string, string> {
   return result
 }
 
-// protocolLabels 是公开协议的显示名
 export const protocolLabels: Record<string, string> = {
   'openai-chat': 'OpenAI Chat',
   'openai-responses': 'OpenAI Responses',
@@ -274,7 +267,6 @@ export const protocolLabels: Record<string, string> = {
   other: 'Other',
 }
 
-// latencyTone 按耗时阈值返回色调，首个事件与总耗时使用不同阈值
 export function latencyTone(milliseconds: number, kind: 'duration' | 'first'): string {
   const [warn, slow] = kind === 'first' ? [10_000, 30_000] : [60_000, 180_000]
   if (milliseconds >= slow) return 'bg-red-500'
@@ -282,7 +274,6 @@ export function latencyTone(milliseconds: number, kind: 'duration' | 'first'): s
   return 'bg-green-500'
 }
 
-// rateTone 按成功率阈值返回文字色调
 export function rateTone(rate: number | null): string {
   if (rate === null) return 'text-gray-500'
   if (rate >= 0.95) return 'text-green-400'

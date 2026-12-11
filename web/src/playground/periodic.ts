@@ -75,10 +75,8 @@ const elementSymbols = [
   'Rn',
 ] as const
 
-// ElementSymbol 是周期表中的元素符号
 export type ElementSymbol = (typeof elementSymbols)[number]
 
-// ElementFamily 是元素所属的化学分类，决定已发布元素格的配色
 export type ElementFamily =
   | 'alkali'
   | 'alkaline'
@@ -89,7 +87,6 @@ export type ElementFamily =
   | 'halogen'
   | 'noble'
 
-// Element 是周期表中的一格：原子序数、符号、模型 ID 中的元素代号、所在的周期（行）和族（列）与化学分类
 export interface Element {
   number: number
   symbol: ElementSymbol
@@ -99,10 +96,8 @@ export interface Element {
   family: ElementFamily
 }
 
-// lanthanides 是第 6 周期第 3 族的镧系占位格
 export const lanthanides = { first: 57, last: 71, period: 6, group: 3 } as const
 
-// periodStarts 是各周期第一个元素的原子序数
 const periodStarts = [1, 3, 11, 19, 37, 55, 87]
 
 // elementAt 返回原子序数对应的周期与族：前三个周期的 p 区靠右排列，第 6 周期的镧系之后从第 4 族继续
@@ -115,11 +110,9 @@ function elementAt(number: number): { period: number; group: number } {
   return { period, group: offset + 1 }
 }
 
-// nonmetals 与 metalloids 是 p 区中非金属与类金属的原子序数
 const nonmetals = [1, 6, 7, 8, 15, 16, 34]
 const metalloids = [5, 14, 32, 33, 51, 52]
 
-// familyOf 返回元素的化学分类
 function familyOf(number: number, group: number): ElementFamily {
   if (nonmetals.includes(number)) return 'nonmetal'
   if (metalloids.includes(number)) return 'metalloid'
@@ -206,7 +199,6 @@ const elementCodenames = [
   'radon',
 ]
 
-// elements 是周期表的全部元素格
 export const elements: Element[] = elementSymbols.map((symbol, index) => {
   const number = index < 56 ? index + 1 : index + 16
   const position = elementAt(number)
@@ -219,24 +211,20 @@ export const elements: Element[] = elementSymbols.map((symbol, index) => {
   }
 })
 
-// elementsBySymbol 把元素符号映射到元素定义
 export const elementsBySymbol = new Map<ElementSymbol, Element>(
   elements.map((element) => [element.symbol, element]),
 )
 
-// codenameSymbols 把模型 ID 中的元素代号映射到元素符号
 const codenameSymbols = new Map(elements.map((element) => [element.codename, element.symbol]))
 
 // elementModelID 匹配 Gemini 4 的元素代号模型 ID，如 gemini-4-carbon 与 gemini-4-argon-build
 const elementModelID = /^gemini-4-([a-z]+)(-|$)/
 
-// elementOfID 返回模型 ID 中的元素代号对应的元素符号，不是 Gemini 4 元素代号模型时为 undefined
 export function elementOfID(id: string): ElementSymbol | undefined {
   const codename = elementModelID.exec(id)?.[1]
   return codename === undefined ? undefined : codenameSymbols.get(codename)
 }
 
-// hasReleasedElements 返回目录中是否包含 Gemini 4 元素代号模型
 export function hasReleasedElements(models: readonly Model[]): boolean {
   return models.some((model) => elementOfID(model.id) !== undefined)
 }

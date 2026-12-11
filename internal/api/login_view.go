@@ -9,22 +9,22 @@ import (
 	"github.com/gorilla/websocket"
 )
 
-// loginViewUpgrader 升级管理页登录窗口连接，只接受同源页面
+// loginViewUpgrader 使用默认同源校验升级管理页登录窗口的 WebSocket 连接
 var loginViewUpgrader = websocket.Upgrader{}
 
-// loginViews 让带同一 ID 的登录请求与登录窗口连接取得同一个 LiveView
+// loginViews 按窗口 ID 共享 LiveView，使登录任务与前端 WebSocket 连接绑定到同一画面
+// mu 保护 items 以及各条目的 users 引用计数
 type loginViews struct {
 	mu    sync.Mutex
 	items map[string]*loginViewEntry
 }
 
-// loginViewEntry 记录 LiveView 及正在使用它的登录请求与连接数
 type loginViewEntry struct {
 	view  *camoufoxnative.LiveView
 	users int
 }
 
-// acquire 返回 ID 对应的 LiveView，release 后无人使用时删除
+// acquire 按 ID 获取或创建 LiveView 并递增引用计数，返回的 release 须恰好调用一次，计数归零时移除条目
 func (views *loginViews) acquire(id string) (*camoufoxnative.LiveView, func()) {
 	views.mu.Lock()
 	defer views.mu.Unlock()

@@ -76,7 +76,6 @@ const hasFilters = computed(() => dimensions.some((item) => (state.filters[item]
 const apiKeys = computed(
   () => (report.value?.options.api_key ?? []).filter((value) => value !== '').length >= 2,
 )
-// shownDimensions 是筛选栏与堆叠方式列出的维度
 const shownDimensions = computed(() =>
   dimensions.filter((item) => item !== 'api_key' || apiKeys.value),
 )
@@ -94,7 +93,6 @@ function baseQuery(): URLSearchParams | null {
   return query
 }
 
-// load 读取用量报告，新的请求会取消尚未完成的旧请求
 async function load(): Promise<void> {
   const query = baseQuery()
   if (query === null) {
@@ -123,7 +121,6 @@ async function load(): Promise<void> {
   }
 }
 
-// loadPairs 读取当前范围与筛选下一个账户或模型的组合明细
 async function loadPairs(dimension: 'account' | 'model', key: string): Promise<UsagePair[]> {
   const query = baseQuery()
   if (query === null) throw new Error(t('usage.rangeInvalid'))
@@ -131,7 +128,6 @@ async function loadPairs(dimension: 'account' | 'model', key: string): Promise<U
   return api.usagePairs(query)
 }
 
-// refresh 立即刷新报告与请求记录
 function refresh(): void {
   void load()
   recordsRefresh.value++
@@ -147,7 +143,6 @@ watch(apiKeys, (value) => {
   if (!value && state.stack === 'api_key') state.stack = 'model'
 })
 
-// tick 每秒更新时钟，到期且页面可见时自动刷新
 function tick(): void {
   now.value = Date.now()
   if (
@@ -178,12 +173,10 @@ onDeactivated(() => {
   document.removeEventListener('visibilitychange', resume)
 })
 
-// applyRange 应用时间范围选择
 function applyRange(range: RangePreset, from: string, to: string): void {
   Object.assign(state, { range, from, to })
 }
 
-// setFilter 替换一个维度的筛选值
 function setFilter(dimension: UsageDimension, values: string[]): void {
   const filters = { ...state.filters }
   if (values.length === 0) delete filters[dimension]
@@ -191,13 +184,11 @@ function setFilter(dimension: UsageDimension, values: string[]): void {
   state.filters = filters
 }
 
-// addFilter 把取值加入维度筛选
 function addFilter(dimension: UsageDimension, value: string): void {
   const values = state.filters[dimension] ?? []
   if (!values.includes(value)) setFilter(dimension, [...values, value])
 }
 
-// clearFilters 清除全部维度筛选
 function clearFilters(): void {
   state.filters = {}
 }
@@ -208,7 +199,6 @@ const activeChips = computed(() =>
   ),
 )
 
-// relative 返回相对变化比例，上一周期为 0 时返回 null
 function relative(current: number, previous: number): number | null {
   return previous > 0 ? (current - previous) / previous : null
 }

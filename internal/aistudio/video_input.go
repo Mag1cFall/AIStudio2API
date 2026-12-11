@@ -7,13 +7,11 @@ import (
 	"strings"
 )
 
-// videoOffsetPattern 匹配秒数后带 s 的 Duration 字符串，小数最多九位
 var videoOffsetPattern = regexp.MustCompile(`^([0-9]+)(?:\.([0-9]{1,9}))?s$`)
 
 // mediaProcessingCodes 是 Part field 40 视频处理方式的枚举值
 var mediaProcessingCodes = map[string]int64{"MEDIA_PROCESSING_UNSPECIFIED": 0, "STATIC": 1, "AGENTIC": 2}
 
-// videoOffset 把 Duration 字符串解析为秒与纳秒
 func videoOffset(value string) (int64, int64, error) {
 	match := videoOffsetPattern.FindStringSubmatch(value)
 	if match == nil {
@@ -30,7 +28,7 @@ func videoOffset(value string) (int64, int64, error) {
 	return seconds, nanos, nil
 }
 
-// videoOffsetWire 把 Duration 字符串编码为 google.protobuf.Duration 的 [seconds, nanos]
+// videoOffsetWire 把 Duration 字符串编码为 google.protobuf.Duration 的 [seconds, nanos]，nanos 为 0 时省略第二槽
 func videoOffsetWire(value string) ([]any, error) {
 	seconds, nanos, err := videoOffset(value)
 	if err != nil {

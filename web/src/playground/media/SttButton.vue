@@ -12,7 +12,6 @@ const { recording, opening, transcribing, start, stop, transcribe } = useAudioRe
   },
 )
 
-// toggle 开始录音，再次点击停止并转写
 async function toggle(): Promise<void> {
   if (transcribing.value || opening.value) return
   if (recording.value) {

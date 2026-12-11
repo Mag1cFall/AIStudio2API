@@ -16,14 +16,12 @@ export interface DriveFile {
 // driveNames 记录从 Drive 选择的文件 URI 对应的文件名
 export const driveNames = reactive(new Map<string, string>())
 
-// listDriveFiles 经本服务 Files API 列出已上传的文件
 export async function listDriveFiles(): Promise<DriveFile[]> {
   const response = await fetch('/v1beta/files?pageSize=100', { headers: filesHeaders() })
   if (!response.ok) throw new Error(await response.text())
   return ((await response.json()) as { files?: DriveFile[] }).files ?? []
 }
 
-// driveFileExists 检查已上传的 Files API 文件是否存在，signal 中止时请求随之中止
 export async function driveFileExists(
   fileUri: string,
   signal: AbortSignal | null = null,
@@ -37,7 +35,6 @@ export async function driveFileExists(
   return response.status !== 404
 }
 
-// filesHeaders 返回调用本服务 Files API 的请求头，设置了 API 密钥时带上密钥
 function filesHeaders(): Headers {
   const headers = new Headers()
   const key = apiKey()

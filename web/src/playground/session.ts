@@ -160,7 +160,6 @@ export function defaultSettings(model: Model | undefined): RunSettings {
   }
 }
 
-// newTurnID 生成 32 位十六进制的轮次与对话 ID
 export function newTurnID(): string {
   return Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) =>
     byte.toString(16).padStart(2, '0'),
@@ -169,7 +168,6 @@ export function newTurnID(): string {
     .toUpperCase()
 }
 
-// SaveState 是对话保存状态
 type SaveState = 'idle' | 'saving' | 'saved' | 'error'
 
 // uploadedVideo 表示片段是附件加入时已上传 Drive 的视频，与官网一样以抽帧统计 token 数
@@ -274,12 +272,12 @@ function cloneData<T>(value: T): T {
   return copy as T
 }
 
-// models 返回实时模型目录
 function models(): Model[] {
   return useConsole().models.value
 }
 
-// SessionLinks 是对话实例与页面其他窗格的关联：compare 返回随对话一起保存的右侧窗格，save 是右侧窗格变化时保存页面对话的函数，draft 返回对比模式共用的输入框文本与附件
+// SessionLinks 描述对话实例与页面其他窗格的关联：
+// compare 提供随主对话保存的右侧窗格，save 委托保存页面对话，draft 共享对比模式输入框
 interface SessionLinks {
   compare?: () => CompareData | undefined
   save?: () => Promise<void>
@@ -334,12 +332,10 @@ function createSession(temporary = false, links: SessionLinks = {}, initial?: Pa
   const lastRun = ref<{ id: string; input: number; output: number } | null>(null)
   const scope = effectScope(true)
 
-  // currentModel 返回当前所选模型
   const currentModel = scope.run(() =>
     computed(() => models().find((model) => model.id === session.settings.model)),
   )!
 
-  // draftSource 返回本窗格使用的输入框文本与附件，对比模式的右侧窗格共用主输入框
   const draftSource = () =>
     links.draft ? links.draft() : { text: session.draft, attachments: session.attachments }
 
@@ -362,7 +358,6 @@ function createSession(temporary = false, links: SessionLinks = {}, initial?: Pa
     }),
   )!
 
-  // newChat 丢弃尚未写入的保存与生成，开始一个空白对话，systemInstruction 为新对话的系统指令
   function newChat(systemInstruction = ''): void {
     discard()
     revokeTurnURLs(session.turns)
@@ -387,7 +382,6 @@ function createSession(temporary = false, links: SessionLinks = {}, initial?: Pa
     if (systemInstruction.trim() !== '') scheduleTokens()
   }
 
-  // ensureModel 在目录到达后为没有模型的对话补上默认模型
   function ensureModel(): void {
     if (session.settings.model === '' && models().length > 0) {
       const model = defaultChatModel(models())
@@ -398,7 +392,6 @@ function createSession(temporary = false, links: SessionLinks = {}, initial?: Pa
     }
   }
 
-  // selectModel 切换模型：参数换为新模型默认值，去掉新模型不支持的工具
   function selectModel(id: string): void {
     const model = models().find((item) => item.id === id)
     Object.assign(session.settings, modelDefaults(model))
@@ -410,7 +403,9 @@ function createSession(temporary = false, links: SessionLinks = {}, initial?: Pa
       session.settings.protocol = protocols[0]!.value
   }
 
-  // open 读取对话库中的对话并返回其内容，loaded 为已读取的内容，replacing 在读取完成且仍是最新选择、换掉当前对话之前调用，读取失败时换成空白对话并记录原因，返回 undefined；已显示该对话或读取期间又切换了对话时返回 undefined
+  // open 从对话库读取指定对话，返回读取结果（已显示、读取期间切换或失败时返回 undefined）：
+  // - loaded 可传入预读内容；replacing 在确认仍为最新选择且替换当前对话前调用
+  // - 读取失败时重置为空白对话并记录 loadError
   async function open(
     id: string,
     loaded?: SavedPrompt<PromptData>,
@@ -474,7 +469,6 @@ function createSession(temporary = false, links: SessionLinks = {}, initial?: Pa
     session.loading = false
   }
 
-  // promptTitle 以首条用户输入的第一行作为对话标题
   function promptTitle(): string {
     const first = session.turns.find((turn) => turn.role === 'user')
     const text =
@@ -485,13 +479,13 @@ function createSession(temporary = false, links: SessionLinks = {}, initial?: Pa
     return truncateCodePoints(text, 60, '…')
   }
 
-  // clearSave 取消尚未到时的合并保存
   function clearSave(): void {
     window.clearTimeout(saveTimer.value)
     saveTimer.value = 0
   }
 
-  // save 把调用时的对话连同对比模式的右侧窗格写入对话库，右侧窗格保存所在的页面对话，其他临时对话不保存；写入排在之前的保存之后，保存状态只由最后一次保存回写到仍在显示的同一对话
+  // save 将对话连同对比模式右侧窗格写入对话库（右侧窗格委托主对话保存，临时对话跳过）
+  // 写入按序排队，仅由最后一次写入向仍在显示的同一对话回写 saveState
   async function save(): Promise<void> {
     clearSave()
     if (links.save) return links.save()
@@ -576,12 +570,10 @@ function createSession(temporary = false, links: SessionLinks = {}, initial?: Pa
     }, 600)
   }
 
-  // pending 表示对话有尚未到时的合并保存或正在生成
   function pending(): boolean {
     return saveTimer.value !== 0 || session.running
   }
 
-  // discard 撤销尚未到时的合并保存、尚未到时与进行中的 token 统计和统计返回后的保存，丢弃进行中的对话读取，并中止生成
   function discard(): void {
     cancelOpen()
     clearSave()
@@ -595,7 +587,6 @@ function createSession(temporary = false, links: SessionLinks = {}, initial?: Pa
     controller?.abort()
   }
 
-  // hasSystemInput 表示当前模型支持系统指令且系统指令不为空
   function hasSystemInput(): boolean {
     return (
       session.settings.systemInstruction.trim() !== '' &&
@@ -734,7 +725,6 @@ function createSession(temporary = false, links: SessionLinks = {}, initial?: Pa
     }
   }
 
-  // append 把输入框内容作为用户轮次加入对话但不运行并安排保存，输入为空时返回 false
   function append(): boolean {
     const text = session.draft.trim()
     if (text === '' && session.attachments.length === 0) return false
@@ -747,13 +737,11 @@ function createSession(temporary = false, links: SessionLinks = {}, initial?: Pa
     return true
   }
 
-  // submit 发送输入框内容；输入为空且最后一轮为用户轮次时直接运行
   async function submit(): Promise<void> {
     if (!append() && session.turns.at(-1)?.role !== 'user') return
     await run()
   }
 
-  // run 以当前对话生成一个模型轮次
   async function run(): Promise<void> {
     const model = currentModel.value
     if (model === undefined || session.running) return
@@ -803,7 +791,29 @@ function createSession(temporary = false, links: SessionLinks = {}, initial?: Pa
         signal,
         onUpdate: (update) => {
           const elapsed = Math.round(performance.now() - session.started)
-          if (turn.latency === undefined && update.parts.length > 0) turn.latency = elapsed
+          if (update.parts.length > 0) {
+            if (turn.latency === undefined) {
+              turn.latency = elapsed
+              turn.outputChunks = 1
+              if (update.parts.some((part) => part.thought)) turn.reasoningChunks = 1
+              if (update.tokens !== undefined) {
+                turn.firstOutputTokens = update.tokens
+              }
+            } else {
+              const gap = elapsed - (turn.lastOutput ?? turn.latency)
+              if (gap >= 1) {
+                turn.outputChunks = (turn.outputChunks ?? 1) + 1
+                if (gap > (turn.maxChunkGap ?? 0)) turn.maxChunkGap = gap
+              }
+              if (
+                update.parts.some((part) => part.thought) &&
+                (gap >= 1 || !turn.reasoningChunks)
+              ) {
+                turn.reasoningChunks = (turn.reasoningChunks ?? 0) + 1
+              }
+            }
+            turn.lastOutput = elapsed
+          }
           if (
             turn.thinking === undefined &&
             turn.parts.some((part) => part.thought) &&
@@ -887,14 +897,12 @@ function createSession(temporary = false, links: SessionLinks = {}, initial?: Pa
     scheduleSave()
   }
 
-  // stop 中止当前生成与关联的输入 token 统计
   function stop(): void {
     controller?.abort()
     tokenController?.abort()
     tokenController = undefined
   }
 
-  // rerun 从某一轮重新生成：模型轮次替换自身，用户轮次替换其后的回复
   function rerun(index: number): void {
     if (session.running) return
     revokeTurnURLs(session.turns.splice(session.turns[index]!.role === 'model' ? index : index + 1))
@@ -955,7 +963,6 @@ function createSession(temporary = false, links: SessionLinks = {}, initial?: Pa
     if (changed) scheduleTokens()
   }
 
-  // deleteTurn 删除一轮并重新统计 token，其后的交互不再用于续接
   function deleteTurn(index: number): void {
     const [removed] = session.turns.splice(index, 1)
     if (removed) revokeTurnURLs([removed])
@@ -964,7 +971,8 @@ function createSession(temporary = false, links: SessionLinks = {}, initial?: Pa
     scheduleTokens()
   }
 
-  // branch 以调用时对话的前 index+1 轮与运行设置创建新对话并返回其 ID；历史记录的 token 数包含全部轮次时与当前对话相同，否则统计这些轮次与系统指令的输入 token，统计失败时不记录
+  // branch 以当前对话前 index+1 轮与运行设置创建新对话并返回 ID
+  // 包含全部轮次时复用当前 promptTokens，否则重算这些轮次与系统指令的输入 token（失败则省略）
   async function branch(
     index: number,
     titleKey: 'pg.branchOf' | 'pg.copyOf' = 'pg.branchOf',
@@ -995,7 +1003,6 @@ function createSession(temporary = false, links: SessionLinks = {}, initial?: Pa
     return id
   }
 
-  // copyPrompt 复制当前对话为新对话并返回其 ID
   async function copyPrompt(): Promise<string> {
     return branch(session.turns.length - 1, 'pg.copyOf')
   }
@@ -1032,14 +1039,12 @@ function createSession(temporary = false, links: SessionLinks = {}, initial?: Pa
     }
   }
 
-  // rename 修改对话标题与描述
   function rename(title: string, description: string): void {
     session.title = title.trim()
     session.description = description.trim()
     scheduleSave()
   }
 
-  // dispose 中止生成与保存并停止监听
   function dispose(): void {
     discard()
     revokeTurnURLs(session.turns)
@@ -1108,15 +1113,12 @@ function createSession(temporary = false, links: SessionLinks = {}, initial?: Pa
   }
 }
 
-// Playground 是一个对话实例与页面级操作
 export type Playground = ReturnType<typeof createSession> & {
   deletePrompt: () => Promise<void>
 }
 
-// main 是页面对话，对比模式下为左侧窗格，保存时带上右侧窗格
 const main = createSession(false, { compare: comparePane })
 
-// comparePane 返回对比模式右侧窗格的运行设置、对话与系统指令同步状态，单对话时为 undefined
 function comparePane(): CompareData | undefined {
   const right = panes[1]
   return (
@@ -1135,7 +1137,6 @@ function flush(): void {
   void main.save()
 }
 
-// newChat 保存当前对话后开始一个空白对话并退出对比模式，systemInstruction 为新对话的系统指令
 function newChat(systemInstruction = ''): void {
   flush()
   leaveCompare()
@@ -1162,7 +1163,6 @@ async function open(
   return prompt
 }
 
-// deletePrompt 从对话库删除当前对话并开始空白对话，被删对话尚未写入的内容与生成一并丢弃
 async function deletePrompt(): Promise<void> {
   const id = main.session.id
   leaveCompare()
@@ -1170,18 +1170,14 @@ async function deletePrompt(): Promise<void> {
   if (id !== null && (await main.cancelSave(id))) await api.deletePrompt(id)
 }
 
-// page 为对话实例加上页面级操作
 function page(instance: ReturnType<typeof createSession>): Playground {
   return { ...instance, newChat, open, deletePrompt }
 }
 
-// primary 是页面对话及其操作
 const primary = page(main)
 
-// panes 是并排显示的对话，单对话时只有 primary
 const panes = shallowReactive<Playground[]>([primary])
 
-// comparing 表示处于对比模式
 const comparing = computed(() => panes.length > 1)
 
 // 关闭桌面窗口时，生成、待写入、写入中或写入失败的对话与未发送的输入保留页面
@@ -1199,7 +1195,6 @@ keepPage(() =>
 // syncInstructions 与官网一致表示对比模式两侧的系统指令同步，进入对比模式时开启
 const syncInstructions = ref(false)
 
-// 同步系统指令时，一侧的系统指令变化后写入其他窗格
 watch(
   () => panes.map((pane) => pane.session.settings.systemInstruction),
   (values, previous) => {
@@ -1221,10 +1216,8 @@ function setSync(index: number, value: boolean): void {
   for (const pane of panes.slice(1)) pane.session.settings.systemInstruction = text
 }
 
-// running 表示有窗格正在生成
 const running = computed(() => panes.some((pane) => pane.session.running))
 
-// addPane 以 data 的运行设置与对话加入右侧窗格并返回它，右侧窗格变化时保存页面对话
 function addPane(data: PaneData): Playground {
   const pane = page(
     createSession(
@@ -1242,7 +1235,6 @@ function addPane(data: PaneData): Playground {
   return pane
 }
 
-// enterCompare 与官网一致：复制当前对话与运行设置作为右侧窗格
 function enterCompare(): void {
   if (comparing.value) return
   const pane = addPane({
@@ -1257,7 +1249,6 @@ function enterCompare(): void {
     void main.save()
 }
 
-// leaveCompare 关闭右侧窗格回到单对话
 function leaveCompare(): void {
   for (const pane of panes.splice(1)) pane.dispose()
 }
@@ -1280,7 +1271,6 @@ function closePane(index: number): void {
   if (main.session.id !== null) void main.save()
 }
 
-// shareDraft 把输入框内容复制到其他窗格
 function shareDraft(): void {
   for (const pane of panes.slice(1)) {
     pane.session.draft = main.session.draft
@@ -1288,33 +1278,27 @@ function shareDraft(): void {
   }
 }
 
-// submitAll 把输入框内容作为用户轮次同时发往每个窗格
 async function submitAll(): Promise<void> {
   shareDraft()
   await Promise.all(panes.map((pane) => pane.submit()))
 }
 
-// appendAll 把输入框内容作为用户轮次加入每个窗格但不运行
 function appendAll(): void {
   shareDraft()
   for (const pane of panes) pane.append()
 }
 
-// stopAll 中止所有窗格的生成
 function stopAll(): void {
   for (const pane of panes) pane.stop()
 }
 
-// toggleRaw 切换所有窗格的原始模式
 function toggleRaw(): void {
   const raw = !main.session.rawMode
   for (const pane of panes) pane.session.rawMode = raw
 }
 
-// playgroundKey 是窗格向子组件提供对话实例的注入键
 const playgroundKey: InjectionKey<Playground> = Symbol('playground')
 
-// providePlayground 让子组件的 usePlayground 返回该窗格的对话
 export function providePlayground(instance: Playground): void {
   provide(playgroundKey, instance)
 }
@@ -1324,7 +1308,6 @@ export function usePlayground(): Playground {
   return hasInjectionContext() ? inject(playgroundKey, primary) : primary
 }
 
-// useCompare 返回对比模式的窗格与操作
 export function useCompare() {
   return {
     panes,
@@ -1357,17 +1340,14 @@ export function useInstructionPresets(
   const { showNotice } = useConsole()
   let saveTimer = 0
 
-  // currentPreset 是当前选中的系统指令预设
   const currentPreset = computed(() => presets.value.find((preset) => preset.id === selected.value))
 
-  // syncSelection 按当前系统指令匹配预设选中态
   function syncSelection(): void {
     const match = presets.value.find((preset) => preset.text === getText())
     selected.value = match?.id ?? ''
     title.value = match?.title ?? ''
   }
 
-  // persist 等待一次预设写入并更新保存状态
   async function persist(write: Promise<void>): Promise<void> {
     saved.value = false
     saveError.value = false
@@ -1380,7 +1360,6 @@ export function useInstructionPresets(
     }
   }
 
-  // commit 把当前标题与系统指令写入预设列表并保存
   function commit(): void {
     const text = getText()
     if (text.trim() === '' && title.value.trim() === '') {
@@ -1398,7 +1377,6 @@ export function useInstructionPresets(
     void persist(api.saveSystemInstruction(preset))
   }
 
-  // flush 立即提交待保存的系统指令预设
   function flush(): void {
     if (saveTimer === 0) return
     window.clearTimeout(saveTimer)
@@ -1406,7 +1384,6 @@ export function useInstructionPresets(
     commit()
   }
 
-  // remember 在编辑后合并保存当前指令到预设
   function remember(): void {
     saved.value = false
     saveError.value = false
@@ -1417,7 +1394,6 @@ export function useInstructionPresets(
     }, 500)
   }
 
-  // choose 切换到另一条预设或新建空白指令
   function choose(id: string | number | undefined): void {
     flush()
     selected.value = String(id ?? '')
@@ -1426,7 +1402,6 @@ export function useInstructionPresets(
     setText(preset?.text ?? '')
   }
 
-  // remove 删除当前预设并清空指令
   function remove(): void {
     window.clearTimeout(saveTimer)
     saveTimer = 0
@@ -1436,7 +1411,6 @@ export function useInstructionPresets(
     choose('')
   }
 
-  // refresh 从服务端读取预设并匹配当前指令
   async function refresh(): Promise<void> {
     try {
       presets.value = await api.systemInstructions()

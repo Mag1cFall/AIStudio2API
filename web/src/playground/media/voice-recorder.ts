@@ -8,15 +8,12 @@ export interface RecordedAudio {
   seconds: number
 }
 
-// Recorder 是一路正在进行的录音，stop 结束录音并返回录音
 export interface Recorder {
   stop(): Promise<RecordedAudio>
 }
 
-// MicrophoneProblem 是麦克风不可用的原因：没有设备、浏览器未授权、其他原因
 export type MicrophoneProblem = 'missing' | 'denied' | 'failed'
 
-// MicrophoneError 是录音无法开始时抛出的错误
 export class MicrophoneError extends Error {
   constructor(readonly problem: MicrophoneProblem) {
     super(problem)
@@ -25,7 +22,6 @@ export class MicrophoneError extends Error {
 
 const rate = 16000
 
-// startRecording 请求麦克风并开始录音
 export async function startRecording(): Promise<Recorder> {
   if (!navigator.mediaDevices?.getUserMedia) throw new MicrophoneError('missing')
   let stream: MediaStream

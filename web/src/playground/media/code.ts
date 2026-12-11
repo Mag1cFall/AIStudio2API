@@ -1,7 +1,6 @@
 import type { CodeOption } from '../code'
 import type { VideoSettings } from './video'
 
-// MediaCodeLanguage 是媒体页获取代码的语言选项
 export type MediaCodeLanguage =
   | 'python'
   | 'typescript'
@@ -9,7 +8,6 @@ export type MediaCodeLanguage =
   | 'openai-python'
   | 'openai-typescript'
 
-// mediaCodeOptions 是媒体页获取代码的语言，Google SDK 在前，OpenAI SDK 在后
 export const mediaCodeOptions: CodeOption<MediaCodeLanguage>[] = [
   { value: 'python', label: 'Python', highlight: 'python', file: 'main.py' },
   { value: 'typescript', label: 'TypeScript', highlight: 'typescript', file: 'main.ts' },
@@ -23,12 +21,10 @@ export const mediaCodeOptions: CodeOption<MediaCodeLanguage>[] = [
   },
 ]
 
-// pyTriple 把文本写为 Python 三引号字符串的内容
 export function pyTriple(value: string): string {
   return value.replaceAll('\\', '\\\\').replaceAll('"""', '\\"\\"\\"')
 }
 
-// tsTemplate 把文本写为 TypeScript 模板字符串的内容
 export function tsTemplate(value: string): string {
   return value.replaceAll('\\', '\\\\').replaceAll('`', '\\`').replaceAll('${', '\\${')
 }
@@ -38,18 +34,15 @@ export function heredoc(value: string): string {
   return value.replaceAll('\\', '\\\\').replaceAll('$', '\\$').replaceAll('`', '\\`')
 }
 
-// supported 把取值列表写为官网示例的注释
 function supported(values: readonly (string | number)[]): string {
   if (values.length === 0) return ''
   return ` # supported values: ${values.map((value) => (typeof value === 'string' ? `"${value}"` : value)).join(' or ')}`
 }
 
-// extension 返回图片 MIME 对应的文件扩展名
 export function extension(mimeType: string): string {
   return mimeType.split('/')[1]!.replace('jpeg', 'jpg')
 }
 
-// VideoCodeInput 是视频页示例代码所需的输入、设置与服务地址
 interface VideoCodeInput {
   baseURL: string
   prompt: string
@@ -59,12 +52,10 @@ interface VideoCodeInput {
   resolutions: readonly string[]
 }
 
-// videoPrompt 返回示例代码中的提示词，空输入为官网占位
 function videoPrompt(input: VideoCodeInput): string {
   return input.prompt.trim() === '' ? 'INSERT_INPUT_HERE' : input.prompt
 }
 
-// videoPython 按官网写法生成 google-genai Python 视频示例，结果经视频地址加 key 下载
 function videoPython(input: VideoCodeInput): string {
   const { settings } = input
   const config = [
@@ -134,7 +125,6 @@ if __name__ == "__main__":
 `
 }
 
-// videoTypescript 按官网写法生成 @google/genai TypeScript 视频示例
 function videoTypescript(input: VideoCodeInput): string {
   const { settings } = input
   const config = [
@@ -193,7 +183,6 @@ main();
 `
 }
 
-// videoRest 按官网写法生成 predictLongRunning 的 bash 示例
 function videoRest(input: VideoCodeInput): string {
   const { settings } = input
   const body = {
@@ -253,7 +242,6 @@ done
 `
 }
 
-// openAIVideoSize 把宽高比与分辨率换为 OpenAI 视频尺寸
 function openAIVideoSize({ aspectRatio, resolution }: VideoSettings): string {
   const sizes: Record<string, [number, number]> = {
     '720p': [1280, 720],
@@ -264,7 +252,6 @@ function openAIVideoSize({ aspectRatio, resolution }: VideoSettings): string {
   return aspectRatio === '9:16' ? `${short}x${long}` : `${long}x${short}`
 }
 
-// videoOpenAIPython 生成 OpenAI Python SDK 视频示例
 function videoOpenAIPython(input: VideoCodeInput): string {
   return `import os
 
@@ -290,7 +277,6 @@ else:
 `
 }
 
-// videoOpenAITypescript 生成 OpenAI TypeScript SDK 视频示例
 function videoOpenAITypescript(input: VideoCodeInput): string {
   return `import OpenAI from 'openai';
 import { writeFile } from 'fs/promises';
@@ -317,7 +303,6 @@ if (video.status === 'failed') {
 `
 }
 
-// videoCode 按语言生成视频页的示例代码
 export function videoCode(language: MediaCodeLanguage, input: VideoCodeInput): string {
   switch (language) {
     case 'python':

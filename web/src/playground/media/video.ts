@@ -1,6 +1,5 @@
 import type { Model } from '@/types'
 
-// VideoSettings 是视频示例代码使用的模型与运行设置
 export interface VideoSettings {
   model: string
   aspectRatio: string
@@ -8,10 +7,8 @@ export interface VideoSettings {
   resolution: string
 }
 
-// resolutionOrder 按清晰度排列分辨率
 const resolutionOrder = ['720p', '1080p', '4k']
 
-// optionList 读取模型的视频选项
 function optionList(model: Model | undefined, key: string): string[] {
   return model?.capability_options?.[key] ?? []
 }

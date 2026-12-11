@@ -78,7 +78,7 @@ type runtimeGeneration struct {
 	calls sync.WaitGroup
 }
 
-// runtimeFactory 创建一个完整生成服务实例
+// runtimeFactory 创建完整生成服务实例；首参控制本次装配与启动取消，次参为父生命周期
 type runtimeFactory func(context.Context, context.Context, config.Config, *requestRegistry) (*runtimeGeneration, error)
 
 // Close 取消当前生成服务实例，等经它进行中的调用结束后释放运行时
@@ -88,13 +88,12 @@ func (generation *runtimeGeneration) Close() error {
 	return generation.closeRuntime()
 }
 
-// dataConfigOverrides 保存当前进程的命令行生成服务配置覆盖
+// dataConfigOverrides 保存命令行传入的生成服务配置覆盖，非 nil 字段覆盖已保存配置
 type dataConfigOverrides struct {
 	authStates *string
 	proxy      *string
 }
 
-// Apply 将命令行覆盖应用到新实例配置
 func (overrides dataConfigOverrides) Apply(cfg *config.Config) {
 	if overrides.authStates != nil {
 		cfg.AuthStates = *overrides.authStates
@@ -104,7 +103,9 @@ func (overrides dataConfigOverrides) Apply(cfg *config.Config) {
 	}
 }
 
-// runtimeManager 在固定管理监听器内切换完整生成服务
+// runtimeManager 在固定管理监听器内管理可整体替换的生成服务（见 docs/development.md「2. 目录、组件和运行依赖」）
+// startMu 串行化生成服务创建、换代与启动；锁序为 startMu → accountsMu → configMu → mu
+// launchMu 仅作为叶子锁单独或于 startMu 内持有
 type runtimeManager struct {
 	lifecycle context.Context
 	// pickPath 以系统对话框选择账户目录，命令行版为 nil
@@ -118,12 +119,13 @@ type runtimeManager struct {
 	requests           *requestRegistry
 	factory            runtimeFactory
 	startMu            sync.Mutex
-	// configMu 让保存配置逐次进行
+	// configMu 串行化配置保存，并与生成服务换代发布互斥，避免热配置与新实例竞争
 	configMu sync.Mutex
 	// mu 保护 current，只在取得与发布生成服务实例引用期间持有
 	mu      sync.RWMutex
 	current *runtimeGeneration
-	// accountsMu 由账户的续签与删除在操作期间、新增、导入、登录与更新在提交结果期间持读锁，生成服务换代从停止旧生成服务到发布新生成服务持写锁
+	// accountsMu 在账户续签与删除全程、新增/导入/登录/更新提交期间持读锁
+	// 生成服务换代从停止旧实例到发布新实例期间持写锁
 	accountsMu sync.RWMutex
 	// initial 是进程启动时装配、尚未启动过的生成服务，自动启动时配置未变就直接启动它而不重新载入账户
 	initial *runtimeGeneration
@@ -147,7 +149,6 @@ type runtimeManager struct {
 	logs           *logOutput
 }
 
-// newRuntimeManager 创建进程级管理器与初始生成服务
 func newRuntimeManager(
 	ctx context.Context,
 	configPath string,
@@ -183,7 +184,7 @@ type apiKeySnapshot struct {
 	accounts map[string][]string
 }
 
-// setAPIKey 原子更新当前生效的本地 API 密钥与各密钥绑定的账户
+// setAPIKey 深拷贝账户绑定映射后原子替换当前 API 密钥快照
 func (manager *runtimeManager) setAPIKey(value string, accounts map[string][]string) {
 	var cloned map[string][]string
 	if len(accounts) > 0 {
@@ -195,7 +196,6 @@ func (manager *runtimeManager) setAPIKey(value string, accounts map[string][]str
 	manager.apiKey.Store(&apiKeySnapshot{keys: value, accounts: cloned})
 }
 
-// currentAPIKeyState 原子返回当前生效的本地 API 密钥与各密钥绑定的账户
 func (manager *runtimeManager) currentAPIKeyState() (string, map[string][]string) {
 	if value := manager.apiKey.Load(); value != nil {
 		return value.keys, value.accounts
@@ -203,13 +203,11 @@ func (manager *runtimeManager) currentAPIKeyState() (string, map[string][]string
 	return manager.activeManagement.ProxyAPIKey, apiKeyAccounts(manager.activeManagement.ProxyAPIKey, manager.activeManagement.APIKeyAccounts)
 }
 
-// currentAPIKey 返回当前生效的本地 API 密钥
 func (manager *runtimeManager) currentAPIKey() string {
 	keys, _ := manager.currentAPIKeyState()
 	return keys
 }
 
-// setEgressProxy 原子更新管理进程外联使用的代理配置
 func (manager *runtimeManager) setEgressProxy(rawProxy string) {
 	copyVal := rawProxy
 	manager.egressProxyVal.Store(&copyVal)
@@ -240,7 +238,8 @@ func (manager *runtimeManager) StartService(ctx context.Context) (api.AdminStatu
 	return manager.startService(ctx)
 }
 
-// startService 从最新配置创建并启动新生成服务，发布新生成服务时与保存设置互斥并按此时已保存的配置应用立即生效的设置
+// startService 按最新配置启动或换代生成服务，由 startMu 串行化
+// 配置变更需重建时按 accountsMu → configMu → mu 顺序发布新实例并重施热配置，锁外启动新实例并关闭旧实例
 func (manager *runtimeManager) startService(ctx context.Context) (api.AdminStatus, error) {
 	manager.startMu.Lock()
 	defer manager.startMu.Unlock()
@@ -353,7 +352,8 @@ func (manager *runtimeManager) finishStart(cancel context.CancelFunc) {
 	cancel()
 }
 
-// WaitLaunch 在生成服务启动期间等到启动结束或 ctx 结束，启动正在等待 Camoufox 下载时立即返回
+// WaitLaunch 在生成服务启动期间等待本轮启动完成或 ctx 结束
+// 启动进入等待 Camoufox 下载阶段且浏览器尚未就绪时立即返回，避免阻塞公开请求
 func (manager *runtimeManager) WaitLaunch(ctx context.Context) {
 	manager.launchMu.Lock()
 	launching, released := manager.launching, manager.launchReleased
@@ -415,7 +415,6 @@ func (manager *runtimeManager) autoStartContext(parent context.Context) context.
 	return ctx
 }
 
-// stopAutoStart 取消自动启动及其重试
 func (manager *runtimeManager) stopAutoStart() {
 	manager.launchMu.Lock()
 	cancel := manager.autoStartCancel
@@ -449,7 +448,6 @@ type requestSettings struct {
 	sillyTavernKeys []string
 }
 
-// requestSettingsOf 返回 cfg 中只决定新请求行为的设置
 func requestSettingsOf(cfg config.Config) *requestSettings {
 	return &requestSettings{
 		modes:              api.ResponseModes{NonstreamKeepalive: cfg.NonstreamKeepalive, FakeStream: cfg.FakeStream},
@@ -464,29 +462,26 @@ func requestSettingsOf(cfg config.Config) *requestSettings {
 	}
 }
 
-// sillyTavern 判断请求所用的 API key 是否在 For SillyTavern 各项的生效范围内
 func (settings *requestSettings) sillyTavern(ctx context.Context) bool {
 	return len(settings.sillyTavernKeys) == 0 || slices.Contains(settings.sillyTavernKeys, aistudio.APIKeyFromContext(ctx))
 }
 
-// responseModes 返回已保存的非流式保活与假流式设置
 func (manager *runtimeManager) responseModes() api.ResponseModes {
 	return manager.settings.Load().modes
 }
 
-// searchSettings 返回已保存的搜索开关
 func (manager *runtimeManager) searchSettings() (modelAliases, googleSearch bool) {
 	settings := manager.settings.Load()
 	return settings.searchModelAliases, settings.googleSearch
 }
 
-// mediaLinks 返回已保存的媒体输出是否使用 URL 与设置的服务地址
 func (manager *runtimeManager) mediaLinks() (bool, string) {
 	settings := manager.settings.Load()
 	return settings.mediaOutput == config.MediaOutputURL, settings.mediaBaseURL
 }
 
-// generation 返回当前生成服务实例并登记一次调用，调用结束时执行返回的函数；全局锁只在取得实例引用期间持有
+// generation 取得当前生成服务实例并递增 calls 计数，调用结束后须执行返回的释放函数
+// 仅在获取实例引用与登记计数期间持 mu 读锁，确保换代时旧实例等待在途调用结束后再关闭
 func (manager *runtimeManager) generation() (*runtimeGeneration, func()) {
 	manager.mu.RLock()
 	defer manager.mu.RUnlock()
@@ -495,28 +490,25 @@ func (manager *runtimeManager) generation() (*runtimeGeneration, func()) {
 	return current, current.calls.Done
 }
 
-// Models 返回当前生成服务模型
 func (manager *runtimeManager) Models(ctx context.Context) ([]aistudio.Model, error) {
 	current, done := manager.generation()
 	defer done()
 	return current.service.Models(ctx)
 }
 
-// CatalogModels 返回当前生成服务的管理目录
 func (manager *runtimeManager) CatalogModels(ctx context.Context) ([]aistudio.Model, error) {
 	current, done := manager.generation()
 	defer done()
 	return current.admin.CatalogModels(ctx)
 }
 
-// CountTokens 由当前生成服务计数
 func (manager *runtimeManager) CountTokens(ctx context.Context, request aistudio.TokenCountRequest) (aistudio.TokenCount, error) {
 	current, done := manager.generation()
 	defer done()
 	return current.service.CountTokens(ctx, request)
 }
 
-// Generate 由当前生成服务生成事件流
+// Generate 为命中 SillyTavern 作用域的请求合入对应默认开关后转发给当前生成服务
 func (manager *runtimeManager) Generate(ctx context.Context, request aistudio.GenerateRequest) (<-chan aistudio.Event, error) {
 	if settings := manager.settings.Load(); settings != nil && settings.sillyTavern(ctx) {
 		request.ReplyTool = request.ReplyTool || settings.replyTool
@@ -530,105 +522,90 @@ func (manager *runtimeManager) Generate(ctx context.Context, request aistudio.Ge
 	return current.service.Generate(ctx, request)
 }
 
-// GenerateTitle 由当前生成服务生成试用页页头标题
 func (manager *runtimeManager) GenerateTitle(ctx context.Context, request aistudio.TitleRequest) (string, error) {
 	current, done := manager.generation()
 	defer done()
 	return current.service.(aistudio.TitleService).GenerateTitle(ctx, request)
 }
 
-// GenerateImage 由当前生成服务生成 Imagen 图片
 func (manager *runtimeManager) GenerateImage(ctx context.Context, request aistudio.ImageRequest) ([]aistudio.GeneratedImage, error) {
 	current, done := manager.generation()
 	defer done()
 	return current.service.(aistudio.ImageService).GenerateImage(ctx, request)
 }
 
-// CreateDecision 由当前生成服务回答决策问题
 func (manager *runtimeManager) CreateDecision(ctx context.Context, request aistudio.DecisionRequest) (aistudio.DecisionResult, error) {
 	current, done := manager.generation()
 	defer done()
 	return current.service.(aistudio.DecisionService).CreateDecision(ctx, request)
 }
 
-// GenerateVideo 由当前生成服务创建视频任务
 func (manager *runtimeManager) GenerateVideo(ctx context.Context, request aistudio.VideoRequest) (aistudio.VideoOperation, error) {
 	current, done := manager.generation()
 	defer done()
 	return current.service.(aistudio.VideoService).GenerateVideo(ctx, request)
 }
 
-// GetGenerateVideoOperation 由当前生成服务读取视频任务
 func (manager *runtimeManager) GetGenerateVideoOperation(ctx context.Context, id string) (aistudio.VideoOperation, error) {
 	current, done := manager.generation()
 	defer done()
 	return current.service.(aistudio.VideoService).GetGenerateVideoOperation(ctx, id)
 }
 
-// ListVideos 由当前生成服务列出视频任务
 func (manager *runtimeManager) ListVideos(ctx context.Context) ([]aistudio.VideoOperation, error) {
 	current, done := manager.generation()
 	defer done()
 	return current.service.(aistudio.VideoService).ListVideos(ctx)
 }
 
-// DeleteVideo 由当前生成服务删除视频任务
 func (manager *runtimeManager) DeleteVideo(ctx context.Context, id string) error {
 	current, done := manager.generation()
 	defer done()
 	return current.service.(aistudio.VideoService).DeleteVideo(ctx, id)
 }
 
-// DownloadFile 由当前生成服务下载文件
 func (manager *runtimeManager) DownloadFile(ctx context.Context, id string) (aistudio.MediaStream, error) {
 	current, done := manager.generation()
 	defer done()
 	return current.service.(aistudio.VideoService).DownloadFile(ctx, id)
 }
 
-// UploadFile 由当前生成服务上传文件
 func (manager *runtimeManager) UploadFile(ctx context.Context, request aistudio.UploadRequest) (aistudio.FileRef, error) {
 	current, done := manager.generation()
 	defer done()
 	return current.service.(aistudio.FileService).UploadFile(ctx, request)
 }
 
-// VideoFrameTokens 由当前生成服务统计视频文件按视频设置抽帧后的 token 数
 func (manager *runtimeManager) VideoFrameTokens(ctx context.Context, request aistudio.VideoFramesRequest) (int64, error) {
 	current, done := manager.generation()
 	defer done()
 	return current.service.(aistudio.VideoFrameService).VideoFrameTokens(ctx, request)
 }
 
-// FileMetadata 由当前生成服务读取文件元数据
 func (manager *runtimeManager) FileMetadata(ctx context.Context, id string) (aistudio.FileMetadata, error) {
 	current, done := manager.generation()
 	defer done()
 	return current.service.(aistudio.FileService).FileMetadata(ctx, id)
 }
 
-// ListFiles 由当前生成服务列出上传文件
 func (manager *runtimeManager) ListFiles(ctx context.Context) ([]aistudio.FileMetadata, error) {
 	current, done := manager.generation()
 	defer done()
 	return current.service.(aistudio.FileService).ListFiles(ctx)
 }
 
-// DeleteFile 由当前生成服务删除文件
 func (manager *runtimeManager) DeleteFile(ctx context.Context, id string) error {
 	current, done := manager.generation()
 	defer done()
 	return current.service.(aistudio.FileService).DeleteFile(ctx, id)
 }
 
-// OpenBidi 由当前生成服务创建实时会话
 func (manager *runtimeManager) OpenBidi(ctx context.Context, request aistudio.BidiRequest) (*aistudio.BidiSession, error) {
 	current, done := manager.generation()
 	defer done()
 	return current.service.(aistudio.BidiService).OpenBidi(ctx, request)
 }
 
-// Transcribe 由当前生成服务执行音频转录
 func (manager *runtimeManager) Transcribe(ctx context.Context, request aistudio.TranscriptionRequest) (aistudio.TranscriptionResult, error) {
 	current, done := manager.generation()
 	defer done()
@@ -654,14 +631,12 @@ func (manager *runtimeManager) egressProxy() string {
 	return systemProxy()
 }
 
-// Status 返回当前生成服务状态
 func (manager *runtimeManager) Status(ctx context.Context) (api.AdminStatus, error) {
 	current, done := manager.generation()
 	defer done()
 	return current.admin.Status(ctx)
 }
 
-// Accounts 返回当前生成服务账户
 func (manager *runtimeManager) Accounts(ctx context.Context) ([]api.AdminAccount, error) {
 	current, done := manager.generation()
 	defer done()
@@ -675,34 +650,32 @@ func (manager *runtimeManager) AccountsChanged() <-chan struct{} {
 	return current.admin.AccountsChanged()
 }
 
-// AccountExits 查询当前生成服务各账户出口的公网 IP 与地理位置
 func (manager *runtimeManager) AccountExits(ctx context.Context) ([]api.AccountExit, error) {
 	current, done := manager.generation()
 	defer done()
 	return current.admin.AccountExits(ctx)
 }
 
-// accountAdmin 返回当前生成服务的管理接口与结束本次账户操作的函数，结束前生成服务不换代
+// accountAdmin 持 accountsMu 读锁并返回当前管理接口与释放函数，释放前阻止生成服务换代
 func (manager *runtimeManager) accountAdmin() (generationAdmin, func()) {
 	manager.accountsMu.RLock()
 	return manager.currentAdmin(), manager.accountsMu.RUnlock
 }
 
-// currentConfig 返回当前生成服务实例的配置
 func (manager *runtimeManager) currentConfig() config.Config {
 	manager.mu.RLock()
 	defer manager.mu.RUnlock()
 	return manager.current.config
 }
 
-// currentAdmin 返回当前生成服务的管理接口，不阻止之后的换代
+// currentAdmin 返回当前生成服务的管理接口，不持 accountsMu、不阻止之后的换代
 func (manager *runtimeManager) currentAdmin() generationAdmin {
 	manager.mu.RLock()
 	defer manager.mu.RUnlock()
 	return manager.current.admin
 }
 
-// wireAccounts 让生成服务的浏览器登录与导入在准备完成后经 accountAdmin 提交到提交时的当前生成服务
+// wireAccounts 让浏览器登录与导入在准备完成后经 accountAdmin 提交到提交时的当前生成服务
 func (manager *runtimeManager) wireAccounts(generation *runtimeGeneration) {
 	if admin, ok := generation.admin.(*runtimeAdmin); ok {
 		admin.accountCommit = func() (*runtimeAdmin, func()) {
@@ -712,7 +685,7 @@ func (manager *runtimeManager) wireAccounts(generation *runtimeGeneration) {
 	}
 }
 
-// CreateAccount 等 Camoufox 就绪后以浏览器登录创建账户，登录期间不阻止生成服务换代，结果提交到提交时的生成服务
+// CreateAccount 等 Camoufox 就绪后以浏览器登录创建账户，登录期间不阻止换代，提交时再取 accountsMu 读锁
 func (manager *runtimeManager) CreateAccount(ctx context.Context, input api.AccountCreateInput, view *camoufoxnative.LiveView) (api.AdminAccount, error) {
 	if err := manager.prepareLoginCamoufox(ctx, "auth"); err != nil {
 		return api.AdminAccount{}, err
@@ -720,69 +693,65 @@ func (manager *runtimeManager) CreateAccount(ctx context.Context, input api.Acco
 	return manager.currentAdmin().CreateAccount(ctx, input, view)
 }
 
-// ChromeImportProfiles 返回当前生成服务可导入的 Chrome 账号
 func (manager *runtimeManager) ChromeImportProfiles(ctx context.Context) ([]api.ChromeImportProfile, error) {
 	current, done := manager.generation()
 	defer done()
 	return current.admin.ChromeImportProfiles(ctx)
 }
 
-// CheckChromeImportTiers 按需检测选中的本机 Chrome 账号的 AI Studio 权益并逐条回调结果
 func (manager *runtimeManager) CheckChromeImportTiers(ctx context.Context, input api.ChromeTierCheckInput, emit func(api.ChromeProfileTier)) error {
 	current, done := manager.generation()
 	defer done()
 	return current.admin.CheckChromeImportTiers(ctx, input, emit)
 }
 
-// CookieBrowsers 返回当前生成服务发现的本机调试浏览器，proxy 为识别账户的请求出口
 func (manager *runtimeManager) CookieBrowsers(ctx context.Context, proxy string) ([]api.CookieBrowser, error) {
 	current, done := manager.generation()
 	defer done()
 	return current.admin.CookieBrowsers(ctx, proxy)
 }
 
-// DiscoverCookieAccounts 返回粘贴 Cookie 中各会话序号登录的账户并标记已导入的账户
 func (manager *runtimeManager) DiscoverCookieAccounts(ctx context.Context, input api.CookieImportInput) ([]api.CookieBrowser, error) {
 	current, done := manager.generation()
 	defer done()
 	return current.admin.DiscoverCookieAccounts(ctx, input)
 }
 
-// ImportChromeAccounts 在当前生成服务批量导入 Chrome 账号
+// ImportChromeAccounts 批量导入 Chrome 账号，导入准备期间不阻止换代，提交阶段经 accountCommit 取读锁
 func (manager *runtimeManager) ImportChromeAccounts(ctx context.Context, input api.ChromeImportInput) ([]api.AdminAccount, error) {
 	return manager.currentAdmin().ImportChromeAccounts(ctx, input)
 }
 
-// ImportAccountState 在当前生成服务导入远程配对或 Cookie 导入的账户
+// ImportAccountState 导入远程配对或 Cookie 账户，准备期间不阻止换代，提交阶段经 accountCommit 取读锁
 func (manager *runtimeManager) ImportAccountState(ctx context.Context, input api.AccountStateInput) (api.AdminAccount, error) {
 	return manager.currentAdmin().ImportAccountState(ctx, input)
 }
 
-// RenewAccountCookies 在当前生成服务以配对续签凭据替换账户的会话 Cookie
+// RenewAccountCookies 全程持 accountsMu 读锁，以配对续签凭据替换账户的会话 Cookie
 func (manager *runtimeManager) RenewAccountCookies(ctx context.Context, accountID string, token string, cookies []aistudio.StateCookie) (api.AdminAccount, error) {
 	admin, done := manager.accountAdmin()
 	defer done()
 	return admin.RenewAccountCookies(ctx, accountID, token, cookies)
 }
 
-// UpdateAccount 在当前生成服务更新账户，保存结果时取账户读锁，之后同步模型目录不阻止生成服务换代
+// UpdateAccount 更新账户，仅提交结果时取 accountsMu 读锁，后续同步模型目录不阻止换代
 func (manager *runtimeManager) UpdateAccount(ctx context.Context, id string, input api.AccountInput) (api.AdminAccount, error) {
 	return manager.currentAdmin().UpdateAccount(ctx, id, input)
 }
 
-// SetAccountState 在当前生成服务把账户改为就绪或停用
+// SetAccountState 切换账户就绪或停用状态，仅提交阶段取 accountsMu 读锁
 func (manager *runtimeManager) SetAccountState(ctx context.Context, id string, state string) (api.AdminAccount, error) {
 	return manager.currentAdmin().SetAccountState(ctx, id, state)
 }
 
-// DeleteAccount 在当前生成服务删除账户
+// DeleteAccount 全程持 accountsMu 读锁在当前生成服务删除账户
 func (manager *runtimeManager) DeleteAccount(ctx context.Context, id string) error {
 	admin, done := manager.accountAdmin()
 	defer done()
 	return admin.DeleteAccount(ctx, id)
 }
 
-// LoginAccount 等 Camoufox 就绪后重新登录账户，登录期间不阻止生成服务换代，结果提交到提交时的生成服务
+// LoginAccount 等 Camoufox 就绪后重新登录账户，登录期间不阻止换代，提交时再取 accountsMu 读锁
 func (manager *runtimeManager) LoginAccount(ctx context.Context, id string, view *camoufoxnative.LiveView) (api.AdminAccount, error) {
 	if err := manager.prepareLoginCamoufox(ctx, id); err != nil {
 		return api.AdminAccount{}, err
@@ -814,18 +783,17 @@ func (manager *runtimeManager) prepareLoginCamoufox(ctx context.Context, source 
 	return err
 }
 
-// RefreshAccount 在当前生成服务立即刷新账户状态，刷新期间不阻止生成服务换代
+// RefreshAccount 立即刷新账户状态，期间不阻止生成服务换代
 func (manager *runtimeManager) RefreshAccount(ctx context.Context, id string) (api.AdminAccountRefresh, error) {
 	return manager.currentAdmin().RefreshAccount(ctx, id)
 }
 
-// ClearLogs 清空进程级管理日志
 func (manager *runtimeManager) ClearLogs(context.Context) error {
 	manager.requests.clearLogs()
 	return nil
 }
 
-// RuntimeConfig 返回已保存配置与进程级生效状态
+// RuntimeConfig 返回已保存配置并补充进程级监听地址与重启提示标记
 func (manager *runtimeManager) RuntimeConfig(ctx context.Context) (api.RuntimeConfig, error) {
 	current, done := manager.generation()
 	defer done()
@@ -836,7 +804,7 @@ func (manager *runtimeManager) RuntimeConfig(ctx context.Context) (api.RuntimeCo
 	return value, err
 }
 
-// UpdateRuntimeConfig 保存生成服务配置，除必须重建生成服务或重启程序的极少数项外，其余设置均对下一次请求立即生效
+// UpdateRuntimeConfig 在 configMu 下串行保存配置并热应用可立即生效项（见 docs/development.md「3. 配置、账户和持久状态」）
 func (manager *runtimeManager) UpdateRuntimeConfig(ctx context.Context, value api.RuntimeConfig) (api.RuntimeConfig, error) {
 	manager.configMu.Lock()
 	defer manager.configMu.Unlock()
@@ -877,28 +845,24 @@ func (manager *runtimeManager) applyGenerationHotConfig(gen *runtimeGeneration, 
 	manager.settings.Store(requestSettingsOf(saved))
 }
 
-// Cooldowns 返回当前生成服务冷却状态
 func (manager *runtimeManager) Cooldowns(ctx context.Context) ([]api.AdminCooldown, error) {
 	current, done := manager.generation()
 	defer done()
 	return current.admin.Cooldowns(ctx)
 }
 
-// ClearCooldown 手动清除账户在一个作用域上的冷却
 func (manager *runtimeManager) ClearCooldown(ctx context.Context, accountID string, scope string) error {
 	current, done := manager.generation()
 	defer done()
 	return current.admin.ClearCooldown(ctx, accountID, scope)
 }
 
-// Requests 返回进程级活动请求
 func (manager *runtimeManager) Requests(ctx context.Context) ([]api.AdminRequest, error) {
 	current, done := manager.generation()
 	defer done()
 	return current.admin.Requests(ctx)
 }
 
-// CancelRequest 取消进程级活动请求
 func (manager *runtimeManager) CancelRequest(ctx context.Context, id string) error {
 	current, done := manager.generation()
 	defer done()
@@ -910,7 +874,6 @@ func (manager *runtimeManager) Events(ctx context.Context) (<-chan api.AdminEven
 	return openAdminEvents(ctx, manager.lifecycle, manager.requests, manager)
 }
 
-// RecordAccessStart 记录公开 API 请求开始
 func (manager *runtimeManager) RecordAccessStart(entry api.AccessLog) {
 	current, done := manager.generation()
 	defer done()
@@ -947,14 +910,23 @@ func (manager *runtimeManager) decorateRuntimeConfig(value api.RuntimeConfig, ac
 	return value
 }
 
-// sameDataConfig 比较必须重建生成服务才能生效的配置项（账户目录与 WAA 后端）
+// sameDataConfig 比较必须重建生成服务才能生效的配置项（账户目录、WAA 后端与 Camoufox 后端启动方式）
 func sameDataConfig(value api.RuntimeConfig, active config.Config, overrides dataConfigOverrides) bool {
 	saved := config.Config{
-		AuthStates: value.AuthStates,
-		WAABackend: value.WAABackend,
+		AuthStates:          value.AuthStates,
+		WAABackend:          value.WAABackend,
+		CamoufoxHeaded:      value.CamoufoxHeaded,
+		CamoufoxBrowserMode: value.CamoufoxBrowserMode,
 	}
 	overrides.Apply(&saved)
-	return saved.AuthStates == active.AuthStates && saved.WAABackend == active.WAABackend
+	if saved.AuthStates != active.AuthStates || saved.WAABackend != active.WAABackend {
+		return false
+	}
+	if saved.WAABackend == config.WAABackendCamoufox {
+		return saved.CamoufoxHeaded == active.CamoufoxHeaded &&
+			saved.CamoufoxBrowserMode == active.CamoufoxBrowserMode
+	}
+	return true
 }
 
 var _ aistudio.Service = (*runtimeManager)(nil)

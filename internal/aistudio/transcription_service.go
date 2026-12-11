@@ -11,10 +11,11 @@ import (
 	"time"
 )
 
-const DefaultTranscriptionModel = "gemini-3.5-transcribe"
+const DefaultTranscriptionModel = "gemini-transcribe-1"
 
 var errTranscriptionStreamClosed = errors.New("AI Studio transcription stream closed before finish")
 
+// transcriptionStageError 标注转录失败所处阶段（upload、generate、cleanup）以区分换号与冷却策略
 type transcriptionStageError struct {
 	stage string
 	err   error
@@ -35,6 +36,7 @@ func TranscriptionGenerationFailure(err error) bool {
 }
 
 // TranscriptionRequest 表示一次音频上传与转录请求
+// Size 单位为字节，超过 inlineMediaPreferDriveBytes 时优先选择具 Drive 能力的账户；Reader 须支持重定位到开头供换号重试
 type TranscriptionRequest struct {
 	ID                    string
 	Model                 string
@@ -51,6 +53,7 @@ type TranscriptionRequest struct {
 }
 
 // TranscriptionResult 表示完整转录及其上游元数据
+// FirstEvent 与 FirstContent 为自 Transcribe 启动起计的耗时，0 表示尚未到达
 type TranscriptionResult struct {
 	Text          string
 	Segments      []TranscriptMetadata
@@ -66,7 +69,8 @@ type TranscriptionService interface {
 	Transcribe(context.Context, TranscriptionRequest) (TranscriptionResult, error)
 }
 
-// Transcribe 在同一账户租约内完成上传与生成
+// Transcribe 在单次账户租约内完成音频上传（或受限内联回退）与转录生成
+// 生成前失败且可换号时按阶段更新冷却并重试其他账户；通过 Emit 交出首个正文后不再换号重试
 func (s *PooledService) Transcribe(ctx context.Context, request TranscriptionRequest) (TranscriptionResult, error) {
 	modelID := strings.TrimPrefix(strings.TrimSpace(request.Model), "models/")
 	if modelID == "" {
@@ -75,6 +79,7 @@ func (s *PooledService) Transcribe(ctx context.Context, request TranscriptionReq
 	request.Model = modelID
 	selection := AccountSelection{
 		ModelID: modelID, ModelAccessScope: modelID, Method: "generateContent", Capability: "transcription_output",
+		PreferDrive: request.Size > inlineMediaPreferDriveBytes,
 	}
 	_, pinned := AccountLeaseFromContext(ctx)
 	maxAttempts := accountAttemptLimit(s.pool, pinned)
@@ -101,7 +106,9 @@ func (s *PooledService) Transcribe(ctx context.Context, request TranscriptionReq
 		accessGeneration := lease.ModelAccessGeneration()
 		checkedAt := lease.CheckedAt()
 		attempted[accountID] = struct{}{}
-		result, requestErr = s.transcribeWithLease(ctx, lease, request, startedAt)
+		hasOther := owned && attempt+1 < maxAttempts && request.Size > inlineMediaPreferDriveBytes &&
+			s.pool.HasOtherDriveEligibleAccount(ctx, selection, attempted)
+		result, requestErr = s.transcribeWithLease(ContextWithInlineFallbackOtherAccounts(ctx, hasOther), lease, request, startedAt)
 		var releaseErr error
 		if owned {
 			releaseErr = lease.Release()
@@ -146,8 +153,11 @@ func (s *PooledService) Transcribe(ctx context.Context, request TranscriptionReq
 			request.ObserveAccountFailure(accountID, requestErr)
 		}
 		var stateErr error
+		var driveRequired *InlineMediaDriveRequiredError
 		if TranscriptionGenerationFailure(requestErr) {
 			stateErr = s.markRetryableFailure(ctx, lease, modelID, requestErr)
+		} else if errors.As(requestErr, &driveRequired) {
+			// 无 Drive 授权或空间满且音频超出内联上限时只换账户，不冷却原账户
 		} else if DefinitiveAuthenticationFailure(requestErr) {
 			stateErr = lease.ConfirmAuthenticationFailure(ctx, requestErr)
 		} else {
@@ -170,59 +180,106 @@ func transcriptionVerifiesModelAccess(result TranscriptionResult) bool {
 	return strings.TrimSpace(result.Text) != "" || len(result.Segments) > 0
 }
 
+// transcribeWithLease 在已持有租约上优先上传至 Drive 并绑定临时文件，Drive 不可用时在字节上限内回退内联
+// 函数返回时脱离请求取消上下文清理临时 Drive 文件（超时 driveCleanupTimeout）
 func (s *PooledService) transcribeWithLease(
 	ctx context.Context,
 	lease *AccountLease,
 	request TranscriptionRequest,
 	startedAt time.Time,
 ) (result TranscriptionResult, resultErr error) {
-	if _, err := request.Reader.Seek(0, io.SeekStart); err != nil {
-		return TranscriptionResult{}, fmt.Errorf("重置转录文件: %w", err)
-	}
 	accountID := lease.Account().ID
 	attemptCtx := ContextWithAccountLease(ctx, lease)
-	file, token, err := s.client.uploadFile(attemptCtx, UploadRequest{
-		AccountID: accountID,
-		Name:      request.Name,
-		MIME:      request.MIME,
-		Size:      request.Size,
-		Reader:    request.Reader,
-	})
-	if err != nil {
-		return TranscriptionResult{}, &transcriptionStageError{stage: "upload", err: err}
-	}
-	bound := false
-	defer func() {
-		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(attemptCtx), driveCleanupTimeout)
-		cleanupErr := s.client.deleteDriveFile(cleanupCtx, accountID, token, file.ID)
-		if driveFileNotFound(cleanupErr, "DriveDelete") {
-			cleanupErr = nil
+	fallbackInline := func(reason any, quotaExceeded bool) (Part, error) {
+		limit := inlineFallbackLimit(ctx)
+		data, tooLarge, readErr := readBoundedInlineMedia(request.Reader, request.Size, limit)
+		if readErr != nil {
+			return Part{}, readErr
 		}
-		if cleanupErr == nil && bound {
-			if unbindErr := s.pool.unbindResourceContext(cleanupCtx, file.ID); !errors.Is(unbindErr, ErrResourceNotFound) {
-				cleanupErr = unbindErr
+		if tooLarge {
+			return Part{}, &transcriptionStageError{
+				stage: "upload",
+				err: &InlineMediaDriveRequiredError{
+					SizeBytes:     request.Size,
+					InlineLimit:   limit,
+					QuotaExceeded: quotaExceeded,
+				},
 			}
 		}
-		cancel()
-		if cleanupErr == nil {
-			return
-		}
-		cleanupErr = &transcriptionStageError{stage: "cleanup", err: fmt.Errorf("清理转录临时文件: %w", cleanupErr)}
-		if resultErr != nil {
-			slog.Warn("转录临时文件回收失败", "account", accountID, "file", file.ID, "error", cleanupErr)
-			return
-		}
-		resultErr = cleanupErr
-	}()
-	createdAt := time.Now().UTC()
-	if err := lease.BindFileResource(attemptCtx, file, FileMetadata{Size: request.Size, CreatedAt: createdAt, ExpiresAt: createdAt.Add(temporaryFileRetention)}); err != nil {
-		return TranscriptionResult{}, &transcriptionStageError{stage: "upload", err: err}
+		slog.Info("内联附件处理完成", "account", accountID, "attachments", 1, "bytes", fmt.Sprintf("%d B", len(data)), "uploaded", 0, "reason", reason)
+		return Part{InlineData: &Blob{MIME: request.MIME, Data: data}, DisplayName: request.Name}, nil
 	}
-	bound = true
+	var inputPart Part
+	if unavailable, quotaExceeded := s.pool.driveUnavailableState(accountID, lease.Account(), time.Now()); unavailable {
+		reason := "drive_denied_cached"
+		if quotaExceeded {
+			reason = "drive_quota_exceeded_cached"
+		}
+		var err error
+		if inputPart, err = fallbackInline(reason, quotaExceeded); err != nil {
+			return TranscriptionResult{}, err
+		}
+	} else {
+		if _, err := request.Reader.Seek(0, io.SeekStart); err != nil {
+			return TranscriptionResult{}, fmt.Errorf("重置转录文件: %w", err)
+		}
+		file, token, err := s.client.uploadFile(attemptCtx, UploadRequest{
+			AccountID: accountID,
+			Name:      request.Name,
+			MIME:      request.MIME,
+			Size:      request.Size,
+			Reader:    request.Reader,
+		})
+		if err != nil {
+			quotaExceeded := false
+			if driveAuthorizationMissing(err) {
+				s.pool.markDriveUnavailable(lease.Account(), driveAuthUnavailableTTL, false)
+			} else if driveStorageQuotaExceeded(err) {
+				quotaExceeded = true
+				s.pool.markDriveUnavailable(lease.Account(), driveQuotaUnavailableTTL, true)
+			} else {
+				return TranscriptionResult{}, &transcriptionStageError{stage: "upload", err: err}
+			}
+			if inputPart, err = fallbackInline(err, quotaExceeded); err != nil {
+				return TranscriptionResult{}, err
+			}
+		} else {
+			s.pool.clearDriveUnavailable(lease.Account())
+			bound := false
+			defer func() {
+				cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(attemptCtx), driveCleanupTimeout)
+				cleanupErr := s.client.deleteDriveFile(cleanupCtx, accountID, token, file.ID)
+				if driveFileNotFound(cleanupErr, "DriveDelete") {
+					cleanupErr = nil
+				}
+				if cleanupErr == nil && bound {
+					if unbindErr := s.pool.unbindResourceContext(cleanupCtx, file.ID); !errors.Is(unbindErr, ErrResourceNotFound) {
+						cleanupErr = unbindErr
+					}
+				}
+				cancel()
+				if cleanupErr == nil {
+					return
+				}
+				cleanupErr = &transcriptionStageError{stage: "cleanup", err: fmt.Errorf("清理转录临时文件: %w", cleanupErr)}
+				if resultErr != nil {
+					slog.Warn("转录临时文件回收失败", "account", accountID, "file", file.ID, "error", cleanupErr)
+					return
+				}
+				resultErr = cleanupErr
+			}()
+			createdAt := time.Now().UTC()
+			if err := lease.BindFileResource(attemptCtx, file, FileMetadata{Size: request.Size, CreatedAt: createdAt, ExpiresAt: createdAt.Add(temporaryFileRetention)}); err != nil {
+				return TranscriptionResult{}, &transcriptionStageError{stage: "upload", err: err}
+			}
+			bound = true
+			inputPart = Part{File: &file}
+		}
+	}
 	events, err := s.client.Generate(attemptCtx, GenerateRequest{
 		ID:        request.ID,
 		Model:     request.Model,
-		Contents:  []Content{{Role: RoleUser, Parts: []Part{{File: &file}}}},
+		Contents:  []Content{{Role: RoleUser, Parts: []Part{inputPart}}},
 		Config:    request.Config,
 		AccountID: accountID,
 	})
@@ -243,6 +300,7 @@ func collectTranscription(ctx context.Context, events <-chan Event, startedAt ti
 		result.Text = text.String()
 	}()
 	finished := false
+	var spacing TranscriptSpacing
 	for {
 		select {
 		case event, ok := <-events:
@@ -263,12 +321,18 @@ func collectTranscription(ctx context.Context, events <-chan Event, startedAt ti
 				if event.Text != "" && result.FirstContent == 0 {
 					result.FirstContent = time.Since(startedAt)
 				}
+				sep := spacing.Separator(event.Text, event.Transcript != nil)
+				text.WriteString(sep)
 				text.WriteString(event.Text)
 				if event.Transcript != nil {
 					result.Segments = append(result.Segments, *event.Transcript)
 				}
 				if emit != nil {
-					if err := emit(event); err != nil {
+					emitted := event
+					if sep != "" {
+						emitted.Text = sep + emitted.Text
+					}
+					if err := emit(emitted); err != nil {
 						return result, err
 					}
 				}
@@ -300,6 +364,7 @@ func remainingTranscriptionCandidates(candidates []string, attempted map[string]
 	return result
 }
 
+// transcriptionRetryableAccountError 判断转录错误是否允许切换账户重试；调用取消与 cleanup 阶段错误不换号
 func transcriptionRetryableAccountError(ctx context.Context, err error) bool {
 	if ctx.Err() != nil || errors.Is(err, context.Canceled) {
 		return false
@@ -309,6 +374,10 @@ func transcriptionRetryableAccountError(ctx context.Context, err error) bool {
 		return false
 	}
 	if errors.Is(err, errTranscriptionStreamClosed) || errors.Is(err, errMissingFinishFrame) || errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var driveRequired *InlineMediaDriveRequiredError
+	if errors.As(err, &driveRequired) {
 		return true
 	}
 	if retryableAccountError(err) || DefinitiveWAARuntimeFailure(err) {

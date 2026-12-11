@@ -5,7 +5,9 @@ import (
 	"sync"
 )
 
-// startupLimiter 限制同时启动的 Worker 数，上限可在运行中调整
+// startupLimiter 限制同时启动的 Worker 数，支持运行期动态调整上限（下调不影响已在途的启动）
+// mu 保护全部字段；waiting 计入普通等待者与所有预约（reserved 之和），changed 用于广播唤醒
+// 优先级：普通启动仅需 active < limit；临时页面载入还需除自身预约外无其他普通等待者或预约
 type startupLimiter struct {
 	mu       sync.Mutex
 	limit    int
@@ -15,7 +17,7 @@ type startupLimiter struct {
 	changed  chan struct{}
 }
 
-// setLimit 设置同时启动的上限并唤醒等待者
+// setLimit 调整同时启动上限并广播唤醒等待者
 func (limiter *startupLimiter) setLimit(limit int) {
 	limiter.mu.Lock()
 	limiter.limit = limit
@@ -23,7 +25,15 @@ func (limiter *startupLimiter) setLimit(limit int) {
 	limiter.mu.Unlock()
 }
 
-// acquire 等待一个启动名额，temporary 为临时页面载入的账户，非空时只在除该账户的预约外没有普通等待者时取得，ctx 结束时返回其错误
+func (limiter *startupLimiter) currentLimit() int {
+	limiter.mu.Lock()
+	limit := limiter.limit
+	limiter.mu.Unlock()
+	return limit
+}
+
+// acquire 等待一个启动名额，ctx 取消时返回其错误
+// temporary 非空表示该账户的临时页面载入，仅当除自身预约外无其他普通等待者时才放行
 func (limiter *startupLimiter) acquire(ctx context.Context, temporary string) error {
 	low := temporary != ""
 	counted := false
@@ -68,7 +78,8 @@ type startupReservation struct {
 	once      sync.Once
 }
 
-// reserve 为账户预约一个启动名额，预约结束前其他账户的临时页面载入不取得名额
+// reserve 为账户预约一个启动名额，预约释放前阻止其他账户的临时页面载入抢占名额
+// 调用方须调用返回对象的 release 归还预约（可安全重复调用）
 func (limiter *startupLimiter) reserve(accountID string) *startupReservation {
 	limiter.mu.Lock()
 	limiter.waiting++
@@ -102,7 +113,7 @@ func (limiter *startupLimiter) release() {
 	limiter.mu.Unlock()
 }
 
-// notifyLocked 唤醒全部等待者
+// notifyLocked 关闭并清空 changed 以广播唤醒全部等待者，调用方须持有 limiter.mu
 func (limiter *startupLimiter) notifyLocked() {
 	if limiter.changed != nil {
 		close(limiter.changed)

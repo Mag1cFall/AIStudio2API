@@ -34,7 +34,9 @@ type pageVitalsState struct {
 // pageRouteTimes 是官网会话现场中点 New chat 后路由切换的耗时（毫秒）
 var pageRouteTimes = []int{10, 19, 36, 210}
 
-// pageVitals 是一次页面载入的官网 web vitals 上报：load 事件结束后每 pageVitalsInterval 发出一次积攒的记录，第一次为导航计时、绘制、最大内容绘制、首字节与资源统计，之后为页面内路由切换的耗时；clearcut 传输为每次记录计数，计数窗口内第一次记录 pageCountersDelay 后以 2584 发出
+// pageVitals 是一次页面载入的官网 web vitals 上报（1957/2584），规则见 aistudio/waa/waa.md「与官网会话的差异」
+// mu 保护 timer、closed、loaded、routes、seq、counter、window、logged 与 payload 变更
+// 锁序：mu -> session.mu / bgMu
 type pageVitals struct {
 	send      func(clearcutShape, []byte)
 	telemetry pageTelemetry
@@ -42,7 +44,7 @@ type pageVitals struct {
 	zone      *time.Location
 	// origin 是页面导航开始的时刻，2584 的时间窗口以它为零点
 	origin time.Time
-	// payload 是载入记录的 1957 载荷字段，按 JSPB 下标存放
+	// payload 是载入记录的 1957 载荷字段，按 0-based JSPB 下标存放
 	payload []any
 
 	mu     sync.Mutex
@@ -66,7 +68,9 @@ func navigationInt(navigation map[string]any, name string) int {
 	return value
 }
 
-// newPageVitalsState 按 BotGuard 读取的同一份导航计时建立页面载入的 web vitals 上报并安排发送：state.cookieBar 为假时最大内容绘制元素是主体消息文字，state.warmCache 为真时资源耗时取缓存命中的范围；首次内容绘制取 DOMContentLoaded 到 load 之间官网现场所在的区段，资源统计按官网现场的类别与耗时范围抽样
+// newPageVitalsState 按 BotGuard 同一份导航计时建立页面载入的 web vitals 上报并安排发送
+// state.cookieBar 为假时 LCP 选择器取主体消息文字；state.warmCache 为真时资源耗时取缓存命中范围
+// 首次内容绘制取 domInteractive 到 domComplete 之间官网现场区段，资源统计按类别与耗时范围抽样
 func newPageVitalsState(send func(clearcutShape, []byte), telemetry pageTelemetry, locale string, zone *time.Location, origin time.Time, navigation map[string]any, path string, state pageVitalsState) *pageVitals {
 	nav := func(name string) int { return navigationInt(navigation, name) }
 	interactive, complete := nav("domInteractive"), nav("domComplete")
@@ -115,7 +119,7 @@ func pageVitalsID(now time.Time) string {
 	return string(prefix) + string(fraction)
 }
 
-// setCookieBar 在载入记录发出前按 Cookie 提示条是否显示更新它的最大内容绘制选择器；vitals 为 nil 时不做任何事
+// setCookieBar 在载入记录发出前按 Cookie 提示条是否显示更新 LCP 选择器
 func (vitals *pageVitals) setCookieBar(visible bool) {
 	if vitals == nil {
 		return
@@ -196,7 +200,7 @@ func (vitals *pageVitals) body(payload []any, seq int, now time.Time) []byte {
 	return []byte(body)
 }
 
-// count 发出 2584 计数
+// count 是 2584 计数定时器回调，发出当前窗口计数
 func (vitals *pageVitals) count() {
 	vitals.mu.Lock()
 	defer vitals.mu.Unlock()
@@ -223,7 +227,8 @@ func (vitals *pageVitals) countersBody(window int64, logged int, now time.Time) 
 	return []byte(body)
 }
 
-// close 像官网页面卸载时一样立即发出积攒的记录与计数窗口内的 2584 计数，再停止上报
+// close 在页面卸载时停止定时上报并收尾发送
+// 载入记录已发出后才补发积攒的路由记录，计数窗口非空时一并补发 2584 计数
 func (vitals *pageVitals) close() {
 	vitals.mu.Lock()
 	defer vitals.mu.Unlock()

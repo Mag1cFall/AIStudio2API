@@ -32,10 +32,8 @@ const { duration } = useUsageFormat()
 const request = computed(() => props.row.entry.request!)
 const running = computed(() => request.value.state === 'running')
 
-// now 是请求运行期间每秒刷新的毫秒时刻
 const now = useSecondClock(() => running.value)
 
-// runningSeconds 是运行中请求自开始起经过的秒数
 const runningSeconds = computed(() =>
   Math.max(
     0,
@@ -51,9 +49,7 @@ const currentStep = computed(() => {
   return latest.event === 'request.started' || isAttempt(latest) ? undefined : latest
 })
 
-// sources 是请求依次用到的账户
 const sources = computed(() => requestSources(props.row))
-// attempts 是请求中失败后换账户的各次上游尝试
 const attempts = computed(() => props.row.events.filter(isAttempt))
 // attemptGroups 按 Google 拒绝账户的失败类型或上游 HTTP 状态汇总换账户次数，次数多的在前，两者都没有的归入“其他”
 const attemptGroups = computed(() => {
@@ -72,12 +68,9 @@ const attemptGroups = computed(() => {
   }
   return [...groups.values()].sort((a, b) => b.count - a.count)
 })
-// timeline 是详情中的时间线
 const timeline = computed(() => requestTimeline(props.row.events))
-// openAttempts 是时间线中展开了全部事件的尝试序号
 const openAttempts = ref(new Set<number>())
 
-// toggleAttempt 展开或收起时间线中一次尝试的全部事件
 function toggleAttempt(index: number): void {
   const next = new Set(openAttempts.value)
   if (!next.delete(index)) next.add(index)
@@ -89,14 +82,19 @@ function shortLabel(short: TranslationKey, full: TranslationKey): { text: string
   const text = t(short)
   return text === t(full) ? { text } : { text, title: t(full) }
 }
-// labels 是卡片上可缩写的字段名
 const labels = computed(() => ({
   tools: shortLabel('logs.toolsShort', 'logs.tools'),
   switches: shortLabel('logs.switchesShort', 'logs.switches'),
   firstToken: shortLabel('logs.firstTokenShort', 'logs.firstToken'),
 }))
 
-// causeKeys 是上游 HTTP 状态对应的失败原因文案键
+const speedTooltipText = computed(() => {
+  const usage = request.value.usage
+  if (usage?.speed_warning) return t(`logs.speedWarn.${usage.speed_warning}` as TranslationKey)
+  if (usage?.speed_note) return t(`logs.speedNote.${usage.speed_note}` as TranslationKey)
+  return ''
+})
+
 const causeKeys: Record<string, TranslationKey> = {
   '400': 'logs.cause.invalid',
   '401': 'logs.cause.signedOut',
@@ -131,7 +129,6 @@ function upstreamMessage(attempt: AdminLog): string {
   )
 }
 
-// statusTone 返回上游状态标记的颜色：额度用尽的 429 为警告色，401、403 与 5xx 为错误色，其余为中性色
 function statusTone(status: string): string {
   if (status === '429') return 'tone-warn'
   return status === '401' || status === '403' || status.startsWith('5')
@@ -139,21 +136,18 @@ function statusTone(status: string): string {
     : 'tone-neutral'
 }
 
-// sourceName 返回时间线中的来源：账户只显示邮箱的本地部分，服务、请求与账户管理显示界面语言的名称
 function sourceName(source: string): string {
   const at = source.indexOf('@')
   if (at > 0) return source.slice(0, at)
   return t(`logs.sources.${source}` as TranslationKey) ?? source
 }
 
-// trimmed 返回去掉与卡片模型相同的 model 字段后的事件
 function trimmed(event: AdminLog): AdminLog {
   return event.fields?.some((field) => field.key === 'model' && field.value === request.value.model)
     ? { ...event, fields: event.fields.filter((field) => field.key !== 'model') }
     : event
 }
 
-// clock 返回事件按界面语言显示的时刻
 function clock(event: AdminLog): string {
   return new Date(event.time).toLocaleTimeString(locale.value, { hour12: false })
 }
@@ -161,11 +155,9 @@ function clock(event: AdminLog): string {
 const body = ref<RequestBody | null>(null)
 const bodyState = ref<'idle' | 'loading' | 'missing' | 'error' | 'ready'>('idle')
 const bodyError = ref('')
-// jsonOpen 与 bodyOpen 是详情中 JSON 与正文两节是否展开
 const jsonOpen = ref(false)
 const bodyOpen = ref(false)
 
-// finishKeys 是上游终止原因的显示文案键
 const finishKeys: Record<string, TranslationKey> = {
   stop: 'logs.finish.stop',
   stop_sequence: 'logs.finish.stop_sequence',
@@ -198,17 +190,15 @@ const finishLabel = computed(() => {
   return key === undefined ? reason : t(key)
 })
 
-// number 按当前语言格式化统计数值
 function number(value: number, digits = 0): string {
   return formatLogNumber(value, locale.value, digits)
 }
 
-// seconds 按当前语言格式化以秒计的时长
 function seconds(value: number, digits = 0): string {
   return formatLogNumber(value, locale.value, digits, 'second')
 }
 
-// proofPhases 列出 WAA 耗时中不为零的分项
+// proofPhases 列出 WAA 各阶段耗时（忽略不足 1 ms 的分项）
 const proofPhases = computed(() => {
   const phases = request.value.proof_phases
   if (phases === undefined) return ''
@@ -243,13 +233,11 @@ async function toggleBody(): Promise<void> {
   }
 }
 
-// bodySize 显示保存字节数与原始字节数
 function bodySize(saved: string, total: number): string {
   const bytes = byteLength(saved)
   return bytes < total ? `${number(bytes)} / ${number(total)} B` : `${number(total)} B`
 }
 
-// hasSecondRow 判断请求卡片是否有原因、步骤或指标第二行
 const hasSecondRow = computed(() =>
   Boolean(
     request.value.error ||
@@ -260,7 +248,6 @@ const hasSecondRow = computed(() =>
   ),
 )
 
-// headingTooltip 返回标题行完整文字，供截断时悬停显示
 const headingTooltip = computed(() => {
   const parts = [request.value.model || `${request.value.method} ${request.value.path}`]
   if (request.value.channel) parts.push(t(channelLabelKey(request.value.channel)))
@@ -275,7 +262,6 @@ const headingTooltip = computed(() => {
   return parts.join(' ')
 })
 
-// stepTooltip 返回运行中当前步骤的完整文字，供截断时悬停显示
 const stepTooltip = computed(() =>
   currentStep.value ? formatLine(trimmed(currentStep.value), { part: 'inline' }) : '',
 )
@@ -376,7 +362,11 @@ const bodyParts = computed(() =>
         }}
         tokens</span
       >
-      <span v-if="request.usage.average_tokens_per_second !== undefined" class="log-field"
+      <span
+        v-if="request.usage.average_tokens_per_second !== undefined"
+        v-tooltip="speedTooltipText"
+        class="log-field"
+        :class="{ 'tone-warn': Boolean(request.usage.speed_warning) }"
         ><span class="log-field-key">{{ t('logs.averageSpeed') }}</span>&nbsp;{{
           number(request.usage.average_tokens_per_second, 1)
         }}
@@ -605,7 +595,6 @@ const bodyParts = computed(() =>
   margin: 0;
   border-top: 2px solid transparent;
 }
-/* request-error-summary 为卡片上的错误或拦截原因，单行截断，悬停或展开详情看全文 */
 .request-error-summary {
   overflow: hidden;
   text-overflow: ellipsis;
@@ -650,7 +639,6 @@ const bodyParts = computed(() =>
 .attempt-toggle time {
   font-variant-numeric: tabular-nums;
 }
-/* request-attempts 为卡片标题行的换账户次数与按上游状态的分组计数 */
 .request-attempts {
   display: inline-flex;
   vertical-align: top;
@@ -678,7 +666,6 @@ const bodyParts = computed(() =>
 .tone-neutral {
   color: var(--color-gray-400);
 }
-/* timeline-attempt 为时间线中一次失败后换账户的尝试，一行显示账户、上游状态与原因，点击展开该次尝试的全部事件 */
 .timeline-attempt {
   margin-bottom: 4px;
 }
@@ -713,7 +700,6 @@ const bodyParts = computed(() =>
   gap: 8px;
   min-width: 0;
 }
-/* attempt-cause 与 attempt-detail 单行显示，上游原文只占剩余宽度，悬停显示全文 */
 .attempt-cause {
   overflow: hidden;
   min-width: 0;

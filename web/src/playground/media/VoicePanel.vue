@@ -30,7 +30,6 @@ const current = computed(() => state.speakers[props.speaker]!)
 const currentDetail = computed(() => speech.voiceDetail(current.value.voice))
 const { customVoices, samples, customVoice, voiceSample, deleteVoice } = useCustomVoices()
 
-// FilterKey 是音色筛选项
 type FilterKey = 'locale' | 'gender' | 'pitch' | 'trait' | 'use_case'
 const filterKeys: { key: FilterKey; label: TranslationKey; all: TranslationKey }[] = [
   { key: 'locale', label: 'pg.voiceLanguage', all: 'pg.allLanguages' },
@@ -49,11 +48,9 @@ const filters = ref<Record<FilterKey, string>>({
 })
 // drill 是展开查看全部的分组
 const drill = ref('')
-// favoritesKey 是本浏览器收藏音色的偏好键
 const favoritesKey = 'aistudio2api.voice-favorites'
 const favorites = ref(new Set(readPreference<string[]>(favoritesKey, [], Array.isArray)))
 
-// toggleFavorite 收藏或取消收藏音色
 function toggleFavorite(name: string): void {
   const next = new Set(favorites.value)
   if (next.has(name)) next.delete(name)
@@ -62,23 +59,19 @@ function toggleFavorite(name: string): void {
   writePreference(favoritesKey, [...next])
 }
 
-// languageName 返回语言区域在界面语言下的显示名称
 function languageName(code: string): string {
   return new Intl.DisplayNames([locale.value], { type: 'language' }).of(code) ?? code
 }
 
-// optionLabel 返回筛选值的显示文字，语言显示为语言名，音高与性别按界面语言显示
 function optionLabel(key: FilterKey, value: string): string {
   if (key === 'locale') return languageName(value)
   return key === 'pitch' || key === 'gender' ? voiceValue(value) : value
 }
 
-// filterOptions 返回音色中出现过的筛选值
 function filterOptions(key: FilterKey): string[] {
   return [...new Set(voices.value.map((voice) => voice[key] ?? '').filter(Boolean))]
 }
 
-// subtitle 与官网一致把描述与音高合为一行
 function subtitle(voice: VoiceDetail): string {
   return voiceTraits(voice).join(' · ')
 }
@@ -141,23 +134,19 @@ const customShown = computed(() => {
   )
 })
 
-// playCustom 播放自定义声音的试听音频
 async function playCustom(id: string): Promise<void> {
   await toggleSample(await voiceSample(id))
 }
 
-// removeCustom 删除自定义声音，正在使用它的说话人都换回默认音色
 async function removeCustom(id: string): Promise<void> {
   await deleteVoice(id)
   speech.ensureVoices()
 }
 
-// choose 为当前说话人选择音色
 function choose(name: string): void {
   current.value.voice = name
 }
 
-// chooseOption 设置旧版模型说话人的语速或口音，再次选择已选项时清除
 function chooseOption(field: 'pace' | 'accent', option: StylePreset): void {
   current.value[field] = current.value[field] === option.value ? '' : option.value
 }

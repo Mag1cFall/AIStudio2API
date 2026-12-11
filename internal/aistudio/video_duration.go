@@ -5,7 +5,7 @@ import (
 	"time"
 )
 
-// mp4MoovLimit 是读取 moov box 的最大字节数
+// mp4MoovLimit 限制流式扫描缓存在内存中的 moov box 上限（64 MiB），超出则停止解析
 const mp4MoovLimit = 64 << 20
 
 // mp4Duration 从写入的 ISO BMFF 字节流中读取 moov/mvhd 的时长，跳过其余顶层 box，流不是 ISO BMFF 时停止解析
@@ -34,6 +34,7 @@ func (scan *mp4Duration) Write(data []byte) (int, error) {
 			take := min(int64(len(data)), scan.skip)
 			scan.skip, data = scan.skip-take, data[take:]
 		default:
+			// ISO BMFF 头部 size==1 表示紧随 8 字节 largesize（总头长 16 字节）
 			need := 8
 			if len(scan.header) >= 8 && binary.BigEndian.Uint32(scan.header) == 1 {
 				need = 16
@@ -48,7 +49,7 @@ func (scan *mp4Duration) Write(data []byte) (int, error) {
 	return written, nil
 }
 
-// openBox 按已读取的 box 头决定读取 moov 内容或跳过 box 内容
+// openBox 解析顶层 box 头并决定缓冲 moov 或跳过载荷；首个 box 须为 ftyp，size==0（延伸至 EOF）直接终止
 func (scan *mp4Duration) openBox() {
 	header := scan.header
 	scan.header = nil
@@ -70,7 +71,8 @@ func (scan *mp4Duration) openBox() {
 	scan.skip = body
 }
 
-// mvhdDuration 在 moov 内容中查找 mvhd 并换算时长，找不到时为 0
+// mvhdDuration 在 moov 内查找 mvhd 并换算时长，找不到时返回 0
+// mvhd v0（body[0]==0）的 timescale/duration 位于偏移 12/16（各 4 字节），v1（body[0]==1）位于偏移 20/24（4/8 字节）
 func mvhdDuration(moov []byte) time.Duration {
 	for len(moov) >= 8 {
 		size := int(binary.BigEndian.Uint32(moov))
@@ -89,7 +91,6 @@ func mvhdDuration(moov []byte) time.Duration {
 	return 0
 }
 
-// boxDuration 把 timescale 单位的时长换算为 time.Duration
 func boxDuration(timescale uint64, units uint64) time.Duration {
 	if timescale == 0 {
 		return 0

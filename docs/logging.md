@@ -144,7 +144,7 @@ ERROR  service  生成服务停止失败 duration=10.006s error=<JOINED_ERROR>
 
 ### Worker 生命周期
 
-每个账户从自己的实时目录选择 WAA 启动模型。`gemini-flash-latest` 在目录中可用且明确支持 `generateContent` 与 `chat` 能力字段时优先，随后按实时目录顺序尝试其余合格模型。日志保留实际页面模型。
+每个账户打开新对话页时按官网顺序确定页面模型：优先沿用账户上次选中的对话模型，没有或不在实时目录中时取官网默认模型，仍无匹配时取实时目录中的首个对话模型。日志保留实际页面模型。
 
 WAA Bootstrap（页面初始化）在页面生成 proof 能力和动态请求头后，通过 WebDriver BiDi 终止用于初始化的 `GenerateContent`，模型输出量为零。首个候选完成后结束候选循环。
 
@@ -228,13 +228,13 @@ ERROR  account@example.com  [WAA Worker 停止 failed] WAA Worker 停止失败 p
 | 思考 | `request.usage.reasoning_tokens` |
 | 回复 | `request.usage.reply_tokens`，包含文本、工具调用等非思考输出 |
 | 输出合计 | `request.usage.output_tokens`，等于思考加回复 |
-| 平均速度 | 输出合计除以请求总耗时，单位为 tokens/s，包含准备与等待时间 |
+| 平均速度 | 全程流式的文本为首字之后的输出 token 除以首字到最后一块的时间；含函数调用、思考不流式、非流式或不足 3 块的请求为全部输出除以从向上游发出请求到最后一块的时间；中途长停顿或全程流式却集中到达时标黄，单位为 tokens/s |
 | 工具调用 | 本次模型输出的函数调用事件数 |
 | 输入用量 | `request.usage.input_tokens`，包含输入消息与工具声明 |
 | 缓存命中 | `request.usage.cached_tokens`，输入用量中命中上游隐式缓存的部分，为 0 时不显示 |
 | 总用量 | `request.usage.total_tokens`，包含输入和输出 |
 
-用量在生成服务返回 usage 后展示；用量未知时省略 `request.usage`。平均速度衡量端到端吞吐，网络缓冲或集中到达的响应也使用同一计算区间。
+用量在生成服务返回 usage 后展示；用量未知时省略 `request.usage`。`request.usage.speed_warning` 在标黄时记录原因（`buffered` 或 `stalled`），`request.usage.speed_note` 在按整次请求估算时记录口径（`whole_request`）。
 
 `request.state` 区分 `running`、`completed`、`tool_calls`、`limited`、`blocked`、`failed` 和 `cancelled`。策略终止保留 HTTP `200` 并显示原始 `finish_reason`；达到输出上限时显示 `max_tokens`。未知终止原因保留为 `provider_<code>`。
 

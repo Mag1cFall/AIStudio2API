@@ -19,26 +19,21 @@ const { session } = usePlayground()
 const open = ref(true)
 const sourcesOpen = ref(false)
 const networkOpen = ref(false)
-// switchOpen 表示正在确认从已有环境切回新环境
 const switchOpen = ref(false)
-// types 与官网一样是 New 与 Existing 两种环境
 const types = [
   { value: 'new', label: 'pg.environmentNew' },
   { value: 'existing', label: 'pg.environmentExisting' },
 ] as const
-// sourcesLabel 与官网一样没有源时为 Add sources，否则为源的个数
 const sourcesLabel = computed(() => {
   const count = environment.value.sources.length
   if (count === 0) return t(viewable.value ? 'pg.viewSources' : 'pg.addSources')
   return count === 1 ? t('pg.oneSource') : t('pg.sourceCount').replace('{count}', String(count))
 })
-// rulesLabel 与官网一样没有规则时为 Add rules，否则为规则的条数
 const rulesLabel = computed(() => {
   const count = environment.value.rules.length
   if (count === 0) return t(viewable.value ? 'pg.viewRules' : 'pg.addRules')
   return count === 1 ? t('pg.oneRule') : t('pg.ruleCount').replace('{count}', String(count))
 })
-// hasId 表示已有环境填了环境 ID
 const hasId = computed(() => environment.value.id.trim() !== '')
 // viewable 与官网一样在已有环境的 ID 是本对话运行得到的环境时显示只读的来源与规则
 const viewable = computed(
@@ -62,7 +57,6 @@ function selectType(type: AgentEnvironment['type']): void {
   environment.value.type = type
 }
 
-// confirmSwitch 确认切回新环境
 function confirmSwitch(): void {
   environment.value.type = 'new'
   switchOpen.value = false

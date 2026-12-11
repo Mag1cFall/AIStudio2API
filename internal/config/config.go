@@ -28,7 +28,6 @@ const (
 	defaultAccountConcurrency = 2
 )
 
-// configField 描述一个配置键在 Config 中的读写方式
 type configField struct {
 	key string
 	set func(*Config, string) error
@@ -45,7 +44,7 @@ var configFields = []configField{
 	textField("PROXY", func(c *Config) *string { return &c.Proxy }, strings.TrimSpace),
 	durationField("INIT_TIMEOUT", func(c *Config) *time.Duration { return &c.InitTimeout }),
 	durationField("REQUEST_TIMEOUT", func(c *Config) *time.Duration { return &c.RequestTimeout }),
-	intField("WARM_WORKER_LIMIT", func(c *Config) *int { return &c.WarmWorkerLimit }),
+	nonNegativeIntField("WARM_WORKER_LIMIT", func(c *Config) *int { return &c.WarmWorkerLimit }),
 	intField("MAX_ACTIVE_WORKERS", func(c *Config) *int { return &c.MaxActiveWorkers }),
 	intField("WARM_STARTUP_CONCURRENCY", func(c *Config) *int { return &c.WarmStartupConcurrency }),
 	intField("PER_ACCOUNT_CONCURRENCY", func(c *Config) *int { return &c.PerAccountConcurrency }),
@@ -70,6 +69,8 @@ var configFields = []configField{
 	textField("GENERATE_CONTENT_ACCOUNTS", func(c *Config) *string { return &c.GenerateContentAccounts }, strings.TrimSpace),
 	textField("BUILD_CHAT_ACCOUNTS", func(c *Config) *string { return &c.BuildChatAccounts }, strings.TrimSpace),
 	textField("WAA_BACKEND", func(c *Config) *string { return &c.WAABackend }, lowerTrim),
+	boolField("CAMOUFOX_HEADED", func(c *Config) *bool { return &c.CamoufoxHeaded }),
+	textField("CAMOUFOX_BROWSER_MODE", func(c *Config) *string { return &c.CamoufoxBrowserMode }, lowerTrim),
 	textField("MEDIA_OUTPUT", func(c *Config) *string { return &c.MediaOutput }, lowerTrim),
 	textField("MEDIA_BASE_URL", func(c *Config) *string { return &c.MediaBaseURL }, strings.TrimSpace),
 	boolField("AUTO_START", func(c *Config) *bool { return &c.AutoStart }),
@@ -101,7 +102,6 @@ var configFields = []configField{
 	textField("SILLYTAVERN_API_KEYS", func(c *Config) *string { return &c.SillyTavernAPIKeys }, strings.TrimSpace),
 }
 
-// configFieldByKey 按键名索引配置字段
 var configFieldByKey = func() map[string]configField {
 	byKey := make(map[string]configField, len(configFields))
 	for _, field := range configFields {
@@ -113,7 +113,6 @@ var configFieldByKey = func() map[string]configField {
 // LogFileMB 是单个日志文件的轮转大小
 const LogFileMB = 10
 
-// upstreamChannels 表示生成请求可启用的上游通道
 var upstreamChannels = []string{"playground", "build"}
 
 // WAABackendCamoufox 表示由 Camoufox 页面承担 WAA 生命周期
@@ -121,6 +120,12 @@ const WAABackendCamoufox = "camoufox"
 
 // WAABackendSpiderMonkey 表示由进程内的 SpiderMonkey 承担 WAA 生命周期
 const WAABackendSpiderMonkey = "spidermonkey"
+
+// CamoufoxBrowserModeIsolated 表示每个账户运行独立的 Camoufox 浏览器进程（默认）
+const CamoufoxBrowserModeIsolated = "isolated"
+
+// CamoufoxBrowserModeShared 表示多个账户共用同一个 Camoufox 浏览器进程
+const CamoufoxBrowserModeShared = "shared"
 
 // WAAInterpreterCacheName 是账户状态目录中 SpiderMonkey 后端缓存 WAA 解释器的子目录名
 const WAAInterpreterCacheName = ".waa-interpreters"
@@ -134,7 +139,6 @@ const FirstEventHedgeAuto = "auto"
 // FirstEventTimeoutOff 表示不限制单次尝试等待首个事件的时间
 const FirstEventTimeoutOff = "off"
 
-// DefaultMaxAccountSwitches 是 MAX_ACCOUNT_SWITCHES 的默认值
 const DefaultMaxAccountSwitches = 3
 
 // AccountSwitchIntervalOff 表示换号前不等待最短间隔
@@ -143,7 +147,6 @@ const AccountSwitchIntervalOff = "off"
 // MaxQuotaSwitchesOff 表示额度失败换号次数不限制
 const MaxQuotaSwitchesOff = "off"
 
-// DefaultFirstEventHedgeModels 是 FIRST_EVENT_HEDGE_MODELS 的默认值
 const DefaultFirstEventHedgeModels = "gemini-4-argon"
 
 // MediaOutputInline 表示 Chat 与 Messages 正文以 data URI 内联生成的媒体
@@ -221,6 +224,8 @@ type Config struct {
 	ModelChannels          string
 	ModelAccounts          string
 	WAABackend             string
+	CamoufoxHeaded         bool
+	CamoufoxBrowserMode    string
 	MediaOutput            string
 	MediaBaseURL           string
 	// Invalid 是加载时取值无效、改用默认值的配置项
@@ -241,10 +246,8 @@ type Config struct {
 	SillyTavernAPIKeys string
 }
 
-// workerDefaultKeys 是默认值随 WAA 后端变化的键
 var workerDefaultKeys = []string{"WARM_WORKER_LIMIT", "MAX_ACTIVE_WORKERS"}
 
-// defaultsFor 返回 WAA 后端为 backend 时的默认配置，Camoufox 后端的常驻预热账户数与活动 Worker 上限较小
 func defaultsFor(backend string) Config {
 	cfg := Default()
 	if backend == WAABackendCamoufox {
@@ -285,6 +288,7 @@ func Default() Config {
 		MaxQuotaSwitches:       MaxQuotaSwitchesOff,
 		UpstreamChannels:       []string{"playground"},
 		WAABackend:             WAABackendSpiderMonkey,
+		CamoufoxBrowserMode:    CamoufoxBrowserModeIsolated,
 		MediaOutput:            MediaOutputInline,
 	}
 }
@@ -299,7 +303,6 @@ type InvalidValue struct {
 // secretKeys 是取值可能含凭据的配置键，无效时不记录原值
 var secretKeys = []string{"PROXY", "PROXY_API_KEY", "API_KEY_ACCOUNTS", "ADMIN_PASSWORD"}
 
-// invalidValue 返回无效配置项的记录，凭据键不带原值
 func invalidValue(key, value string, err error) InvalidValue {
 	if slices.Contains(secretKeys, key) {
 		value = ""
@@ -307,7 +310,6 @@ func invalidValue(key, value string, err error) InvalidValue {
 	return InvalidValue{Key: key, Value: value, Reason: err.Error()}
 }
 
-// boolField 返回布尔配置键的读写方式
 func boolField(key string, field func(*Config) *bool) configField {
 	return configField{
 		key: key,
@@ -323,7 +325,6 @@ func boolField(key string, field func(*Config) *bool) configField {
 	}
 }
 
-// intField 返回正整数配置键的读写方式
 func intField(key string, field func(*Config) *int) configField {
 	return configField{
 		key: key,
@@ -339,7 +340,21 @@ func intField(key string, field func(*Config) *int) configField {
 	}
 }
 
-// durationField 返回正时长配置键的读写方式
+func nonNegativeIntField(key string, field func(*Config) *int) configField {
+	return configField{
+		key: key,
+		set: func(c *Config, value string) error {
+			parsed, err := strconv.Atoi(strings.TrimSpace(value))
+			if err != nil || parsed < 0 {
+				return fmt.Errorf("%s 必须是非负整数", key)
+			}
+			*field(c) = parsed
+			return nil
+		},
+		get: func(c Config) string { return strconv.Itoa(*field(&c)) },
+	}
+}
+
 func durationField(key string, field func(*Config) *time.Duration) configField {
 	return configField{
 		key: key,
@@ -355,7 +370,6 @@ func durationField(key string, field func(*Config) *time.Duration) configField {
 	}
 }
 
-// textField 返回文本配置键的读写方式，normalize 为空时保留原文
 func textField(key string, field func(*Config) *string, normalize func(string) string) configField {
 	return configField{
 		key: key,
@@ -374,7 +388,6 @@ func lowerTrim(value string) string {
 	return strings.ToLower(strings.TrimSpace(value))
 }
 
-// errMaxAccountSwitches 是 MAX_ACCOUNT_SWITCHES 取值无效的原因
 var errMaxAccountSwitches = fmt.Errorf("MAX_ACCOUNT_SWITCHES 必须是 0 或正整数")
 
 // setMaxAccountSwitches 设置非额度失败的换号次数，0 表示不换号
@@ -387,13 +400,11 @@ func setMaxAccountSwitches(c *Config, value string) error {
 	return nil
 }
 
-// configCheck 是一条配置校验与校验失败时改回默认值的键
 type configCheck struct {
 	keys  []string
 	check func(Config) error
 }
 
-// configChecks 是加载与保存时的全部取值校验
 var configChecks = []configCheck{
 	{[]string{"AISTUDIO_AUTH_STATES"}, func(c Config) error {
 		if strings.TrimSpace(c.AuthStates) == "" {
@@ -430,9 +441,6 @@ var configChecks = []configCheck{
 		return nil
 	}},
 	{[]string{"WARM_WORKER_LIMIT", "MAX_ACTIVE_WORKERS"}, func(c Config) error {
-		if c.WarmWorkerLimit <= 0 {
-			return fmt.Errorf("WARM_WORKER_LIMIT 必须是正整数")
-		}
 		if c.MaxActiveWorkers < c.WarmWorkerLimit {
 			return fmt.Errorf("MAX_ACTIVE_WORKERS 必须大于或等于 WARM_WORKER_LIMIT")
 		}
@@ -493,6 +501,12 @@ var configChecks = []configCheck{
 		}
 		return nil
 	}},
+	{[]string{"CAMOUFOX_BROWSER_MODE"}, func(c Config) error {
+		if c.CamoufoxBrowserMode != CamoufoxBrowserModeIsolated && c.CamoufoxBrowserMode != CamoufoxBrowserModeShared {
+			return fmt.Errorf("CAMOUFOX_BROWSER_MODE 必须是 isolated 或 shared")
+		}
+		return nil
+	}},
 	{[]string{"FIRST_EVENT_HEDGE"}, func(c Config) error {
 		_, _, err := ParseFirstEventHedge(c.FirstEventHedge)
 		return err
@@ -541,7 +555,8 @@ var configChecks = []configCheck{
 	}},
 }
 
-// Load 从指定 env 文件和进程环境加载配置，取值无效的项改用默认值并记入 Invalid，没写的常驻预热账户数与启动并发取默认值且不超过活动 Worker 上限
+// Load 从指定 env 文件和进程环境加载配置，取值无效的项改用默认值并记入 Invalid
+// 未显式设置的常驻预热账户数与启动并发取所选后端默认值，并截断到不超过活动 Worker 上限
 func Load(path string) (Config, error) {
 	values, err := readEnvFile(path)
 	if err != nil {
@@ -607,7 +622,6 @@ func (c Config) KeepEnvironment(saved Config) Config {
 	return c
 }
 
-// envValues 返回每个配置键在 .env 中的文本值
 func (c Config) envValues() map[string]string {
 	values := make(map[string]string, len(configFields))
 	for _, field := range configFields {
@@ -616,7 +630,8 @@ func (c Config) envValues() map[string]string {
 	return values
 }
 
-// Save 将与默认值不同的配置原子写入指定 env 文件，进程环境变量决定的项保留文件中原有的值；文件中没有的常驻预热账户数与活动 Worker 上限仍等于原后端的默认值时不写入，随后端取默认值
+// Save 将与默认值不同的配置原子写入指定 env 文件，进程环境变量覆盖的项保留文件中原值
+// 原文件未设置的常驻预热账户数与活动 Worker 上限若仍等于原后端默认值，同样不写入以继续跟随所选后端默认值
 func (c Config) Save(path string) error {
 	if err := c.Validate(); err != nil {
 		return err
@@ -648,7 +663,6 @@ func (c Config) Save(path string) error {
 	return writeEnv(path, file)
 }
 
-// writeEnv 按 configFields 的顺序原子写入 values 中的键
 func writeEnv(path string, values map[string]string) error {
 	var output strings.Builder
 	for _, field := range configFields {
@@ -791,7 +805,6 @@ func ParseModelAccounts(value string) (map[string][]string, error) {
 	return accounts, nil
 }
 
-// accountIDs 返回以 | 分隔、去掉空白的各个账户 ID
 func accountIDs(value string) []string {
 	var ids []string
 	for id := range strings.SplitSeq(value, "|") {
@@ -819,7 +832,6 @@ func ScopedAPIKeys(value string, apiKeys string) []string {
 	return slices.DeleteFunc(APIKeys(value), func(key string) bool { return !slices.Contains(keys, key) })
 }
 
-// commaUniqueList 返回逗号分隔、去掉空白与重复的各项
 func commaUniqueList(value string) []string {
 	var items []string
 	for item := range strings.SplitSeq(value, ",") {
@@ -875,7 +887,6 @@ func ParseModelChannels(value string) (map[string]string, error) {
 	return channels, nil
 }
 
-// parseUpstreamChannels 把逗号分隔的通道列表拆成去空白的小写名称
 func parseUpstreamChannels(value string) []string {
 	var channels []string
 	for _, item := range strings.Split(value, ",") {
@@ -886,7 +897,6 @@ func parseUpstreamChannels(value string) []string {
 	return channels
 }
 
-// validateUpstreamChannels 要求至少一个已知且不重复的上游通道
 func validateUpstreamChannels(channels []string) error {
 	if len(channels) == 0 {
 		return fmt.Errorf("UPSTREAM_CHANNELS 至少包含 playground 或 build")
@@ -931,7 +941,6 @@ func ValidateProxy(value string) error {
 	return nil
 }
 
-// readEnvFile 读取 env 文件中的配置键
 func readEnvFile(path string) (map[string]string, error) {
 	values := make(map[string]string)
 	file, err := os.Open(path)
@@ -1026,7 +1035,6 @@ func validateListenAddr(key, value string) error {
 	return nil
 }
 
-// listenPort 返回监听地址中的端口
 func listenPort(value string) string {
 	_, port, _ := net.SplitHostPort(strings.TrimSpace(value))
 	return port

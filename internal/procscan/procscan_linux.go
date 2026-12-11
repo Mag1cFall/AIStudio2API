@@ -44,7 +44,7 @@ func List(ctx context.Context) ([]Entry, error) {
 	return entries, nil
 }
 
-// readLinuxPPID 解析 /proc/<pid>/stat 中最后一个右括号之后的父进程号
+// readLinuxPPID 从 /proc/<pid>/stat 读取父进程号；进程名 comm 可含空格和括号，因此以最后一个右括号定位后续字段
 func readLinuxPPID(path string) int32 {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -65,7 +65,6 @@ func readLinuxPPID(path string) int32 {
 	return int32(ppid)
 }
 
-// readLinuxCmdline 读取 /proc/<pid>/cmdline 并按 NUL 字节拆分为参数切片
 func readLinuxCmdline(path string) []string {
 	data, err := os.ReadFile(path)
 	if err != nil || len(data) == 0 {

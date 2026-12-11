@@ -8,7 +8,8 @@ import (
 	"time"
 )
 
-// keepaliveWriter 在非流式响应写出前每隔心跳间隔写出一个换行，首个换行以 200 与 JSON 类型提交响应头，状态码只记入访问日志
+// keepaliveWriter 在非流式响应写出前按心跳间隔输出换行，首个换行以 200 JSON 提交响应头，后续失败状态记入访问日志
+// mu 保护 timer、committed 与 stopped 并串行化心跳与 stop；Header/WriteHeader/Write 均先 stop 再写底层
 type keepaliveWriter struct {
 	http.ResponseWriter
 	ctx       context.Context
@@ -18,7 +19,6 @@ type keepaliveWriter struct {
 	stopped   bool
 }
 
-// responseModes 返回当前的响应方式设置
 func (s *server) responseModes() ResponseModes {
 	if s.config.ResponseModes == nil {
 		return ResponseModes{}
@@ -38,7 +38,6 @@ func (s *server) nonstreamKeepalive(w http.ResponseWriter, r *http.Request) (htt
 	return writer, writer.stop
 }
 
-// beat 写出一个换行并安排下一次保活
 func (writer *keepaliveWriter) beat() {
 	writer.mu.Lock()
 	defer writer.mu.Unlock()
@@ -54,7 +53,7 @@ func (writer *keepaliveWriter) beat() {
 	if _, err := io.WriteString(writer.ResponseWriter, "\n"); err != nil {
 		return
 	}
-	if http.NewResponseController(writer.ResponseWriter).Flush() != nil {
+	if flushResponse(writer.ResponseWriter) != nil {
 		return
 	}
 	writer.timer.Reset(streamHeartbeatInterval)
@@ -97,14 +96,17 @@ func (writer *keepaliveWriter) Unwrap() http.ResponseWriter {
 	return writer.ResponseWriter
 }
 
-// 流式响应的心跳帧：OpenAI 与 Interactions 为 SSE 注释，Responses 写出开场事件后改用 progressFrame，Anthropic 为官方 ping 事件，Gemini 为官方 SDK 按 \n\n 切帧后跳过的空帧
+// 流式响应的心跳帧
+// OpenAI 与 Interactions 为 SSE 注释（Responses 写出开场事件后改用 progressFrame）
+// Anthropic 为官方 ping 事件，Gemini 为官方 SDK 按 \n\n 切帧后跳过的空帧
 const (
 	sseHeartbeat       = ": ping\n\n"
 	anthropicHeartbeat = "event: ping\ndata: {\"type\":\"ping\"}\n\n"
 	geminiHeartbeat    = "\n\n"
 )
 
-// streamKeepalive 是流式响应的 ResponseWriter，距最近一次写出满心跳间隔时写出心跳帧，响应头由 open 或首个心跳写出
+// streamKeepalive 包装流式响应的 ResponseWriter，静默满心跳间隔时写出心跳帧，响应头由 open 或首个心跳触发写出
+// mu 保护 frame、timer、opened 与 stopped，并串行化心跳协程与调用方对底层 ResponseWriter 的写与刷新
 type streamKeepalive struct {
 	http.ResponseWriter
 	frame   func() string
@@ -133,7 +135,6 @@ func openStream(w http.ResponseWriter, frame string) (*streamKeepalive, error) {
 	return writer, nil
 }
 
-// setFrame 替换之后每次心跳用来生成心跳帧的函数
 func (writer *streamKeepalive) setFrame(frame func() string) {
 	writer.mu.Lock()
 	defer writer.mu.Unlock()
@@ -155,7 +156,6 @@ func (writer *streamKeepalive) openLocked() error {
 	return streamHeaders(writer.ResponseWriter)
 }
 
-// beat 写出心跳帧并安排下一次心跳
 func (writer *streamKeepalive) beat() {
 	writer.mu.Lock()
 	defer writer.mu.Unlock()
@@ -165,7 +165,7 @@ func (writer *streamKeepalive) beat() {
 	if _, err := io.WriteString(writer.ResponseWriter, writer.frame()); err != nil {
 		return
 	}
-	if http.NewResponseController(writer.ResponseWriter).Flush() != nil {
+	if flushResponse(writer.ResponseWriter) != nil {
 		return
 	}
 	writer.timer.Reset(streamHeartbeatInterval)
@@ -204,14 +204,27 @@ func (writer *streamKeepalive) writeFrame(build func() ([]byte, error)) error {
 	if _, err := writer.ResponseWriter.Write(frame); err != nil {
 		return err
 	}
-	return http.NewResponseController(writer.ResponseWriter).Flush()
+	return flushResponse(writer.ResponseWriter)
+}
+
+// writeAndFlush 在单次加锁内写出完整帧、推迟下一次心跳并刷新底层 ResponseWriter
+func (writer *streamKeepalive) writeAndFlush(frame []byte) error {
+	writer.mu.Lock()
+	defer writer.mu.Unlock()
+	if !writer.stopped {
+		writer.timer.Reset(streamHeartbeatInterval)
+	}
+	if _, err := writer.ResponseWriter.Write(frame); err != nil {
+		return err
+	}
+	return flushResponse(writer.ResponseWriter)
 }
 
 // FlushError 与心跳互斥地刷新底层 ResponseWriter
 func (writer *streamKeepalive) FlushError() error {
 	writer.mu.Lock()
 	defer writer.mu.Unlock()
-	return http.NewResponseController(writer.ResponseWriter).Flush()
+	return flushResponse(writer.ResponseWriter)
 }
 
 func (writer *streamKeepalive) setError(message string) {

@@ -2,7 +2,6 @@ import { useI18n } from '@/i18n'
 import type { Model } from '@/types'
 import { Capability, hasCode, isOmniModel } from './catalog'
 
-// ZeroStarter 是对话空态的示例提示词：可带参考图片与开启的工具
 export interface ZeroStarter {
   title: string
   prompt: string
@@ -11,14 +10,12 @@ export interface ZeroStarter {
   codeExecution?: boolean
 }
 
-// ZeroExample 是对话空态右侧的示例卡片，点击与示例提示词相同
 interface ZeroExample extends ZeroStarter {
   preview: string
   video?: string
   detection?: { label: string; inset?: string }
 }
 
-// ZeroConfig 是官网按模型系列配置的对话空态
 interface ZeroConfig {
   id: string
   kind: 'chat' | 'images' | 'robotics' | 'video'
@@ -34,10 +31,8 @@ interface ZeroConfig {
 
 const { t } = useI18n()
 
-// zeroImage 是官网空态示例资源的地址
 const zeroImage = (name: string) => `https://www.gstatic.com/aistudio/zero-state/${name}`
 
-// maxVideoSeconds 返回 Omni 模型目录中视频时长的上限，没有视频时长选项时为 0
 function maxVideoSeconds(model: Model): number {
   const item = model.capability_options?.video_duration_range?.find((entry) =>
     entry.startsWith('max='),
@@ -499,7 +494,6 @@ function zeroConfigs(): ZeroConfig[] {
   ]
 }
 
-// zeroConfigFor 返回模型在当前界面语言下的空态配置，没有匹配的系列时为 undefined
 export function zeroConfigFor(model: Model | undefined): ZeroConfig | undefined {
   return model === undefined ? undefined : zeroConfigs().find((config) => config.matches(model))
 }

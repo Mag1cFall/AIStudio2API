@@ -22,13 +22,11 @@ watch(
   },
 )
 
-// summary 是折叠行里的参数摘要：第一层参数按 key: value 以逗号连接
 const summary = computed(() =>
   Object.entries(props.call.args ?? {})
     .map(([key, value]) => `${key}: ${JSON.stringify(value)}`)
     .join(', '),
 )
-// input 是展开后的完整参数 JSON
 const input = computed(() => (props.call.args ? JSON.stringify(props.call.args, undefined, 2) : ''))
 
 function send(): void {

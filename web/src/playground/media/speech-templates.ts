@@ -1,7 +1,6 @@
 import { useI18n } from '@/i18n'
 import type { IconName } from '../ui/icons'
 
-// SpeechTemplate 是语音页的一个示例对话：说话人声音、分段风格与台词、示例音频
 export interface SpeechTemplate {
   id: string
   name: string
@@ -15,7 +14,6 @@ export interface SpeechTemplate {
 
 const { t } = useI18n()
 
-// speechTemplates 返回当前界面语言的官网语音页示例对话
 export function speechTemplates(): SpeechTemplate[] {
   return [
     {

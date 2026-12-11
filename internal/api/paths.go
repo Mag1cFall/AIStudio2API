@@ -47,7 +47,8 @@ func nearestDir(path string) (string, error) {
 	}
 }
 
-// handlePaths 列出服务所在机器上 path 或其最近的已存在上级目录下不以点开头的目录与账户状态文件，不带 path 时从工作目录开始，上级目录都不存在时返回文件系统根
+// handlePaths 列出 path（或其最近已存在上级目录）下的非隐藏目录与账户状态文件
+// path 为 "roots" 或无已存在上级目录时返回文件系统根列表，path 为空时从工作目录开始
 func (s *server) handlePaths(w http.ResponseWriter, r *http.Request) {
 	path := r.URL.Query().Get("path")
 	if path == pathRootsQuery {
@@ -93,7 +94,8 @@ func (s *server) handlePaths(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, pathListing{Path: absolute, Parent: parent, Entries: entries})
 }
 
-// handlePickPath 在桌面版以系统对话框选择账户目录，从 path 或其最近的已存在上级目录开始，上级目录都不存在时从系统默认位置开始，返回选中的路径，用户取消时 path 为空串；命令行版返回 404
+// handlePickPath 在桌面版以系统对话框选择账户目录，起始位置取 path 或其最近已存在上级目录
+// 上级目录都不存在时由系统决定起始位置，用户取消时 path 为空串；命令行版返回 404
 func (s *server) handlePickPath(w http.ResponseWriter, r *http.Request) {
 	if s.config.PickPath == nil {
 		writeAdminError(w, http.StatusNotFound, "not_found", "System file dialog is available in the desktop app only")

@@ -38,20 +38,17 @@ const entries: NavEntry[] = [
 // playgroundRoutes 是导航中高亮 API 试用的页面：官网高亮 Playground 的页面，音乐页不高亮
 const playgroundRoutes = new Set(['prompt', 'saved', 'image', 'speech', 'live'])
 
-// active 判断入口是否对应当前页面
 function active(entry: NavEntry): boolean {
   if (entry.tab === 'history') return route.name === 'library'
   return entry.tab === 'playground' && playgroundRoutes.has(String(route.name))
 }
 
-// target 返回入口的地址，API 试用进入新对话，历史记录进入历史页
 function target(entry: NavEntry): RouteLocationRaw {
   if (entry.tab === 'playground') return '/prompts/new_chat'
   if (entry.tab === 'history') return '/library'
   return consoleTab(entry.tab)
 }
 
-// consoleTab 返回管理端主页面指定页签的地址
 function consoleTab(tab: string): RouteLocationRaw {
   return { path: '/', query: { tab } }
 }

@@ -24,25 +24,21 @@ function setType(item: SchemaEntry, type: SchemaType): void {
   emit('change')
 }
 
-// remove 删除第 index 个属性
 function remove(index: number): void {
   entries.value.splice(index, 1)
   emit('change')
 }
 
-// addChild 为 object 属性添加嵌套属性
 function addChild(item: SchemaEntry): void {
   item.children = [...(item.children ?? []), newEntry()]
   emit('change')
 }
 
-// addValue 为 enum 属性添加枚举值
 function addValue(item: SchemaEntry): void {
   item.values = [...(item.values ?? []), '']
   emit('change')
 }
 
-// removeValue 删除枚举值及其原始取值
 function removeValue(item: SchemaEntry, index: number): void {
   item.values?.splice(index, 1)
   item.enumValues?.splice(index, 1)

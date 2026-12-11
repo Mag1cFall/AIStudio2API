@@ -11,7 +11,6 @@ const emit = defineEmits<{ close: []; choose: [path: string] }>()
 
 const { t, errorText } = useI18n()
 
-// roots 是服务所在机器的文件系统根，listing 是当前位置的内容，typed 是路径栏中的文字
 const roots = ref<PathListing['entries']>([])
 const listing = ref<PathListing | null>(null)
 const typed = ref('')
@@ -19,7 +18,7 @@ const loading = ref(false)
 const failure = ref('')
 const field = useTemplateRef<HTMLInputElement>('field')
 
-// load 读取服务所在机器上的一个位置，把路径栏更新为实际打开的目录并显示路径末尾
+// load 打开服务端目录，并把路径输入框滚到末尾以显示当前目录名
 async function load(path: string): Promise<void> {
   loading.value = true
   failure.value = ''
@@ -46,7 +45,6 @@ watch(
 )
 </script>
 
-<!-- PathPicker 在服务所在机器上浏览并选择账户目录或账户状态文件：路径栏可直接输入，点目录进入，点文件选中 -->
 <template>
   <DetailDialog narrow :open="open" :title="t('settings.pathPickerTitle')" @close="emit('close')">
     <form class="flex items-center gap-1.5" @submit.prevent="load(typed.trim())">

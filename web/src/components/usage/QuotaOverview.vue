@@ -42,13 +42,11 @@ const now = computed(() => Math.floor(clock.value / 5000) * 5000)
 const dayStart = computed(() => quotaDayStart(new Date(now.value)).getTime())
 const pairs = shallowRef<UsagePair[]>([])
 const pairsError = ref('')
-// view 是按模型还是按账户列出号池
 const view = ref<'model' | 'account'>('model')
 const expanded = ref(new Set<string>())
 const shown = ref(new Set<string>())
 const showRest = ref(false)
 
-// segments 是可用条中各状态的颜色与图例文字
 const segments: { status: QuotaStatus; color: string; label: () => string }[] = [
   { status: 'available', color: 'bg-green-500', label: () => t('quota.statusAvailable') },
   { status: 'cooling', color: 'bg-yellow-400', label: () => t('quota.statusCooling') },
@@ -56,7 +54,7 @@ const segments: { status: QuotaStatus; color: string; label: () => string }[] = 
   { status: 'unavailable', color: 'bg-line-strong', label: () => t('quota.statusUnavailable') },
 ]
 
-// loadPairs 读取配额日至今各账户各模型的上游尝试次数与 Token
+// loadPairs 读取配额日至今的账户-模型统计，attempts=1 以计入全部上游尝试
 async function loadPairs(): Promise<void> {
   const query = new URLSearchParams({
     from: quotaDayStart(new Date()).toISOString(),
@@ -94,7 +92,6 @@ interface Detail {
   key: string
   label: string
   entry: QuotaEntry
-  // requests 是这个账户在这个模型上的今日请求数
   requests: number
 }
 
@@ -119,7 +116,6 @@ interface Row {
   requests: number
 }
 
-// byRecovery 按恢复时间先后排列明细，同时恢复的按名称
 function byRecovery(left: Detail, right: Detail): number {
   return (
     Date.parse(left.entry.cooldown!.until) - Date.parse(right.entry.cooldown!.until) ||
@@ -152,10 +148,8 @@ const modelRows = computed<Row[]>(() =>
   }),
 )
 
-// active 判断模型今天有请求，或有冷却、用尽的账户
 const active = (row: Row) => row.requests > 0 || row.cooling + row.exhausted > 0
 
-// activeRows 是默认显示的模型：受限比例高的在前，其次按今日请求数
 const activeRows = computed(() =>
   modelRows.value
     .filter(active)
@@ -169,7 +163,6 @@ const activeRows = computed(() =>
     ),
 )
 
-// restRows 是今天没有请求且账户全部可用的模型，按模型目录顺序
 const restRows = computed(() =>
   modelRows.value
     .filter((row) => !active(row))
@@ -180,7 +173,6 @@ const restRows = computed(() =>
     ),
 )
 
-// accountRows 是按账户看的全部账户：可接收请求的在前，受限模型多的在前，其次按今日请求数
 const accountRows = computed<Row[]>(() =>
   poolAccounts(props.accounts, props.cooldowns, now.value, config.value)
     .map((row) => {
@@ -226,9 +218,9 @@ const visibleRows = computed(() =>
 
 const usable = computed(() => props.accounts.filter(usableAccount).length)
 
-// summary 是标题旁的一行：配额日起点、每日限额的重置时刻与账户数
 const summary = computed(() => {
   const reset = dayStart.value + 86_400_000
+  // 顺延 25 小时再取配额日起点，覆盖太平洋夏令时回拨形成的 25 小时日
   const next = quotaDayStart(new Date(reset + 3_600_000)).getTime()
   return [
     t('quota.quotaDay')
@@ -241,7 +233,6 @@ const summary = computed(() => {
   ].join(' · ')
 })
 
-// barTitle 是可用条的悬停说明
 function barTitle(row: Row): string {
   return t('quota.barHelp')
     .replace('{available}', String(row.available))
@@ -250,7 +241,6 @@ function barTitle(row: Row): string {
     .replace('{unavailable}', String(row.unavailable))
 }
 
-// modelRest 是按模型看时明细末尾的一行：其余可用的账户数与不可用账户按状态的计数
 function modelRest(available: number, unavailable: number, entries: QuotaEntry[]): string {
   const parts =
     available > 0 ? [t('quota.othersAvailable').replace('{count}', String(available))] : []
@@ -270,10 +260,8 @@ function modelRest(available: number, unavailable: number, entries: QuotaEntry[]
   return parts.join('；')
 }
 
-// expandable 判断这一行有冷却或用尽的模型或账户，可以展开明细
 const expandable = (row: Row) => row.cooling + row.exhausted > 0
 
-// accountStateKey 返回不可用账户的状态文案键
 function accountStateKey(account: Account): TranslationKey {
   if (!account.enabled) return 'state.disabled'
   if (account.state === 'restricted' && account.verification_required)
@@ -281,7 +269,6 @@ function accountStateKey(account: Account): TranslationKey {
   return `state.${account.state}`
 }
 
-// entryLabel 返回明细中的额度状态文字，带冷却类型
 function entryLabel(entry: QuotaEntry): string {
   const category = splitReason(entry.cooldown?.reason).category
   const status =
@@ -296,7 +283,6 @@ function entryTone(entry: QuotaEntry): string {
     : 'bg-yellow-500/15 text-yellow-300'
 }
 
-// toggleRow 展开或收起一行的明细
 function toggleRow(id: string): void {
   const next = new Set(expanded.value)
   if (next.has(id)) next.delete(id)
@@ -307,7 +293,7 @@ function toggleRow(id: string): void {
   expanded.value = next
 }
 
-// hideRow 在收起过渡结束后移除明细
+// hideRow 在收起动画结束后卸载明细行，期间重新展开则保留
 function hideRow(id: string): void {
   if (expanded.value.has(id)) return
   const next = new Set(shown.value)

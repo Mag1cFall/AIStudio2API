@@ -13,7 +13,6 @@ export type SchemaType =
   | 'array'
   | ''
 
-// schemaTypes 是可视化编辑器可选的属性类型
 export const schemaTypes: SchemaType[] = [
   'string',
   'number',
@@ -23,7 +22,9 @@ export const schemaTypes: SchemaType[] = [
   'enum',
 ]
 
-// SchemaEntry 是可视化编辑器中的一个属性；extra 与 itemExtra 保留属性与数组元素上编辑器不显示的 schema 字段（元素本身为数组时含其 items），enumType 为枚举的原类型（空串为未声明类型），enumValues 为读入时各枚举项的原始取值
+// SchemaEntry 是可视化编辑器中的一个属性：
+// - extra / itemExtra 保留属性与数组元素上编辑器未展示的 schema 字段（嵌套数组含其 items）
+// - enumType 为枚举的原类型（空串为未声明），enumValues 保存读入时各枚举项的原始取值
 export interface SchemaEntry {
   key: string
   type: SchemaType
@@ -37,13 +38,11 @@ export interface SchemaEntry {
   itemExtra?: Record<string, unknown>
 }
 
-// SchemaTree 是可视化编辑器的根对象
 export interface SchemaTree {
   children: SchemaEntry[]
   extra?: Record<string, unknown>
 }
 
-// JSONSchema 是编辑器读写的 OpenAPI schema 片段
 interface JSONSchema {
   type?: string | string[]
   enum?: unknown[]
@@ -67,13 +66,11 @@ const structuralKeys = new Set([
 // arrayKeys 是由编辑器的数组开关生成的字段，数组自身的其余字段原样保留
 const arrayKeys = new Set(['type', 'items'])
 
-// extras 返回 schema 中除 keys 以外编辑器不显示的字段
 function extras(schema: JSONSchema, keys = structuralKeys): Record<string, unknown> | undefined {
   const result = Object.fromEntries(Object.entries(schema).filter(([key]) => !keys.has(key)))
   return Object.keys(result).length > 0 ? result : undefined
 }
 
-// entries 按 propertyOrdering 或属性顺序读出对象的属性
 function entries(schema: JSONSchema): SchemaEntry[] {
   const properties = schema.properties ?? {}
   const keys = schema.propertyOrdering?.length ? schema.propertyOrdering : Object.keys(properties)
@@ -81,7 +78,6 @@ function entries(schema: JSONSchema): SchemaEntry[] {
   return keys.map((key) => entry(key, properties[key] ?? {}, required.has(key)))
 }
 
-// entry 把一个属性的 schema 读为编辑器条目
 function entry(key: string, schema: JSONSchema, isRequired: boolean): SchemaEntry {
   const isArray = schema.items !== undefined
   const extra = extras(schema, isArray ? arrayKeys : structuralKeys)
@@ -111,7 +107,6 @@ function entry(key: string, schema: JSONSchema, isRequired: boolean): SchemaEntr
   }
 }
 
-// parseJSON 解析 JSON 文本，语法错误时抛出按界面语言的说明并附浏览器原文
 function parseJSON(text: string): unknown {
   try {
     return JSON.parse(text)
@@ -122,7 +117,6 @@ function parseJSON(text: string): unknown {
   }
 }
 
-// parseSchema 把 schema JSON 读为编辑器根对象，空文本为空对象
 export function parseSchema(text: string): SchemaTree {
   if (text.trim() === '') return { children: [] }
   const value = parseJSON(text)
@@ -142,7 +136,6 @@ function enumValue(type: string | string[] | undefined, value: string): unknown 
   return value
 }
 
-// node 把条目写为不含数组包装的 schema
 function node(item: SchemaEntry): JSONSchema {
   if (item.type === 'enum') {
     const values = (item.values ?? []).map((value, index) =>
@@ -159,7 +152,6 @@ function node(item: SchemaEntry): JSONSchema {
   return result
 }
 
-// objectBody 写出对象的 properties、propertyOrdering 与 required
 function objectBody(children: SchemaEntry[]): JSONSchema {
   const required = children.filter((item) => item.isRequired).map((item) => item.key)
   return {
@@ -176,7 +168,6 @@ function objectBody(children: SchemaEntry[]): JSONSchema {
   }
 }
 
-// schemaText 把编辑器根对象写为 schema JSON，没有内容时为空文本
 export function schemaText(tree: SchemaTree): string {
   if (tree.children.length === 0 && !tree.extra) return ''
   const schema =
@@ -186,7 +177,6 @@ export function schemaText(tree: SchemaTree): string {
   return JSON.stringify(schema, null, 2)
 }
 
-// schemaIssue 返回属性名为空或同一层重复时的说明，没有问题时为空文本
 export function schemaIssue(children: SchemaEntry[]): string {
   const keys = new Set<string>()
   for (const item of children) {
@@ -199,7 +189,6 @@ export function schemaIssue(children: SchemaEntry[]): string {
   return ''
 }
 
-// newEntry 是新增属性的初始值：必填字符串
 export function newEntry(): SchemaEntry {
   return { key: '', type: 'string', isRequired: true }
 }
@@ -212,10 +201,8 @@ export interface FunctionDeclaration {
   extra?: Record<string, unknown>
 }
 
-// functionBehaviors 是函数声明 behavior 的有效取值，不区分大小写
 const functionBehaviors = new Set(['BLOCKING', 'NON_BLOCKING'])
 
-// parseFunctions 把函数声明 JSON 数组读为编辑器条目
 export function parseFunctions(text: string): FunctionDeclaration[] {
   if (text.trim() === '') return []
   const value = parseJSON(text)
@@ -271,7 +258,6 @@ export function orderedFunctionsText(text: string): string {
   )
 }
 
-// functionsText 把函数声明写为 JSON 数组，名称与描述为必填
 export function functionsText(declarations: FunctionDeclaration[]): string {
   if (declarations.length === 0) return ''
   return JSON.stringify(

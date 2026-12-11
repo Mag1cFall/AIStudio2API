@@ -7,7 +7,6 @@ import (
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
 )
 
-// SeedAccountUsage 把从请求账本恢复的账户最近使用时间与当日请求数注入账户池
 func (service *trackedService) SeedAccountUsage(seed aistudio.AccountUsageSeed) {
 	service.pool.SeedUsage(seed)
 }

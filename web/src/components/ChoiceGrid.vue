@@ -28,7 +28,6 @@ onMounted(() => {
 })
 onBeforeUnmount(() => observer?.disconnect())
 
-// capacity 是一行能放下的选项数
 const capacity = computed(() => Math.max(1, Math.floor((width.value + gap) / (tileWidth + gap))))
 
 // columns 返回 count 个选项的列数：不超过一行容量、各行项数相差不超过一的最大列数
@@ -52,7 +51,6 @@ const layouts = computed(() => {
 })
 </script>
 
-<!-- ChoiceGrid 是分组的图标选项网格：各组选项等宽并按列对齐，每组按项数取列数使各行项数均衡，只有一组时不显示组名 -->
 <template>
   <div ref="root" class="space-y-3">
     <div v-for="group in layouts" :key="group.label" role="group" :aria-label="group.label">

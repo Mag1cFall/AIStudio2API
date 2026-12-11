@@ -5,6 +5,7 @@ package app
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -22,28 +23,33 @@ func platformUpdateMode() string {
 	return "binary"
 }
 
-// install 下载当前架构的新版本：AppImage 运行时替换 APPIMAGE 指向的文件，deb 安装时由 pkexec 取得管理员权限后以 apt-get 安装
+// install 下载当前架构的新版本：
+// AppImage 经 resolveUpdateStream 优先取差分或 .zst 整包（缺项时回落整份 AppImage）覆盖 APPIMAGE；
+// deb 安装由 pkexec 经桌面认证对话框提权后以 apt-get 安装
 func (u *selfUpdater) install(ctx context.Context, release *githubRelease) error {
 	image := os.Getenv("APPIMAGE")
-	format := "deb"
 	if image != "" {
-		format = "AppImage"
+		fallback := fmt.Sprintf("aistudio2api-%s-linux-%s.AppImage", release.TagName, runtime.GOARCH)
+		src, _, err := u.resolveUpdateStream(ctx, release, "linux-"+runtime.GOARCH+"-appimage", image, fallback, "")
+		if err != nil {
+			return err
+		}
+		defer src.Close()
+		u.setStage("install")
+		u.requests.logStage("service", "INFO", api.LogStage{Name: "在线更新", Step: 2, Steps: 2}, "替换 AppImage", "version", release.TagName)
+		return replaceAppImage(image, src)
 	}
-	payload, err := u.download(ctx, release, fmt.Sprintf("aistudio2api-%s-linux-%s.%s", release.TagName, runtime.GOARCH, format))
+	payload, err := u.download(ctx, release, fmt.Sprintf("aistudio2api-%s-linux-%s.deb", release.TagName, runtime.GOARCH))
 	if err != nil {
 		return err
 	}
 	u.setStage("install")
-	if image != "" {
-		u.requests.logStage("service", "INFO", api.LogStage{Name: "在线更新", Step: 2, Steps: 2}, "替换 AppImage", "version", release.TagName)
-		return replaceAppImage(image, payload)
-	}
 	u.requests.logStage("service", "INFO", api.LogStage{Name: "在线更新", Step: 2, Steps: 2}, "安装 deb", "version", release.TagName)
 	return installDeb(payload)
 }
 
-// replaceAppImage 把新版本写到 image 所在目录的临时文件，沿用原文件权限后改名覆盖 image
-func replaceAppImage(image string, payload []byte) error {
+// replaceAppImage 将新版本写入 image 同目录临时文件（确保同文件系统原子改名），保留原权限后覆盖 image
+func replaceAppImage(image string, src io.Reader) error {
 	info, err := os.Stat(image)
 	if err != nil {
 		return fmt.Errorf("替换 AppImage: %w", err)
@@ -53,7 +59,7 @@ func replaceAppImage(image string, payload []byte) error {
 		return fmt.Errorf("替换 AppImage: %w", err)
 	}
 	defer os.Remove(file.Name())
-	_, err = file.Write(payload)
+	_, err = io.Copy(file, src)
 	if err == nil {
 		err = file.Chmod(info.Mode().Perm())
 	}
@@ -100,7 +106,8 @@ func updateRestart(stop func(), _ *atomic.Bool, log func(level, message string, 
 	}
 }
 
-// startSuccessor 在新会话中启动 sh，等当前进程退出后运行 AppImage 文件或 deb 安装的可执行文件；继承的文件描述符先标记为执行时关闭，AppImage 运行时保持挂载的管道不传给新版本，旧版本的挂载随当前进程退出卸载
+// startSuccessor 在独立会话（Setsid）启动 sh，每 0.2s 轮询当前 PID 退出后 exec 新版本（AppImage 或可执行文件）
+// 启动前对 /proc/self/fd 中 fd > 2 均设 CloseOnExec，避免 AppImage 挂载管道泄漏给新进程导致旧挂载无法卸载
 func startSuccessor() error {
 	target := os.Getenv("APPIMAGE")
 	if target == "" {

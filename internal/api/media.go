@@ -11,9 +11,11 @@ import (
 	"fmt"
 	"image"
 	"image/color"
+	"image/color/palette"
+	"image/draw"
 	"image/gif"
 	"image/jpeg"
-	"image/png"
+	"log/slog"
 	"math"
 	"mime"
 	"net/http"
@@ -21,14 +23,13 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unsafe"
 
-	// x/image/webp 为 image.Decode 注册 WebP 解码器
-	_ "golang.org/x/image/webp"
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
+	"github.com/Mag1cFall/AIStudio2API/internal/base64simd"
 	"github.com/Mag1cFall/AIStudio2API/internal/imagecodec"
 	jpegdecode "github.com/Mag1cFall/AIStudio2API/internal/imagecodec/jpeg"
 	"github.com/Mag1cFall/AIStudio2API/internal/imagecodec/libwebp"
-	"golang.org/x/image/draw"
 )
 
 type openAIImageRequest struct {
@@ -38,11 +39,15 @@ type openAIImageRequest struct {
 	Size           string `json:"size"`
 	Quality        string `json:"quality"`
 	Background     string `json:"background"`
+	Complexity     string `json:"complexity"`
 	ResponseFormat string `json:"response_format"`
 	Stream         bool   `json:"stream"`
 	// OutputFormat 与 OutputCompression 是输出图片的编码与 JPEG、WebP 压缩级别
 	OutputFormat      string `json:"output_format"`
 	OutputCompression *int   `json:"output_compression"`
+	// FrameCount 与 FrameDurationMs 是 GIF 动图的帧数（2-16，默认 9）与每帧时长（毫秒，默认 200）
+	FrameCount      *int `json:"frame_count"`
+	FrameDurationMs *int `json:"frame_duration_ms"`
 	// SafetyIdentifier 与 User 是调用方的终端用户标识，响应回传其中非空的一个
 	SafetyIdentifier string `json:"safety_identifier"`
 	User             string `json:"user"`
@@ -68,7 +73,8 @@ func (s *server) handleOpenAIImages(w http.ResponseWriter, r *http.Request) {
 	s.writeOpenAIImages(w, r, request, nil, "image_generation")
 }
 
-// writeOpenAIImages 按 n 生成图片并写入 OpenAI 图片响应，inputs 为写在提示词之前的参考图片与说明，流式时每张图片发送一个 <event>.completed 事件
+// writeOpenAIImages 按 n 生成图片并写入 OpenAI 图像响应，inputs 作为前置参考图与说明拼入提示词
+// 流式模式下每张结果图发送一条 <event>.completed 事件
 func (s *server) writeOpenAIImages(w http.ResponseWriter, r *http.Request, request openAIImageRequest, inputs []aistudio.Part, event string) {
 	if strings.TrimSpace(request.Prompt) == "" {
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", "prompt is required")
@@ -104,7 +110,7 @@ func (s *server) writeOpenAIImages(w http.ResponseWriter, r *http.Request, reque
 	}
 	search := s.prepareSearch(aistudio.GenerateRequest{Model: request.Model})
 	model, _ := LookupPublicModel(models, search.Model)
-	imageConfig, err := openAIImageConfig(request.Size, request.Quality, request.Background, model.CapabilityOptions)
+	imageConfig, err := openAIImageConfig(request.Size, request.Quality, request.Background, request.OutputFormat, model)
 	if err != nil {
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", err.Error())
 		return
@@ -114,6 +120,15 @@ func (s *server) writeOpenAIImages(w http.ResponseWriter, r *http.Request, reque
 	if err != nil {
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", err.Error())
 		return
+	}
+	gifFrames, gifDelayCS, err := openAIGIFOptions(format, request.FrameCount, request.FrameDurationMs)
+	if err != nil {
+		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", err.Error())
+		return
+	}
+	promptText := request.Prompt
+	if format == "image/gif" {
+		promptText += "\n\n" + gifAnimationInstruction(gifFrames)
 	}
 	var stream *streamKeepalive
 	if request.Stream {
@@ -133,10 +148,11 @@ func (s *server) writeOpenAIImages(w http.ResponseWriter, r *http.Request, reque
 		Model: search.Model,
 		Tools: search.Tools,
 		Contents: []aistudio.Content{{
-			Role: aistudio.RoleUser, Parts: append(inputs, aistudio.Part{Text: request.Prompt}),
+			Role: aistudio.RoleUser, Parts: append(inputs, aistudio.Part{Text: promptText}),
 		}},
 		Config: aistudio.GenerationConfig{
 			ResponseModalities: []aistudio.ResponseModality{aistudio.ResponseModalityImage, aistudio.ResponseModalityText},
+			ReasoningEffort:    request.Complexity,
 			ImageConfig:        imageConfig,
 		},
 	}, request.N)
@@ -153,26 +169,21 @@ func (s *server) writeOpenAIImages(w http.ResponseWriter, r *http.Request, reque
 	background := "opaque"
 	for _, result := range results {
 		images := 0
-		for _, media := range result.media {
-			if !strings.HasPrefix(media.MIME, "image/") {
-				continue
-			}
-			background = openAIImageBackground(media.MIME, format)
-			media, size, err = fitImage(media, target, format, compression)
-			if err != nil {
-				if !streamed(err) {
-					writeOpenAIFailure(w, http.StatusBadGateway, "upstream_error", err)
-				}
-				return
-			}
+		appendImageItem := func(media aistudio.Blob, itemSize image.Point, bg string) {
+			size, background = itemSize, bg
 			quality = openAIImageQuality(request.Quality, imageConfig, size)
-			encoded := base64.StdEncoding.EncodeToString(media.Data)
+			var encoded string
+			if raw := media.RawBase64(); raw != nil {
+				encoded = string(raw)
+			} else {
+				encoded = base64simd.EncodeToString(media.Bytes())
+			}
 			item := map[string]any{}
 			if request.Stream {
 				item["type"] = event + ".completed"
 				item["b64_json"] = encoded
 				item["created_at"] = created
-				item["output_format"] = strings.TrimPrefix(format, "image/")
+				item["output_format"] = openAIImageFormatName(format)
 				item["size"], item["quality"], item["background"] = fmt.Sprintf("%dx%d", size.X, size.Y), quality, background
 				item["usage"] = openAIImageUsage(result.usage)
 				if identifier := cmp.Or(request.SafetyIdentifier, request.User); identifier != "" {
@@ -188,6 +199,57 @@ func (s *server) writeOpenAIImages(w http.ResponseWriter, r *http.Request, reque
 			}
 			data = append(data, item)
 			images++
+		}
+		if format == "image/gif" {
+			var frames []aistudio.Blob
+			for _, media := range result.media {
+				if strings.HasPrefix(media.MIME, "image/") {
+					frames = append(frames, media)
+				}
+			}
+			if len(frames) > 0 {
+				if len(frames) < gifFrames {
+					recordShortGIFFrames(r.Context(), gifFrames, len(frames))
+				}
+				anim, itemSize, err := encodeAnimatedGIF(frames, target, gifDelayCS)
+				if err != nil {
+					if !streamed(err) {
+						writeOpenAIFailure(w, http.StatusBadGateway, "upstream_error", err)
+					}
+					return
+				}
+				appendImageItem(anim, itemSize, openAIImageBackground(frames[0].MIME, format))
+			}
+		} else {
+			hasSVG := format == "image/svg+xml" && slices.ContainsFunc(result.media, func(item aistudio.Blob) bool {
+				return strings.EqualFold(item.MIME, "image/svg+xml")
+			})
+			for _, media := range result.media {
+				if !strings.HasPrefix(media.MIME, "image/") {
+					continue
+				}
+				isSVG := strings.EqualFold(media.MIME, "image/svg+xml")
+				if hasSVG && !isSVG {
+					continue
+				}
+				bg := openAIImageBackground(media.MIME, format)
+				var itemSize image.Point
+				if isSVG {
+					itemSize = svgDimensions(media.Bytes())
+					if itemSize == (image.Point{}) {
+						itemSize = target
+					}
+				} else {
+					media, itemSize, err = fitImage(media, target, format, compression)
+					if err != nil {
+						if !streamed(err) {
+							writeOpenAIFailure(w, http.StatusBadGateway, "upstream_error", err)
+						}
+						return
+					}
+				}
+				appendImageItem(media, itemSize, bg)
+			}
 		}
 		if images == 0 {
 			message := "AI Studio did not return an image"
@@ -206,7 +268,7 @@ func (s *server) writeOpenAIImages(w http.ResponseWriter, r *http.Request, reque
 			usages = append(usages, result.usage)
 		}
 		body := map[string]any{
-			"created": created, "data": data, "background": background, "output_format": strings.TrimPrefix(format, "image/"),
+			"created": created, "data": data, "background": background, "output_format": openAIImageFormatName(format),
 			"quality": quality, "size": fmt.Sprintf("%dx%d", size.X, size.Y), "usage": openAIImageUsage(usages...),
 		}
 		if identifier := cmp.Or(request.SafetyIdentifier, request.User); identifier != "" {
@@ -245,7 +307,6 @@ func (s *server) generateImages(ctx context.Context, request aistudio.GenerateRe
 	return results, err
 }
 
-// defaultCatalogModel 返回实时目录中首个满足条件的模型 ID
 func defaultCatalogModel(models []aistudio.Model, match func(aistudio.Model) bool) string {
 	for _, model := range models {
 		if match(model) {
@@ -275,8 +336,10 @@ func openAIImageBackground(upstreamMIME, outputMIME string) string {
 	return "opaque"
 }
 
-// openAIImageConfig 将 OpenAI size、quality 与 background 换成上游宽高比、分辨率与背景：size 取最接近的宽高比与能覆盖该尺寸的最小分辨率，quality 对应的分辨率更高时取 quality 的分辨率
-func openAIImageConfig(size string, quality string, background string, options map[string][]string) (*aistudio.ImageConfig, error) {
+// openAIImageConfig 将 OpenAI 图片参数映射为上游 ImageConfig
+// 支持自定义像素尺寸的模型在 size 位于 [256, 4096] 且为 64 倍数、且未被 quality 提高分辨率时直传 WxH
+// output_format 为 svg 时开启 svg_layering，为 gif 且未指定 size 与 quality 时默认分辨率 1K
+func openAIImageConfig(size string, quality string, background string, outputFormat string, model aistudio.Model) (*aistudio.ImageConfig, error) {
 	config := &aistudio.ImageConfig{}
 	target, err := openAIImageSize(size)
 	if err != nil {
@@ -285,15 +348,18 @@ func openAIImageConfig(size string, quality string, background string, options m
 	if config.Background, err = imageBackground(background); err != nil {
 		return nil, err
 	}
-	resolutions := options["image_output_resolutions"]
-	if target != (image.Point{}) {
-		ratios := options["image_aspect_ratios"]
-		if len(ratios) == 0 {
-			ratios = openAIImageAspectRatios
+	switch strings.ToLower(strings.TrimSpace(outputFormat)) {
+	case "svg":
+		config.Task = "svg_layering"
+	case "png":
+		config.OutputMIME = "image/png"
+	case "jpeg", "jpg":
+		if config.Background != "transparent" {
+			config.OutputMIME = "image/jpeg"
 		}
-		config.AspectRatio = aistudio.NearestOption(math.Log(float64(target.X))-math.Log(float64(target.Y)), ratios, aistudio.AspectRatioLog)
-		config.ImageSize = imageResolutionCovering(math.Sqrt(float64(target.X)*float64(target.Y)), resolutions)
 	}
+	options := model.CapabilityOptions
+	resolutions := options["image_output_resolutions"]
 	var requested string
 	switch strings.ToLower(strings.TrimSpace(quality)) {
 	case "", "auto":
@@ -306,13 +372,35 @@ func openAIImageConfig(size string, quality string, background string, options m
 	default:
 		return nil, fmt.Errorf("quality must be auto, low, medium, high, xhigh, max, standard or hd")
 	}
+	if requested == "" && target == (image.Point{}) && strings.EqualFold(strings.TrimSpace(outputFormat), "gif") {
+		requested = "1K"
+	}
 	if requested != "" && len(resolutions) > 0 {
 		pixels, _ := imageResolutionPixels(requested)
 		requested = aistudio.NearestOption(pixels, resolutions, imageResolutionPixels)
 	}
-	current, _ := imageResolutionPixels(config.ImageSize)
-	if pixels, _ := imageResolutionPixels(requested); pixels > current {
-		config.ImageSize = requested
+	customSize := target != (image.Point{}) &&
+		(model.Capabilities["capability_code_102"] || model.Capabilities["capability_code_103"]) &&
+		target.X >= 256 && target.Y >= 256 && target.X <= 4096 && target.Y <= 4096 &&
+		target.X%64 == 0 && target.Y%64 == 0
+	if target != (image.Point{}) {
+		requestedPixels, _ := imageResolutionPixels(requested)
+		if customSize && requestedPixels <= math.Sqrt(float64(target.X)*float64(target.Y)) {
+			config.ImageSize = fmt.Sprintf("%dx%d", target.X, target.Y)
+		} else {
+			ratios := options["image_aspect_ratios"]
+			if len(ratios) == 0 {
+				ratios = openAIImageAspectRatios
+			}
+			config.AspectRatio = aistudio.NearestOption(math.Log(float64(target.X))-math.Log(float64(target.Y)), ratios, aistudio.AspectRatioLog)
+			config.ImageSize = imageResolutionCovering(math.Sqrt(float64(target.X)*float64(target.Y)), resolutions)
+		}
+	}
+	if requested != "" && !strings.Contains(config.ImageSize, "x") {
+		current, _ := imageResolutionPixels(config.ImageSize)
+		if pixels, _ := imageResolutionPixels(requested); pixels > current {
+			config.ImageSize = requested
+		}
 	}
 	if *config == (aistudio.ImageConfig{}) {
 		return nil, nil
@@ -352,7 +440,8 @@ func imageResolutionCovering(edge float64, resolutions []string) string {
 	return cmp.Or(covering, largest)
 }
 
-// openAIImageQuality 返回响应中的 quality：请求的 low、medium、high、xhigh、max 原样返回，其余按生成分辨率换为 low、medium 或 high，请求没有指定分辨率时按输出图片 size 的像素数判断
+// openAIImageQuality 计算响应的 quality：请求的 low/medium/high/xhigh/max 原样返回
+// 其余情况按配置分辨率（未指定或为 WxH 时按输出总像素 >8M/>2M 分档）映射为 high、medium 或 low
 func openAIImageQuality(quality string, config *aistudio.ImageConfig, size image.Point) string {
 	switch quality = strings.ToLower(strings.TrimSpace(quality)); quality {
 	case "low", "medium", "high", "xhigh", "max":
@@ -362,7 +451,7 @@ func openAIImageQuality(quality string, config *aistudio.ImageConfig, size image
 	if config != nil {
 		resolution = config.ImageSize
 	}
-	if pixels := size.X * size.Y; resolution == "" || strings.EqualFold(resolution, "auto") {
+	if pixels := size.X * size.Y; resolution == "" || strings.EqualFold(resolution, "auto") || strings.Contains(resolution, "x") {
 		switch {
 		case pixels > 8<<20:
 			resolution = "4K"
@@ -379,7 +468,7 @@ func openAIImageQuality(quality string, config *aistudio.ImageConfig, size image
 	return "low"
 }
 
-// openAIImageEncoding 返回 output_format 对应的 MIME 类型与 output_compression 给出的 JPEG 与 WebP 质量，省略时为 PNG 与 100
+// openAIImageEncoding 解析 output_format 为 MIME、output_compression 为 JPEG/WebP 质量（默认 PNG、100）
 func openAIImageEncoding(format string, compression *int) (string, int, error) {
 	quality := 100
 	if compression != nil {
@@ -395,8 +484,144 @@ func openAIImageEncoding(format string, compression *int) (string, int, error) {
 		return "image/jpeg", quality, nil
 	case "webp":
 		return "image/webp", quality, nil
+	case "gif":
+		return "image/gif", quality, nil
+	case "svg":
+		return "image/svg+xml", quality, nil
 	}
-	return "", 0, fmt.Errorf("output_format must be png, jpeg or webp")
+	return "", 0, fmt.Errorf("output_format must be png, jpeg, webp, gif or svg")
+}
+
+// openAIGIFOptions 校验并返回 GIF 帧数（2-16，默认 9）与帧间隔（单位 10 ms）
+// frame_duration_ms 默认 200 ms，按 10 ms 四舍五入并限制在 [1, 65535]
+func openAIGIFOptions(format string, frameCount, frameDurationMs *int) (int, int, error) {
+	if frameCount != nil && (*frameCount < 2 || *frameCount > 16) {
+		return 0, 0, fmt.Errorf("frame_count must be between 2 and 16")
+	}
+	if frameDurationMs != nil && *frameDurationMs <= 0 {
+		return 0, 0, fmt.Errorf("frame_duration_ms must be positive")
+	}
+	if format != "image/gif" {
+		return 0, 0, nil
+	}
+	count := 9
+	if frameCount != nil {
+		count = *frameCount
+	}
+	durationMs := 200
+	if frameDurationMs != nil {
+		durationMs = *frameDurationMs
+	}
+	delayCS := min(max((durationMs+5)/10, 1), 65535)
+	return count, delayCS, nil
+}
+
+func gifAnimationInstruction(count int) string {
+	return fmt.Sprintf("Generate a %d-frame looping animation as %d separate images in this single response (one image per frame, identical framing, background, and size).", count, count)
+}
+
+func recordShortGIFFrames(ctx context.Context, requested, returned int) {
+	detail := fmt.Sprintf("请求 %d 帧，上游返回 %d 帧", requested, returned)
+	slog.Warn(detail, "requested", requested, "returned", returned)
+	if ctx != nil {
+		SetAccessLogTrailingError(ctx, errors.New(detail))
+	}
+}
+
+// encodeAnimatedGIF 把单次响应中的一帧或多帧图片统一尺寸并合成为 GIF89a（多帧循环），带透明像素时保留透明索引
+func encodeAnimatedGIF(frames []aistudio.Blob, size image.Point, delayCS int) (aistudio.Blob, image.Point, error) {
+	decoded := make([]image.Image, 0, len(frames))
+	var canvas image.Point
+	transparent := false
+	for _, frame := range frames {
+		img, err := decodeImage(frame.Bytes())
+		if err != nil {
+			return aistudio.Blob{}, image.Point{}, fmt.Errorf("decode %s frame: %w", frame.MIME, err)
+		}
+		if canvas == (image.Point{}) {
+			bounds := img.Bounds().Size()
+			if size != (image.Point{}) && bounds.X >= size.X && bounds.Y >= size.Y {
+				canvas = size
+			} else {
+				canvas = bounds
+			}
+		}
+		if img.Bounds().Size() != canvas {
+			img = coverImage(img, canvas)
+		}
+		if !transparent {
+			transparent = imageHasTransparency(img)
+		}
+		decoded = append(decoded, img)
+	}
+	pal := color.Palette(palette.Plan9)
+	disposal := byte(gif.DisposalNone)
+	if transparent {
+		pal = make(color.Palette, 256)
+		copy(pal[:255], palette.Plan9[:255])
+		pal[255] = color.RGBA{}
+		disposal = gif.DisposalBackground
+	}
+	rect := image.Rect(0, 0, canvas.X, canvas.Y)
+	anim := gif.GIF{
+		Image:     make([]*image.Paletted, len(decoded)),
+		Delay:     make([]int, len(decoded)),
+		Disposal:  make([]byte, len(decoded)),
+		LoopCount: 0,
+		Config:    image.Config{ColorModel: pal, Width: canvas.X, Height: canvas.Y},
+	}
+	for i, img := range decoded {
+		p := image.NewPaletted(rect, pal)
+		if transparent {
+			opaquePal := pal[:255]
+			draw.FloydSteinberg.Draw(p, rect, img, img.Bounds().Min)
+			bounds := img.Bounds()
+			for y := 0; y < canvas.Y; y++ {
+				for x := 0; x < canvas.X; x++ {
+					_, _, _, a := img.At(bounds.Min.X+x, bounds.Min.Y+y).RGBA()
+					if a < 0x8000 {
+						p.SetColorIndex(x, y, 255)
+					} else if p.ColorIndexAt(x, y) == 255 {
+						p.SetColorIndex(x, y, uint8(opaquePal.Index(img.At(bounds.Min.X+x, bounds.Min.Y+y))))
+					}
+				}
+			}
+		} else {
+			draw.FloydSteinberg.Draw(p, rect, img, img.Bounds().Min)
+		}
+		anim.Image[i] = p
+		if len(decoded) > 1 {
+			anim.Delay[i] = delayCS
+			anim.Disposal[i] = disposal
+		}
+	}
+	var buf bytes.Buffer
+	if err := gif.EncodeAll(&buf, &anim); err != nil {
+		return aistudio.Blob{}, image.Point{}, fmt.Errorf("encode animated gif: %w", err)
+	}
+	return aistudio.Blob{MIME: "image/gif", Data: buf.Bytes()}, canvas, nil
+}
+
+func imageHasTransparency(img image.Image) bool {
+	if opaque, ok := img.(interface{ Opaque() bool }); ok {
+		return !opaque.Opaque()
+	}
+	b := img.Bounds()
+	for y := b.Min.Y; y < b.Max.Y; y++ {
+		for x := b.Min.X; x < b.Max.X; x++ {
+			if _, _, _, a := img.At(x, y).RGBA(); a < 0xffff {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func openAIImageFormatName(mimeType string) string {
+	if strings.EqualFold(mimeType, "image/svg+xml") {
+		return "svg"
+	}
+	return strings.TrimPrefix(mimeType, "image/")
 }
 
 // openAIImageUsage 合计上游用量为 OpenAI 图片用量，输入与输出的图片与文本 token 取上游按模态细分的 IMAGE 与 TEXT 计数
@@ -427,7 +652,16 @@ func openAIImageUsage(usages ...*aistudio.Usage) map[string]any {
 
 // fitImage 把图片居中裁切缩放为 size 并编码为 mimeType，返回实际尺寸；size 为零或图片任一边小于 size 时保持原尺寸，不放大
 func fitImage(media aistudio.Blob, size image.Point, mimeType string, compression int) (aistudio.Blob, image.Point, error) {
-	config, _, err := image.DecodeConfig(bytes.NewReader(media.Data))
+	raw := media.Bytes()
+	var (
+		config image.Config
+		err    error
+	)
+	if libwebp.IsWebP(raw) {
+		config, err = libwebp.DecodeConfigBytes(raw)
+	} else {
+		config, _, err = image.DecodeConfig(bytes.NewReader(raw))
+	}
 	if err != nil {
 		return media, image.Point{}, fmt.Errorf("decode %s output: %w", media.MIME, err)
 	}
@@ -436,7 +670,7 @@ func fitImage(media aistudio.Blob, size image.Point, mimeType string, compressio
 	if !resize && media.MIME == mimeType && (mimeType == "image/png" || compression == 100) {
 		return media, bounds, nil
 	}
-	decoded, err := decodeImage(media.Data)
+	decoded, err := decodeImage(raw)
 	if err != nil {
 		return media, image.Point{}, fmt.Errorf("decode %s output: %w", media.MIME, err)
 	}
@@ -450,10 +684,13 @@ func fitImage(media aistudio.Blob, size image.Point, mimeType string, compressio
 	return aistudio.Blob{MIME: mimeType, Data: encoded}, decoded.Bounds().Size(), nil
 }
 
-// decodeImage 以 imagecodec/jpeg 解码 JPEG，其余格式经 image.Decode 解码
+// decodeImage 以 imagecodec/jpeg 解码 JPEG、libwebp 解码 WebP，其余格式经 image.Decode 解码
 func decodeImage(data []byte) (image.Image, error) {
 	if bytes.HasPrefix(data, []byte("\xff\xd8")) {
 		return jpegdecode.Decode(data)
+	}
+	if libwebp.IsWebP(data) {
+		return libwebp.DecodeBytes(data)
 	}
 	decoded, _, err := image.Decode(bytes.NewReader(data))
 	return decoded, err
@@ -474,7 +711,7 @@ func coverImage(source image.Image, size image.Point) image.Image {
 	return imagecodec.Scale(source, crop, size)
 }
 
-// encodeImage 把图片编码为 PNG、JPEG 或有损 WebP，quality 为 JPEG 与 WebP 质量，YCbCr 图片的 PNG 为 8 位 RGB
+// encodeImage 将图片编码为 PNG、JPEG 或 WebP；quality 用于 JPEG/WebP，YCbCr 转 PNG 前先转为 RGBA
 func encodeImage(img image.Image, mimeType string, quality int) ([]byte, error) {
 	var encoded bytes.Buffer
 	var err error
@@ -631,7 +868,6 @@ func streamSpeech(w http.ResponseWriter, r *http.Request, events <-chan aistudio
 	}})
 }
 
-// speechFormatError 在生成前拒绝 OpenAI Speech 未定义的 response_format
 func speechFormatError(format string) error {
 	if _, ok := audioContentTypes[format]; ok || format == "wav" || format == "pcm" {
 		return nil
@@ -639,16 +875,40 @@ func speechFormatError(format string) error {
 	return fmt.Errorf("response_format must be mp3, opus, aac, flac, wav or pcm")
 }
 
-// convertImage 把图片转码为 mimeType，已是该编码时原样返回
-func convertImage(media aistudio.Blob, mimeType string) (aistudio.Blob, error) {
-	if strings.HasPrefix(media.MIME, mimeType) {
-		return media, nil
-	}
-	converted, _, err := fitImage(media, image.Point{}, mimeType, jpeg.DefaultQuality)
-	return converted, err
+// outputImageFormat 是响应层要求的图片输出格式与压缩率，Compression 为 nil 表示默认质量
+type outputImageFormat struct {
+	MIME        string
+	Compression *int
 }
 
-// audioEvent 表示事件是内联音频
+// convertImageEvent 按目标格式与压缩率转换非 SVG 图片事件，原生编码已一致且未指定压缩率时原样返回
+func convertImageEvent(event aistudio.Event, format outputImageFormat) (aistudio.Event, error) {
+	media := event.InlineData
+	if event.Kind != aistudio.EventMedia || media == nil || !strings.HasPrefix(media.MIME, "image/") || strings.EqualFold(media.MIME, "image/svg+xml") {
+		return event, nil
+	}
+	target := format.MIME
+	if target == "" {
+		if format.Compression == nil || (!strings.HasPrefix(media.MIME, "image/jpeg") && !strings.HasPrefix(media.MIME, "image/webp")) {
+			return event, nil
+		}
+		target = media.MIME
+	}
+	if strings.HasPrefix(media.MIME, target) && (format.Compression == nil || target == "image/png") {
+		return event, nil
+	}
+	quality := jpeg.DefaultQuality
+	if format.Compression != nil {
+		quality = *format.Compression
+	}
+	converted, _, err := fitImage(*media, image.Point{}, target, quality)
+	if err != nil {
+		return event, err
+	}
+	event.InlineData = &converted
+	return event, nil
+}
+
 func audioEvent(event aistudio.Event) bool {
 	return event.Kind == aistudio.EventMedia && event.InlineData != nil && strings.HasPrefix(event.InlineData.MIME, "audio/")
 }
@@ -672,7 +932,7 @@ func joinedAudio(values []aistudio.Blob) (aistudio.Blob, error) {
 		if joined.MIME != media.MIME {
 			return aistudio.Blob{}, fmt.Errorf("AI Studio returned multiple audio formats")
 		}
-		joined.Data = append(joined.Data, media.Data...)
+		joined.Data = append(joined.Data, media.Bytes()...)
 	}
 	if len(joined.Data) == 0 {
 		return aistudio.Blob{}, fmt.Errorf("AI Studio did not return audio")
@@ -687,11 +947,11 @@ func encodeSpeechResponse(media aistudio.Blob, format string) ([]byte, string, e
 	}
 	switch {
 	case format == "wav" && (baseType == "audio/wav" || baseType == "audio/x-wav"):
-		return media.Data, "audio/wav", nil
+		return media.Bytes(), "audio/wav", nil
 	case format == "mp3" && baseType == "audio/mpeg":
-		return media.Data, "audio/mpeg", nil
+		return media.Bytes(), "audio/mpeg", nil
 	case format == "pcm" && baseType != "audio/wav" && baseType != "audio/x-wav" && baseType != "audio/mpeg":
-		return media.Data, media.MIME, nil
+		return media.Bytes(), media.MIME, nil
 	}
 	audio, err := mediaPCM(media)
 	if err != nil {
@@ -707,6 +967,7 @@ func encodeSpeechResponse(media aistudio.Blob, format string) ([]byte, string, e
 	return data, audioContentTypes[format], err
 }
 
+// pcmWAV 为 16 位小端 PCM 数据封装标准 44 字节 RIFF WAVE 头（音频格式 1、位深 16）
 func pcmWAV(pcm []byte, sampleRate int, channels int) []byte {
 	buffer := bytes.NewBuffer(make([]byte, 0, 44+len(pcm)))
 	buffer.WriteString("RIFF")
@@ -727,7 +988,7 @@ func pcmWAV(pcm []byte, sampleRate int, channels int) []byte {
 
 // wavPCM 提取 RIFF WAVE 的 PCM16 数据并保留采样率与声道
 func wavPCM(media aistudio.Blob) (aistudio.Blob, error) {
-	data := media.Data
+	data := media.Bytes()
 	if len(data) < 12 || string(data[:4]) != "RIFF" || string(data[8:12]) != "WAVE" {
 		return aistudio.Blob{}, fmt.Errorf("AI Studio returned invalid WAV audio")
 	}
@@ -764,22 +1025,20 @@ func wavPCM(media aistudio.Blob) (aistudio.Blob, error) {
 	return aistudio.Blob{MIME: fmt.Sprintf("audio/l16;rate=%d;channels=%d", rate, channels), Data: pcm}, nil
 }
 
-// jsonSlice 在局部解码时零拷贝引用父 JSON 字节片段，避免大附件被重复拷贝
+// jsonSlice 在反序列化时直接切片引用输入 JSON 缓冲，调用方不得修改底层字节
 type jsonSlice []byte
 
-// UnmarshalJSON 直接记录输入切片，不分配新缓冲
 func (slice *jsonSlice) UnmarshalJSON(data []byte) error {
 	*slice = data
 	return nil
 }
 
-// hasValue 返回字段是否包含非空且非 null 的 JSON 值
 func (slice jsonSlice) hasValue() bool {
 	trimmed := bytes.TrimSpace(slice)
 	return len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null"))
 }
 
-// hasString 返回字段是否包含非空 JSON 字符串；非字符串值返回 true 交由后续解码报类型错误
+// hasString 判断字段是否含非空字符串；非字符串值也返回 true，留给后续解码报类型错误
 func (slice jsonSlice) hasString() bool {
 	trimmed := bytes.TrimSpace(slice)
 	return len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) && !bytes.Equal(trimmed, []byte(`""`))
@@ -801,7 +1060,7 @@ func (slice jsonSlice) stringBytes() ([]byte, error) {
 	return []byte(value), nil
 }
 
-// decodeBase64Bytes 根据字母表和填充形式直接从字节切片解码 Base64 与 Data URL，不产生字符串副本
+// decodeBase64Bytes 解码标准/URL Base64（支持有/无填充与 Data URL 前缀），标准 4 字节对齐输入优先走 base64simd
 func decodeBase64Bytes(raw []byte) ([]byte, error) {
 	raw = bytes.TrimSpace(raw)
 	if bytes.HasPrefix(raw, []byte("data:")) {
@@ -809,8 +1068,21 @@ func decodeBase64Bytes(raw []byte) ([]byte, error) {
 			raw = raw[idx+1:]
 		}
 	}
-	encoding := base64.StdEncoding
+	if len(raw) == 0 {
+		return []byte{}, nil
+	}
+	isURL := false
 	if index := bytes.IndexAny(raw, "+/-_"); index >= 0 && (raw[index] == '-' || raw[index] == '_') {
+		isURL = true
+	}
+	if !isURL && len(raw)&3 == 0 {
+		dst := make([]byte, base64simd.DecodedLen(len(raw)))
+		if n, err := base64simd.Decode(dst, raw); err == nil {
+			return dst[:n], nil
+		}
+	}
+	encoding := base64.StdEncoding
+	if isURL {
 		encoding = base64.URLEncoding
 	}
 	if !bytes.HasSuffix(raw, []byte("=")) {
@@ -824,43 +1096,96 @@ func decodeBase64Bytes(raw []byte) ([]byte, error) {
 	return dst[:n], nil
 }
 
-// decodeBase64Flexible 根据字母表和填充形式解码 Base64 与 Data URL
 func decodeBase64Flexible(s string) ([]byte, error) {
-	return decodeBase64Bytes([]byte(s))
+	if len(s) == 0 {
+		return []byte{}, nil
+	}
+	return decodeBase64Bytes(unsafe.Slice(unsafe.StringData(s), len(s)))
 }
 
-// normalizeImagePayload 将 GIF 首帧按逻辑画布转换为 PNG 图片
+// lazyBlobThreshold 是启用惰性 Base64 解码的最小 Base64 字节数（64 KiB，约 48 KiB 原始数据）
+const lazyBlobThreshold = 64 * 1024
+
+// decodePreValidatedBlob 封装已通过 base64simd.Validate 校验的标准 Base64 负载
+// 仅解码前 684 字节（513 字节原文）识别 MIME；无需本地转码时延迟解码，否则全量解码并转码
+func decodePreValidatedBlob(mime, displayName string, raw []byte) (*aistudio.Blob, error) {
+	headB64Len := min(len(raw)&^3, 684)
+	var head [516]byte
+	n, _ := base64simd.Decode(head[:], raw[:headB64Len])
+	sample := head[:n]
+	resolved := attachmentMIME(mime, displayName, sample)
+	if !needsImageTranscode(resolved, sample) {
+		return aistudio.NewLazyBlob(resolved, raw), nil
+	}
+	dst := make([]byte, base64simd.DecodedLen(len(raw)))
+	dn, _ := base64simd.Decode(dst, raw)
+	mimeType, normalized := normalizeImagePayload(resolved, dst[:dn])
+	if len(normalized) == dn && mimeType == resolved {
+		return aistudio.NewBlobWithBase64(mimeType, normalized, raw), nil
+	}
+	return aistudio.NewBlob(mimeType, normalized), nil
+}
+
+// decodeInlineBlob 解析内联 Base64 或 Data URL 附件并规范化图片负载
+// 超过 lazyBlobThreshold 且通过标准 Base64 校验时走延迟解码快路径，需本地转码的图片仍全量解码
+func decodeInlineBlob(mime, displayName string, raw []byte) (*aistudio.Blob, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if bytes.HasPrefix(trimmed, []byte("data:")) {
+		if idx := bytes.IndexByte(trimmed, ','); idx != -1 {
+			trimmed = trimmed[idx+1:]
+		}
+	}
+	if len(trimmed) > lazyBlobThreshold && base64simd.Validate(trimmed) {
+		return decodePreValidatedBlob(mime, displayName, trimmed)
+	}
+	data, err := decodeBase64Bytes(trimmed)
+	if err != nil {
+		return nil, err
+	}
+	resolved := attachmentMIME(mime, displayName, data)
+	mimeType, normalized := normalizeImagePayload(resolved, data)
+	if len(normalized) == len(data) && mimeType == resolved && len(trimmed) > 0 && base64simd.Validate(trimmed) {
+		return aistudio.NewBlobWithBase64(mimeType, normalized, trimmed), nil
+	}
+	return aistudio.NewBlob(mimeType, normalized), nil
+}
+
+// normalizeImagePayload 规范化上游 GenerateContent 不直接接受的图片负载
+// GIF 首帧按逻辑画布原尺寸画在白底上转为质量 92 的 JPEG（与官网一致），其余不接受格式转为 PNG 或提取内嵌 JPEG 预览
 func normalizeImagePayload(mimeType string, data []byte) (string, []byte) {
-	lowerMIME := strings.ToLower(strings.TrimSpace(mimeType))
+	lowerMIME := canonicalImageMIME(mimeType)
 	if lowerMIME == "image/gif" || (len(data) >= 3 && string(data[:3]) == "GIF") {
 		if frame, config, ok := decodeGIFFrame(data); ok {
-			canvas := image.NewNRGBA(image.Rect(0, 0, config.Width, config.Height))
-			transparent := false
-			for _, entry := range frame.Palette {
-				_, _, _, alpha := entry.RGBA()
-				transparent = transparent || alpha == 0
-			}
-			// GIF 背景色来自全局色表，透明首帧保留透明画布
-			if palette, ok := config.ColorModel.(color.Palette); ok && !transparent && int(data[11]) < len(palette) {
-				draw.Draw(canvas, canvas.Bounds(), image.NewUniform(palette[data[11]]), image.Point{}, draw.Src)
-			}
-			draw.Draw(canvas, frame.Bounds(), frame, frame.Bounds().Min, draw.Over)
-			var buf bytes.Buffer
-			if err := png.Encode(&buf, canvas); err == nil {
-				return "image/png", buf.Bytes()
+			if encoded, err := gifJPEG(frame, config); err == nil {
+				return "image/jpeg", encoded
 			}
 		}
 	}
-	return mimeType, data
+	if convertedMIME, converted, ok := transcodeExtraImage(lowerMIME, data); ok {
+		return convertedMIME, converted
+	}
+	return lowerMIME, data
 }
 
-// decodeGIFFrame 解码 GIF 的首帧与逻辑画布配置
+// gifJPEG 将首帧按逻辑画布原尺寸画在白底上，编码为质量 92 的 JPEG
+func gifJPEG(frame *image.Paletted, config image.Config) ([]byte, error) {
+	canvas := image.NewRGBA(image.Rect(0, 0, config.Width, config.Height))
+	draw.Draw(canvas, canvas.Bounds(), image.White, image.Point{}, draw.Src)
+	draw.Draw(canvas, frame.Bounds(), frame, frame.Bounds().Min, draw.Over)
+	var buf bytes.Buffer
+	if err := jpeg.Encode(&buf, canvas, &jpeg.Options{Quality: 92}); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+// decodeGIFFrame 解码 GIF 的首帧与逻辑画布配置，画布尺寸超出 maxDecodedImagePixels 上限时返回 false
 func decodeGIFFrame(data []byte) (*image.Paletted, image.Config, bool) {
-	img, err := gif.Decode(bytes.NewReader(data))
-	if err != nil {
+	config, err := gif.DecodeConfig(bytes.NewReader(data))
+	if err != nil || !validImageDimensions(config.Width, config.Height) {
 		return nil, image.Config{}, false
 	}
-	config, err := gif.DecodeConfig(bytes.NewReader(data))
+	img, err := gif.Decode(bytes.NewReader(data))
 	if err != nil {
 		return nil, image.Config{}, false
 	}

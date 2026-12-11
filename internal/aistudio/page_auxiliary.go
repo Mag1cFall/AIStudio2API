@@ -20,6 +20,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Mag1cFall/AIStudio2API/internal/base64simd"
 	"github.com/Mag1cFall/AIStudio2API/internal/camoufoxnative"
 )
 
@@ -42,16 +43,28 @@ const (
 	feedbackScript = "https://www.gstatic.com/feedback/js/help/prod/service/lazy.min.js"
 	// peopleBatchURL 是页面经 gapi 读取账户头像的批量请求地址，后接 boundary
 	peopleBatchURL = "https://people-pa.clients6.google.com/batch?%24ct=multipart%2Fmixed%3B%20boundary%3D"
-	// lockupImage 是页面框架左上角的产品标志
-	lockupImage = "https://www.gstatic.com/images/branding/productlogos/makersuite/lockup_dark.svg"
+	// lockupImage 与 lockupDarkImage 是页面框架左上角的浅色与深色产品标志（官网按账户主题与 prefers-color-scheme 选择）
+	lockupImage     = "https://www.gstatic.com/aistudio/icons/ai_studio_lockup.svg"
+	lockupDarkImage = "https://www.gstatic.com/aistudio/icons/ai_studio_lockup_dark.svg"
 	// googleLogoImage 是新对话页主体中的 Google 标志
 	googleLogoImage = "https://www.gstatic.com/images/branding/productlogos/googleg/v6/24px.svg"
-	// imageAccept 是 Firefox 158 图片请求的 Accept
+	// imageAccept 是 Firefox 159 图片请求的 Accept
 	imageAccept = "image/avif,image/jxl,image/webp,image/png,image/svg+xml,image/*;q=0.8,*/*;q=0.5"
-	// fontAccept 是 Firefox 158 字体请求的 Accept
+	// fontAccept 是 Firefox 159 字体请求的 Accept
 	fontAccept = "application/font-woff2;q=1.0,application/font-woff;q=0.9,*/*;q=0.8"
 	// pageStorageFile 是账户目录下保存 SpiderMonkey 页面写入的 localStorage 项的文件
 	pageStorageFile = "spidermonkey-storage.json"
+	// userPreferenceStorageKey 是官网页面保存用户偏好（含上次所选对话模型）的 localStorage 项
+	userPreferenceStorageKey = "aiStudioUserPreference"
+	// xapTourStorageKey 与 xapTourExpireStorageKey 是官网页面引导组件每次载入写入的 localStorage 项
+	xapTourStorageKey       = "xap-tour"
+	xapTourExpireStorageKey = "xap-tour-expire"
+	// xapTourLifetimeMs 是官网 xap-tour 过期时长（180 天，对应官网 PXb 中的 15552E6）
+	xapTourLifetimeMs = int64(15552_000_000)
+	// windowIDStorageKey 是官网页面写入 sessionStorage 的浏览器窗口 ID 键
+	windowIDStorageKey = "maker_suite_browser_window_id"
+	// tryModelPromoPrefix 是官网对推广模型写入的已关闭推广提示 localStorage 键前缀
+	tryModelPromoPrefix = "dismissed_try_model_promo_"
 )
 
 var (
@@ -152,7 +165,8 @@ func (runtime *goWAARuntime) cookieBarReady() chan struct{} {
 	return runtime.cookieBarDone
 }
 
-// loadPageScripts 在文档子资源载入后按官网页面的时序请求前端主程序随后载入的脚本与配置：预取 api.js、反馈服务脚本与 Cookie 提示条文案（载入后提示条回调载入 GTM），再载入 gapi client 模块，最后经 gapi 读取账户资料并载入头像；失败不影响页面
+// loadPageScripts 在文档子资源载入后按官网时序请求后续脚本与配置，见 aistudio/waa/waa.md「与官网会话的差异」
+// 依次预取 api.js、载入反馈脚本与 Cookie 提示条 2a.json（回调载入 GTM）、载入 gapi client 并拉取账户资料与头像
 func (runtime *goWAARuntime) loadPageScripts(ctx context.Context) {
 	ready := runtime.cookieBarReady()
 	configStarted := false
@@ -230,7 +244,7 @@ func (runtime *goWAARuntime) loadPageScripts(ctx context.Context) {
 	runtime.loadAvatar(ctx)
 }
 
-// loadAvatar 经 gapi 读取账户资料并载入页面右上角的头像，失败不影响页面
+// loadAvatar 经 gapi 读取账户资料并载入页面右上角头像，忽略失败
 func (runtime *goWAARuntime) loadAvatar(ctx context.Context) {
 	photo, err := runtime.loadProfile(ctx)
 	if err != nil || photo == "" {
@@ -316,12 +330,13 @@ func (runtime *goWAARuntime) loadProfile(ctx context.Context) (string, error) {
 	return base + "=s64-cc-" + options, nil
 }
 
-// loadRenderedResources 在页面框架、主体与入门卡片渲染时请求其中的图片与字体：框架为产品标志、Inter 与 Google Symbols，主体为 Inter Tight 与 Google 标志，入门卡片为示例应用的预览图
+// loadRenderedResources 在页面各部分渲染时在后台请求对应图片与字体
+// 框架请求产品标志、Inter 与 Google Symbols；主体请求 Inter Tight 与 Google 标志；入门卡片错峰请求示例预览图
 func (runtime *goWAARuntime) loadRenderedResources(ctx context.Context, document pageDocument, part pageRenderPart, images []string) {
 	var fonts [][2]string
 	switch part {
 	case pageRenderShell:
-		images = append(images, lockupImage)
+		images = append(images, runtime.lockupImageURL())
 		fonts = append(fonts, [2]string{runtime.fontURL(document, "Inter"), "https://" + googleFontsHost + "/"}, [2]string{document.symbolsFont, aiStudioOrigin + "/"})
 	case pageRenderMain:
 		images = append(images, googleLogoImage)
@@ -331,11 +346,29 @@ func (runtime *goWAARuntime) loadRenderedResources(ctx context.Context, document
 	if part == pageRenderCards {
 		priority = "u=5, i"
 	}
-	for _, image := range images {
-		target := image
+	if part == pageRenderCards && len(images) > 1 {
+		ordered := slices.Clone(images)
 		runtime.startBackground(ctx, func(bg context.Context) {
-			_ = runtime.fetchCached(bg, target, subresourceHeaders(target, imageAccept, "image", priority))
+			for index, target := range ordered {
+				if index > 0 {
+					pauseContext(bg, time.Duration(3+rand.IntN(3))*time.Millisecond)
+					if bg.Err() != nil {
+						return
+					}
+				}
+				imageURL := target
+				runtime.startBackground(bg, func(fetchCtx context.Context) {
+					_ = runtime.fetchCached(fetchCtx, imageURL, subresourceHeaders(imageURL, imageAccept, "image", priority))
+				})
+			}
 		})
+	} else {
+		for _, image := range images {
+			target := image
+			runtime.startBackground(ctx, func(bg context.Context) {
+				_ = runtime.fetchCached(bg, target, subresourceHeaders(target, imageAccept, "image", priority))
+			})
+		}
 	}
 	for _, font := range fonts {
 		if font[0] == "" {
@@ -368,14 +401,42 @@ func (runtime *goWAARuntime) fontURL(document pageDocument, family string) strin
 	return ""
 }
 
-// pageStorage 是 SpiderMonkey 页面写入、随账户保存的 localStorage 项
-type pageStorage struct {
-	mu    sync.Mutex
-	path  string
-	items map[string]string
+// lockupImageURL 按官网页面主题偏好与账户 prefers-color-scheme 返回左上角产品标志地址
+func (runtime *goWAARuntime) lockupImageURL() string {
+	theme := ""
+	if runtime.storage != nil {
+		var pref struct {
+			Theme string `json:"theme"`
+		}
+		if json.Unmarshal([]byte(runtime.storage.snapshot()[userPreferenceStorageKey]), &pref) == nil {
+			theme = strings.ToLower(strings.TrimSpace(pref.Theme))
+		}
+	}
+	switch theme {
+	case "dark":
+		return lockupDarkImage
+	case "light":
+		return lockupImage
+	default:
+		if strings.EqualFold(strings.TrimSpace(runtime.profile.ColorScheme), "dark") {
+			return lockupDarkImage
+		}
+		return lockupImage
+	}
 }
 
-// pageStorageRegistry 按规范化后的存储路径在同账户多个页面间共享同一 *pageStorage 实例，防止并发页面与重载互相覆盖彼此写入的键
+// pageStorage 是 SpiderMonkey 页面写入并落盘的 localStorage 项
+// mu 保护 items、dirty、writing 与 done；writeLoop 在锁外执行原子写盘
+type pageStorage struct {
+	mu      sync.Mutex
+	path    string
+	items   map[string]string
+	dirty   bool
+	writing bool
+	done    chan struct{}
+}
+
+// pageStorageRegistry 按规范化后的存储路径在同账户多个页面间共享同一 *pageStorage 实例（受 pageStorageRegistryMu 保护）
 var (
 	pageStorageRegistryMu sync.Mutex
 	pageStorageRegistry   = map[string]*pageStorage{}
@@ -410,16 +471,355 @@ func (storage *pageStorage) snapshot() map[string]string {
 	return maps.Clone(storage.items)
 }
 
-// set 写入一项并保存到已有账户目录，目录已删除时不重建
-func (storage *pageStorage) set(name, value string) error {
+// updateAsync 持 mu 执行 mutate 合并更新，有变更时触发后台串行落盘，返回更新后的浅拷贝
+func (storage *pageStorage) updateAsync(mutate func(items map[string]string) bool) map[string]string {
 	storage.mu.Lock()
-	defer storage.mu.Unlock()
-	storage.items[name] = value
-	data, err := json.Marshal(storage.items)
-	if err != nil {
-		return err
+	changed := mutate(storage.items)
+	snap := maps.Clone(storage.items)
+	if changed && storage.path != "" {
+		storage.dirty = true
+		if !storage.writing {
+			storage.writing = true
+			storage.done = make(chan struct{})
+			go storage.writeLoop()
+		}
 	}
-	return atomicWriteExistingDirFile(storage.path, data, 0o600)
+	storage.mu.Unlock()
+	return snap
+}
+
+func (storage *pageStorage) writeLoop() {
+	for {
+		storage.mu.Lock()
+		if !storage.dirty {
+			storage.writing = false
+			close(storage.done)
+			storage.mu.Unlock()
+			return
+		}
+		storage.dirty = false
+		data, err := json.Marshal(storage.items)
+		storage.mu.Unlock()
+		if err == nil {
+			_ = atomicWriteExistingDirFile(storage.path, data, 0o600)
+		}
+	}
+}
+
+// flush 等待在途的后台落盘完成
+func (storage *pageStorage) flush() {
+	if storage == nil {
+		return
+	}
+	for {
+		storage.mu.Lock()
+		if !storage.writing {
+			storage.mu.Unlock()
+			return
+		}
+		done := storage.done
+		storage.mu.Unlock()
+		<-done
+	}
+}
+
+// fullModelName 返回带 models/ 前缀的模型名，空串返回空串
+func fullModelName(model string) string {
+	model = strings.TrimSpace(model)
+	if model == "" {
+		return ""
+	}
+	return "models/" + strings.TrimPrefix(model, "models/")
+}
+
+// defaultUserPreference 返回官网新对话页临时对话模式（_.Uz）的默认用户偏好字段
+func defaultUserPreference(defaultModel string) map[string]any {
+	pref := map[string]any{
+		"isAdvancedOpen":                        false,
+		"isSafetySettingsOpen":                  false,
+		"areToolsOpen":                          true,
+		"autocompleteEnabled":                   true,
+		"autosaveEnabled":                       false,
+		"hasShownDrivePermissionDialog":         false,
+		"hasDismissedDrivePermissionNudge":      false,
+		"drawingColor":                          nil,
+		"pinnedApplets":                         []any{},
+		"lastUsedCloudRunDeploymentProjectId":   "",
+		"hasSeenImageGenerationOnboarding":      false,
+		"hasCompletedBuildTour":                 false,
+		"hasSeenArenaTabSwitchHint":             false,
+		"hasSeenShareConfirmationDialog":        false,
+		"designModeVersion":                     "focus_mode",
+		"enterKeyBehavior":                      2,
+		"theme":                                 "system",
+		"chatLayout":                            "bubble",
+		"bidiOutputFormat":                      3,
+		"codeAssistantMode":                     "DEFAULT",
+		"codeAssistantModel":                    "default",
+		"codeAssistantNotifications":            "default",
+		"codeAssistantShowSuggestions":          true,
+		"codeAssistantShowThoughtsAfterTurn":    false,
+		"codeAssistantThinkingLevel":            "high",
+		"isSystemInstructionsOpen":              true,
+		"appletCustomSystemInstructions":        "",
+		"getCodeLanguage":                       "Python",
+		"getCodeHistoryToggle":                  false,
+		"hasAcceptedContributorPromoDialog":     false,
+		"enableSearchAsATool":                   true,
+		"selectedSystemInstructionsConfigName":  nil,
+		"selectedFramework":                     0,
+		"thinkingBudgetsByModel":                map[string]any{},
+		"lastVisitedRouteToRedirectTo":          "prompts/new_chat",
+		"buildDevModeEnabled":                   false,
+		"buildMobileDevModeEnabled":             false,
+		"buildMobileShowStatusBar":              false,
+		"buildShowModelAndThinkingOnStartPage":  false,
+		"onboardingIntents":                     []any{},
+		"audioDevice":                           "default",
+		"dismissedPublishZeroStateApplets":      []any{},
+		"monacoEditorTextWrap":                  false,
+		"monacoEditorFontLigatures":             true,
+		"monacoEditorMinimap":                   false,
+		"monacoEditorFolding":                   false,
+		"monacoEditorLineNumbers":               true,
+		"monacoEditorStickyScrollEnabled":       true,
+		"monacoEditorGuidesIndentation":         true,
+	}
+	if defaultModel != "" {
+		full := fullModelName(defaultModel)
+		pref["promptModel"] = full
+		pref["_promptModelOverride"] = full
+	}
+	return pref
+}
+
+// syncUserPreference 按官网 dGb 与临时对话页逻辑合并 aiStudioUserPreference 与默认模型开关 45863024
+// 返回编码后的 JSON 与选出的 promptModel（models/<ID>）
+func syncUserPreference(raw string, defaultModel string) (string, string) {
+	defaultFull := fullModelName(defaultModel)
+	existing := map[string]any{}
+	if strings.TrimSpace(raw) != "" {
+		_ = json.Unmarshal([]byte(raw), &existing)
+	}
+	merged := defaultUserPreference(defaultFull)
+	for key, value := range existing {
+		merged[key] = value
+	}
+	override, _ := existing["_promptModelOverride"].(string)
+	savedPrompt, _ := existing["promptModel"].(string)
+	promptModel := fullModelName(savedPrompt)
+	if defaultFull != "" {
+		if fullModelName(override) != defaultFull || promptModel == "" {
+			promptModel = defaultFull
+		}
+		merged["_promptModelOverride"] = defaultFull
+	}
+	if promptModel != "" {
+		merged["promptModel"] = promptModel
+	}
+	merged["autosaveEnabled"] = false
+	merged["lastVisitedRouteToRedirectTo"] = "prompts/new_chat"
+	encoded, err := json.Marshal(merged)
+	if err != nil {
+		return raw, promptModel
+	}
+	return string(encoded), promptModel
+}
+
+// withPromptModel 更新 aiStudioUserPreference 中的 promptModel，保留已有 _promptModelOverride 与其余字段
+func withPromptModel(raw string, model string) string {
+	full := fullModelName(model)
+	if full == "" {
+		return raw
+	}
+	existing := map[string]any{}
+	if strings.TrimSpace(raw) != "" {
+		_ = json.Unmarshal([]byte(raw), &existing)
+	}
+	merged := defaultUserPreference("")
+	for key, value := range existing {
+		merged[key] = value
+	}
+	merged["promptModel"] = full
+	merged["autosaveEnabled"] = false
+	merged["lastVisitedRouteToRedirectTo"] = "prompts/new_chat"
+	encoded, err := json.Marshal(merged)
+	if err != nil {
+		return raw
+	}
+	return string(encoded)
+}
+
+// updatePickedModelPreference 按官网模型选择器选中 model 后的规则更新 aiStudioUserPreference
+// 写入 promptModel、lastSelectedModelCategory 与 _promptModelOverride
+func updatePickedModelPreference(raw string, model string, defaultModel string, featured bool) string {
+	defaultFull := fullModelName(defaultModel)
+	modelFull := fullModelName(model)
+	existing := map[string]any{}
+	if strings.TrimSpace(raw) != "" {
+		_ = json.Unmarshal([]byte(raw), &existing)
+	}
+	merged := defaultUserPreference(defaultFull)
+	for key, value := range existing {
+		merged[key] = value
+	}
+	if modelFull != "" {
+		merged["promptModel"] = modelFull
+	}
+	if featured {
+		merged["lastSelectedModelCategory"] = featuredTab
+	} else {
+		merged["lastSelectedModelCategory"] = "All"
+	}
+	if defaultFull != "" {
+		merged["_promptModelOverride"] = defaultFull
+	}
+	merged["autosaveEnabled"] = false
+	merged["lastVisitedRouteToRedirectTo"] = "prompts/new_chat"
+	encoded, err := json.Marshal(merged)
+	if err != nil {
+		return raw
+	}
+	return string(encoded)
+}
+
+// syncXapTourStorage 按官网 RXb 构造逻辑维护 xap-tour 与 xap-tour-expire（有效期 180 天）
+func syncXapTourStorage(storage map[string]string, now time.Time) (string, string) {
+	tour := storage[xapTourStorageKey]
+	if expireRaw := strings.TrimSpace(storage[xapTourExpireStorageKey]); expireRaw != "" {
+		if expireMs, err := strconv.ParseInt(expireRaw, 10, 64); err == nil && expireMs < now.UnixMilli() {
+			tour = ""
+		}
+	}
+	return tour, strconv.FormatInt(now.UnixMilli()+xapTourLifetimeMs, 10)
+}
+
+// parseActiveModelPromos 从 ListPromos 响应提取未过期的 /prompts/new_chat?model=<ID> 推广模型短名集合
+// 0-based 字段 promo[12][0] 为过期 Unix 秒数，promo[4][1] 为目标路由列表
+func parseActiveModelPromos(body []byte, now time.Time) map[string]bool {
+	var root []json.RawMessage
+	if json.Unmarshal(body, &root) != nil || len(root) == 0 {
+		return nil
+	}
+	var promos [][]json.RawMessage
+	if json.Unmarshal(root[0], &promos) != nil {
+		return nil
+	}
+	active := map[string]bool{}
+	for _, promo := range promos {
+		if len(promo) < 5 {
+			continue
+		}
+		if len(promo) > 12 && !isJSONNull(promo[12]) {
+			var expire []string
+			if json.Unmarshal(promo[12], &expire) == nil && len(expire) > 0 {
+				if sec, err := strconv.ParseInt(expire[0], 10, 64); err == nil && sec <= now.Unix() {
+					continue
+				}
+			}
+		}
+		var target []json.RawMessage
+		if json.Unmarshal(promo[4], &target) != nil || len(target) < 2 {
+			continue
+		}
+		var routes []string
+		if json.Unmarshal(target[1], &routes) != nil {
+			continue
+		}
+		for _, route := range routes {
+			const prefix = "prompts/new_chat?model="
+			if modelID, ok := strings.CutPrefix(route, prefix); ok {
+				if cut := strings.IndexByte(modelID, '&'); cut >= 0 {
+					modelID = modelID[:cut]
+				}
+				if modelID != "" {
+					active[modelID] = true
+				}
+			}
+		}
+	}
+	return active
+}
+
+// syncLocalStorageToVM 将多项 localStorage 更新同步到当前活跃 VM（短暂持 vmMu，不得在持 vmMu 时调用）
+func (runtime *goWAARuntime) syncLocalStorageToVM(ctx context.Context, entries map[string]string) {
+	runtime.vmMu.Lock()
+	vm := runtime.vm
+	runtime.vmMu.Unlock()
+	if vm == nil {
+		return
+	}
+	for name, value := range entries {
+		_ = vm.SetLocalStorage(ctx, name, value)
+	}
+}
+
+// persistPickedModel 在模型选择器点击后更新 aiStudioUserPreference 与推广关闭标记
+// 通过后台任务异步调用 syncLocalStorageToVM（调用方持有 vmMu，不能同步重入）
+func (runtime *goWAARuntime) persistPickedModel(ctx context.Context, model string, featured bool) {
+	if runtime.storage == nil || model == "" {
+		return
+	}
+	defaultModel := runtime.pageFlags.defaultModel
+	shortID := strings.TrimPrefix(strings.TrimSpace(model), "models/")
+	isPromo := shortID != "" && runtime.isPromoModel(shortID)
+	entries := map[string]string{}
+	runtime.storage.updateAsync(func(items map[string]string) bool {
+		updated := updatePickedModelPreference(items[userPreferenceStorageKey], model, defaultModel, featured)
+		changed := items[userPreferenceStorageKey] != updated
+		items[userPreferenceStorageKey] = updated
+		entries[userPreferenceStorageKey] = updated
+		if isPromo {
+			promoKey := tryModelPromoPrefix + shortID
+			if items[promoKey] != "true" {
+				items[promoKey] = "true"
+				changed = true
+			}
+			entries[promoKey] = "true"
+		}
+		return changed
+	})
+	runtime.startBackground(ctx, func(bg context.Context) {
+		if bg.Err() == nil {
+			runtime.syncLocalStorageToVM(bg, entries)
+		}
+	})
+}
+
+// setPromoModels 记录 ListPromos 返回的未过期推广模型集合，若当前页面模型在集合中则同步写入已关闭推广标记
+func (runtime *goWAARuntime) setPromoModels(ctx context.Context, promos map[string]bool) {
+	if len(promos) == 0 {
+		return
+	}
+	runtime.promoMu.Lock()
+	runtime.promoModels = promos
+	runtime.promoMu.Unlock()
+	if runtime.storage == nil || runtime.elements == nil {
+		return
+	}
+	shortID := strings.TrimPrefix(runtime.elements.pageModel(), "models/")
+	if shortID != "" && promos[shortID] {
+		key := tryModelPromoPrefix + shortID
+		wrote := false
+		runtime.storage.updateAsync(func(items map[string]string) bool {
+			if items[key] == "true" {
+				return false
+			}
+			items[key] = "true"
+			wrote = true
+			return true
+		})
+		if wrote {
+			runtime.syncLocalStorageToVM(ctx, map[string]string{key: "true"})
+		}
+	}
+}
+
+// isPromoModel 判断短模型 ID 是否在本页 ListPromos 返回的未过期推广模型中
+func (runtime *goWAARuntime) isPromoModel(shortID string) bool {
+	runtime.promoMu.Lock()
+	defer runtime.promoMu.Unlock()
+	return runtime.promoModels[shortID]
 }
 
 // cookieBarRecord 是 Cookie 提示条在 localStorage 中记录的一次选择
@@ -431,7 +831,8 @@ type cookieBarRecord struct {
 	UUID     string `json:"uuid"`
 }
 
-// dismissOverlays 在页面启动完成后与 Camoufox 后端一样关闭启动弹层：Google AI 方案账户尚未看过欢迎对话框时点击 Continue，等本次启动的 2a.json 结束后若需要显示 Cookie 提示条且尚未记录选择则点击 No thanks；失败不影响页面也不写入用户日志
+// dismissOverlays 在页面启动完成后关闭启动弹层，见 aistudio/waa/waa.md「与官网会话的差异」
+// Google AI 方案账户未看过欢迎框时发 UpdateUserPreferences；2a.json 就绪且需显示提示条时发拒绝记录
 func (runtime *goWAARuntime) dismissOverlays(ctx context.Context) {
 	if !closedBefore(ctx, runtime.startupDone) {
 		return
@@ -459,11 +860,11 @@ func (runtime *goWAARuntime) requestGDPProfile(ctx context.Context, apiKey strin
 
 // gdpProfile 是 GetGdpProfileAndBenefits 响应中决定导航栏额度入口的字段
 type gdpProfile struct {
-	// member 为第 1 字段：账户已加入 Google Developer Program
+	// member 对应 0-based 下标 0（field 1）：账户已加入 Google Developer Program
 	member bool
-	// offers 为第 2 字段的条数：可兑换的额度
+	// offers 对应 0-based 下标 1（field 2）的条数：可兑换的额度
 	offers int
-	// claimable 为第 4 字段有值：可领取的每月额度
+	// claimable 对应 0-based 下标 3（field 4）非空：可领取的每月额度
 	claimable bool
 }
 
@@ -489,7 +890,8 @@ func parseGDPProfile(body []byte) (gdpProfile, error) {
 // billingTargetingFeature 是官网以 EvaluateTargeting 查询结算账号时的固定功能字段
 const billingTargetingFeature = `[2,[2,3,4]]`
 
-// loadGDPCredits 按官网导航栏处理 Google Developer Program 权益响应：已加入且有可兑换额度、或未加入但可领取额度时读取结算账号，再以 EvaluateTargeting 查询各结算账号
+// loadGDPCredits 按官网导航栏规则处理 Google Developer Program 权益响应
+// 已加入且有可兑换额度、或开启 gdpClaim 且未加入但可领取时查 ListBillingAccounts，再按开关查 EvaluateTargeting
 func (runtime *goWAARuntime) loadGDPCredits(ctx context.Context, apiKey string, visitID string, extension string, body []byte) {
 	profile, err := parseGDPProfile(body)
 	if err != nil {
@@ -511,7 +913,8 @@ func (runtime *goWAARuntime) loadGDPCredits(ctx context.Context, apiKey string, 
 	}
 }
 
-// billingTargetingBody 按 ListBillingAccounts 响应中结算账号的顺序返回 EvaluateTargeting 正文，账号名去掉 billingAccounts/ 前缀；没有结算账号时为空
+// billingTargetingBody 按 ListBillingAccounts 响应顺序构造 EvaluateTargeting 正文
+// 账号名去掉 billingAccounts/ 前缀，无结算账号时返回空串
 func billingTargetingBody(accounts []byte) string {
 	var response []json.RawMessage
 	if json.Unmarshal(accounts, &response) != nil || len(response) == 0 {
@@ -535,7 +938,7 @@ func billingTargetingBody(accounts []byte) string {
 	return `[null,` + string(encoded) + `,` + billingTargetingFeature + `]`
 }
 
-// mediaDisclaimer 是 UserPreferences 中首次上传素材确认的字段序号与 field mask 名称
+// mediaDisclaimer 是 UserPreferences 中首次上传素材确认的 0-based 下标（field 2）与 field mask 名称
 var mediaDisclaimer = bidiDisclaimer{index: 1, mask: "uploading_media_disclaimer_ack"}
 
 // pageTokenLifetime 是页面载入时取得的 Drive access token 在上传附件时仍沿用的时长
@@ -556,7 +959,9 @@ func pauseContext(ctx context.Context, duration time.Duration) {
 	}
 }
 
-// requestStartup 按 offsets 在 pageStarted 之后分组发出 pageStartupRPCs，同组请求同时发出；GetUserPreferences 返回后关闭 preferencesReady，GenerateAccessToken 返回后关闭 tokenReady，全部返回后关闭 startupDone
+// requestStartup 按 offsets 在 pageStarted 后分组并发发出 pageStartupRPCs
+// GetUserPreferences 返回后关闭 preferencesReady，GenerateAccessToken 返回后关闭 tokenReady
+// 全部启动请求结束后关闭 startupDone
 func (runtime *goWAARuntime) requestStartup(ctx context.Context, apiKey string, visitID string, pageStarted time.Time, offsets [5]time.Duration) {
 	runtime.startupDone, runtime.preferencesReady, runtime.tokenReady = make(chan struct{}), make(chan struct{}), make(chan struct{})
 	started := runtime.startBackground(ctx, func(bg context.Context) {
@@ -579,6 +984,10 @@ func (runtime *goWAARuntime) requestStartup(ctx context.Context, apiKey string, 
 							runtime.tokenAt = time.Now()
 						}
 						close(runtime.tokenReady)
+					case index == 2 && position == 1:
+						if len(body) > 0 {
+							runtime.setPromoModels(bg, parseActiveModelPromos(body, time.Now()))
+						}
 					}
 				})
 			}
@@ -608,17 +1017,16 @@ func (runtime *goWAARuntime) driveDenied(ctx context.Context) bool {
 	return closedBefore(ctx, runtime.tokenReady) && runtime.accessToken == ""
 }
 
-// acknowledgedMedia 判断 GetUserPreferences 响应中账户已确认首次上传素材提示（第 2 字段不为空）
+// acknowledgedMedia 判断 GetUserPreferences 响应中是否已确认首次上传素材提示（0-based 下标 1 非空）
 func acknowledgedMedia(preferences []byte) bool {
 	var fields []json.RawMessage
 	return json.Unmarshal(preferences, &fields) == nil && len(fields) > mediaDisclaimer.index && !isJSONNull(fields[mediaDisclaimer.index])
 }
 
-// beforeUpload 在服务上传附件前记录官网插入文件的界面操作，返回页面载入时取得的 access token
-// 这组操作整组排进页面此前的空闲区间，放不下时这次不做也不等待，步数计入下一次取 proof 的跳过步数
-// rerun 为真且本页面点过 Run 时不记录这组操作
-// 先等 GenerateAccessToken 与（记录这组操作时）GetUserPreferences 返回，ctx 先结束时返回空
-// access token 没有或超过 pageTokenLifetime 时为空
+// beforeUpload 在上传附件前记录官网插入文件的界面操作，返回页面载入时取得的 access token
+// 整组操作排入此前空闲区间，放不下时跳过并将步数计入 skippedInserts
+// rerun 为真且本页面点过 Run 时跳过界面操作；需等待 GenerateAccessToken（及记录操作时的 GetUserPreferences）返回
+// ctx 先结束、无令牌或令牌超过 pageTokenLifetime 时返回空串
 func (runtime *goWAARuntime) beforeUpload(ctx context.Context, rerun bool) string {
 	if !closedBefore(ctx, runtime.tokenReady) {
 		return ""
@@ -660,7 +1068,7 @@ func (runtime *goWAARuntime) pageToken() string {
 	return runtime.accessToken
 }
 
-// acknowledgeMedia 像官网点击首次上传素材提示的确认一样以 Priority u=0 发出确认时刻为 confirmed 的 UpdateUserPreferences，不等响应
+// acknowledgeMedia 在后台以 Priority u=0 发出确认时刻为 confirmed 的 UpdateUserPreferences
 func (runtime *goWAARuntime) acknowledgeMedia(ctx context.Context, confirmed time.Time) {
 	headers, err := runtime.rpcHeaders(runtime.headers.Get("x-goog-api-key"))
 	if err != nil {
@@ -677,7 +1085,8 @@ func (runtime *goWAARuntime) acknowledgeMedia(ctx context.Context, confirmed tim
 	})
 }
 
-// uploaded 在服务上传完附件后像官网输入框显示附件一样立即经 drive.count 由页面为每个附件同时发出只含该文件的 CountTokens，不等响应；按官网实测仅对非图片 Drive 文件记录以供发送后读取缩略图（本地图片在前端已有本地预览，官网不调 Drive files.get）
+// uploaded 在附件上传后立即经 drive.count 为各附件并发发出单文件 CountTokens，见 aistudio/waa/waa.md「与官网会话的差异」
+// 仅对非 image/* Drive 文件登记到 attachedFiles 供发送后读缩略图；图片文件登记到 elements 供回答占位曝光 VE
 func (runtime *goWAARuntime) uploaded(ctx context.Context, files []FileRef, drive pageDrive) {
 	model := runtime.elements.pageModel()
 	for _, file := range files {
@@ -691,20 +1100,106 @@ func (runtime *goWAARuntime) uploaded(ctx context.Context, files []FileRef, driv
 	}
 }
 
-// inlined 在页面没有 Drive 令牌、附件内联时像官网输入框显示附件一样立即经 count 由页面为每个附件同时发出只含该文件内联数据的 CountTokens，不等响应；rerun 为真且本页面点过 Run 时附件已在对话中，不发
+// marshalInlineCountBody 单次预分配构造内联附件伴随 CountTokens 的请求正文，与 json.Marshal 逐字节一致
+func marshalInlineCountBody(model string, file inlineFile) []byte {
+	modelJSON, _ := json.Marshal(model)
+	mimeJSON, _ := json.Marshal(file.blob.MIME)
+	nameJSON, _ := json.Marshal(file.name)
+	rawB64 := file.blob.RawBase64()
+	var rawData []byte
+	b64Len := len(rawB64)
+	if b64Len == 0 {
+		rawData = file.blob.Bytes()
+		b64Len = base64.StdEncoding.EncodedLen(len(rawData))
+	}
+	// [model,null,[model,[[[[null,null,[mime,"<b64>",null,null,null,name]]],"user"]]]]
+	buf := make([]byte, 0, 2*len(modelJSON)+len(mimeJSON)+len(nameJSON)+b64Len+48)
+	buf = append(buf, '[')
+	buf = append(buf, modelJSON...)
+	buf = append(buf, `,null,[`...)
+	buf = append(buf, modelJSON...)
+	buf = append(buf, `,[[[[null,null,[`...)
+	buf = append(buf, mimeJSON...)
+	buf = append(buf, `,"`...)
+	if len(rawB64) > 0 {
+		buf = append(buf, rawB64...)
+	} else if len(rawData) > 0 {
+		start := len(buf)
+		buf = buf[:start+b64Len]
+		base64simd.Encode(buf[start:], rawData)
+	}
+	buf = append(buf, `",null,null,null,`...)
+	buf = append(buf, nameJSON...)
+	buf = append(buf, `]]],"user"]]]]`...)
+	return buf
+}
+
+// marshalInlineCountParts 返回内联附件 CountTokens 的零拷贝分段正文；已编码 Base64 不足 4096 字节时返回 nil
+func marshalInlineCountParts(model string, file inlineFile) [][]byte {
+	rawB64 := file.blob.RawBase64()
+	if len(rawB64) < 4096 {
+		return nil
+	}
+	modelJSON, _ := json.Marshal(model)
+	mimeJSON, _ := json.Marshal(file.blob.MIME)
+	nameJSON, _ := json.Marshal(file.name)
+	prefix := make([]byte, 0, 2*len(modelJSON)+len(mimeJSON)+32)
+	prefix = append(prefix, '[')
+	prefix = append(prefix, modelJSON...)
+	prefix = append(prefix, `,null,[`...)
+	prefix = append(prefix, modelJSON...)
+	prefix = append(prefix, `,[[[[null,null,[`...)
+	prefix = append(prefix, mimeJSON...)
+	prefix = append(prefix, `,"`...)
+	suffix := make([]byte, 0, len(nameJSON)+32)
+	suffix = append(suffix, `",null,null,null,`...)
+	suffix = append(suffix, nameJSON...)
+	suffix = append(suffix, `]]],"user"]]]]`...)
+	return [][]byte{prefix, rawB64, suffix}
+}
+
+// inlined 在附件内联时经 count 为每个附件并发发出只含该文件内联数据的 CountTokens
+// rerun 为真且本页面点过 Run 时附件已在对话中，跳过发送
 func (runtime *goWAARuntime) inlined(ctx context.Context, rerun bool, files []inlineFile, count func(context.Context, []byte) ([]byte, error)) {
+	runtime.inlinedWith(ctx, rerun, files, count, nil)
+}
+
+// inlinedWith 与 inlined 相同；提供 countParts 且附件达分段阈值（4096 字节）时按分段零拷贝发送
+func (runtime *goWAARuntime) inlinedWith(ctx context.Context, rerun bool, files []inlineFile, count func(context.Context, []byte) ([]byte, error), countParts func(context.Context, [][]byte) ([]byte, error)) {
 	if rerun && !runtime.pointer.Clicked().IsZero() {
 		return
 	}
 	model := runtime.elements.pageModel()
 	for _, file := range files {
-		data := []any{file.blob.MIME, base64.StdEncoding.EncodeToString(file.blob.Data), nil, nil, nil, file.name}
-		body, _ := json.Marshal([]any{model, nil, []any{model, []any{[]any{[]any{[]any{nil, nil, data}}, "user"}}}})
-		runtime.countChip(ctx, body, count)
+		file := file
+		counted := runtime.elements.chipCounting()
+		started := runtime.startBackground(ctx, func(bg context.Context) {
+			tokens := 0
+			var response []byte
+			var err error
+			if countParts != nil {
+				if parts := marshalInlineCountParts(model, file); len(parts) > 0 {
+					response, err = countParts(bg, parts)
+				} else {
+					response, err = count(bg, marshalInlineCountBody(model, file))
+				}
+			} else {
+				response, err = count(bg, marshalInlineCountBody(model, file))
+			}
+			if err == nil {
+				usage, _ := ParseTokenCount(bytes.NewReader(response))
+				tokens = int(usage.InputTokens)
+			}
+			counted(tokens)
+		})
+		if !started {
+			counted(0)
+		}
 	}
 }
 
-// countChip 在后台经 count 发出输入框中一个附件的 CountTokens，官网附件统计 token 期间 Run 照常可点，请求结束不取消它，页面关闭时取消，统计出的 token 数计入带这个附件的回答结束
+// countChip 在后台经 count 发出输入框单个附件的 CountTokens，仅随页面关闭取消
+// 统计出的 token 数回填至 pageElements，计入带该附件的回答结束事件
 func (runtime *goWAARuntime) countChip(ctx context.Context, body []byte, count func(context.Context, []byte) ([]byte, error)) {
 	counted := runtime.elements.chipCounting()
 	started := runtime.startBackground(ctx, func(bg context.Context) {
@@ -720,9 +1215,19 @@ func (runtime *goWAARuntime) countChip(ctx context.Context, body []byte, count f
 	}
 }
 
-// readAttached 在页面发出 GenerateContent 后像对话中新一轮显示附件一样，0.7–0.9 秒后经上传时记下的 pageDrive 读取最后一个 user 轮次中输入框里的各附件
+// readAttached 在发出 GenerateContent 后 [700, 900) ms 经上传时登记的 pageDrive 读取末个 user 轮的非图片 Drive 附件
 func (runtime *goWAARuntime) readAttached(ctx context.Context, body []byte) {
-	for _, id := range camoufoxnative.GenerateFiles(body) {
+	runtime.readAttachedMeta(ctx, body, nil)
+}
+
+func (runtime *goWAARuntime) readAttachedMeta(ctx context.Context, body []byte, meta *GenerateBodyMeta) {
+	var ids []string
+	if meta != nil {
+		ids = meta.LastUserFileIDs
+	} else {
+		ids = camoufoxnative.GenerateFiles(body)
+	}
+	for _, id := range ids {
 		if drive, ok := runtime.attachedFiles.LoadAndDelete(id); ok {
 			fileID := id
 			target := drive.(pageDrive)
@@ -733,7 +1238,7 @@ func (runtime *goWAARuntime) readAttached(ctx context.Context, body []byte) {
 	}
 }
 
-// welcomeSeen 判断 GetUserPreferences 响应的第 12 字段（已看过 Google AI 方案欢迎对话框）为真
+// welcomeSeen 判断 GetUserPreferences 响应 0-based 下标 11（field 12，欢迎对话框已看标记）是否为 1 或 true
 func welcomeSeen(preferences []byte) bool {
 	var fields []json.RawMessage
 	if json.Unmarshal(preferences, &fields) != nil || len(fields) < 12 {
@@ -743,7 +1248,8 @@ func welcomeSeen(preferences []byte) bool {
 	return value == "1" || value == "true"
 }
 
-// rejectCookieBar 在账户页面尚未记录 Cookie 提示条选择且当前地区需要显示提示条时发出 CreateAuditRecord 并把拒绝记录写入账户目录，下次载入的页面读到该记录，每个账户一次
+// rejectCookieBar 在未记录提示条选择且当前地区需要显示时发出 CreateAuditRecord
+// 随后将拒绝记录写入 pageStorage 并同步至活跃 VM，每个账户仅执行一次
 func (runtime *goWAARuntime) rejectCookieBar(ctx context.Context) error {
 	if _, ok := runtime.profile.LocalStorage[cookieBarStorageKey]; ok {
 		return nil
@@ -774,19 +1280,25 @@ func (runtime *goWAARuntime) rejectCookieBar(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if err := runtime.storage.set(cookieBarStorageKey, string(encoded)); err != nil {
-		return err
-	}
+	cookieBarValue := string(encoded)
+	runtime.storage.updateAsync(func(items map[string]string) bool {
+		if items[cookieBarStorageKey] == cookieBarValue {
+			return false
+		}
+		items[cookieBarStorageKey] = cookieBarValue
+		return true
+	})
 	runtime.vmMu.Lock()
 	vm := runtime.vm
 	runtime.vmMu.Unlock()
 	if vm != nil {
-		_ = vm.SetLocalStorage(ctx, cookieBarStorageKey, string(encoded))
+		_ = vm.SetLocalStorage(ctx, cookieBarStorageKey, cookieBarValue)
 	}
 	return nil
 }
 
-// auditRecordBody 返回 Cookie 提示条拒绝选择的审计记录：base64 编码的 protobuf，含选择、提示条文案与站点名、记录 UUID
+// auditRecordBody 编码 Cookie 提示条拒绝选择的审计记录（Base64 protobuf）
+// 字段布局：field 2 拒绝选择（535/87/1/1=2），field 3 提示条正文与站点名（969/60），field 4/5 为记录 UUID（19/1）
 func auditRecordBody(text string, record cookieBarRecord) string {
 	field := func(number int, value []byte) []byte {
 		out := appendVarint(nil, uint64(number<<3|2))

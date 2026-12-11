@@ -17,9 +17,12 @@ import (
 )
 
 const (
+	// defaultRotateInterval 为轮换页或响应未返回有效间隔时的默认轮换周期（600 秒）
 	defaultRotateInterval = 600 * time.Second
-	minRotateInterval     = 60 * time.Second
-	maxBootstrapHops      = 6
+	// minRotateInterval 限制单次轮换的最小间隔（60 秒），低于该值的上游间隔回退为默认值
+	minRotateInterval = 60 * time.Second
+	// maxBootstrapHops 是 ServiceLogin 重定向追踪的最大跳数
+	maxBootstrapHops = 6
 )
 
 // ErrSessionSignedOut 表示 Google 会话或 accounts.google.com 的 LSID 已失效，需重新登录
@@ -83,7 +86,9 @@ func bootstrapStartURL(authUser int) string {
 	return "https://accounts.google.com/ServiceLogin?passive=1209600&continue=" + target + "&followup=" + target + "&ltmpl=aistudio"
 }
 
-// rotateSessionCookies 在 SpiderMonkey runtime 上以该账户自身 Firefox 159 身份与连接池执行一次 RotateCookiesPage -> RotateCookies，请求头集合与顺序对齐真实 Firefox 159 现场
+// rotateSessionCookies 在 SpiderMonkey 上以账户 Firefox 159 身份执行 RotateCookiesPage -> RotateCookies
+// 请求头集合与顺序对齐 Firefox 159 现场；runtime.session.mu 仅保护缓存的 rotateBody，网络请求均在锁外执行
+// 发生非 429 失败时清空 rotateBody，下次重新拉取轮换页
 func (runtime *goWAARuntime) rotateSessionCookies(ctx context.Context) (RotateCookiesResult, error) {
 	var batches []CookieBatch
 	interval := defaultRotateInterval
@@ -190,7 +195,8 @@ func (runtime *goWAARuntime) rotateSessionCookies(ctx context.Context) (RotateCo
 	}, nil
 }
 
-// BootstrapSessionFromLSID 以账户自身的 Firefox 159 身份、传输与代理，仅凭 accounts.google.com 的 LSID 经 ServiceLogin 与 BootstrapSession 重签 .google.com 会话 Cookie
+// BootstrapSessionFromLSID 凭 accounts.google.com LSID 经 ServiceLogin 与 BootstrapSession 重签会话 Cookie
+// 使用账户自身的 Firefox 159 身份、传输与代理（无状态，请求结束关闭临时连接池），最多追踪 maxBootstrapHops 跳
 func BootstrapSessionFromLSID(ctx context.Context, state StorageState, options camoufoxnative.Options) (BootstrapResult, error) {
 	now := time.Now()
 	if !state.HasLSID(now) {
@@ -317,6 +323,7 @@ func ApplyBootstrapResult(state *StorageState, result BootstrapResult, now time.
 }
 
 // parseRotatePageInit 解析 RotateCookiesPage 的 init(会话值, og_pid, 字段 3, 字段 4, 间隔秒数)
+// 编码为 POST 正文数组 [og_pid, 会话值, 字段 3, 字段 4]（0 置 null 并裁剪尾部 null，至少保留前 2 槽），间隔单位为秒
 func parseRotatePageInit(body []byte) (string, time.Duration, bool) {
 	match := rotateInitPattern.FindSubmatch(body)
 	if match == nil {
@@ -345,7 +352,7 @@ func parseRotatePageInit(body []byte) (string, time.Duration, bool) {
 	return string(encoded), interval, true
 }
 
-// parseRotateInterval 解析 RotateCookies 响应体中的 identity.hfcr 轮换间隔
+// parseRotateInterval 去除 Google XSSI 前缀 ")]}'" 后解析 RotateCookies 响应中的 identity.hfcr 轮换间隔（单位秒，须 > 0）
 func parseRotateInterval(body []byte) (time.Duration, bool) {
 	text := strings.TrimSpace(string(body))
 	text = strings.TrimPrefix(text, ")]}'")

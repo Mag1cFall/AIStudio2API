@@ -40,7 +40,6 @@ func Open(path string, log func(level, message string, attrs ...any)) (*Store, e
 	return &Store{db: db, log: log, index: index}, nil
 }
 
-// readIndex 按保存顺序读出全部节点的 ID 与续接起点
 func readIndex(db *sql.DB) ([]api.StateNode, error) {
 	rows, err := db.Query(`SELECT id, parent FROM nodes ORDER BY seq`)
 	if err != nil {
