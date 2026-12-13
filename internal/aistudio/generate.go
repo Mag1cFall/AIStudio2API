@@ -1190,20 +1190,11 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 			err = &ContentPolicyError{Reason: feedback.Reason, Message: feedback.Message}
 			usage = cmp.Or(usage, feedback.Usage)
 		}
-		// trailing 记录首轮已输出函数调用后出现的尾部错误或内容策略终态，此时按正常完成结束
+		// trailing 记录首轮已有输出后出现的尾部错误或内容策略终态，此时按协议终态完成结束
 		// 回复工具自动续接轮中的错误与内容策略终态走下方流中错误路径返回
 		var trailing error
-		switch {
-		case ctx.Err() != nil:
-		case err != nil && !replyContinued && calledFunction(output):
-			trailing, err = err, nil
-			finish = &Event{Kind: EventFinish, FinishReason: "stop"}
-			if usage == nil {
-				usage = roundUsage
-			}
-		case finish != nil && !replyContinued && contentPolicyFinish(finish.FinishReason) && calledFunction(output):
-			trailing = &ContentPolicyError{Reason: finish.FinishReason, Message: finish.FinishMessage}
-			finish.FinishReason, finish.FinishMessage = "stop", ""
+		if ctx.Err() == nil {
+			finish, usage, trailing, err = settleTrailingFinish(output, replyContinued, finish, usage, roundUsage, err)
 		}
 		var policy *ContentPolicyError
 		switch {
@@ -1262,6 +1253,55 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 // calledFunction 表示本次生成已输出函数调用，上游的函数调用 Part 总是完整到达
 func calledFunction(output Output) bool {
 	return slices.ContainsFunc(output.Parts, func(part Part) bool { return part.FunctionCall != nil })
+}
+
+// hasVisibleOutput 表示本次生成已产出非思考的实质可见内容（不含纯空白文本与仅携带思考签名的 Part）
+func hasVisibleOutput(output Output) bool {
+	return slices.ContainsFunc(output.Parts, func(part Part) bool {
+		if part.Thought {
+			return false
+		}
+		if strings.TrimSpace(part.Text) != "" {
+			return true
+		}
+		part.Text = ""
+		return part.payload()
+	})
+}
+
+// settleTrailingFinish 处理首轮已有输出后出现的内容策略终态或函数调用后的尾部错误
+// 已输出函数调用时按 stop 正常结束；已有实质可见输出且触发内容策略时按 provider_<reason> 保留已生成内容与用量
+func settleTrailingFinish(output Output, replyContinued bool, finish *Event, usage, roundUsage *Usage, err error) (*Event, *Usage, error, error) {
+	if replyContinued {
+		return finish, usage, nil, err
+	}
+	switch {
+	case err != nil && calledFunction(output):
+		if usage == nil {
+			usage = roundUsage
+		}
+		return &Event{Kind: EventFinish, FinishReason: "stop"}, usage, err, nil
+	case finish != nil && contentPolicyFinish(finish.FinishReason) && calledFunction(output):
+		trailing := &ContentPolicyError{Reason: finish.FinishReason, Message: finish.FinishMessage}
+		finish.FinishReason, finish.FinishMessage = "stop", ""
+		return finish, usage, trailing, nil
+	case finish != nil && contentPolicyFinish(finish.FinishReason) && hasVisibleOutput(output):
+		trailing := &ContentPolicyError{Reason: finish.FinishReason, Message: finish.FinishMessage}
+		finish.FinishReason = "provider_" + finish.FinishReason
+		if usage == nil {
+			usage = roundUsage
+		}
+		return finish, usage, trailing, nil
+	case err != nil && hasVisibleOutput(output):
+		var policy *ContentPolicyError
+		if errors.As(err, &policy) {
+			if usage == nil {
+				usage = roundUsage
+			}
+			return &Event{Kind: EventFinish, FinishReason: "provider_" + policy.Reason, FinishMessage: policy.Message}, usage, policy, nil
+		}
+	}
+	return finish, usage, nil, err
 }
 
 // contentPolicyFinish 判断结束原因是否属于内容策略拦截（按 5xx 返回供客户端重试）

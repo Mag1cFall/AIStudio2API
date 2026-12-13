@@ -440,7 +440,7 @@ func ResetAccessLogFirstOutput(ctx context.Context) {
 	}
 }
 
-// SetAccessLogTrailingError 写入函数调用之后上游结束生成的错误，请求仍按正常完成记录
+// SetAccessLogTrailingError 写入已有输出后上游结束生成的错误，请求仍按正常完成记录
 func SetAccessLogTrailingError(ctx context.Context, err error) {
 	if metadata, ok := ctx.Value(accessLogContextKey{}).(*accessLogMetadata); ok {
 		metadata.mu.Lock()

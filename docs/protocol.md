@@ -1053,7 +1053,9 @@ generation config、安全设置、工具与转写配置在选择账户前按各
 
 - HTTP/协议错误形成失败
 - 读取上游响应时连接中断或上游流在完成帧之前结束，报告为上游流中断，管理端请求记录写明已接收帧数
-- 上游以内容策略类原因（safety、recitation、blocklist、prohibited_content、spii 与对应的图片原因）结束或以 `other`、`image_safety` 拦截请求时形成失败：还没有输出时返回 HTTP 502 与各协议的错误对象，已开始流式输出时以流内错误结束，错误消息写明结束原因与上游说明
+- 上游以内容策略类原因（safety、recitation、blocklist、prohibited_content、spii 与对应的图片原因）结束或以 `other`、`image_safety` 拦截请求时：
+  - 还没有实质可见输出时形成失败：返回 HTTP 502 与各协议的错误对象（已写出流式响应头时以流内错误结束），错误消息写明结束原因与上游说明
+  - 已有实质可见输出时按 `provider_<原因>` 终态正常结束（OpenAI Chat 为 `content_filter`，Responses 为 `incomplete/content_filter`，Anthropic 为 `refusal`，Gemini 为对应枚举），保留已生成的正文、思考、媒体与 `usage`；原始策略原因写入服务日志警告与请求记录
 - 上游按输入本身拦截请求时形成输入拒绝：
   - 还没有输出时 Gemini 按官方 API 返回 200、不含候选的 `promptFeedback`（`blockReason`、`blockReasonMessage`、`safetyRatings`）、`usageMetadata` 的输入用量、`modelVersion` 与 `responseId`，流式请求为同一内容的一块
   - Chat 与 Responses 返回 400 `invalid_prompt`，Anthropic 返回 400 `invalid_request_error`

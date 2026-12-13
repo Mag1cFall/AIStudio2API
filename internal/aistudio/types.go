@@ -745,7 +745,7 @@ type Event struct {
 	// FinishFrame 表示事件来自带结束原因的上游帧
 	FinishFrame bool  `json:"finish_frame,omitempty"`
 	Err         error `json:"-"`
-	// TrailingError 是上游在函数调用之后结束生成的错误，结束事件仍按正常完成输出给客户端
+	// TrailingError 是上游在已有输出后结束生成的错误，结束事件仍按协议终态输出给客户端
 	TrailingError error `json:"-"`
 }
 

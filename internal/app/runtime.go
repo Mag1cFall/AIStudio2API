@@ -3992,7 +3992,11 @@ func (service *trackedService) forwardEvents(
 			api.SetAccessLogFinishReason(requestCtx, cmp.Or(trailingFinishReason(event.TrailingError), event.FinishReason))
 			if event.TrailingError != nil {
 				api.SetAccessLogTrailingError(requestCtx, event.TrailingError)
-				service.requests.logRequestProgress(requestID, accountLabel(), "WARN", "函数调用之后上游结束生成", "error", event.TrailingError)
+				msg := "函数调用之后上游结束生成"
+				if strings.HasPrefix(event.FinishReason, "provider_") {
+					msg = "已有输出后上游以内容策略结束生成"
+				}
+				service.requests.logRequestProgress(requestID, accountLabel(), "WARN", msg, "error", event.TrailingError)
 			}
 			state = "completed"
 			terminal = true
