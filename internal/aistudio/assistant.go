@@ -1232,7 +1232,7 @@ func (c *Client) openAssistantAgencyGeneration(ctx context.Context, request Gene
 		PagePrompt: page,
 	}, rpc)
 	if err == nil {
-		response, err = validateRPCResponse(assistantStreamMethod, response)
+		response, err = validateRPCResponse(ctx, assistantStreamMethod, response)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("发送 AI Studio %s: %w", assistantStreamMethod, err)
@@ -1252,7 +1252,7 @@ func (c *Client) openAssistantLegacyGeneration(ctx context.Context, request Gene
 	c.applyAssistantBenefitTier(request.AccountID, rpc.Header)
 	response, err := c.protected.DoProtected(ctx, request, rpc)
 	if err == nil {
-		response, err = validateRPCResponse(assistantOfflineMethod, response)
+		response, err = validateRPCResponse(ctx, assistantOfflineMethod, response)
 	}
 	if err != nil {
 		return assistantGeneration{}, nil, nil, fmt.Errorf("发送 AI Studio %s: %w", assistantOfflineMethod, err)

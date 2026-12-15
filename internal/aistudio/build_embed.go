@@ -179,7 +179,7 @@ func (c *Client) embedBatch(ctx context.Context, transport BuildProtectedTranspo
 	if err != nil {
 		return EmbeddingResult{}, fmt.Errorf("发送 AI Studio %s: %w", buildProxyUnaryMethod, err)
 	}
-	response, err = validateRPCResponse(buildProxyUnaryMethod, response)
+	response, err = validateRPCResponse(ctx, buildProxyUnaryMethod, response)
 	if err != nil {
 		return EmbeddingResult{}, err
 	}

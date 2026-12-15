@@ -91,7 +91,7 @@ func (c *Client) buildCountTokens(ctx context.Context, accountID string, request
 	if err != nil {
 		return TokenCount{}, fmt.Errorf("发送 AI Studio %s: %w", buildProxyUnaryMethod, err)
 	}
-	response, err = validateRPCResponse(buildProxyUnaryMethod, response)
+	response, err = validateRPCResponse(ctx, buildProxyUnaryMethod, response)
 	if err != nil {
 		return TokenCount{}, err
 	}

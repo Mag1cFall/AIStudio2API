@@ -388,7 +388,7 @@ func (refresher *authRuntimeRefresher) do(ctx context.Context, method string, se
 			response, err = send()
 		}
 		if err == nil && authenticationFailed(response) {
-			original, readErr := readAuthenticationFailure(method, response)
+			original, readErr := readAuthenticationFailure(ctx, method, response)
 			if readErr != nil {
 				return nil, readErr
 			}
@@ -924,10 +924,25 @@ func authenticationFailed(response *aistudio.RPCResponse) bool {
 	return response.StatusCode == http.StatusUnauthorized
 }
 
-// readAuthenticationFailure 读取并关闭认证失败响应，返回原始原因
-func readAuthenticationFailure(method string, response *aistudio.RPCResponse) (*aistudio.RPCError, error) {
+// readAuthenticationFailure 读取并关闭认证失败响应，ctx 取消时关闭响应体中断读取
+func readAuthenticationFailure(ctx context.Context, method string, response *aistudio.RPCResponse) (*aistudio.RPCError, error) {
+	var closeOnce sync.Once
+	var closeErr error
+	closeBody := func() error {
+		closeOnce.Do(func() {
+			closeErr = response.Body.Close()
+		})
+		return closeErr
+	}
+	stopClose := context.AfterFunc(ctx, func() {
+		_ = closeBody()
+	})
 	body, readErr := io.ReadAll(response.Body)
-	if err := errors.Join(readErr, response.Body.Close()); err != nil {
+	stopClose()
+	if readErr != nil && ctx.Err() != nil {
+		readErr = ctx.Err()
+	}
+	if err := errors.Join(readErr, closeBody()); err != nil {
 		return nil, &aistudio.ResponseReadError{Err: fmt.Errorf("读取认证失败响应: %w", err)}
 	}
 	return aistudio.DecodeRPCError(method, response.StatusCode, body), nil

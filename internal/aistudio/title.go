@@ -54,7 +54,7 @@ func (c *Client) GenerateTitle(ctx context.Context, accountID string, request Ti
 	if err != nil {
 		return "", fmt.Errorf("发送 AI Studio GenerateTitle: %w", err)
 	}
-	response, err = validateRPCResponse("GenerateTitle", response)
+	response, err = validateRPCResponse(ctx, "GenerateTitle", response)
 	if err != nil {
 		return "", err
 	}

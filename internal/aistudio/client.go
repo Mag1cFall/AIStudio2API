@@ -303,7 +303,7 @@ func (c *Client) send(ctx context.Context, rpc RPCRequest) (*RPCResponse, error)
 	if err != nil {
 		return nil, fmt.Errorf("发送 AI Studio %s: %w", rpc.Method, err)
 	}
-	return validateRPCResponse(rpc.Method, response)
+	return validateRPCResponse(ctx, rpc.Method, response)
 }
 
 func (c *Client) doProtected(ctx context.Context, request GenerateRequest, body []byte, proofAt int) (*RPCResponse, error) {
@@ -321,7 +321,7 @@ func (c *Client) doProtectedParts(ctx context.Context, request GenerateRequest, 
 	if err != nil {
 		return nil, fmt.Errorf("发送 AI Studio GenerateContent: %w", err)
 	}
-	return validateRPCResponse("GenerateContent", response)
+	return validateRPCResponse(ctx, "GenerateContent", response)
 }
 
 func newRPCRequest(method string, accountID string, requestID string, body []byte, streaming bool) RPCRequest {
@@ -351,10 +351,52 @@ func (e *ResponseReadError) Unwrap() error {
 	return e.Err
 }
 
-func validateRPCResponse(method string, response *RPCResponse) (*RPCResponse, error) {
+// contextResponseBody 将响应体绑定到 ctx，ctx 取消时幂等关闭底层响应体并在读取失败时返回 ctx 错误
+type contextResponseBody struct {
+	body      io.ReadCloser
+	ctx       context.Context
+	stop      func() bool
+	closeOnce sync.Once
+	closeErr  error
+}
+
+// bindResponseBody 包装 body，使 ctx 取消时自动关闭底层响应体并唤醒阻塞读取
+func bindResponseBody(ctx context.Context, body io.ReadCloser) io.ReadCloser {
+	wrapped := &contextResponseBody{body: body, ctx: ctx}
+	wrapped.stop = context.AfterFunc(ctx, func() {
+		_ = wrapped.closeBody()
+	})
+	return wrapped
+}
+
+func (b *contextResponseBody) Read(p []byte) (int, error) {
+	n, err := b.body.Read(p)
+	if err == io.EOF {
+		b.stop()
+	} else if err != nil && b.ctx.Err() != nil {
+		return n, b.ctx.Err()
+	}
+	return n, err
+}
+
+func (b *contextResponseBody) Close() error {
+	b.stop()
+	return b.closeBody()
+}
+
+func (b *contextResponseBody) closeBody() error {
+	b.closeOnce.Do(func() {
+		b.closeErr = b.body.Close()
+	})
+	return b.closeErr
+}
+
+// validateRPCResponse 校验上游 RPC 状态与 Content-Type，并将响应体绑定到 ctx 取消生命周期
+func validateRPCResponse(ctx context.Context, method string, response *RPCResponse) (*RPCResponse, error) {
 	if response.StatusCode != http.StatusOK {
-		defer response.Body.Close()
-		raw, readErr := io.ReadAll(response.Body)
+		body := bindResponseBody(ctx, response.Body)
+		defer body.Close()
+		raw, readErr := io.ReadAll(body)
 		if readErr != nil {
 			return nil, &ResponseReadError{Err: fmt.Errorf("读取 AI Studio %s 错误响应: %w", method, readErr)}
 		}
@@ -377,6 +419,7 @@ func validateRPCResponse(method string, response *RPCResponse) (*RPCResponse, er
 		response.Body.Close()
 		return nil, err
 	}
+	response.Body = bindResponseBody(ctx, response.Body)
 	return response, nil
 }
 

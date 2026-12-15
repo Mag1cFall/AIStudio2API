@@ -1083,7 +1083,7 @@ func (c *Client) sendBuildMode(ctx context.Context, request GenerateRequest, ent
 	if err != nil {
 		return nil, nil, fmt.Errorf("发送 AI Studio %s: %w", method, err)
 	}
-	response, err = validateRPCResponse(method, response)
+	response, err = validateRPCResponse(ctx, method, response)
 	if err != nil {
 		return nil, nil, err
 	}

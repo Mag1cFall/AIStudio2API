@@ -116,7 +116,7 @@ func (c *Client) CreateDecision(ctx context.Context, request DecisionRequest) (D
 	if err != nil {
 		return DecisionResult{}, fmt.Errorf("发送 AI Studio CreateDecision: %w", err)
 	}
-	response, err = validateRPCResponse("CreateDecision", response)
+	response, err = validateRPCResponse(ctx, "CreateDecision", response)
 	if err != nil {
 		return DecisionResult{}, err
 	}

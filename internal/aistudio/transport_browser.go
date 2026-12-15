@@ -326,9 +326,10 @@ func (grant preflightGrant) allows(method string, headers []string, now time.Tim
 }
 
 type browserResponseBody struct {
-	body    io.ReadCloser
-	source  *fhttp.Response
-	trailer stdhttp.Header
+	body      io.ReadCloser
+	source    *fhttp.Response
+	trailer   stdhttp.Header
+	trailerMu sync.Mutex
 }
 
 // newBrowserRoundTripper 创建 Firefox 159 网络形状的 HTTP/2 传输，见 aistudio/waa/waa.md「网络形状」
@@ -900,7 +901,7 @@ func (transport *browserRoundTripper) RoundTrip(request *stdhttp.Request) (*stdh
 		ProtoMajor:       response.ProtoMajor,
 		ProtoMinor:       response.ProtoMinor,
 		Header:           standardHeader(response.Header),
-		Body:             &browserResponseBody{body: response.Body, source: response, trailer: responseTrailer},
+		Body:             &browserResponseBody{body: bindResponseBody(request.Context(), response.Body), source: response, trailer: responseTrailer},
 		ContentLength:    response.ContentLength,
 		TransferEncoding: append([]string(nil), response.TransferEncoding...),
 		Close:            response.Close,
@@ -955,6 +956,8 @@ func (body *browserResponseBody) Close() error {
 }
 
 func (body *browserResponseBody) syncTrailer() {
+	body.trailerMu.Lock()
+	defer body.trailerMu.Unlock()
 	clear(body.trailer)
 	for name, values := range body.source.Trailer {
 		body.trailer[name] = append([]string(nil), values...)
@@ -1054,8 +1057,12 @@ func (transport *browserRoundTripper) sendPreflight(ctx context.Context, request
 	if err != nil {
 		return fmt.Errorf("CORS 预检: %w", err)
 	}
-	_, _ = io.ReadAll(response.Body)
-	_ = response.Body.Close()
+	preflightBody := bindResponseBody(ctx, response.Body)
+	_, readErr := io.ReadAll(preflightBody)
+	_ = preflightBody.Close()
+	if readErr != nil && ctx.Err() != nil {
+		return fmt.Errorf("CORS 预检: %w", ctx.Err())
+	}
 	if response.StatusCode < 200 || response.StatusCode > 299 {
 		return fmt.Errorf("CORS 预检返回 HTTP %d", response.StatusCode)
 	}

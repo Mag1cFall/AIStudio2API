@@ -279,7 +279,7 @@ func (c *Client) assistantProtectedRPC(ctx context.Context, accountID string, me
 	rpc.ProofAt = proofAt
 	response, err := transport.DoProtectedApplet(ctx, request, rpc)
 	if err == nil {
-		response, err = validateRPCResponse(method, response)
+		response, err = validateRPCResponse(ctx, method, response)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("发送 AI Studio %s: %w", method, err)

@@ -65,7 +65,7 @@ func (c *Client) GenerateImage(ctx context.Context, request ImageRequest) ([]Gen
 	if err != nil {
 		return nil, fmt.Errorf("发送 AI Studio GenerateImage: %w", err)
 	}
-	response, err = validateRPCResponse("GenerateImage", response)
+	response, err = validateRPCResponse(ctx, "GenerateImage", response)
 	if err != nil {
 		return nil, err
 	}
