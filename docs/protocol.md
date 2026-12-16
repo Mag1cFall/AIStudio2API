@@ -1480,8 +1480,10 @@ Interaction 请求的内容转换：
 
 ```json
 [null, 1, 1, <INTERACTION>, "<WAA_PROOF>", 1]
-["<INTERACTION_ID>", 1, null, null, "<WAA_PROOF>", 1, "models/<MODEL_OR_AGENT>"]
+["<INTERACTION_ID>", 1, null, null, "<WAA_PROOF>", 1, "models/<MODEL_OR_AGENT>", 1]
 ```
+
+`GetInteractionStream` 末尾第 8 项为可选的 `used_hosted_project` 标志，仅在 `CreateInteraction` 响应 field 30 为真时发送 `1`，否则省略。
 
 | interaction 索引 | 内容 |
 | ---: | --- |
@@ -1515,7 +1517,7 @@ field 79 InteractionConfig 的 field 6 给出默认模型的 agent（Antigravity
 
 agent 目标的 step 列表只包含用户内容：历史中的模型轮、服务端工具步骤、代码执行与函数调用不发送，其中的附件也不上传，相邻的用户内容合并为一个 step。公开 Interactions 以 `previous_interaction_id` 续接同一 agent 的后台任务时，索引 16 为该任务的 interaction ID，step 列表只有本次输入，请求固定使用创建该任务的账户。
 
-`CreateInteraction` 响应索引 0 为 interaction ID。`GetInteractionStream` 除事件索引 10 的 content delta 文本（field 1）、媒体（field 2–5）、思考摘要（field 6）与引用（field 10）外，同时解码以下事件与终态：
+`CreateInteraction` 响应索引 0 为 interaction ID，索引 29（field 30）为 `used_hosted_project` 布尔标志；为真时 `GetInteractionStream` 请求在 field 8（索引 7）回传 `1`（否则省略）。`GetInteractionStream` 除事件索引 10 的 content delta 文本（field 1）、媒体（field 2–5）、思考摘要（field 6）与引用（field 10）外，同时解码以下事件与终态：
 
 | 事件 / 字段 | 内容 | 映射 |
 | --- | --- | --- |
@@ -1526,7 +1528,8 @@ agent 目标的 step 列表只包含用户内容：历史中的模型轮、服�
 | 最终 interaction 状态 `6` | `incomplete`（输出长度截断） | 输出用量（若有）与 `max_tokens` 终态 |
 | 最终 interaction 状态 `4` / `5` | `failed`（读取 field 28 错误列表）/ `cancelled` | 502 `RPCError` |
 
-- 调用方在终态前断开时，服务以 `["interactions/<INTERACTION_ID>"]` 发送 `CancelInteraction` 停止上游任务；取消在后台以同一账户发送，调用方释放账户租约后取得请求槽位，期限 1 分钟
+- `GetInteractionStream` 在建连阶段遇 `403` 短竞态（排除确定性拒绝文案，最多重试 3 次）、`5xx` 或 gRPC `14 UNAVAILABLE` / `4 DEADLINE_EXCEEDED`，以及在 HTTP 200 流内首包前遇流尾 gRPC `14 UNAVAILABLE` / `4 DEADLINE_EXCEEDED` 时，按指数退避（默认基准 `1s`、单次上限 `30s`、75%–100% 抖动，最多重试 5 次即 `1s → 2s → 4s → 8s → 16s`）以同一 interaction ID 重签 WAA proof 重连，不重复触发 `CreateInteraction`；云端明确进入终态 `failed` / `cancelled` 时直接结束，不重连也不发送取消
+- 调用方在终态前断开、建流/首包前遇到不可重试非终态错误或重连耗尽时，服务以 `["interactions/<INTERACTION_ID>", <1|null>, "models/<MODEL_OR_AGENT>"]`（按 JSPB 规则省略末尾空项）幂等发送 `CancelInteraction` 停止上游任务；取消在后台以同一账户发送，调用方释放账户租约后取得请求槽位，期限 1 分钟，遇刚创建尚未可见的 `404` / gRPC `5 NOT_FOUND` 在 2 秒窗口内退避重试（`500ms` 起步，上限 `2s`）
 
 ### Build 代理
 
