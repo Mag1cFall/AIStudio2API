@@ -2304,9 +2304,9 @@ export const messages: Record<TranslationKey, string> = {
     'Streaming requests get the full result before streaming it, with heartbeats while waiting and retries on another account on failure',
   'settings.outputContinuationStep': 'Long output per-round limit',
   'settings.outputContinuationStepHelp':
-    'Models that support very long output generate one reply over several rounds. "Same as AI Studio" caps each round at 32768 tokens, matching requests from the AI Studio website; choose "Model per-round limit" when a long function call should finish in one round',
-  'settings.outputContinuationStepOfficial': 'Same as AI Studio',
-  'settings.outputContinuationStepModel': 'Model per-round limit',
+    'Maximum output tokens per round; longer output continues automatically in the next round. AI Studio uses 32768',
+  'settings.outputContinuationStepOfficial': '32768 (same as AI Studio)',
+  'settings.outputContinuationStepPresets': 'Choose a preset',
   'settings.youtubeLinksHelp': 'Send YouTube links in user message text to the model as video',
   'settings.initTimeoutHelp': 'Maximum WAA initialization time per account.',
   'settings.requestTimeoutHelp':

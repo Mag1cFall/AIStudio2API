@@ -2178,9 +2178,9 @@ export const messages = {
     '流式请求先取得完整结果再按流式输出，等待期间发送心跳，生成失败时换账户重试',
   'settings.outputContinuationStep': '长输出每轮上限',
   'settings.outputContinuationStepHelp':
-    '支持超长输出的模型分多轮生成一个回答。与官网相同时每轮最多 32768 个 token，请求与 AI Studio 网页一致；想让长函数调用一轮写完时选模型单轮上限',
-  'settings.outputContinuationStepOfficial': '与官网相同',
-  'settings.outputContinuationStepModel': '模型单轮上限',
+    '每一轮最多输出的 token 数，超过后自动续写下一轮，官网是 32768',
+  'settings.outputContinuationStepOfficial': '32768（与官网相同）',
+  'settings.outputContinuationStepPresets': '选择预设',
   'settings.youtubeLinksHelp': '把用户消息文本中的 YouTube 链接作为视频发送给模型',
   'settings.initTimeoutHelp': '单个账户 WAA 初始化的最长时间。',
   'settings.requestTimeoutHelp':

@@ -672,8 +672,8 @@ func (p *AccountPool) ModelHasCapability(modelID string, capability string) bool
 }
 
 // OutputContinuationRounds 返回请求按自动续写需要的轮数，不需要续写时为 1
-// 每轮累加官网的 32768，modelStep 为真时累加模型目录的 output token limit
-func (p *AccountPool) OutputContinuationRounds(modelID string, maxOutputTokens *int64, modelStep bool) int {
+// 每轮累加 continuationStep 个输出 token，0 时按官网的 32768
+func (p *AccountPool) OutputContinuationRounds(modelID string, maxOutputTokens *int64, continuationStep int64) int {
 	modelID = strings.TrimPrefix(strings.TrimSpace(modelID), "models/")
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -681,8 +681,8 @@ func (p *AccountPool) OutputContinuationRounds(modelID string, maxOutputTokens *
 		for _, model := range account.Models {
 			if modelMatchesID(model, modelID) && model.Capabilities["output_continuation"] && model.OutputTokenLimit > 0 {
 				step := officialContinuationStep
-				if modelStep {
-					step = model.OutputTokenLimit
+				if continuationStep > 0 {
+					step = continuationStep
 				}
 				total := max(model.InputTokenLimit, model.OutputTokenLimit)
 				if maxOutputTokens != nil {

@@ -2184,9 +2184,9 @@ export const messages: Record<TranslationKey, string> = {
     '串流請求先取得完整結果再以串流輸出，等待期間傳送心跳，生成失敗時換帳號重試',
   'settings.outputContinuationStep': '長輸出每輪上限',
   'settings.outputContinuationStepHelp':
-    '支援超長輸出的模型分多輪產生一個回答。與官網相同時每輪最多 32768 個 token，請求與 AI Studio 網頁一致；想讓長函式呼叫一輪寫完時選模型單輪上限',
-  'settings.outputContinuationStepOfficial': '與官網相同',
-  'settings.outputContinuationStepModel': '模型單輪上限',
+    '每一輪最多輸出的 token 數，超過後自動續寫下一輪，官網是 32768',
+  'settings.outputContinuationStepOfficial': '32768（與官網相同）',
+  'settings.outputContinuationStepPresets': '選擇預設值',
   'settings.youtubeLinksHelp': '把使用者訊息文字中的 YouTube 連結作為影片傳送給模型',
   'settings.initTimeoutHelp': '單一帳號 WAA 初始化的最長時間。',
   'settings.requestTimeoutHelp':

@@ -171,8 +171,8 @@ type firstEventPolicy struct {
 //   - 叶子锁：modelsMu（models）、modelRetriesMu（modelRetries）
 //   - 叶子锁：catalogRoundMu（目录轮次与缺失探测）、shortQuotaRefreshMu（短 429 节流）
 type trackedService struct {
-	// continuationStep 表示自动续写每轮用满模型单轮上限，保存设置后立即替换
-	continuationStep atomic.Bool
+	// continuationStep 是自动续写每轮的输出 token 数，保存设置后立即替换
+	continuationStep atomic.Int64
 	// buildNativeNonstream 表示非流式请求优先使用 Build 原生单次调用，保存设置后立即替换
 	buildNativeNonstream atomic.Bool
 	pooled               *aistudio.PooledService
@@ -383,14 +383,14 @@ func (service *trackedService) ApplyHotConfig(cfg config.Config) {
 			StripThoughtSignatures: cfg.StripThoughtSignatures,
 			ContinuationRewrite:    cfg.ContinuationRewrite,
 			ContinuationPrompt:     cfg.ContinuationPrompt,
-			ContinuationModelStep:  cfg.OutputContinuationStep == config.OutputContinuationStepModel,
+			ContinuationStep:       int64(cfg.OutputContinuationStep),
 			FileSharing:            cfg.FileSharing,
 			FileSharingUploads:     cfg.FileSharingUploads,
 			FileSharingVideos:      cfg.FileSharingVideos,
 		})
 	}
 	service.buildNativeNonstream.Store(cfg.BuildNativeNonstream)
-	service.continuationStep.Store(cfg.OutputContinuationStep == config.OutputContinuationStepModel)
+	service.continuationStep.Store(int64(cfg.OutputContinuationStep))
 	if cfg.RequestTimeout > 0 {
 		service.timeout.Store(int64(cfg.RequestTimeout))
 	}
@@ -4048,7 +4048,7 @@ func (service *trackedService) forwardEvents(
 				service.requests.logRequestProgress(requestID, accountLabel(), "WARN", "函数调用之后上游结束生成", "error", event.TrailingError)
 			}
 			if event.OutputStepLimited {
-				service.requests.logRequestProgress(requestID, accountLabel(), "INFO", "回答分多轮生成后达到输出上限；想让长函数调用一轮写完，可在设置中把长输出每轮上限改为模型单轮上限", "model", modelID)
+				service.requests.logRequestProgress(requestID, accountLabel(), "INFO", "回答分多轮生成后达到输出上限；可在设置中调大长输出每轮上限", "model", modelID)
 			}
 			state = "completed"
 			terminal = true

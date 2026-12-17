@@ -28,8 +28,8 @@ type RequestOptions struct {
 	StripThoughtSignatures bool
 	ContinuationRewrite    bool
 	ContinuationPrompt     string
-	// ContinuationModelStep 表示自动续写每轮用满模型目录的 output token limit，否则按官网每轮 32768
-	ContinuationModelStep bool
+	// ContinuationStep 是自动续写每轮的输出 token 数，0 表示按官网每轮 32768
+	ContinuationStep int64
 	// FileSharing 表示允许把上传的文件与生成的视频设为知道链接的任何人可查看
 	FileSharing bool
 	// FileSharingUploads 表示允许分享时，没有指定 share 的上传也分享
@@ -1083,7 +1083,7 @@ func (s *PooledService) Generate(ctx context.Context, request GenerateRequest) (
 		return nil, fmt.Errorf("%w: 请求没有系统提示或对话内容", ErrInvalidArgument)
 	}
 	request.restoreModelTurns = !opts.StripThoughtSignatures
-	request.continuationModelStep = opts.ContinuationModelStep
+	request.continuationStep = opts.ContinuationStep
 	resourceID, err := s.pool.ResourceIDForContents(ctx, request.Contents)
 	if err != nil {
 		return nil, err

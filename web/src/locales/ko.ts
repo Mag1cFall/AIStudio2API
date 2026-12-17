@@ -2274,9 +2274,9 @@ export const messages: Record<TranslationKey, string> = {
     '스트리밍 요청은 전체 결과를 받은 뒤 스트림으로 출력하며, 대기 중 하트비트를 보내고 생성에 실패하면 다른 계정으로 재시도',
   'settings.outputContinuationStep': '긴 출력의 라운드당 상한',
   'settings.outputContinuationStepHelp':
-    '매우 긴 출력을 지원하는 모델은 하나의 답변을 여러 라운드로 나눠 생성합니다. "AI Studio와 동일"은 라운드당 최대 32768토큰으로 AI Studio 공식 웹과 같은 요청을 보냅니다. 긴 함수 호출을 한 라운드에 끝내려면 "모델 라운드당 상한"을 선택하세요',
-  'settings.outputContinuationStepOfficial': 'AI Studio와 동일',
-  'settings.outputContinuationStepModel': '모델 라운드당 상한',
+    '라운드마다 출력할 수 있는 최대 token 수입니다. 넘으면 다음 라운드에서 자동으로 이어서 생성하며, AI Studio는 32768입니다',
+  'settings.outputContinuationStepOfficial': '32768(AI Studio와 동일)',
+  'settings.outputContinuationStepPresets': '미리 설정된 값 선택',
   'settings.youtubeLinksHelp': '사용자 메시지 본문의 YouTube 링크를 동영상으로 모델에 전송',
   'settings.initTimeoutHelp': '계정별 WAA 초기화에 허용하는 최대 시간입니다.',
   'settings.requestTimeoutHelp':

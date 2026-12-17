@@ -449,7 +449,7 @@ Camoufox 运行中与服务的 WebDriver BiDi 连接断开时，服务最多等 
 | `BUILD_CHAT_ACCOUNTS` | 专用于 `-build` 对话模型的账户 | 空 |
 | `NONSTREAM_KEEPALIVE` | 非流式请求保活 | `true` |
 | `FAKE_STREAM` | 假流式输出 | `false` |
-| `OUTPUT_CONTINUATION_STEP` | 长输出每轮上限 | `official` |
+| `OUTPUT_CONTINUATION_STEP` | 长输出每轮上限 | `32768` |
 | `YOUTUBE_LINKS` | YouTube 链接作为视频发送 | `false` |
 | `FILE_SHARING` | 允许分享上传的文件与生成的视频 | `false` |
 | `FILE_SHARING_UPLOADS` | 没有指定 `share` 的上传也分享 | `true` |
@@ -500,7 +500,7 @@ Camoufox 运行中与服务的 WebDriver BiDi 连接断开时，服务最多等 
 - `BUILD_CHAT_ACCOUNTS`：逗号分隔的账户 ID；其中有号池现有的账户且 `BUILD_CHAT_MODELS` 开启时，`-build` 模型的自动选号只在这些账户中进行，其余模型的自动选号排除这些账户，再与 `MODEL_ACCOUNTS`、`API_KEY_ACCOUNTS` 取交集；指定账户与绑定文件的请求、没有模型的操作（文件上传、目录读取）不受此限制；保存后立即生效
 - `NONSTREAM_KEEPALIVE`：非流式请求等待结果期间每 10 秒写出一个换行
 - `FAKE_STREAM`：流式请求按非流式取得完整结果后再以流式输出
-- `OUTPUT_CONTINUATION_STEP`：`official`（每轮 32768，与官网相同）或 `model`（模型目录的 `outputTokenLimit`），规则见 [协议规范](protocol.md)「自动续写」；保存后下一次请求生效
+- `OUTPUT_CONTINUATION_STEP`：每轮最多输出的 token 数，1 到 1048576，默认 32768 与官网相同，规则见 [协议规范](protocol.md)「自动续写」；保存后下一次请求生效
 - `YOUTUBE_LINKS`：用户消息文本中的 YouTube 链接作为视频外部媒体发送
 - `STRIP_THOUGHT_SIGNATURES`：发往上游前去掉对话历史中的思考签名，函数调用带 `skip_thought_signature_validator`；保存后停止再启动生成服务生效
 - `SEARCH_MODEL_ALIASES`：为支持搜索的模型提供 `-search` 型号，使用该型号时启用 Google 搜索；保存后立即作用于新请求

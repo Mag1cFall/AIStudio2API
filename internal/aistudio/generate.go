@@ -173,10 +173,10 @@ func encodeRetrievalConfig(config *RetrievalConfig, timezone string) []any {
 // officialContinuationStep 是官网前端自动续写每轮累加的输出 token 数，依据见 docs/protocol.md「自动续写」
 const officialContinuationStep int64 = 32768
 
-// continuationStep 返回自动续写每轮累加的输出 token 数：设置为用满模型单轮上限时取模型目录的 output token limit，否则按官网
-func continuationStep(request GenerateRequest, defaults GenerationDefaults) int64 {
-	if request.continuationModelStep && defaults.MaxOutputTokens > 0 {
-		return defaults.MaxOutputTokens
+// continuationStep 返回自动续写每轮累加的输出 token 数：设置了长输出每轮上限时取设置值，否则按官网
+func continuationStep(request GenerateRequest, _ GenerationDefaults) int64 {
+	if request.continuationStep > 0 {
+		return request.continuationStep
 	}
 	return officialContinuationStep
 }
@@ -1488,7 +1488,7 @@ func (c *Client) decodePlaygroundRounds(ctx context.Context, request GenerateReq
 			decoder.systemRoleTokens = 1
 		}
 		decoder.continueAtMaxTokens = int64(request.continuationRound+1)*continuationStep(request, defaults) < total
-		stepLimited := request.continuationRound > 0 && continuationStep(request, defaults) < defaults.MaxOutputTokens
+		stepLimited := request.continuationRound > 0
 		forward := emit
 		if previous != nil || stepLimited {
 			forward = func(event Event) error {

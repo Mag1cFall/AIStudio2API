@@ -594,9 +594,9 @@ curl http://127.0.0.1:2048/v1beta/decisions \
 
 | Model ID | 名称 | 类型 | 输入 | 输出 |
 | --- | --- | --- | ---: | ---: |
-| `gemini-4-hydrogen` | Gemini 4 Hydrogen | 文本 | 1048576 | 65536 |
+| `gemini-4-hydrogen` | Gemini 4 Hydrogen | 文本 | 1048576 | 32768 |
 | `gemini-4-carbon` | Gemini 4 Carbon | 文本 | 1048576 | 32768 |
-| `gemini-4-neon` | Gemini 4 Neon | 文本 | 1048576 | 65536 |
+| `gemini-4-neon` | Gemini 4 Neon | 文本 | 1048576 | 32768 |
 | `gemini-3.8-flash` | Gemini 3.8 Flash | 文本 | 1048576 | 65536 |
 | `gemini-3.5-flash-lite` | Gemini 3.5 Flash Lite | 文本 | 1048576 | 65536 |
 | `gemma-4-31b-it` | Gemma 4 31B IT | 文本 | 262144 | 32768 |
@@ -626,7 +626,7 @@ curl http://127.0.0.1:2048/v1beta/decisions \
 `/v1/models` 与 `/v1beta/models` 原样汇总各账户实时上游目录中本服务调用得了的模型；调度按目录明确提供的模型 ID、方法、能力字段和账户当前运行状态选择账户。
 
 - 启用账户的订阅都不满足的模型（如只对 Google AI Ultra 开放的模型）同样列在目录中、不含 `channels`，调用时返回 403 并写明所需订阅
-- Gemini 4 Hydrogen、Carbon、Neon 的输出超过每轮上限时自动续写，各轮输出合并为一个响应，`max_tokens` 最高可设到 1048576，未指定时即取这个值；每轮上限默认与官网相同为 32768，可改为表中的单轮上限，见 [环境变量配置](#环境变量配置) 的 `OUTPUT_CONTINUATION_STEP`
+- Gemini 4 Hydrogen、Carbon、Neon 自动续写，每轮默认 32768、总上限 1048576，每轮上限可在设置里改
 - 模型名可以带思考后缀，例如 `gemini-4-neon(low)`：括号内为 `none`、`minimal`、`low`、`medium`、`high`、`xhigh`、`extra_high`、`max`、`auto` 或思考预算 token 数，后缀优先于请求体中的思考参数
 - 客户端写死的模型名可用 `MODEL_MAPPING` 映射到目录中的模型，例如 `MODEL_MAPPING=claude-haiku-5-5:gemini-3.8-flash`，别名以目标模型的字段列在模型目录中
 
@@ -721,7 +721,7 @@ cp .env.example .env
 | `BUILD_CHAT_ACCOUNTS` | 空 | 专用于 `-build` 对话模型的账户，账户 ID 逗号分隔；`-build` 模型只用这些账户，其余模型不再使用它们；留空时全部账户共用 |
 | `NONSTREAM_KEEPALIVE` | `true` | 非流式请求等待结果超过 10 秒时先返回 200 并定时写出换行保持连接 |
 | `FAKE_STREAM` | `false` | 流式请求先按非流式取得完整结果再按流式格式输出，中途失败时换号重发，等待期间照常发送心跳 |
-| `OUTPUT_CONTINUATION_STEP` | `official` | 自动续写模型每轮的输出上限：`official` 与官网相同（32768），`model` 为模型单轮上限 |
+| `OUTPUT_CONTINUATION_STEP` | `32768` | 自动续写模型每轮最多输出的 token 数，1 到 1048576，默认与官网相同 |
 | `YOUTUBE_LINKS` | `false` | 用户消息文本中的 YouTube 链接作为视频发送给模型，并从文本中移除 |
 | `FILE_SHARING` | `false` | 允许把上传的文件与生成的视频设为“知道链接的任何人可查看” |
 | `FILE_SHARING_UPLOADS` | `true` | `FILE_SHARING=true` 时没有指定 `share` 的上传也分享 |
@@ -753,7 +753,6 @@ cp .env.example .env
 - `ACCOUNT_SWITCH_INTERVAL`：切往冷备账户时先等满间隔再启动 Worker，就绪后直接发送，不重复等待；等待期间客户端断开即结束
 - `MAX_HIGH_DEMAND_SWITCHES`：`shared` 与 `MAX_ACCOUNT_SWITCHES` 共用次数，`0` 为不换号、直接返回 503，正整数为单独计数的最多换号次数
 - `NONSTREAM_KEEPALIVE`：返回 200 后每 10 秒写出一个换行直到写出 JSON 正文，经 Cloudflare 等反向代理时连接不会因长时间无数据断开；此后才出现的错误以协议错误正文返回
-- `OUTPUT_CONTINUATION_STEP`：长函数调用想一轮写完时选 `model`
 - `FILE_SHARING`：分享的文件与视频在结果中带 `drive_link`（Gemini 为 `driveLink`）预览链接；请求以 `share=true/false` 指定单个上传或视频任务是否分享
 - `STRIP_THOUGHT_SIGNATURES`：函数调用带 `skip_thought_signature_validator`；之前各轮的思考内容不随签名发给模型，长对话的输入 token 较少
 - `GENERATE_CONTENT_ACCOUNTS`：Google 已把部分账户的 `gemini-4` 等模型迁到任务接口，官网对这些账户改发 `CreateInteraction` 后台任务，服务默认与官网一致；设置页“运行与通道”标出被迁移的账户，尚未被迁移的账户也可以预先选中

@@ -2343,9 +2343,9 @@ export const messages: Record<TranslationKey, string> = {
     'Les requêtes en streaming diffusent le résultat une fois complet, avec des pulsations pendant l’attente et un autre compte en cas d’échec',
   'settings.outputContinuationStep': 'Limite par tour des réponses longues',
   'settings.outputContinuationStepHelp':
-    'Les modèles qui prennent en charge les sorties très longues génèrent une réponse en plusieurs tours. « Comme AI Studio » limite chaque tour à 32768 jetons, comme les requêtes du site AI Studio ; choisissez « Limite par tour du modèle » pour qu’un long appel de fonction s’écrive en un seul tour',
-  'settings.outputContinuationStepOfficial': 'Comme AI Studio',
-  'settings.outputContinuationStepModel': 'Limite par tour du modèle',
+    'Nombre maximal de tokens de sortie par tour ; au-delà, la réponse se poursuit automatiquement au tour suivant. AI Studio utilise 32768',
+  'settings.outputContinuationStepOfficial': '32768 (comme AI Studio)',
+  'settings.outputContinuationStepPresets': 'Choisir une valeur prédéfinie',
   'settings.youtubeLinksHelp':
     'Les liens YouTube du texte des messages utilisateur sont envoyés au modèle sous forme de vidéo',
   'settings.initTimeoutHelp': 'Durée maximale de l’initialisation WAA d’un compte.',

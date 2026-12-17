@@ -100,7 +100,7 @@ var configFields = []configField{
 	textField("FIRST_EVENT_TIMEOUT", func(c *Config) *string { return &c.FirstEventTimeout }, lowerTrim),
 	boolField("CONTINUATION_REWRITE", func(c *Config) *bool { return &c.ContinuationRewrite }),
 	textField("CONTINUATION_PROMPT", func(c *Config) *string { return &c.ContinuationPrompt }, strings.TrimSpace),
-	textField("OUTPUT_CONTINUATION_STEP", func(c *Config) *string { return &c.OutputContinuationStep }, lowerTrim),
+	intField("OUTPUT_CONTINUATION_STEP", func(c *Config) *int { return &c.OutputContinuationStep }),
 	boolField("REPLY_TOOL", func(c *Config) *bool { return &c.ReplyTool }),
 	textField("USER_MESSAGE_REWRITE", func(c *Config) *string { return &c.UserMessageRewrite }, lowerTrim),
 	boolField("THINKING_GUARD", func(c *Config) *bool { return &c.ThinkingGuard }),
@@ -161,11 +161,8 @@ const MediaOutputInline = "inline"
 // MediaOutputURL 表示生成的媒体保存到本地，Chat 与 Messages 正文以 URL 引用
 const MediaOutputURL = "url"
 
-// OutputContinuationStepOfficial 表示自动续写每轮按官网前端累加 32768 个输出 token
-const OutputContinuationStepOfficial = "official"
-
-// OutputContinuationStepModel 表示自动续写每轮用满模型目录的 output token limit
-const OutputContinuationStepModel = "model"
+// MaxOutputContinuationStep 是长输出每轮上限可设的最大值，等于自动续写模型的输出总上限
+const MaxOutputContinuationStep = 1048576
 
 // UserMessageRewriteOff 表示不改写用户消息文字
 const UserMessageRewriteOff = "off"
@@ -211,7 +208,7 @@ type Config struct {
 	FirstEventTimeout      string
 	ContinuationRewrite    bool
 	ContinuationPrompt     string
-	OutputContinuationStep string
+	OutputContinuationStep int
 	ReplyTool              bool
 	UserMessageRewrite     string
 	ThinkingGuard          bool
@@ -292,7 +289,7 @@ func Default() Config {
 		FirstEventTimeout:      FirstEventTimeoutOff,
 		ContinuationRewrite:    true,
 		ContinuationPrompt:     DefaultContinuationPrompt,
-		OutputContinuationStep: OutputContinuationStepOfficial,
+		OutputContinuationStep: 32768,
 		UserMessageRewrite:     UserMessageRewriteOff,
 		AuthStates:             defaultAuthStates,
 		ListenAddr:             defaultListenAddr,
@@ -550,8 +547,8 @@ var configChecks = []configCheck{
 		return nil
 	}},
 	{[]string{"OUTPUT_CONTINUATION_STEP"}, func(c Config) error {
-		if c.OutputContinuationStep != OutputContinuationStepOfficial && c.OutputContinuationStep != OutputContinuationStepModel {
-			return fmt.Errorf("OUTPUT_CONTINUATION_STEP 必须是 official 或 model")
+		if c.OutputContinuationStep < 1 || c.OutputContinuationStep > MaxOutputContinuationStep {
+			return fmt.Errorf("OUTPUT_CONTINUATION_STEP 必须是 1 到 %d 的整数", MaxOutputContinuationStep)
 		}
 		return nil
 	}},

@@ -459,7 +459,7 @@ export interface ServiceConfig {
   build_native_nonstream: boolean
   nonstream_keepalive: boolean
   fake_stream: boolean
-  output_continuation_step: 'official' | 'model'
+  output_continuation_step: number
   youtube_links: boolean
   // file_sharing 允许把上传的文件与生成的视频设为知道链接的任何人可查看，file_sharing_uploads 与 file_sharing_videos 让没有指定 share 的上传与视频任务也分享
   file_sharing: boolean

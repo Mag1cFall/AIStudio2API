@@ -2339,9 +2339,9 @@ export const messages: Record<TranslationKey, string> = {
     'Streaming-Anfragen streamen erst das fertige Ergebnis, senden beim Warten Heartbeats und wiederholen Fehler mit einem anderen Konto',
   'settings.outputContinuationStep': 'Rundenlimit für lange Ausgaben',
   'settings.outputContinuationStepHelp':
-    'Modelle mit sehr langer Ausgabe erzeugen eine Antwort in mehreren Runden. „Wie AI Studio“ begrenzt jede Runde auf 32768 Tokens, wie die Anfragen der AI-Studio-Website; wählen Sie „Rundenlimit des Modells“, wenn ein langer Funktionsaufruf in einer Runde fertig werden soll',
-  'settings.outputContinuationStepOfficial': 'Wie AI Studio',
-  'settings.outputContinuationStepModel': 'Rundenlimit des Modells',
+    'Maximale Ausgabe-Tokens pro Runde; längere Ausgaben werden automatisch in der nächsten Runde fortgesetzt. AI Studio verwendet 32768',
+  'settings.outputContinuationStepOfficial': '32768 (wie AI Studio)',
+  'settings.outputContinuationStepPresets': 'Voreinstellung wählen',
   'settings.youtubeLinksHelp':
     'YouTube-Links im Text von Nutzernachrichten werden als Video an das Modell gesendet',
   'settings.initTimeoutHelp': 'Maximale Dauer der WAA-Initialisierung pro Konto.',

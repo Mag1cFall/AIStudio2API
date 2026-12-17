@@ -2291,9 +2291,9 @@ export const messages: Record<TranslationKey, string> = {
     'ストリーミング リクエストは完全な結果を取得してからストリームで返す。待機中はハートビートを送り、生成に失敗したら別のアカウントで再試行',
   'settings.outputContinuationStep': '長い出力の 1 ラウンドあたりの上限',
   'settings.outputContinuationStepHelp':
-    '超長出力に対応したモデルは 1 つの回答を複数ラウンドに分けて生成します。「AI Studio と同じ」では 1 ラウンド最大 32768 トークンで、AI Studio 公式サイトと同じリクエストを送ります。長い関数呼び出しを 1 ラウンドで書き切りたいときは「モデルの 1 ラウンド上限」を選びます',
-  'settings.outputContinuationStepOfficial': 'AI Studio と同じ',
-  'settings.outputContinuationStepModel': 'モデルの 1 ラウンド上限',
+    '1 ラウンドで出力できる最大 token 数です。超えると次のラウンドで自動的に続きを生成します。AI Studio は 32768 です',
+  'settings.outputContinuationStepOfficial': '32768（AI Studio と同じ）',
+  'settings.outputContinuationStepPresets': 'プリセットから選ぶ',
   'settings.youtubeLinksHelp': 'ユーザー メッセージ本文の YouTube リンクを動画としてモデルに送信',
   'settings.initTimeoutHelp': 'アカウントごとの WAA 初期化の最大時間。',
   'settings.requestTimeoutHelp':

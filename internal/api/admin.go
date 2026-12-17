@@ -376,7 +376,7 @@ type RuntimeConfig struct {
 	FirstEventTimeout         string               `json:"first_event_timeout"`
 	ContinuationRewrite       bool                 `json:"continuation_rewrite"`
 	ContinuationPrompt        string               `json:"continuation_prompt"`
-	OutputContinuationStep    string               `json:"output_continuation_step"`
+	OutputContinuationStep    int                  `json:"output_continuation_step"`
 	ReplyTool                 bool                 `json:"reply_tool"`
 	UserMessageRewrite        string               `json:"user_message_rewrite"`
 	ThinkingGuard             bool                 `json:"thinking_guard"`

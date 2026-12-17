@@ -406,6 +406,29 @@ const quotaSwitchesMode = computed({
   },
 })
 
+// continuationStepPresets 是长输出每轮上限的预设值，32768 与官网相同
+const continuationStepPresets = [32768, 65536, 128000, 1048576]
+// continuationStepEditing 为真时这一行显示数字输入框，否则显示预设下拉
+const continuationStepEditing = ref(false)
+const continuationStepInput = useTemplateRef<HTMLInputElement>('continuationStepInput')
+// continuationStepOptions 是下拉中的取值：预设，当前值不是预设时另列当前值
+const continuationStepOptions = computed(() =>
+  continuationStepPresets.includes(form.output_continuation_step)
+    ? continuationStepPresets
+    : [...continuationStepPresets, form.output_continuation_step],
+)
+const continuationStepMode = computed({
+  get: () => String(form.output_continuation_step),
+  set: (mode: string) => {
+    if (mode !== 'custom') {
+      form.output_continuation_step = Number(mode)
+      return
+    }
+    continuationStepEditing.value = true
+    void nextTick(() => continuationStepInput.value?.select())
+  },
+})
+
 const highDemandSwitchesMode = computed({
   get: () => (form.max_high_demand_switches === 'shared' ? 'shared' : 'custom'),
   set: (mode: string) => {
@@ -1659,13 +1682,42 @@ async function saveConfig(): Promise<void> {
               :changed="changedFields.has('output_continuation_step')"
               :env="environmentKey('output_continuation_step')"
             >
+              <div v-if="continuationStepEditing" class="flex items-center gap-2">
+                <input
+                  id="setting-output-continuation-step"
+                  ref="continuationStepInput"
+                  v-model.number="form.output_continuation_step"
+                  :class="inputClass"
+                  type="number"
+                  min="1"
+                  max="1048576"
+                  inputmode="numeric"
+                  autocomplete="off"
+                />
+                <button
+                  v-tooltip="t('settings.outputContinuationStepPresets')"
+                  type="button"
+                  :aria-label="t('settings.outputContinuationStepPresets')"
+                  class="shrink-0 rounded p-1 text-gray-500 hover:bg-raised hover:text-white"
+                  @click="continuationStepEditing = false"
+                >
+                  <UiIcon name="chevronDown" :size="14" />
+                </button>
+              </div>
               <UiSelect
+                v-else
                 id="setting-output-continuation-step"
-                v-model="form.output_continuation_step"
+                v-model="continuationStepMode"
                 :class="inputClass"
               >
-                <option value="official">{{ t('settings.outputContinuationStepOfficial') }}</option>
-                <option value="model">{{ t('settings.outputContinuationStepModel') }}</option>
+                <option
+                  v-for="value in continuationStepOptions"
+                  :key="value"
+                  :value="String(value)"
+                >
+                  {{ value === 32768 ? t('settings.outputContinuationStepOfficial') : value }}
+                </option>
+                <option value="custom">{{ t('settings.firstEventHedgeCustom') }}</option>
               </UiSelect>
             </SettingRow>
             <SettingRow

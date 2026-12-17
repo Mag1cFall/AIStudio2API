@@ -594,9 +594,9 @@ The model catalog follows AI Studio updates; clients read the current values fro
 
 | Model ID | Name | Type | Input | Output |
 | --- | --- | --- | ---: | ---: |
-| `gemini-4-hydrogen` | Gemini 4 Hydrogen | Text | 1048576 | 65536 |
+| `gemini-4-hydrogen` | Gemini 4 Hydrogen | Text | 1048576 | 32768 |
 | `gemini-4-carbon` | Gemini 4 Carbon | Text | 1048576 | 32768 |
-| `gemini-4-neon` | Gemini 4 Neon | Text | 1048576 | 65536 |
+| `gemini-4-neon` | Gemini 4 Neon | Text | 1048576 | 32768 |
 | `gemini-3.8-flash` | Gemini 3.8 Flash | Text | 1048576 | 65536 |
 | `gemini-3.5-flash-lite` | Gemini 3.5 Flash Lite | Text | 1048576 | 65536 |
 | `gemma-4-31b-it` | Gemma 4 31B IT | Text | 262144 | 32768 |
@@ -626,7 +626,7 @@ Public endpoints implement `generateContent`, `countTokens`, `embedContent`, `ba
 `/v1/models` and `/v1beta/models` preserve the callable models of the live upstream catalogs across accounts; scheduling uses explicit model ID, method, and capability fields plus current account runtime state.
 
 - Models that no enabled account's subscription covers (such as models open only to Google AI Ultra) are still listed without `channels`, and calls return 403 naming the required subscription
-- Gemini 4 Hydrogen, Carbon, and Neon continue automatically when the output exceeds the per-round limit and return one response; `max_tokens` can be set up to 1048576 and defaults to it when unset; the per-round limit defaults to 32768 like the official site and can be set to the single-round limit in the table with `OUTPUT_CONTINUATION_STEP` in [Environment Variables](#environment-variables)
+- Gemini 4 Hydrogen, Carbon, and Neon continue automatically: 32768 tokens per round by default and 1048576 in total; the per-round limit can be changed in Settings
 - Model names accept a thinking suffix such as `gemini-4-neon(low)`: the value in parentheses is `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `extra_high`, `max`, `auto`, or a thinking budget in tokens, and it overrides thinking parameters in the request body
 - Model names fixed in a client can be mapped to catalog models with `MODEL_MAPPING`, for example `MODEL_MAPPING=claude-haiku-5-5:gemini-3.8-flash`; each alias is listed in the model catalog with the fields of its target
 
@@ -721,7 +721,7 @@ Process environment variables override the same keys in `.env`, and those settin
 | `BUILD_CHAT_ACCOUNTS` | empty | Accounts dedicated to the `-build` chat models, as comma-separated account IDs; `-build` models use only these accounts and other models stop using them; leave empty to share all accounts |
 | `NONSTREAM_KEEPALIVE` | `true` | When a non-streaming request waits longer than 10 seconds, return 200 first and keep the connection open with periodic newlines |
 | `FAKE_STREAM` | `false` | Streaming requests get the full result as a non-streaming generation, retry on another account if it fails midway, then stream it in the protocol format; heartbeats continue while waiting |
-| `OUTPUT_CONTINUATION_STEP` | `official` | Per-round output limit of models with automatic output continuation: `official` matches AI Studio (32768), `model` is the model's per-round limit |
+| `OUTPUT_CONTINUATION_STEP` | `32768` | Maximum output tokens per round for models with automatic output continuation, 1 to 1048576; the default matches AI Studio |
 | `YOUTUBE_LINKS` | `false` | Send YouTube links in user message text to the model as video and remove them from the text |
 | `FILE_SHARING` | `false` | Allow uploaded files and generated videos to be set to "Anyone with the link can view" |
 | `FILE_SHARING_UPLOADS` | `true` | With `FILE_SHARING=true`, also share uploads that do not set `share` |
@@ -753,7 +753,6 @@ Notes:
 - `ACCOUNT_SWITCH_INTERVAL`: when moving to a standby account, waits for the interval before starting the worker and sends immediately once ready without waiting again; stops immediately if the client disconnects
 - `MAX_HIGH_DEMAND_SWITCHES`: `shared` counts switches together with `MAX_ACCOUNT_SWITCHES`, `0` returns the 503 without switching, and a positive integer is a separate limit
 - `NONSTREAM_KEEPALIVE`: after returning 200, a newline is written every 10 seconds until the JSON body, so reverse proxies such as Cloudflare keep the connection open; errors after that point come back as the protocol error body
-- `OUTPUT_CONTINUATION_STEP`: choose `model` when a long function call should finish in one round
 - `FILE_SHARING`: shared files and videos include a `drive_link` (`driveLink` for Gemini) preview link in the result; a request sets `share=true/false` for a single upload or video job
 - `STRIP_THOUGHT_SIGNATURES`: function calls are sent with `skip_thought_signature_validator`; earlier turns' thinking is not passed to the model with the signatures, so long conversations use fewer input tokens
 - `GENERATE_CONTENT_ACCOUNTS`: Google has moved `gemini-4` and other models of some accounts to the task API, and AI Studio sends `CreateInteraction` background tasks for them; the service does the same by default. “Runtime & channels” in Settings marks migrated accounts, and accounts not yet migrated can be selected in advance

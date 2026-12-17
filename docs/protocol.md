@@ -994,7 +994,7 @@ Anthropic 流式 `message_start` 在首个上游帧带输入用量时写入该�
 
 ### 自动续写
 
-ListModels 能力码 91（目录能力 `output_continuation`）的模型分轮生成超过单轮上限的输出，输出长度上限为该模型的 `inputTokenLimit`。官网页面的单轮上限对全部这类模型都是 32768（`gemini-4-neon`、`gemini-4-hydrogen`、`gemini-4-carbon` 的首轮请求现场相同）。服务的单轮上限由 `OUTPUT_CONTINUATION_STEP` 决定：`official`（默认）为 32768，请求与官网相同；`model` 为该模型目录的 `outputTokenLimit`（field 7），不超过它的输出与函数调用在一轮内写完：
+ListModels 能力码 91（目录能力 `output_continuation`）的模型分轮生成超过单轮上限的输出，输出长度上限为该模型的 `inputTokenLimit`。官网页面的单轮上限对全部这类模型都是 32768（`gemini-4-neon`、`gemini-4-hydrogen`、`gemini-4-carbon` 的首轮请求现场相同）。服务的单轮上限由 `OUTPUT_CONTINUATION_STEP` 决定，取 1 到 1048576 的整数，默认 32768，请求与官网相同；设置值照原样发送，不按目录截短，上游拒绝时返回上游的原因：
 
 1. 请求的 generation config field 46 为 `1`，根 field 11 省略（无后续字段时根数组省略末尾空项，最短 5 项至 field 5 proof）；max output 大于单轮上限时首轮发送单轮上限
 2. 候选 field 9（JSON 索引 8）给出续写 token。完成帧以 `max_tokens` 结束且同一帧带 token、本轮上限小于请求的输出总量，或以终止原因 22 结束时，本轮不形成终态
@@ -1007,7 +1007,7 @@ ListModels 能力码 91（目录能力 `output_continuation`）的模型分轮�
 - 输出总量超过单轮上限的自动续写请求只经 Playground 调度；未指定输出上限且含 File Search、`serviceTier`、`store:false` 等经 Build 通道发送的设置时仍可经 Build，按 Build 的单轮上限发送
 - 上游连续 `REQUEST_TIMEOUT` 没有数据时请求以超时结束，续写轮之间等待响应的时间同样计入
 - 每个续写轮在日志中记一条“上游调用”，模式后附 `续写=<轮次>`
-- 单轮上限小于模型目录的 `outputTokenLimit`、请求经两轮以上仍以 `max_tokens` 结束时，日志记一条提示，说明可在设置中把长输出每轮上限改为模型单轮上限
+- 请求经两轮以上仍以 `max_tokens` 结束时，日志记一条提示，说明可在设置中调大长输出每轮上限
 
 续写 token 可由其他账户接续：续写轮以 401、403、429 或 5xx 失败时，未指定账户、不含文件与内联媒体的请求换到本请求续写轮尚未失败的其他账户，以该账户的新 proof 重发同一续写轮，之后各轮沿用这个 proof。额度失败的账户按额度冷却规则冷却，用量明细记为最后生成的账户。
 
