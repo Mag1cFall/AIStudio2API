@@ -10,9 +10,11 @@ import (
 	"io"
 	"log/slog"
 	"maps"
+	"math/rand/v2"
 	"net/http"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/base64simd"
@@ -24,6 +26,44 @@ var interactionThinkingLevels = map[int64]int64{4: 1, 1: 2, 2: 3, 3: 4, 5: 5}
 
 // interactionCancelTimeout 是取消后台任务的期限，包含等待账户请求槽位的时间
 const interactionCancelTimeout = time.Minute
+
+// 对齐官网 GetInteractionStream 退避重连参数：
+// 1s -> 2s -> 4s -> 8s -> 16s -> 30s 上限，75%–100% 抖动；RPC 码 4 与 16 的重连合计最多 3 次，码 16 只在该次取流持续满 1 分钟后失败时重连；
+// 建流 403 短竞态单独限制次数避免确定性权限错误长时间空等
+var (
+	interactionStreamMaxRetries                = 5
+	interactionStreamMaxDeadlineAuthRetries    = 3
+	interactionStreamUnauthenticatedRetryAfter = time.Minute
+	interactionStreamMaxForbiddenRetries       = 3
+	interactionStreamRetryBase                 = time.Second
+	interactionStreamRetryCap                  = 30 * time.Second
+	interactionStreamRetryJitter               = func() float64 { return 0.75 + 0.25*rand.Float64() }
+)
+
+// 对齐官网 CancelInteraction 遇 RPC 码 5（NOT_FOUND）时自首次发送起 2 秒内的重试窗口与退避参数
+var (
+	interactionCancelRetryWindow = 2 * time.Second
+	interactionCancelRetryBase   = time.Second
+	interactionCancelRetryCap    = 8 * time.Second
+)
+
+// interactionTerminalError 标记云端 Interaction 已进入终态（failed / cancelled），
+// 避免同任务重连或对已结束的任务再发送 CancelInteraction
+type interactionTerminalError struct {
+	err *RPCError
+}
+
+func (e *interactionTerminalError) Error() string { return e.err.Error() }
+
+func (e *interactionTerminalError) Unwrap() error { return e.err }
+
+func unwrapInteractionTerminalError(err error) (error, bool) {
+	var terminal *interactionTerminalError
+	if errors.As(err, &terminal) {
+		return terminal.err, true
+	}
+	return err, false
+}
 
 // interactionMediaMIME 按 content delta 索引（1 图片、2 音频、3 PDF、4 视频）定义 MIME 枚举与缺省类型
 // 依据见 docs/protocol.md「6. 函数、Google 工具、Drive 与媒体」
@@ -985,12 +1025,12 @@ func (c *Client) interactionEvents(ctx context.Context, request GenerateRequest,
 			_ = response.Body.Close()
 		})
 		defer stopClose()
-		committed := false
+		delivered := false
 		var held []Event
 		var turn modelTurn
 		writeEvent := func(event Event) error {
-			if !committed {
-				committed = true
+			if !delivered {
+				delivered = true
 				ready <- nil
 			}
 			event.ProviderModel = entry.model.ID
@@ -1030,7 +1070,7 @@ func (c *Client) interactionEvents(ctx context.Context, request GenerateRequest,
 				}
 				event.Kind, event.Text = EventThoughtSignature, ""
 			}
-			if !committed && event.Kind == EventThoughtSignature {
+			if !delivered && event.Kind == EventThoughtSignature {
 				held = append(held, event)
 				return nil
 			}
@@ -1075,7 +1115,8 @@ func (c *Client) interactionEvents(ctx context.Context, request GenerateRequest,
 		emit = restoreFunctionNames(request.Tools.Functions, emit)
 		var err error
 		defer func() {
-			if !finished && task != nil && (ctx.Err() != nil || err != nil) {
+			_, terminal := unwrapInteractionTerminalError(err)
+			if !finished && !terminal && task != nil && (ctx.Err() != nil || err != nil) {
 				task.cancel()
 			}
 		}()
@@ -1083,6 +1124,9 @@ func (c *Client) interactionEvents(ctx context.Context, request GenerateRequest,
 		response.finish(err)
 		if errors.Is(err, errStopSequenceMatched) {
 			_ = response.Body.Close()
+			if !finished && task != nil {
+				task.cancel()
+			}
 			if len(held) > 0 {
 				_ = releaseHeld()
 			}
@@ -1095,16 +1139,17 @@ func (c *Client) interactionEvents(ctx context.Context, request GenerateRequest,
 			c.turns.store(apiKey, request.turnChain.tip, turn)
 		}
 		if err == nil || ctx.Err() != nil {
-			if !committed {
+			if !delivered {
 				ready <- ctx.Err()
 			}
 			return
 		}
-		if !committed {
+		if !delivered {
 			ready <- err
 			return
 		}
-		_ = writeEvent(Event{Kind: EventError, Err: err})
+		unwrapped, _ := unwrapInteractionTerminalError(err)
+		_ = writeEvent(Event{Kind: EventError, Err: unwrapped})
 	}()
 	select {
 	case err := <-ready:
@@ -1291,9 +1336,9 @@ func (d *interactionStreamDecoder) decodeEvent(raw json.RawMessage, emit func(Ev
 		if message == "" {
 			message = "interaction failed"
 		}
-		return false, &RPCError{Method: d.method, StatusCode: http.StatusBadGateway, Message: message}
+		return false, &interactionTerminalError{err: &RPCError{Method: d.method, StatusCode: http.StatusBadGateway, Message: message}}
 	case 5:
-		return false, &RPCError{Method: d.method, StatusCode: http.StatusBadGateway, Message: "interaction cancelled"}
+		return false, &interactionTerminalError{err: &RPCError{Method: d.method, StatusCode: http.StatusBadGateway, Message: "interaction cancelled"}}
 	default:
 		return false, &ProtocolEvidenceError{Method: d.method, Path: "$event[19][0][1]", Detail: fmt.Sprintf("未识别的最终状态 %d", status), Raw: cloneRaw(raw)}
 	}
@@ -2184,20 +2229,295 @@ func trimWireNil(values []any) []any {
 
 // EncodeGetInteractionStreamRequest 编码 GetInteractionStream 请求，返回正文与 WAA proof（field 5）偏移
 func EncodeGetInteractionStreamRequest(id string, model string) ([]byte, int, error) {
-	return marshalWAAArray([]any{id, int64(1), nil, nil, nil, int64(1), wireModelName(model)}, 5)
+	return encodeGetInteractionStreamRequest(id, model, false)
 }
 
-// decodeCreateInteractionResponse 读取 CreateInteraction 返回的 interaction ID
-func decodeCreateInteractionResponse(raw []byte) (string, error) {
-	values, err := rawArray(raw, "$", raw)
+// encodeGetInteractionStreamRequest 编码 GetInteractionStream 请求，usedHostedProject 为真时在 field 8 回传 1
+func encodeGetInteractionStreamRequest(id string, model string, usedHostedProject bool) ([]byte, int, error) {
+	req := []any{id, int64(1), nil, nil, nil, int64(1), wireModelName(model)}
+	if usedHostedProject {
+		req = append(req, int64(1))
+	}
+	return marshalWAAArray(req, 5)
+}
+
+// decodeCreateInteractionResponse 读取 CreateInteraction 返回的 interaction ID（field 1）与 used_hosted_project（field 30）
+func decodeCreateInteractionResponse(raw []byte) (string, bool, error) {
+	value, err := decodeJSONValue(raw)
+	if err != nil {
+		return "", false, withMethod(err, "CreateInteraction")
+	}
+	values, err := rawArray(value, "$", raw)
 	if err != nil || len(values) == 0 {
-		return "", &ProtocolEvidenceError{Method: "CreateInteraction", Path: "$", Detail: "响应不是 interaction", Raw: cloneRaw(raw)}
+		return "", false, &ProtocolEvidenceError{Method: "CreateInteraction", Path: "$", Detail: "响应不是 interaction", Raw: cloneRaw(raw)}
 	}
 	id, err := rawString(values[0], "$[0]", raw)
 	if err != nil || strings.TrimSpace(id) == "" {
-		return "", &ProtocolEvidenceError{Method: "CreateInteraction", Path: "$[0]", Detail: "缺少 interaction ID", Raw: cloneRaw(raw)}
+		return "", false, &ProtocolEvidenceError{Method: "CreateInteraction", Path: "$[0]", Detail: "缺少 interaction ID", Raw: cloneRaw(raw)}
 	}
-	return id, nil
+	usedHostedProject := false
+	if field := rawAt(values, 29); !isJSONNull(field) {
+		usedHostedProject, err = rawBool(field, "$[29]", raw)
+		if err != nil {
+			return "", false, withMethod(err, "CreateInteraction")
+		}
+	}
+	return id, usedHostedProject, nil
+}
+
+// interactionStreamBackoff 计算第 attempt 次重连（从 1 开始）的退避时长：min(base * 2^(attempt-1), cap) * jitter
+func interactionStreamBackoff(attempt int) time.Duration {
+	shift := max(attempt-1, 0)
+	base := interactionStreamRetryBase
+	for range shift {
+		if base >= interactionStreamRetryCap/2 {
+			base = interactionStreamRetryCap
+			break
+		}
+		base *= 2
+	}
+	base = min(base, interactionStreamRetryCap)
+	jitter := 1.0
+	if interactionStreamRetryJitter != nil {
+		jitter = interactionStreamRetryJitter()
+	}
+	return max(time.Duration(float64(base)*jitter), 0)
+}
+
+// interactionStreamRetries 累计同一后台任务取流的分类重连次数
+type interactionStreamRetries struct {
+	// deadlineAuth 为 RPC 码 4 与 16 的重连次数
+	deadlineAuth int
+	// forbidden 为建流阶段 403 短竞态的重连次数
+	forbidden int
+}
+
+// isInteractionStreamForbidden 判断建流阶段的 403 是否为任务刚创建尚未可见的短竞态，写明拒绝原因的确定性 accessDenial 除外
+func isInteractionStreamForbidden(err error) bool {
+	var rpcErr *RPCError
+	return errors.As(err, &rpcErr) && rpcErr.StatusCode == http.StatusForbidden && rpcErr.accessDenial() == nil
+}
+
+// shouldRetryInteractionStream 判断 GetInteractionStream 在收到任务数据前的第 attempt 次失败是否以同一 interaction ID 重连
+// 与官网前端相同重连 RPC 码 14（UNAVAILABLE）与 4（DEADLINE_EXCEEDED），码 16（UNAUTHENTICATED）只在该次取流已持续 elapsed 满 interactionStreamUnauthenticatedRetryAfter 时重连，码 4 与 16 合计受次数上限约束；
+// 建流阶段（connectPhase）非 accessDenial 的 403 按任务刚创建尚未可见的短竞态重连，单独受次数上限约束
+func shouldRetryInteractionStream(ctx context.Context, err error, attempt int, elapsed time.Duration, connectPhase bool, retries *interactionStreamRetries) bool {
+	if ctx.Err() != nil || attempt >= interactionStreamMaxRetries {
+		return false
+	}
+	if connectPhase && isInteractionStreamForbidden(err) {
+		if retries.forbidden >= interactionStreamMaxForbiddenRetries {
+			return false
+		}
+		retries.forbidden++
+		return true
+	}
+	var rpcErr *RPCError
+	if !errors.As(err, &rpcErr) {
+		return false
+	}
+	switch {
+	case rpcErr.Code == 14:
+		return true
+	case rpcErr.Code == 4, rpcErr.Code == 16 && elapsed >= interactionStreamUnauthenticatedRetryAfter:
+		if retries.deadlineAuth >= interactionStreamMaxDeadlineAuthRetries {
+			return false
+		}
+		retries.deadlineAuth++
+		return true
+	}
+	return false
+}
+
+// encodeCancelInteractionPayload 按官网 3 字段格式编码 CancelInteraction：
+// field 1 为 "interactions/<id>"，field 2 为 used_hosted_project，field 3 为模型名
+func encodeCancelInteractionPayload(id string, model string, usedHostedProject bool) []byte {
+	var hosted any
+	if usedHostedProject {
+		hosted = int64(1)
+	}
+	var wireModel any
+	if trimmed := strings.TrimSpace(model); trimmed != "" {
+		wireModel = wireModelName(trimmed)
+	}
+	body, _ := json.Marshal(trimWireNil([]any{"interactions/" + id, hosted, wireModel}))
+	return body
+}
+
+// interactionCancelParams 捕获一次取消任务的重试参数快照，避免后台 goroutine 竞态读取包级变量
+type interactionCancelParams struct {
+	window time.Duration
+	base   time.Duration
+	cap    time.Duration
+}
+
+func currentInteractionCancelParams() interactionCancelParams {
+	return interactionCancelParams{
+		window: interactionCancelRetryWindow,
+		base:   interactionCancelRetryBase,
+		cap:    interactionCancelRetryCap,
+	}
+}
+
+// cancelInteraction 发送 CancelInteraction，RPC 码 5 的失败发生在首次发送后 params.window 内时按 base、2·base…（上限 cap）退避重试，与官网前端相同
+func (c *Client) cancelInteraction(ctx context.Context, accountID, id, model string, usedHostedProject bool, params interactionCancelParams) {
+	body := encodeCancelInteractionPayload(id, model, usedHostedProject)
+	startedAt := time.Now()
+	delay := params.base
+	for {
+		response, err := c.do(ctx, "CancelInteraction", accountID, "", body, false)
+		if err == nil {
+			err = response.Body.Close()
+		}
+		if err == nil {
+			return
+		}
+		var rpcErr *RPCError
+		if errors.As(err, &rpcErr) && rpcErr.Code == 5 && time.Since(startedAt) < params.window {
+			timer := time.NewTimer(delay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				slog.Warn("Deep Research 任务取消失败", "account", accountID, "interaction", id, "model", model, "error", ctx.Err())
+				return
+			case <-timer.C:
+			}
+			delay = min(delay*2, params.cap)
+			continue
+		}
+		slog.Warn("Deep Research 任务取消失败", "account", accountID, "interaction", id, "model", model, "error", err)
+		return
+	}
+}
+
+// newInteractionCancel 返回幂等的后台任务取消回调（sync.Once 保护，最多执行一次）
+// 透传 used_hosted_project 与模型名，任务刚创建尚未可见返回 RPC 码 5 时按 cancelInteraction 的窗口重试
+func (c *Client) newInteractionCancel(accountID, id, model string, usedHostedProject bool) func() {
+	params := currentInteractionCancelParams()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			go func() {
+				cancelCtx, stop := context.WithTimeout(context.Background(), interactionCancelTimeout)
+				defer stop()
+				c.cancelInteraction(cancelCtx, accountID, id, model, usedHostedProject, params)
+			}()
+		})
+	}
+}
+
+// runInteractionTaskStream 按官网退避策略连接并消费同一后台任务的 GetInteractionStream
+// 覆盖建连与流内首包前的瞬态错误，每次重连复用同一 interaction ID 并重签 WAA proof，避免重复创建后台任务
+func (c *Client) runInteractionTaskStream(
+	ctx context.Context,
+	request GenerateRequest,
+	entry modelEntry,
+	route InteractionRouting,
+	accountID string,
+	id string,
+	usedHostedProject bool,
+	apiKey string,
+	restoring bool,
+) (<-chan Event, error) {
+	cancel := c.newInteractionCancel(accountID, id, request.Model, usedHostedProject)
+	streamBody, streamProofAt, err := encodeGetInteractionStreamRequest(id, request.Model, usedHostedProject)
+	if err != nil {
+		cancel()
+		return nil, err
+	}
+
+	var retries interactionStreamRetries
+	var lastErr error
+	for attempt := 0; attempt <= interactionStreamMaxRetries; attempt++ {
+		if err := ctx.Err(); err != nil {
+			cancel()
+			return nil, err
+		}
+		if attempt > 0 {
+			timer := time.NewTimer(interactionStreamBackoff(attempt))
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				cancel()
+				return nil, ctx.Err()
+			case <-timer.C:
+			}
+		}
+		if err := ctx.Err(); err != nil {
+			cancel()
+			return nil, err
+		}
+
+		stream := newRPCRequest("GetInteractionStream", request.AccountID, request.ID, bytes.Clone(streamBody), true)
+		stream.ProofAt = streamProofAt
+		c.applyBenefitTier(stream.Method, request.AccountID, stream.Header)
+		// GetInteractionStream 的 WAA 绑定输入是 interaction ID，清零 continuationProof 确保每次重签
+		streamRequest := request
+		streamRequest.continuationProof = ""
+		streamRequest.Contents = []Content{{Role: RoleUser, Parts: []Part{{Text: id}}}}
+
+		startedAt := time.Now()
+		response, sendErr := c.protected.DoProtected(ctx, streamRequest, stream)
+		if sendErr != nil {
+			lastErr = fmt.Errorf("发送 AI Studio GetInteractionStream: %w", sendErr)
+			if !shouldRetryInteractionStream(ctx, sendErr, attempt, time.Since(startedAt), true, &retries) {
+				cancel()
+				return nil, lastErr
+			}
+			continue
+		}
+		response, valErr := validateRPCResponse("GetInteractionStream", response)
+		if valErr != nil {
+			lastErr = valErr
+			if !shouldRetryInteractionStream(ctx, valErr, attempt, time.Since(startedAt), true, &retries) {
+				cancel()
+				return nil, lastErr
+			}
+			continue
+		}
+
+		// 双状态取消锁：interactionEvents 向调用方交付首个事件、本循环接管本次尝试（accepted=true）后才允许其内部触发 cancel
+		// 交付首个事件前失败先交回本循环决定同任务重连还是最终 cancel，避免重试途中误取消仍在执行的云端任务
+		var mu sync.Mutex
+		accepted := false
+		cancelPending := false
+		attemptTask := &interactionTask{
+			id:      id,
+			account: accountID,
+			agent:   route.IsAgent(),
+			cancel: func() {
+				mu.Lock()
+				if accepted {
+					mu.Unlock()
+					cancel()
+					return
+				}
+				cancelPending = true
+				mu.Unlock()
+			},
+		}
+		events, streamErr := c.interactionEvents(ctx, request, entry, "GetInteractionStream", response, attemptTask, apiKey, restoring)
+		if streamErr == nil {
+			mu.Lock()
+			accepted = true
+			needCancel := cancelPending
+			mu.Unlock()
+			if needCancel {
+				cancel()
+			}
+			return events, nil
+		}
+		if unwrapped, terminal := unwrapInteractionTerminalError(streamErr); terminal {
+			return nil, unwrapped
+		}
+		lastErr = streamErr
+		if !shouldRetryInteractionStream(ctx, streamErr, attempt, time.Since(startedAt), false, &retries) {
+			cancel()
+			return nil, lastErr
+		}
+	}
+	cancel()
+	return nil, lastErr
 }
 
 // generateInteractionTask 经 CreateInteraction 创建后台任务，再经 GetInteractionStream 读取增量与终态
@@ -2233,7 +2553,7 @@ func (c *Client) generateInteractionTask(ctx context.Context, request GenerateRe
 		_ = response.Body.Close()
 		return nil, fmt.Errorf("读取 AI Studio CreateInteraction: %w", err)
 	}
-	id, err := decodeCreateInteractionResponse(created)
+	id, usedHostedProject, err := decodeCreateInteractionResponse(created)
 	if err != nil {
 		response.finish(err)
 		_ = response.Body.Close()
@@ -2246,42 +2566,7 @@ func (c *Client) generateInteractionTask(ctx context.Context, request GenerateRe
 	if lease, ok := AccountLeaseFromContext(ctx); ok {
 		accountID = lease.Account().ID
 	}
-	// cancel 在后台以该账户发送 CancelInteraction，调用方仍持有的账户租约释放后才取得请求槽位
-	cancel := func() {
-		go func() {
-			body, _ := json.Marshal([]any{"interactions/" + id})
-			cancelCtx, stop := context.WithTimeout(context.Background(), interactionCancelTimeout)
-			defer stop()
-			response, err := c.do(cancelCtx, "CancelInteraction", accountID, "", body, false)
-			if err == nil {
-				err = response.Body.Close()
-			}
-			if err != nil {
-				slog.Warn("Deep Research 任务取消失败", "account", accountID, "interaction", id, "error", err)
-			}
-		}()
-	}
-	streamBody, streamProofAt, err := EncodeGetInteractionStreamRequest(id, request.Model)
-	if err != nil {
-		return nil, err
-	}
-	stream := newRPCRequest("GetInteractionStream", request.AccountID, request.ID, streamBody, true)
-	stream.ProofAt = streamProofAt
-	c.applyBenefitTier(stream.Method, request.AccountID, stream.Header)
-	// GetInteractionStream 的 WAA 绑定输入是 interaction ID
-	streamRequest := request
-	streamRequest.Contents = []Content{{Role: RoleUser, Parts: []Part{{Text: id}}}}
-	response, err = c.protected.DoProtected(ctx, streamRequest, stream)
-	if err != nil {
-		cancel()
-		return nil, fmt.Errorf("发送 AI Studio GetInteractionStream: %w", err)
-	}
-	response, err = validateRPCResponse("GetInteractionStream", response)
-	if err != nil {
-		cancel()
-		return nil, err
-	}
-	return c.interactionEvents(ctx, request, entry, "GetInteractionStream", response, &interactionTask{id: id, account: accountID, agent: route.IsAgent(), cancel: cancel}, apiKey, restoring)
+	return c.runInteractionTaskStream(ctx, request, entry, route, accountID, id, usedHostedProject, apiKey, restoring)
 }
 
 // decodeInteractionCitations 解码 content field 10 的引用：每项为正文中引用标记的起止字符位置与来源网址
