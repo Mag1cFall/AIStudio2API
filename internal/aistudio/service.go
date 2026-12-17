@@ -28,6 +28,14 @@ type RequestOptions struct {
 	StripThoughtSignatures bool
 	ContinuationRewrite    bool
 	ContinuationPrompt     string
+	// ContinuationModelStep 表示自动续写每轮用满模型目录的 output token limit，否则按官网每轮 32768
+	ContinuationModelStep bool
+	// FileSharing 表示允许把上传的文件与生成的视频设为知道链接的任何人可查看
+	FileSharing bool
+	// FileSharingUploads 表示允许分享时，没有指定 share 的上传也分享
+	FileSharingUploads bool
+	// FileSharingVideos 表示允许分享时，没有指定 share 的视频任务也分享结果视频
+	FileSharingVideos bool
 }
 
 // PooledService 在账户池并发槽位租约内调用协议客户端，可跨 goroutine 并发使用
@@ -529,7 +537,9 @@ func (s *PooledService) RefreshAccountState(ctx context.Context, accountID strin
 	models, err := s.modelsForLease(ContextWithAccountLease(catalogCtx, lease), lease, true)
 	if err == nil && s.pool.verificationRestricted(accountID) {
 		enter(AccountStepVerifying)
-		err = s.checkAccountVerification(ctx, lease)
+		verifyCtx, cancel := context.WithTimeout(ctx, accountVerificationTimeout)
+		err = verificationTimeout(ctx, verifyCtx, AccountStepVerifying, s.checkAccountVerification(verifyCtx, lease))
+		cancel()
 	}
 	if err != nil {
 		return refresh, errors.Join(err, lease.Release())
@@ -574,21 +584,53 @@ func (s *PooledService) refreshSteps(ctx context.Context, accountID string, wait
 	return enter
 }
 
+// accountVerificationTimeout 是一次验证核对从等待槽位、读取目录到生成请求结束的最长用时
+var accountVerificationTimeout = 3 * time.Minute
+
+// AccountVerificationTimeoutError 表示验证核对停在 Step 这一步，到 Limit 仍没有结果
+type AccountVerificationTimeoutError struct {
+	Step  AccountStep
+	Limit time.Duration
+}
+
+func (e *AccountVerificationTimeoutError) Error() string {
+	switch e.Step {
+	case AccountStepWaiting:
+		return fmt.Sprintf("核对验证状态 %d 分钟没有结果：一直在等这个账户的在途请求结束", int(e.Limit.Minutes()))
+	case AccountStepCatalog:
+		return fmt.Sprintf("核对验证状态 %d 分钟没有结果：账户页面一直没有载入完成", int(e.Limit.Minutes()))
+	}
+	return fmt.Sprintf("核对验证状态 %d 分钟没有结果：核对用的生成请求一直没有返回", int(e.Limit.Minutes()))
+}
+
+// verificationTimeout 在 bounded 到期而 parent 仍有效时把 err 换成停在 step 的 AccountVerificationTimeoutError
+func verificationTimeout(parent context.Context, bounded context.Context, step AccountStep, err error) error {
+	if err != nil && parent.Err() == nil && errors.Is(bounded.Err(), context.DeadlineExceeded) {
+		return &AccountVerificationTimeoutError{Step: step, Limit: accountVerificationTimeout}
+	}
+	return err
+}
+
 // VerifyAccount 占用指定账户的一个普通槽位同步目录并发一次最小生成请求核对验证状态，正常时解除受限、上游要求验证时标为需要验证
+// 整个核对以 accountVerificationTimeout 为限，到期时返回停在哪一步的 AccountVerificationTimeoutError
 func (s *PooledService) VerifyAccount(ctx context.Context, accountID string) error {
 	accountID = strings.TrimSpace(accountID)
 	enter := s.verifySteps(ctx, accountID)
-	lease, err := s.pool.AcquireFor(ctx, AccountSelection{AccountID: accountID, anyState: true})
+	verifyCtx, cancel := context.WithTimeout(ctx, accountVerificationTimeout)
+	defer cancel()
+	lease, err := s.pool.AcquireFor(verifyCtx, AccountSelection{AccountID: accountID, anyState: true})
 	if err != nil {
-		return err
+		return verificationTimeout(ctx, verifyCtx, AccountStepWaiting, err)
 	}
 	enter(AccountStepCatalog)
-	_, err = s.modelsForLease(ContextWithAccountLease(ContextWithResidentCatalog(ctx), lease), lease, true)
+	step := AccountStepCatalog
+	_, err = s.modelsForLease(ContextWithAccountLease(ContextWithResidentCatalog(verifyCtx), lease), lease, true)
 	if err == nil {
 		enter(AccountStepVerifying)
-		err = s.checkAccountVerification(ctx, lease)
+		step = AccountStepVerifying
+		err = s.checkAccountVerification(verifyCtx, lease)
 	}
-	return errors.Join(err, lease.Release())
+	return errors.Join(verificationTimeout(ctx, verifyCtx, step, err), lease.Release())
 }
 
 // verifySteps 返回验证核对流程的步骤报告函数，总步数包含目录读取、生成核对以及等待在途请求
@@ -1041,6 +1083,7 @@ func (s *PooledService) Generate(ctx context.Context, request GenerateRequest) (
 		return nil, fmt.Errorf("%w: 请求没有系统提示或对话内容", ErrInvalidArgument)
 	}
 	request.restoreModelTurns = !opts.StripThoughtSignatures
+	request.continuationModelStep = opts.ContinuationModelStep
 	resourceID, err := s.pool.ResourceIDForContents(ctx, request.Contents)
 	if err != nil {
 		return nil, err

@@ -39,6 +39,8 @@ type Config struct {
 	ResponseModes func() ResponseModes
 	// SearchSettings 返回当前生成服务的搜索型号与全模型搜索设置
 	SearchSettings func() (modelAliases, googleSearch bool)
+	// FileSharing 返回设置是否打开文件分享链接
+	FileSharing func() bool
 	// WaitLaunch 在生成服务启动期间等到启动结束，公开 API 请求经它等待后再处理
 	WaitLaunch func(context.Context)
 	// EgressProxy 返回服务连接外部 MCP 服务器所用的出口代理，空串为直连
@@ -73,6 +75,8 @@ type server struct {
 	media         *mediaStore
 	voices        *voiceStore
 	voiceRankings voiceRankings
+	// liveInteractions 保存 Live Interactions 会话配置与临时令牌
+	liveInteractions *liveInteractionStore
 }
 
 var idSequence atomic.Uint64
@@ -82,7 +86,7 @@ func NewHandler(service aistudio.Service, config Config) http.Handler {
 	s := &server{
 		service: service, config: config, responseStates: newResponseStateStore(config.States), uploads: newGeminiUploads(), caches: newGeminiCaches(),
 		thoughtSignatures: newThoughtSignatureStore(), pairing: &pairingTokens{}, loginViews: &loginViews{}, accountTasks: &accountTasks{},
-		media: &mediaStore{dir: config.MediaDir, limit: config.MediaLimit}, voices: &voiceStore{dir: config.VoicesDir},
+		media: &mediaStore{dir: config.MediaDir, limit: config.MediaLimit}, voices: &voiceStore{dir: config.VoicesDir}, liveInteractions: newLiveInteractionStore(),
 	}
 	if config.MediaDir != "" {
 		if err := s.media.trim(); err != nil {
@@ -117,6 +121,12 @@ func NewHandler(service aistudio.Service, config Config) http.Handler {
 	public.HandleFunc("DELETE /v1beta/interactions/{id}", s.handleInteractionDelete)
 	public.HandleFunc("POST /v1/interactions/{id}/cancel", s.handleInteractionCancel)
 	public.HandleFunc("POST /v1beta/interactions/{id}/cancel", s.handleInteractionCancel)
+	for _, version := range []string{"v1", "v1beta"} {
+		public.HandleFunc("GET /"+version+"/interactions/live", s.handleLiveInteractions)
+		public.HandleFunc("POST /"+version+"/interactions/{id}/auth_tokens", s.handleLiveInteractionToken)
+		public.HandleFunc("DELETE /"+version+"/interactions/{id}/auth_tokens/{token}", s.handleLiveInteractionTokenDelete)
+		public.HandleFunc("POST /"+version+"/interactions/{action}", s.handleInteractionAction)
+	}
 	public.HandleFunc("POST /v1/files", s.handleFileUpload)
 	public.HandleFunc("GET /v1/files", geminiOr(s.handleGeminiFileList, s.handleFileList))
 	public.HandleFunc("GET /v1/files/{file}", geminiOr(s.handleGeminiFileGet, s.handleFileGet))
@@ -191,12 +201,13 @@ func NewHandler(service aistudio.Service, config Config) http.Handler {
 	//    （/upload/ 在此插接 geminiUploadHandler，带 upload_id 的分块凭上传会话鉴权并单独限体，其余转入 publicHandler）
 	// 3. bodyLimitMiddleware：在任何读取或解压之前限制原始请求体大小
 	// 4. browserOriginMiddleware：未配 API key 时拦截外部或 null 来源浏览器请求
-	// 5. authMiddleware：校验 API key 并写入账户范围快照，位于解压、正文记录与启动等待之前以尽早拒绝未授权请求
-	// 6. accountContextMiddleware：读取 X-AIStudio-Account 写入目标账户上下文
-	// 7. requestEncodingMiddleware：解压 gzip/zstd 并对解压后正文再次限体，位于 requestBodyMiddleware 之前以记录明文请求体
-	// 8. requestBodyMiddleware：为已鉴权 POST 记录截断后的明文请求与响应正文
-	// 9. waitLaunchMiddleware：阻塞至生成服务启动完成（已发布目录可答复的模型查询除外），最后进入 public 路由
-	publicHandler := bodyLimitMiddleware(browserOriginMiddleware(keys, authMiddleware(keyState, accountContextMiddleware(requestEncodingMiddleware(requestBodyMiddleware(config.Ledger, waitLaunchMiddleware(config.WaitLaunch, s.catalogRead, public)))))))
+	// 5. liveTokenMiddleware：Live Interactions WebSocket 带临时令牌时换成签发令牌的 API key，供 authMiddleware 校验
+	// 6. authMiddleware：校验 API key 并写入账户范围快照，位于解压、正文记录与启动等待之前以尽早拒绝未授权请求
+	// 7. accountContextMiddleware：读取 X-AIStudio-Account 写入目标账户上下文
+	// 8. requestEncodingMiddleware：解压 gzip/zstd 并对解压后正文再次限体，位于 requestBodyMiddleware 之前以记录明文请求体
+	// 9. requestBodyMiddleware：为已鉴权 POST 记录截断后的明文请求与响应正文
+	// 10. waitLaunchMiddleware：阻塞至生成服务启动完成（已发布目录可答复的模型查询除外），最后进入 public 路由
+	publicHandler := bodyLimitMiddleware(browserOriginMiddleware(keys, liveTokenMiddleware(s.liveInteractions, authMiddleware(keyState, accountContextMiddleware(requestEncodingMiddleware(requestBodyMiddleware(config.Ledger, waitLaunchMiddleware(config.WaitLaunch, s.catalogRead, public))))))))
 	loggedHandler := requestLoggingMiddleware(config.Admin, corsMiddleware(publicHandler))
 	root.Handle("/v1/", loggedHandler)
 	root.Handle("/v1beta/", loggedHandler)

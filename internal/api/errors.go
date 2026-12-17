@@ -64,6 +64,11 @@ func readRequestBody(r *http.Request, maxPrealloc int64) ([]byte, error) {
 // decodeJSON 将请求正文解码为单个 JSON 值；读取或 Unmarshal 失败时经 json.Decoder 重放以保留流式与尾随数据错误
 func decodeJSON(r *http.Request, target any) error {
 	body, readErr := readRequestBody(r, 1<<20)
+	return decodeJSONBody(body, readErr, target)
+}
+
+// decodeJSONBody 把已读出的请求正文解码为一个 JSON 值，readErr 是读取正文时的错误
+func decodeJSONBody(body []byte, readErr error, target any) error {
 	if readErr == nil && json.Unmarshal(body, target) == nil {
 		return nil
 	}
@@ -137,6 +142,9 @@ func streamHeaders(w http.ResponseWriter) error {
 }
 
 func writeSSE(w http.ResponseWriter, event string, payload any) error {
+	if ordered, ok := payload.(orderedValue); ok {
+		return ordered.writeSSETo(w, event)
+	}
 	data, err := json.Marshal(payload)
 	if err != nil {
 		return err

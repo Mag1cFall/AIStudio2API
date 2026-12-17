@@ -211,10 +211,7 @@ func (worker *Worker) SendProtected(ctx context.Context, rawURL string, headers 
 }
 
 func (worker *Worker) sendProtected(ctx context.Context, client *bidiClient, contextID string, page pageHandle, rawURL string, headers http.Header, body []byte) (*ProtectedResponse, error) {
-	encodedHeaders, err := json.Marshal(browserRequestHeaders(headers))
-	if err != nil {
-		return nil, fmt.Errorf("编码浏览器请求头: %w", err)
-	}
+	pageHeaders := browserRequestHeaders(headers)
 	requestID := rand.Text()
 	if strings.HasSuffix(rawURL, generateContentPath) {
 		leaveDirect, err := worker.enterDirectGenerate(ctx, contextID)
@@ -222,6 +219,20 @@ func (worker *Worker) sendProtected(ctx context.Context, client *bidiClient, con
 			return nil, fmt.Errorf("浏览器发送受保护请求: %w", err)
 		}
 		defer leaveDirect()
+		worker.mu.Lock()
+		bridged := worker.chromeBridgeReady
+		worker.mu.Unlock()
+		if bridged {
+			for index, header := range pageHeaders {
+				if header[0] == "Content-Type" {
+					pageHeaders[index][1] = header[1] + directGenerateMark
+				}
+			}
+		}
+	}
+	encodedHeaders, err := json.Marshal(pageHeaders)
+	if err != nil {
+		return nil, fmt.Errorf("编码浏览器请求头: %w", err)
 	}
 	channel, err := client.openChannel(requestID)
 	if err != nil {
@@ -331,7 +342,7 @@ func (worker *Worker) SetCookies(ctx context.Context, encoded []byte) error {
 	client := worker.client
 	useChrome := chromeSystemAccess(worker.options)
 	worker.mu.Unlock()
-	return worker.applyCookies(ctx, client, useChrome, cookies)
+	return worker.applyCookies(ctx, client, useChrome, cookies, false)
 }
 
 // chromeReadCookiesExpression 经主窗口 Services.cookies.cookies 导出指定 userContextId 的全部 Cookie

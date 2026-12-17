@@ -61,6 +61,8 @@ type openAIFileObject struct {
 	Filename  string `json:"filename"`
 	Purpose   string `json:"purpose"`
 	Status    string `json:"status"`
+	// DriveLink 是分享后的 Google Drive 预览链接，标准没有这个字段
+	DriveLink string `json:"drive_link,omitempty"`
 }
 
 // handleFileUpload 上传文件，Anthropic 请求返回 Files API 文件元数据，其余返回 OpenAI 文件对象
@@ -200,11 +202,12 @@ func uploadOpenAIFile(
 
 const defaultFilePurpose = "user_data"
 
-// openAIFileFields 是上传表单中文件之外的 purpose 与 expires_after 字段，同名字段以先出现的为准
+// openAIFileFields 是上传表单中文件之外的 purpose、expires_after 与 share 字段，同名字段以先出现的为准
 type openAIFileFields struct {
 	purpose string
 	anchor  string
 	seconds string
+	share   string
 }
 
 func (fields *openAIFileFields) add(name string, value string) {
@@ -216,7 +219,29 @@ func (fields *openAIFileFields) add(name string, value string) {
 		fields.anchor = cmp.Or(fields.anchor, value)
 	case "expires_after[seconds]":
 		fields.seconds = cmp.Or(fields.seconds, value)
+	case "share":
+		fields.share = cmp.Or(fields.share, value)
 	}
+}
+
+// uploadShare 解析上传请求的 share 参数，空串表示按设置
+func uploadShare(value string) (*bool, error) {
+	if value = strings.TrimSpace(value); value == "" {
+		return nil, nil
+	}
+	share, err := strconv.ParseBool(value)
+	if err != nil {
+		return nil, fmt.Errorf("%w: share must be true or false", aistudio.ErrInvalidArgument)
+	}
+	return &share, nil
+}
+
+// checkShare 在上传开始之前拒绝设置未打开文件分享链接时要求分享的请求，没有设置回调时交给服务判断
+func (s *server) checkShare(share *bool) error {
+	if share != nil && *share && s.config.FileSharing != nil && !s.config.FileSharing() {
+		return aistudio.ErrFileSharingDisabled
+	}
+	return nil
 }
 
 const openAIBatchFileRetention = 30 * 24 * time.Hour
@@ -225,6 +250,11 @@ const openAIBatchFileRetention = 30 * 24 * time.Hour
 // expires_after[seconds] 须在 3600..2592000 之间；未指定 expires_after 时 batch 保留 30 天，其余不过期
 func (fields openAIFileFields) upload() (aistudio.UploadFields, error) {
 	result := aistudio.UploadFields{Purpose: cmp.Or(fields.purpose, defaultFilePurpose)}
+	share, err := uploadShare(fields.share)
+	if err != nil {
+		return result, err
+	}
+	result.Share = share
 	if fields.anchor == "" && fields.seconds == "" {
 		if result.Purpose == "batch" {
 			result.ExpiresAfter = openAIBatchFileRetention
@@ -529,6 +559,9 @@ func openAIFileResponse(metadata aistudio.FileMetadata) openAIFileObject {
 		expires := metadata.ExpiresAt.Unix()
 		object.ExpiresAt = &expires
 	}
+	if metadata.Shared {
+		object.DriveLink = aistudio.DriveFileLink(metadata.ID)
+	}
 	return object
 }
 
@@ -540,10 +573,14 @@ func fileResponse(r *http.Request, metadata aistudio.FileMetadata) any {
 	if !anthropicFilesRequest(r) {
 		return openAIFileResponse(metadata)
 	}
-	return map[string]any{
+	object := map[string]any{
 		"id": metadata.ID, "type": "file", "filename": metadata.Name, "mime_type": metadata.MIME,
 		"size_bytes": metadata.Size, "created_at": metadata.CreatedAt.UTC().Format(time.RFC3339), "downloadable": true,
 	}
+	if metadata.Shared {
+		object["drive_link"] = aistudio.DriveFileLink(metadata.ID)
+	}
+	return object
 }
 
 func fileProtocol(r *http.Request) string {

@@ -707,6 +707,9 @@ func applyLaunchConfig(config map[string]any, hostOS string) {
 	}
 }
 
+// sharedWebIsolatedProcessCount 是共用浏览器模式下同站 webIsolated 内容进程数上限，取值 4
+const sharedWebIsolatedProcessCount = 4
+
 func applyLaunchPreferences(prefs map[string]any, config map[string]any, options Options, hostOS string) {
 	// intl.locale.requested 选用 Camoufox 内置语言包，界面语言与 Intl 默认区域随指纹语言
 	prefs["intl.locale.requested"] = requestedLocale(config)
@@ -714,19 +717,19 @@ func applyLaunchPreferences(prefs map[string]any, config map[string]any, options
 	if dpr, ok := number(config["window.devicePixelRatio"]); ok && dpr > 0 {
 		prefs["layout.css.devPixelsPerPx"] = strconv.FormatFloat(dpr, 'f', -1, 64)
 	}
+	if canShareBrowser(options) {
+		// 保留 Firefox 默认跨站隔离（fission.webContentIsolationStrategy=1），同站按容器共享最多 sharedWebIsolatedProcessCount 个内容进程并按容器隔离 HSTS
+		prefs["dom.ipc.processPrelaunch.enabled"] = false
+		prefs["dom.ipc.processCount.webIsolated"] = sharedWebIsolatedProcessCount
+		prefs["fission.camoufox.share_user_context_process"] = true
+		prefs["security.hsts.isolate_by_user_context"] = true
+	}
 	if options.Headless && !options.liveView {
 		prefs["layout.frame_rate"] = interactiveFrameRate
 		// 禁用亚像素抗锯齿，WebRender 仅分配单通道字形图集而非 RGBA 图集
 		prefs["gfx.webrender.enable-subpixel-aa"] = false
 		// FCP 与 LCP 收口后跳过无头不可见帧缓冲的绘制，保留实时 rAF、布局、动画、Canvas2D 与 WebGL
 		prefs["layout.camoufox.skip_paint"] = true
-		if canShareBrowser(options) {
-			// 保留 Firefox 默认跨站隔离（fission.webContentIsolationStrategy=1），同站按容器共享单个 webIsolated 内容进程并按容器隔离 HSTS
-			prefs["dom.ipc.processPrelaunch.enabled"] = false
-			prefs["dom.ipc.processCount.webIsolated"] = 1
-			prefs["fission.camoufox.share_user_context_process"] = true
-			prefs["security.hsts.isolate_by_user_context"] = true
-		}
 		// 跳过不可见帧缓冲的 WebRender 软件像素光栅化与滤镜着色，保留布局、命中检测、动画帧、Canvas2D 与 WebGL
 		prefs["gfx.webrender.debug.small-screen"] = true
 		prefs["gfx.webrender.debug.disable-opaque-pass"] = true
@@ -763,6 +766,10 @@ func applyLaunchPreferences(prefs map[string]any, config map[string]any, options
 	if !options.Headless {
 		// webgl.allow-in-parent 为 true 时即使有头模式 GPU 进程回退（远程桌面/隔离桌面/无硬件加速）仍保留 WebGL 上下文与伪造显卡参数
 		prefs["webgl.allow-in-parent"] = true
+		if !options.liveView && hostOS == "windows" {
+			// 禁用 Windows 窗口遮挡追踪对后台窗口刷新驱动的降频
+			prefs["widget.windows.window_occlusion_tracking.enabled"] = false
+		}
 	}
 	if hostOS == "darwin" {
 		// gfx.font_loader.delay 为 0 时 Firefox 同步加载本地化与带字重的字体族名

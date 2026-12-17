@@ -221,6 +221,9 @@ export const messages: Record<TranslationKey, string> = {
   'accounts.selectAll': 'Alle auswählen',
   'accounts.deselectAll': 'Auswahl aufheben',
   'accounts.reason': 'Grund',
+  'accounts.verifyCheckFailed': 'Prüfung fehlgeschlagen',
+  'accounts.verifyCheckNext':
+    'Schließen Sie nach Abschluss der Bestätigung das Fenster, dann wird das Konto erneut geprüft. Sie können die Aufgabe auch abbrechen, auf der AI-Studio-Website bestätigen und dieses Konto dann auf der Kontenseite aktualisieren',
   'accounts.refresh': 'Jetzt aktualisieren',
   'accounts.refreshAll': 'Alle aktualisieren',
   'accounts.refreshed': '{name} aktualisiert: Abo {tier}, {models} Modelle',
@@ -609,11 +612,9 @@ export const messages: Record<TranslationKey, string> = {
     'Dieses Gerät hat keine grafische Oberfläche (z. B. Linux ohne Desktop oder Docker); die Browser laufen trotzdem headless',
   'settings.camoufoxBrowserMode': 'Browser-Instanzen',
   'settings.camoufoxBrowserModeHelp':
-    '„Einer pro Konto“ (Standard) öffnet für jedes Konto einen eigenen Browser. „Einen Browser teilen“ führt die Konten voneinander getrennt in einem gemeinsamen Browser aus; ab 3 Konten startet das schneller und braucht weniger Arbeitsspeicher, aber wenn mehrere Anfragen gleichzeitig laufen, sind die Antworten langsamer als bei „Einer pro Konto“. Bei 1 bis 2 Konten ist „Einer pro Konto“ sparsamer',
+    '„Einer pro Konto“ (Standard) öffnet für jedes Konto einen eigenen Browser. „Einen Browser teilen“ führt die Konten voneinander getrennt in einem gemeinsamen Browser aus (bei aktivem sichtbarem Browserfenster erhält jedes Konto weiterhin ein eigenes Fenster); ab 3 Konten startet das schneller und braucht weniger Arbeitsspeicher. Bei 1 bis 2 Konten ist „Einer pro Konto“ sparsamer',
   'settings.camoufoxBrowserModeIsolated': 'Einer pro Konto',
   'settings.camoufoxBrowserModeShared': 'Einen Browser teilen',
-  'settings.camoufoxBrowserModeHeadedNote':
-    'Im Headed-Modus nutzt jedes Konto einen eigenen Browser; diese Einstellung wirkt dann nicht',
   'settings.helpFor': 'Info zu {label}',
   'settings.section.runtime': 'Laufzeit & Kanäle',
   'settings.section.models': 'Modelle & Protokolle',
@@ -637,6 +638,15 @@ export const messages: Record<TranslationKey, string> = {
   'settings.maxQuotaSwitchesOff': 'Unbegrenzt',
   'settings.maxQuotaSwitchesCount': 'Anzahl der Wechsel',
   'settings.maxQuotaSwitchesUnit': 'Wechsel',
+  'settings.fileSharing': 'Freigabelinks',
+  'settings.fileSharingHelp':
+    'Eingeschaltet werden hochgeladene Dateien und generierte Videos auf „Jeder, der über den Link verfügt, kann ansehen“ gesetzt, und das Ergebnis enthält einen Google Drive-Link, der sich ohne Anmeldung ansehen oder abspielen lässt. Eine einzelne Anfrage kann share=true oder share=false angeben; ausgeschaltet wird nichts freigegeben und Anfragen mit share=true schlagen fehl',
+  'settings.fileSharingUploads': 'Hochgeladene Dateien',
+  'settings.fileSharingVideos': 'Generierte Videos',
+  'settings.maxHighDemandSwitches': 'Kontowechsel-Limit bei hoher Auslastung',
+  'settings.maxHighDemandSwitchesHelp':
+    'Wie oft eine Anfrage das Konto wechseln darf, wenn Google 503 zurückgibt (das Modell ist stark ausgelastet). Entspricht es dem Kontowechsel-Limit, teilen sich beide Fehlerarten einen Zähler; 0 gibt den 503 ohne Wechsel an den Client zurück',
+  'settings.maxHighDemandSwitchesShared': 'Wie Kontowechsel-Limit',
   'settings.accountSwitchInterval': 'Mindestabstand zwischen Kontowechseln',
   'settings.accountSwitchIntervalHelp':
     'Wechselt eine Anfrage das Konto, wartet das nächste Konto mindestens so lange, bevor es Google kontaktiert, damit eine Anfrage nicht in Sekunden alle Konten aufbraucht',
@@ -2223,7 +2233,7 @@ export const messages: Record<TranslationKey, string> = {
   'settings.section.service': 'Dienst',
   'settings.section.capacity': 'Kapazität',
   'settings.section.network': 'Netzwerk',
-  'settings.section.security': 'Sicherheit und Protokollierung',
+  'settings.section.security': 'Sicherheit & Protokolle',
   'settings.section.sillytavern': 'For SillyTavern',
   'settings.replyTool': 'Antwort-Tool gegen Abbrüche',
   'settings.replyToolHelp':
@@ -2231,7 +2241,7 @@ export const messages: Record<TranslationKey, string> = {
   'settings.thinkingGuard': 'Denkphase-Filterschutz',
   'settings.thinkingGuardHelp':
     'Für Rollenspiele: Hält die interne Denkphase kurz und abstrakt ohne Wiederholung sensibler Begriffe und begrenzt die Denkintensität auf niedrig, um Filterabbrüche während der Denkphase zu verringern; kombinierbar mit Nachrichtenumschreibung und Antwort-Tool',
-  'settings.userMessageRewrite': 'Benutzernachrichten umschreiben',
+  'settings.userMessageRewrite': 'Nutzernachrichten ändern',
   'settings.userMessageRewriteHelp':
     'Wandelt chinesischen Text in Benutzernachrichten vor dem Senden in traditionelles Chinesisch oder Mars-Schrift um (Verlauf des Modells bleibt unverändert) und weist das Modell an, standardmäßig auf vereinfachtem Chinesisch zu antworten',
   'settings.userMessageRewriteOff': 'Aus',
@@ -2270,7 +2280,7 @@ export const messages: Record<TranslationKey, string> = {
   'settings.accountSearch': 'Konten suchen',
   'settings.accountNone': 'Keine passenden Konten',
   'settings.keyAccountsClear': 'Alle Konten verwenden',
-  'settings.hedgeModelsNone': 'Kein Modell ausgewählt',
+  'settings.hedgeModelsNone': 'Modelle mit automatischer Fortsetzung',
   'settings.hedgeModelsSome': 'Ausgewählte Modelle',
   'settings.modelSearch': 'Modelle suchen',
   'settings.modelNone': 'Keine passenden Modelle',
@@ -2327,6 +2337,11 @@ export const messages: Record<TranslationKey, string> = {
     'Sendet beim Warten alle 10 Sekunden einen Zeilenumbruch, damit Reverse-Proxys die Verbindung offen halten',
   'settings.fakeStreamHelp':
     'Streaming-Anfragen streamen erst das fertige Ergebnis, senden beim Warten Heartbeats und wiederholen Fehler mit einem anderen Konto',
+  'settings.outputContinuationStep': 'Rundenlimit für lange Ausgaben',
+  'settings.outputContinuationStepHelp':
+    'Modelle mit sehr langer Ausgabe erzeugen eine Antwort in mehreren Runden. „Wie AI Studio“ begrenzt jede Runde auf 32768 Tokens, wie die Anfragen der AI-Studio-Website; wählen Sie „Rundenlimit des Modells“, wenn ein langer Funktionsaufruf in einer Runde fertig werden soll',
+  'settings.outputContinuationStepOfficial': 'Wie AI Studio',
+  'settings.outputContinuationStepModel': 'Rundenlimit des Modells',
   'settings.youtubeLinksHelp':
     'YouTube-Links im Text von Nutzernachrichten werden als Video an das Modell gesendet',
   'settings.initTimeoutHelp': 'Maximale Dauer der WAA-Initialisierung pro Konto.',
@@ -2449,6 +2464,15 @@ export const messages: Record<TranslationKey, string> = {
   'usage.successRateHelp':
     'Erfolgreich ÷ (Anfragen − Abbrüche durch den Client). Toolaufrufe, erreichte Ausgabelimits und Abbrüche im Upstream zählen als erfolgreich',
   'usage.tokens': 'Tokens',
+  'usage.upstreamCalls': 'Upstream-Aufrufe',
+  'usage.upstreamCallsHelp':
+    'An AI Studio gesendete Generierungsaufrufe, einschließlich jedes erneuten Versuchs mit einem anderen Konto nach einem Fehler und jeder Ersatzanfrage, gezählt für das jeweils verwendete Konto',
+  'usage.upstreamRate': 'Upstream-Erfolg',
+  'usage.upstreamRateHelp':
+    'Anteil erfolgreicher Upstream-Aufrufe, abgebrochene Aufrufe nicht mitgezählt',
+  'usage.searches': 'Suchen',
+  'usage.searchesHelp':
+    'Anfragen, bei denen die Google-Suche ausgeführt wurde (die Antwort enthält Suchquellen)',
   'usage.throughput': 'Aktueller Durchsatz',
   'usage.throughputHelp':
     'Durchschnittlich pro Minute abgeschlossene Anfragen und Tokens in den letzten {minutes} Minuten',
@@ -2544,9 +2568,9 @@ export const messages: Record<TranslationKey, string> = {
   'quota.account': 'Konto',
   'quota.available': 'Verfügbare Konten',
   'quota.availableModels': 'Verfügbare Modelle',
-  'quota.recovery': 'Nächste Zurücksetzung',
+  'quota.recovery': 'Wieder verfügbar',
   'quota.statusAvailable': 'Verfügbar',
-  'quota.statusCooling': 'Im Cooldown',
+  'quota.statusCooling': 'Cooldown',
   'quota.statusExhausted': 'Ausgeschöpft',
   'quota.statusUnavailable': 'Nicht verfügbar',
   'quota.barHelp':

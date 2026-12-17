@@ -24,19 +24,33 @@ const recordColumns = exportColumns + `,
  EXISTS(SELECT 1 FROM request_bodies b WHERE b.id = r.id)`
 
 func recordFilter(query api.UsageRecordQuery) (string, []any) {
-	clause, args := filterSQL(query.Filters)
-	clause = ` WHERE r.time >= ? AND r.time < ?` + strings.ReplaceAll(clause, " AND ", " AND r.")
-	args = append([]any{query.From.UnixMilli(), query.To.UnixMilli()}, args...)
+	return recordWhere(query, nil)
+}
+
+func recordWhere(query api.UsageRecordQuery, before *api.UsageCursor) (string, []any) {
+	clause, filterArgs := filterSQL(query.Filters)
+	fromMS, toMS := query.From.UnixMilli(), query.To.UnixMilli()
+	var where string
+	var args []any
+	if before != nil && before.Time.UnixMilli() < toMS {
+		where = ` WHERE r.time >= ? AND (r.time, r.id) < (?, ?)`
+		args = append(make([]any, 0, 3+len(filterArgs)+3), fromMS, before.Time.UnixMilli(), before.ID)
+	} else {
+		where = ` WHERE r.time >= ? AND r.time < ?`
+		args = append(make([]any, 0, 2+len(filterArgs)+3), fromMS, toMS)
+	}
+	where += strings.ReplaceAll(clause, " AND ", " AND r.")
+	args = append(args, filterArgs...)
 	if query.Status != 0 {
-		clause += ` AND r.status = ?`
+		where += ` AND r.status = ?`
 		args = append(args, query.Status)
 	}
 	if query.Search != "" {
 		pattern := "%" + strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(query.Search) + "%"
-		clause += ` AND (r.id LIKE ? ESCAPE '\' OR r.error LIKE ? ESCAPE '\')`
+		where += ` AND (r.id LIKE ? ESCAPE '\' OR r.error LIKE ? ESCAPE '\')`
 		args = append(args, pattern, pattern)
 	}
-	return clause, args
+	return where, args
 }
 
 // exportScanTargets 返回与 exportColumns 顺序一致的 35 列扫描目标
@@ -73,11 +87,7 @@ func scanRecord(rows *sql.Rows) (api.UsageRecord, error) {
 
 // Records 按完成时间倒序返回一页请求记录
 func (store *Store) Records(ctx context.Context, query api.UsageRecordQuery) (api.UsageRecordPage, error) {
-	clause, args := recordFilter(query)
-	if before := query.Before; before != nil {
-		clause += ` AND (r.time < ? OR r.time = ? AND r.id < ?)`
-		args = append(args, before.Time.UnixMilli(), before.Time.UnixMilli(), before.ID)
-	}
+	clause, args := recordWhere(query, query.Before)
 	rows, err := store.db.QueryContext(ctx, `SELECT `+recordColumns+` FROM requests r`+clause+
 		` ORDER BY r.time DESC, r.id DESC LIMIT ?`, append(args, query.Limit+1)...)
 	if err != nil {

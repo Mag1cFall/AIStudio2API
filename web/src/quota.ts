@@ -39,6 +39,18 @@ export interface PoolModel {
   entries: QuotaEntry[]
 }
 
+// parsedUntil 缓存冷却对象到期时间戳（毫秒），避免列表聚合与排序重复调用 Date.parse
+const parsedUntil = new WeakMap<Cooldown, number>()
+
+function cooldownUntil(cooldown: Cooldown): number {
+  let ts = parsedUntil.get(cooldown)
+  if (ts === undefined) {
+    ts = Date.parse(cooldown.until)
+    parsedUntil.set(cooldown, ts)
+  }
+  return ts
+}
+
 // activeCooldowns 返回各账户各模型当前生效且结束最晚的冷却
 // Playground 记在模型 ID 上，-build 记在 -build 模型 ID 上（assistant 通道），Build 代理通道冷却不计入
 export function activeCooldowns(
@@ -47,11 +59,13 @@ export function activeCooldowns(
 ): Map<string, Map<string, Cooldown>> {
   const result = new Map<string, Map<string, Cooldown>>()
   for (const cooldown of cooldowns) {
-    if (cooldown.channel === 'build' || Date.parse(cooldown.until) <= now) continue
+    if (cooldown.channel === 'build') continue
+    const until = cooldownUntil(cooldown)
+    if (until <= now) continue
     let models = result.get(cooldown.account_id)
     if (models === undefined) result.set(cooldown.account_id, (models = new Map()))
     const current = models.get(cooldown.model_id)
-    if (current === undefined || Date.parse(cooldown.until) > Date.parse(current.until))
+    if (current === undefined || until > cooldownUntil(current))
       models.set(cooldown.model_id, cooldown)
   }
   return result
@@ -98,7 +112,7 @@ export function poolModels(
       model[entry.status]++
       model.entries.push(entry)
       if (entry.cooldown && entry.status !== 'unavailable') {
-        const until = Date.parse(entry.cooldown.until)
+        const until = cooldownUntil(entry.cooldown)
         if (model.recovery === 0 || until < model.recovery) model.recovery = until
       }
     }
@@ -158,12 +172,12 @@ export function poolAccounts(
       row[entry.status]++
       if (entry.status !== 'cooling' && entry.status !== 'exhausted') continue
       row.entries.push(entry)
-      const until = Date.parse(entry.cooldown!.until)
+      const until = cooldownUntil(entry.cooldown!)
       if (row.recovery === 0 || until < row.recovery) row.recovery = until
     }
     row.entries.sort(
       (left, right) =>
-        Date.parse(left.cooldown!.until) - Date.parse(right.cooldown!.until) ||
+        cooldownUntil(left.cooldown!) - cooldownUntil(right.cooldown!) ||
         left.cooldown!.model_id.localeCompare(right.cooldown!.model_id),
     )
     return row
@@ -186,15 +200,30 @@ export function pairTotals(
   return totals
 }
 
+// timeFormats 与 relativeFormats 按语言缓存 Intl 格式化器，避免长列表逐行重复构造
+const timeFormats = new Map<string, Intl.DateTimeFormat>()
+const relativeFormats = new Map<string, Intl.RelativeTimeFormat>()
+
 // recoveryTime 返回恢复时刻的本地时间，与 now 同一天时只显示时分
 export function recoveryTime(until: number, now: number, locale: string): string {
-  const sameDay = new Date(until).toDateString() === new Date(now).toDateString()
-  return new Intl.DateTimeFormat(locale, {
-    ...(sameDay ? {} : { month: 'numeric', day: 'numeric' }),
-    hour: '2-digit',
-    minute: '2-digit',
-    hourCycle: 'h23',
-  }).format(until)
+  const untilDate = new Date(until)
+  const nowDate = new Date(now)
+  const sameDay =
+    untilDate.getFullYear() === nowDate.getFullYear() &&
+    untilDate.getMonth() === nowDate.getMonth() &&
+    untilDate.getDate() === nowDate.getDate()
+  const key = `${locale}:${sameDay ? '1' : '0'}`
+  let format = timeFormats.get(key)
+  if (format === undefined) {
+    format = new Intl.DateTimeFormat(locale, {
+      ...(sameDay ? {} : { month: 'numeric', day: 'numeric' }),
+      hour: '2-digit',
+      minute: '2-digit',
+      hourCycle: 'h23',
+    })
+    timeFormats.set(key, format)
+  }
+  return format.format(until)
 }
 
 // recoveryRelative 返回距恢复时刻的相对时间，一小时内按分钟，一天内按小时，其余按天
@@ -206,5 +235,10 @@ export function recoveryRelative(until: number, now: number, locale: string): st
       : seconds < 86_400
         ? [Math.round(seconds / 3600), 'hour' as const]
         : [Math.round(seconds / 86_400), 'day' as const]
-  return new Intl.RelativeTimeFormat(locale, { numeric: 'auto' }).format(value, unit)
+  let format = relativeFormats.get(locale)
+  if (format === undefined) {
+    format = new Intl.RelativeTimeFormat(locale, { numeric: 'auto' })
+    relativeFormats.set(locale, format)
+  }
+  return format.format(value, unit)
 }

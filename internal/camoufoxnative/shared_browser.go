@@ -23,10 +23,11 @@ import (
 	"github.com/gorilla/websocket"
 )
 
-// sharedHostKey 标识可复用同一无头 Camoufox 进程的启动参数组合与账户根目录
+// sharedHostKey 标识可复用同一共享 Camoufox 进程的启动参数组合、无头模式与账户根目录
 type sharedHostKey struct {
 	executablePath string
 	accountsRoot   string
+	headless       bool
 }
 
 // browserHost 管理可由多个账户 Worker 共用的单个 Camoufox 进程与 BiDi 连接
@@ -34,7 +35,7 @@ type sharedHostKey struct {
 // 锁归属：
 //   - createCtxMu：串行化 account-ucids.json 读写与 ContextualIdentityService 容器分配
 //   - mu：保护 cacheLock、refCount、closed、chromeCtxID、initialBlankCtxID 与 defaultProxy*
-//   - frameMu：保护 frameBoosts、frameClosed、unboostTimers、idle、settle、minimizePending
+//   - frameMu：保护 frameBoosts、globalFrameSeq、containerFrameSeqs、frameClosed、unboostTimers、idle、settle、minimizePending
 //     以及本宿主各账户的 Worker.workerBoosts
 // 锁顺序：sharedHosts.mu（仅查建槽）；slot.launchMu → host.mu；host.createCtxMu → host.mu；
 // Worker.inputMu → host.frameMu → Worker.mu / host.mu；host.mu 为叶锁
@@ -56,14 +57,22 @@ type browserHost struct {
 	defaultProxyPinned bool
 	defaultProxyRelay  *proxydial.Relay
 
-	frameMu         sync.Mutex
-	frameBoosts     int
-	frameClosed     bool
-	unboostTimers   map[*time.Timer]struct{}
+	frameMu            sync.Mutex
+	frameBoosts        int
+	globalFrameSeq     uint64
+	containerFrameSeqs map[uint32]uint64
+	frameClosed        bool
+	unboostTimers   map[*time.Timer]pendingUnboost
 	idle            *time.Timer
 	settle          *time.Timer
 	minimizePending bool
 	idleDivisor     int
+}
+
+// pendingUnboost 是共享宿主中尚未到期的一次延迟降帧及其所属 Worker
+type pendingUnboost struct {
+	worker  *Worker
+	unboost func()
 }
 
 type sharedHostSlot struct {
@@ -90,9 +99,9 @@ func getSharedHostSlot(key sharedHostKey) *sharedHostSlot {
 	return slot
 }
 
-// canShareBrowser 判断 options 是否允许加入多账户共享无头 Camoufox 进程
+// canShareBrowser 判断 options 是否允许加入多账户共享 Camoufox 进程（支持无头与有头模式）
 func canShareBrowser(options Options) bool {
-	return options.SharedBrowser && options.Headless && !options.liveView && options.StorageStatePath != ""
+	return options.SharedBrowser && !options.liveView && options.StorageStatePath != ""
 }
 
 func sharedAccountsRoot(storageStatePath string) string {
@@ -123,9 +132,11 @@ func (host *browserHost) alive() bool {
 }
 
 const (
-	sharedCacheDirName     = ".camoufox-shared-cache"
-	sharedAccountUCIDsFile = "account-ucids.json"
-	firstStableUserContext = uint32(10)
+	sharedCacheDirName       = ".camoufox-shared-cache"
+	sharedHeadedCacheDirName = ".camoufox-shared-cache-headed"
+	sharedAccountUCIDsFile   = "account-ucids.json"
+	sharedAccountUCIDsLock   = ".account-ucids.lock"
+	firstStableUserContext   = uint32(10)
 )
 
 type persistedAccountUCIDs struct {
@@ -133,12 +144,16 @@ type persistedAccountUCIDs struct {
 	Accounts map[string]uint32 `json:"accounts"`
 }
 
-// acquireSharedHostCacheLock 为共享浏览器宿主的专用 HTTP 磁盘缓存目录获取排他锁，锁随浏览器进程存活直至退出后释放
-func acquireSharedHostCacheLock(ctx context.Context, accountsRoot string) (string, *flock.Flock, error) {
+// acquireSharedHostCacheLock 为共享浏览器宿主对应的 HTTP 磁盘缓存目录获取排他锁，无头与有头使用独立目录
+func acquireSharedHostCacheLock(ctx context.Context, accountsRoot string, headless bool) (string, *flock.Flock, error) {
 	if accountsRoot == "" {
 		return "", nil, nil
 	}
-	dir := filepath.Join(accountsRoot, sharedCacheDirName)
+	dirName := sharedCacheDirName
+	if !headless {
+		dirName = sharedHeadedCacheDirName
+	}
+	dir := filepath.Join(accountsRoot, dirName)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", nil, fmt.Errorf("创建浏览器缓存目录失败: %w", err)
 	}
@@ -201,12 +216,24 @@ func (host *browserHost) cleanupDeadHost() {
 }
 
 // allocateStableUserContextID 为账户分配或复用持久化的唯一 userContextId（>= 10）
-// 返回容器编号与当前已登记的账户总数，调用方须持有 host.createCtxMu
+// 无头与有头共享宿主共用同一份 account-ucids.json，返回容器编号与当前已登记的账户总数，调用方须持有 host.createCtxMu
 func (host *browserHost) allocateStableUserContextID(accountCacheDir string) (uint32, int, error) {
 	if host.cacheDir == "" || accountCacheDir == "" {
 		return 0, 0, errors.New("准备账户浏览器环境失败，请重试")
 	}
-	tablePath := filepath.Join(host.cacheDir, sharedAccountUCIDsFile)
+	ucidsDir := host.cacheDir
+	if host.key.accountsRoot != "" {
+		ucidsDir = filepath.Join(host.key.accountsRoot, sharedCacheDirName)
+		if err := os.MkdirAll(ucidsDir, 0o700); err != nil {
+			return 0, 0, err
+		}
+	}
+	ucidsLock := flock.New(filepath.Join(ucidsDir, sharedAccountUCIDsLock))
+	if err := ucidsLock.Lock(); err != nil {
+		return 0, 0, err
+	}
+	defer func() { _ = ucidsLock.Unlock() }()
+	tablePath := filepath.Join(ucidsDir, sharedAccountUCIDsFile)
 	table := persistedAccountUCIDs{Next: firstStableUserContext, Accounts: make(map[string]uint32)}
 	if raw, err := os.ReadFile(tablePath); err == nil && len(raw) > 0 {
 		if json.Unmarshal(raw, &table) == nil {
@@ -239,7 +266,7 @@ func (host *browserHost) allocateStableUserContextID(accountCacheDir string) (ui
 	if err != nil {
 		return 0, 0, err
 	}
-	tmp, err := os.CreateTemp(host.cacheDir, ".account-ucids-*.tmp")
+	tmp, err := os.CreateTemp(ucidsDir, ".account-ucids-*.tmp")
 	if err != nil {
 		return 0, 0, err
 	}
@@ -260,12 +287,13 @@ func (host *browserHost) allocateStableUserContextID(accountCacheDir string) (ui
 	return id, len(table.Accounts), nil
 }
 
-// acquireSharedBrowser 复用同配置存活的无头浏览器宿主或启动新宿主
+// acquireSharedBrowser 复用同配置同模式的存活共享浏览器宿主或启动新宿主
 // 返回宿主、是否为本次新建宿主与错误；宿主所有账户（含首个账户）均各自进入独立持久化容器与窗口
 func acquireSharedBrowser(ctx context.Context, worker *Worker, options Options, fingerprint map[string]any) (*browserHost, bool, error) {
 	key := sharedHostKey{
 		executablePath: options.ExecutablePath,
 		accountsRoot:   sharedAccountsRoot(options.StorageStatePath),
+		headless:       options.Headless,
 	}
 	slot := getSharedHostSlot(key)
 	slot.launchMu.Lock()
@@ -291,7 +319,7 @@ func acquireSharedBrowser(ctx context.Context, worker *Worker, options Options, 
 		deadHost.cleanupDeadHost()
 	}
 
-	hostCacheDir, hostCacheLock, err := acquireSharedHostCacheLock(ctx, key.accountsRoot)
+	hostCacheDir, hostCacheLock, err := acquireSharedHostCacheLock(ctx, key.accountsRoot, key.headless)
 	if err != nil {
 		return nil, false, err
 	}
@@ -336,6 +364,7 @@ func launchBrowserHost(ctx context.Context, key sharedHostKey, options Options, 
 		return nil, fmt.Errorf("连接 Camoufox BiDi: %w", err)
 	}
 	client := newBiDiClient(connection, process)
+	client.headed = !options.Headless
 	client.rhythm = account
 	client.pointerStyle = profile.Pointer
 	sessionCtx, cancel := context.WithTimeout(ctx, browserStartupTimeout)
@@ -712,10 +741,12 @@ func (worker *Worker) setupContainer(ctx context.Context, options Options, finge
 		return fmt.Errorf("设置浏览器代理失败: %w", err)
 	}
 
-	kv, innerW, innerH, dpr, lang, tz, ua, err := buildContainerFingerprintPrefs(ucid, config, worker.profile)
+	kv, outerW, outerH, innerW, innerH, dpr, lang, tz, ua, err := buildContainerFingerprintPrefs(ucid, config, worker.profile)
 	if err != nil {
 		return err
 	}
+	worker.windowOuterW = outerW
+	worker.windowOuterH = outerH
 	worker.containerPrefKeys = make([]string, 0, len(kv))
 	for k := range kv {
 		worker.containerPrefKeys = append(worker.containerPrefKeys, k)
@@ -783,7 +814,7 @@ func (worker *Worker) setupContainer(ctx context.Context, options Options, finge
 			return err
 		})
 	}
-	if innerW > 0 && innerH > 0 {
+	if options.Headless && innerW > 0 && innerH > 0 {
 		vpParams := map[string]any{
 			"userContexts": []string{userContext},
 			"viewport":     map[string]any{"width": innerW, "height": innerH},
@@ -795,6 +826,14 @@ func (worker *Worker) setupContainer(ctx context.Context, options Options, finge
 			_, err := host.client.command(ctx, "browsingContext.setViewport", vpParams)
 			return err
 		})
+	} else if !options.Headless && dpr > 0 {
+		overrideTasks = append(overrideTasks, func() error {
+			_, err := host.client.command(ctx, "browsingContext.setViewport", map[string]any{
+				"userContexts":     []string{userContext},
+				"devicePixelRatio": dpr,
+			})
+			return err
+		})
 	}
 	if err := parallel(overrideTasks...); err != nil {
 		return fmt.Errorf("启动 Camoufox: %w", err)
@@ -802,8 +841,8 @@ func (worker *Worker) setupContainer(ctx context.Context, options Options, finge
 	return nil
 }
 
-// buildContainerFingerprintPrefs 将账户 Camoufox 配置与行为特征编码为 roverfox.s.*_<ucid> 偏好字典与视口尺寸
-func buildContainerFingerprintPrefs(ucid uint32, config map[string]any, profile AccountProfile) (map[string]string, int, int, float64, string, string, string, error) {
+// buildContainerFingerprintPrefs 将账户 Camoufox 配置与行为特征编码为 roverfox.s.*_<ucid> 偏好字典与窗口/视口尺寸
+func buildContainerFingerprintPrefs(ucid uint32, config map[string]any, profile AccountProfile) (map[string]string, int, int, int, int, float64, string, string, string, error) {
 	id := strconv.FormatUint(uint64(ucid), 10)
 	lang, _ := config["navigator.language"].(string)
 	if lang == "" {
@@ -917,7 +956,7 @@ func buildContainerFingerprintPrefs(ucid uint32, config map[string]any, profile 
 	}
 	webglBytes, err := json.Marshal(webglObj)
 	if err != nil {
-		return nil, 0, 0, 0, "", "", "", err
+		return nil, 0, 0, 0, 0, 0, "", "", "", err
 	}
 
 	mdevObj := map[string]any{}
@@ -938,12 +977,12 @@ func buildContainerFingerprintPrefs(ucid uint32, config map[string]any, profile 
 	}
 	mdevBytes, err := json.Marshal(mdevObj)
 	if err != nil {
-		return nil, 0, 0, 0, "", "", "", err
+		return nil, 0, 0, 0, 0, 0, "", "", "", err
 	}
 
 	voicesBytes, err := json.Marshal(config["voices"])
 	if err != nil {
-		return nil, 0, 0, 0, "", "", "", err
+		return nil, 0, 0, 0, 0, 0, "", "", "", err
 	}
 	if string(voicesBytes) == "null" {
 		voicesBytes = []byte("[]")
@@ -994,15 +1033,15 @@ func buildContainerFingerprintPrefs(ucid uint32, config map[string]any, profile 
 	if ch, ok := integer(config, "AudioContext:maxChannelCount"); ok && ch > 0 {
 		kv["audio_ch_"+id] = strconv.Itoa(ch)
 	}
-	return kv, innerW, innerH, dpr, lang, tz, ua, nil
+	return kv, ow, oh, innerW, innerH, dpr, lang, tz, ua, nil
 }
 
 // containerIdleThrottleMs 为账户容器完全空闲时的周期布局与动画节流间隔（毫秒）
 const containerIdleThrottleMs = 500
 
-// containerRenderStateExpr 构造单次 Chrome 表达式，切换本账户容器的刷新分频、空闲布局节流与本窗口图层绘制
-// globalDivisor > 0 时同时更新宿主主进程 vsync 分频
-func containerRenderStateExpr(ucid uint32, contextID string, active bool, containerIdleDivisor int, globalDivisor int) string {
+// containerRenderStateExpr 构造单次 Chrome 表达式，设置本账户容器的刷新分频、空闲布局节流与本窗口图层绘制
+// globalDivisor > 0 时同步设置宿主主进程 vsync 分频；workerSeq 与 globalSeq 大于 0 时在主进程按递增序号去重
+func containerRenderStateExpr(ucid uint32, contextID string, active bool, containerIdleDivisor int, globalDivisor int, workerSeq uint64, globalSeq uint64) string {
 	div := containerIdleDivisor
 	throttle := containerIdleThrottleMs
 	if active {
@@ -1011,44 +1050,68 @@ func containerRenderStateExpr(ucid uint32, contextID string, active bool, contai
 	}
 	var b strings.Builder
 	b.WriteString("(() => {\n  const def = Services.prefs.getDefaultBranch(\"roverfox.s.\");\n")
+	if workerSeq > 0 || globalSeq > 0 {
+		b.WriteString("  const g = Cu.getGlobalForObject(Services);\n  if (!g.__camoufoxFrameState) g.__camoufoxFrameState = { globalSeq: 0, workers: new Map() };\n  const st = g.__camoufoxFrameState;\n")
+	}
+	if workerSeq > 0 {
+		fmt.Fprintf(&b, "  if (%d > (st.workers.get(%d) || 0)) {\n    st.workers.set(%d, %d);\n", workerSeq, ucid, ucid, workerSeq)
+	}
 	if ucid > 0 {
-		fmt.Fprintf(&b, "  def.setStringPref(\"raf_div_%d\", \"%d\");\n", ucid, div)
+		fmt.Fprintf(&b, "    def.setStringPref(\"raf_div_%d\", \"%d\");\n", ucid, div)
 	}
-	fmt.Fprintf(&b, "  def.setStringPref(\"idle_throttle_ms_%d\", \"%d\");", ucid, throttle)
-	if globalDivisor > 0 {
-		fmt.Fprintf(&b, `
-  Services.prefs.setIntPref("gfx.display.frame-rate-divisor", %d);`, globalDivisor)
-	}
+	fmt.Fprintf(&b, "    def.setStringPref(\"idle_throttle_ms_%d\", \"%d\");\n", ucid, throttle)
 	if contextID != "" {
 		if active {
-			fmt.Fprintf(&b, `
-  try {
-    const { NavigableManager } = ChromeUtils.importESModule("chrome://remote/content/shared/NavigableManager.sys.mjs");
-    for (const win of Services.wm.getEnumerator("navigator:browser")) {
-      const tab = win.gBrowser?.tabs.find(t => NavigableManager.getIdForBrowser(t.linkedBrowser) === %q);
-      if (tab) {
-        if (win.gBrowser.selectedBrowser) win.gBrowser.selectedBrowser.renderLayers = true;
-        break;
+			fmt.Fprintf(&b, `    try {
+      const { NavigableManager } = ChromeUtils.importESModule("chrome://remote/content/shared/NavigableManager.sys.mjs");
+      let targetWin = null;
+      if (typeof gBrowser !== "undefined" && gBrowser?.tabs.some(t => NavigableManager.getIdForBrowser(t.linkedBrowser) === %q)) {
+        targetWin = window;
+      } else {
+        for (const win of Services.wm.getEnumerator("navigator:browser")) {
+          if (win.gBrowser?.tabs.some(t => NavigableManager.getIdForBrowser(t.linkedBrowser) === %q)) {
+            targetWin = win;
+            break;
+          }
+        }
       }
-    }
-  } catch {}`, contextID)
+      if (targetWin?.gBrowser?.selectedBrowser) targetWin.gBrowser.selectedBrowser.renderLayers = true;
+    } catch {}
+`, contextID, contextID)
 		} else {
-			fmt.Fprintf(&b, `
-  try {
-    const { NavigableManager } = ChromeUtils.importESModule("chrome://remote/content/shared/NavigableManager.sys.mjs");
-    for (const win of Services.wm.getEnumerator("navigator:browser")) {
-      const found = win.gBrowser?.tabs.some(t => NavigableManager.getIdForBrowser(t.linkedBrowser) === %q);
-      if (found) {
-        for (const tab of win.gBrowser.tabs) {
+			fmt.Fprintf(&b, `    try {
+      const { NavigableManager } = ChromeUtils.importESModule("chrome://remote/content/shared/NavigableManager.sys.mjs");
+      let targetWin = null;
+      if (typeof gBrowser !== "undefined" && gBrowser?.tabs.some(t => NavigableManager.getIdForBrowser(t.linkedBrowser) === %q)) {
+        targetWin = window;
+      } else {
+        for (const win of Services.wm.getEnumerator("navigator:browser")) {
+          if (win.gBrowser?.tabs.some(t => NavigableManager.getIdForBrowser(t.linkedBrowser) === %q)) {
+            targetWin = win;
+            break;
+          }
+        }
+      }
+      if (targetWin?.gBrowser) {
+        for (const tab of targetWin.gBrowser.tabs) {
           if (tab.linkedBrowser) tab.linkedBrowser.renderLayers = false;
         }
-        break;
       }
-    }
-  } catch {}`, contextID)
+    } catch {}
+`, contextID, contextID)
 		}
 	}
-	b.WriteString("\n})()")
+	if workerSeq > 0 {
+		b.WriteString("  }\n")
+	}
+	if globalDivisor > 0 {
+		if globalSeq > 0 {
+			fmt.Fprintf(&b, "  if (%d > st.globalSeq) {\n    st.globalSeq = %d;\n    Services.prefs.setIntPref(\"gfx.display.frame-rate-divisor\", %d);\n  }\n", globalSeq, globalSeq, globalDivisor)
+		} else {
+			fmt.Fprintf(&b, "  Services.prefs.setIntPref(\"gfx.display.frame-rate-divisor\", %d);\n", globalDivisor)
+		}
+	}
+	b.WriteString("})()")
 	return b.String()
 }
 
@@ -1312,7 +1375,7 @@ func (worker *Worker) teardownContainer(ctx context.Context) {
 	}
 }
 
-// releaseSharedHost 原子递减共享宿主引用；非最后使用者关闭本账户全部标签页并清理容器态（宿主缓存锁保持持有），最后使用者负责关闭浏览器并释放宿主缓存锁
+// releaseSharedHost 原子递减共享宿主引用；非最后使用者当场执行本账户排队的延迟降帧，关闭本账户全部标签页并清理容器态（宿主缓存锁保持持有），最后使用者负责关闭浏览器并释放宿主缓存锁
 func (worker *Worker) releaseSharedHost(graceful bool, contexts []string) error {
 	worker.closeProxyRelay()
 	worker.stopChromeStreamBridge()
@@ -1335,6 +1398,19 @@ func (worker *Worker) releaseSharedHost(graceful bool, contexts []string) error 
 	slot.launchMu.Unlock()
 
 	if !last {
+		var pending []func()
+		host.frameMu.Lock()
+		for timer, entry := range host.unboostTimers {
+			if entry.worker == worker {
+				timer.Stop()
+				delete(host.unboostTimers, timer)
+				pending = append(pending, entry.unboost)
+			}
+		}
+		host.frameMu.Unlock()
+		for _, unboost := range pending {
+			unboost()
+		}
 		if host.alive() {
 			cleanCtx, cancelClean := context.WithTimeout(context.Background(), 4*time.Second)
 			for _, contextID := range contexts {
@@ -1428,6 +1504,16 @@ func (host *browserHost) minimizeMemory() {
 	if _, err := host.chromeEvaluate(ctx, "Services.obs.notifyObservers(null, 'memory-pressure', 'heap-minimize')"); err != nil {
 		slog.Warn("Camoufox 空闲回收内存失败", "error", err)
 	}
+}
+
+// nextContainerFrameSeqLocked 分配并返回容器 ucid 在本宿主上的下一个单调帧切换序号，调用方须持有 host.frameMu
+func (host *browserHost) nextContainerFrameSeqLocked(ucid uint32) uint64 {
+	if host.containerFrameSeqs == nil {
+		host.containerFrameSeqs = make(map[uint32]uint64)
+	}
+	seq := host.containerFrameSeqs[ucid] + 1
+	host.containerFrameSeqs[ucid] = seq
+	return seq
 }
 
 // ensureSharedHostTimersLocked 启动共享宿主的空闲与就绪内存回收定时器，调用方须持有 host.frameMu

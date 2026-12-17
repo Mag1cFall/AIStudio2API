@@ -464,6 +464,8 @@ type GenerateRequest struct {
 	UserMessageRewrite string `json:"-"`
 	// ThinkingGuard 表示引导思考阶段保持简洁抽象不复述敏感词并将思考上限收敛到低档，以减轻思考阶段触发上游过滤截断
 	ThinkingGuard bool `json:"-"`
+	// continuationModelStep 表示自动续写每轮用满模型目录的 output token limit，否则按官网每轮 32768
+	continuationModelStep bool
 	// continuationRound 为自动续写的轮次，首轮为 0
 	continuationRound int
 	// continuationToken 为上一轮响应给出的续写 token
@@ -747,6 +749,8 @@ type Event struct {
 	Err         error `json:"-"`
 	// TrailingError 是上游在函数调用之后结束生成的错误，结束事件仍按正常完成输出给客户端
 	TrailingError error `json:"-"`
+	// OutputStepLimited 表示自动续写按小于模型单轮上限的每轮上限经多轮后仍以 max_tokens 结束
+	OutputStepLimited bool `json:"-"`
 }
 
 // SafetyRating 是候选或输入在一个安全类别上的评级，取值为 Gemini API 枚举名

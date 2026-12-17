@@ -70,7 +70,11 @@ func (values counts) encode() []byte {
 }
 
 func decodeCounts(data []byte) (counts, error) {
-	values := make(counts, 0, len(data)/2)
+	return decodeCountsInto(data, make(counts, 0, len(data)/2))
+}
+
+func decodeCountsInto(data []byte, dst counts) (counts, error) {
+	values := dst[:0]
 	bucket := int32(0)
 	for len(data) > 0 {
 		delta, size := binary.Uvarint(data)

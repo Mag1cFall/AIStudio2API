@@ -28,7 +28,7 @@ const (
 	clearcutGzip
 )
 
-// sendClearcut 按指定请求形状在后台发出一次 clearcut 上报，见 aistudio/waa/waa.md「与官网会话的差异」
+// sendClearcut 按指定请求形状在后台发出一次 clearcut 上报
 // clearcutGzip 批次经 elementsMu 链式等待上一批请求结束后再发出，保证按序到达
 func (runtime *goWAARuntime) sendClearcut(shape clearcutShape, body []byte) {
 	hashes, err := NewSigner().OriginHashes(runtime.cookies())
@@ -111,7 +111,7 @@ type sourcePosition struct {
 }
 
 // scriptLoaderPosition 返回前端主程序首个脚本加载调用中 appendChild 的 1-based 行列号
-// 对齐 Firefox 的 BotGuard 解释器脚本 CSP 违规报告，见 aistudio/waa/waa.md「与官网会话的差异」
+// 对齐 Firefox 的 BotGuard 解释器脚本 CSP 违规报告
 func scriptLoaderPosition(bundle []byte) (sourcePosition, error) {
 	index := bytes.Index(bundle, []byte(scriptLoaderCall))
 	if index < 0 {

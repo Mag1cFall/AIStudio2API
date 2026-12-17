@@ -27,6 +27,28 @@ type chatChoices struct {
 func (s *server) startChatChoices(ctx context.Context, request aistudio.GenerateRequest, count int, stream bool) *chatChoices {
 	choices := &chatChoices{streams: make([]eventStream, count)}
 	choices.ctx, choices.cancel = context.WithCancel(ctx)
+	if count == 1 {
+		upstream, err := s.generate(choices.ctx, request)
+		source := eventStream{ch: upstream}
+		if err == nil && stream {
+			source, _, err = awaitStreamStart(choices.ctx, upstream)
+		}
+		if err != nil {
+			choices.fail(err)
+			if upstream != nil {
+				go func() {
+					for range upstream {
+					}
+				}()
+			}
+			failed := make(chan aistudio.Event, 1)
+			failed <- aistudio.Event{Kind: aistudio.EventError, Err: err}
+			close(failed)
+			source = eventStream{ch: failed}
+		}
+		choices.streams[0] = source
+		return choices
+	}
 	started := make(chan error, count)
 	for index := range count {
 		choice := request
@@ -126,6 +148,14 @@ func (choices *chatChoices) fail(err error) {
 // run 并发消费各 choice 的事件流并按 index 返回结果
 func (choices *chatChoices) run(consume func(int, eventStream) (generationResult, error)) ([]generationResult, error) {
 	results := make([]generationResult, len(choices.streams))
+	if len(choices.streams) == 1 {
+		result, err := consume(0, choices.streams[0])
+		if err != nil {
+			choices.fail(err)
+		}
+		results[0] = result
+		return results, choices.err
+	}
 	var wait sync.WaitGroup
 	for index, stream := range choices.streams {
 		wait.Add(1)

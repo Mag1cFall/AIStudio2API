@@ -218,6 +218,9 @@ export const messages: Record<TranslationKey, string> = {
   'accounts.selectAll': 'Select all',
   'accounts.deselectAll': 'Deselect all',
   'accounts.reason': 'Reason',
+  'accounts.verifyCheckFailed': 'Check failed',
+  'accounts.verifyCheckNext':
+    'After you finish verifying, close the window and the account is checked again. You can also cancel the task, verify on the AI Studio website, and then refresh this account on the Accounts page',
   'accounts.refresh': 'Refresh now',
   'accounts.refreshAll': 'Refresh all',
   'accounts.refreshed': '{name} refreshed: {tier}, {models} models',
@@ -604,11 +607,9 @@ export const messages: Record<TranslationKey, string> = {
     'This device has no graphical display (such as Linux without a desktop, or Docker); browsers still run headless when this is on',
   'settings.camoufoxBrowserMode': 'Browser instances',
   'settings.camoufoxBrowserModeHelp':
-    '"One per account" (default) opens a separate browser for each account. "Share one browser" runs accounts isolated from each other in one browser, starting faster and using less memory with 3 or more accounts, but responses are slower than "One per account" when multiple requests run at the same time. With 1 or 2 accounts, "One per account" is lighter',
+    '"One per account" (default) opens a separate browser for each account. "Share one browser" runs accounts isolated from each other in one browser (each account still gets its own visible window when visible browser window is on), starting faster and using less memory with 3 or more accounts. With 1 or 2 accounts, "One per account" is lighter',
   'settings.camoufoxBrowserModeIsolated': 'One per account',
   'settings.camoufoxBrowserModeShared': 'Share one browser',
-  'settings.camoufoxBrowserModeHeadedNote':
-    'In headed mode, each account uses its own browser; this setting does not apply',
   'settings.helpFor': 'About {label}',
   'settings.section.runtime': 'Runtime & channels',
   'settings.section.models': 'Models & protocols',
@@ -632,6 +633,15 @@ export const messages: Record<TranslationKey, string> = {
   'settings.maxQuotaSwitchesOff': 'Unlimited',
   'settings.maxQuotaSwitchesCount': 'Number of switches',
   'settings.maxQuotaSwitchesUnit': 'switches',
+  'settings.fileSharing': 'Share links',
+  'settings.fileSharingHelp':
+    'When on, uploaded files and generated videos are set to "Anyone with the link can view", and the result includes a Google Drive link that previews or plays without signing in. A single request can set share=true or share=false; when off, nothing is shared and requests with share=true fail',
+  'settings.fileSharingUploads': 'Uploaded files',
+  'settings.fileSharingVideos': 'Generated videos',
+  'settings.maxHighDemandSwitches': 'High-demand switch limit',
+  'settings.maxHighDemandSwitchesHelp':
+    'How many times one request may switch accounts after Google returns 503 (the model is experiencing high demand). When it matches the account switch limit, both kinds of failure share one count; 0 returns the 503 to the client without switching',
+  'settings.maxHighDemandSwitchesShared': 'Same as account switch limit',
   'settings.accountSwitchInterval': 'Minimum switch interval',
   'settings.accountSwitchIntervalHelp':
     'When a request switches accounts, the next account waits at least this long before contacting Google, so a request does not burn through every account within seconds',
@@ -2235,7 +2245,7 @@ export const messages: Record<TranslationKey, string> = {
   'settings.accountSearch': 'Search accounts',
   'settings.accountNone': 'No matching accounts',
   'settings.keyAccountsClear': 'Use all accounts',
-  'settings.hedgeModelsNone': 'No models selected',
+  'settings.hedgeModelsNone': 'Models with automatic continuation',
   'settings.hedgeModelsSome': 'Selected models',
   'settings.modelSearch': 'Search models',
   'settings.modelNone': 'No matching models',
@@ -2292,6 +2302,11 @@ export const messages: Record<TranslationKey, string> = {
     'Write a newline every 10 seconds while waiting so reverse proxies keep the connection open',
   'settings.fakeStreamHelp':
     'Streaming requests get the full result before streaming it, with heartbeats while waiting and retries on another account on failure',
+  'settings.outputContinuationStep': 'Long output per-round limit',
+  'settings.outputContinuationStepHelp':
+    'Models that support very long output generate one reply over several rounds. "Same as AI Studio" caps each round at 32768 tokens, matching requests from the AI Studio website; choose "Model per-round limit" when a long function call should finish in one round',
+  'settings.outputContinuationStepOfficial': 'Same as AI Studio',
+  'settings.outputContinuationStepModel': 'Model per-round limit',
   'settings.youtubeLinksHelp': 'Send YouTube links in user message text to the model as video',
   'settings.initTimeoutHelp': 'Maximum WAA initialization time per account.',
   'settings.requestTimeoutHelp':
@@ -2410,6 +2425,13 @@ export const messages: Record<TranslationKey, string> = {
   'usage.successRateHelp':
     'Succeeded ÷ (requests − client cancellations). Tool calls, output limits and upstream stops count as succeeded',
   'usage.tokens': 'Tokens',
+  'usage.upstreamCalls': 'Upstream calls',
+  'usage.upstreamCallsHelp':
+    'Generation calls sent to AI Studio, including each retry on another account after a failure and each backup request, counted under the account each call used',
+  'usage.upstreamRate': 'Upstream success',
+  'usage.upstreamRateHelp': 'Share of upstream calls that succeeded, not counting cancelled calls',
+  'usage.searches': 'Searches',
+  'usage.searchesHelp': 'Requests that ran Google Search (the reply includes search sources)',
   'usage.throughput': 'Current throughput',
   'usage.throughputHelp':
     'Average requests and tokens completed per minute over the last {minutes} minutes',

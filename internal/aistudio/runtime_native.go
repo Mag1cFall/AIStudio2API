@@ -443,7 +443,7 @@ func (body protectedBody) Bytes() []byte {
 }
 
 // pageCountTokensDelayMin 与 pageCountTokensDelaySpan 定义 GenerateContent 后伴随 CountTokens 的发出时延
-// 实际在 [1970, 2150) ms 内抽样，见 aistudio/waa/waa.md「网络形状」
+// 实际在 [1970, 2150) ms 内抽样
 const (
 	pageCountTokensDelayMin  = 1970 * time.Millisecond
 	pageCountTokensDelaySpan = 180 * time.Millisecond

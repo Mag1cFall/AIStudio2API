@@ -126,10 +126,16 @@ func percentile95(waits []time.Duration) time.Duration {
 }
 
 // canHedge 判断请求是否允许在等待首事件超时后发起备用请求，后台任务与助手模型不发起备用请求，回复工具按每次尝试实际是否启用判断
+// 没有设置备用请求模型时，目录能力含 output_continuation 的模型发起备用请求
 func (service *trackedService) canHedge(request aistudio.GenerateRequest, assistant bool, modelID string) bool {
 	policy := service.currentFirstEventPolicy()
-	return !request.Background && !assistant &&
-		(policy.hedgeAuto || policy.hedgeAfter > 0) && slices.Contains(policy.hedgeModels, modelID)
+	if request.Background || assistant || !policy.hedgeAuto && policy.hedgeAfter <= 0 {
+		return false
+	}
+	if len(policy.hedgeModels) == 0 {
+		return service.pool.ModelHasCapability(modelID, "output_continuation")
+	}
+	return slices.Contains(policy.hedgeModels, modelID)
 }
 
 // hedgeDelay 返回原请求等待首事件多久后发起备用请求，不发起时第二个返回值为 false

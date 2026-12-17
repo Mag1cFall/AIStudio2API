@@ -1,5 +1,15 @@
 <script setup lang="ts">
-import { computed, nextTick, onActivated, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
+import {
+  computed,
+  nextTick,
+  onActivated,
+  onDeactivated,
+  onMounted,
+  onUnmounted,
+  reactive,
+  ref,
+  watch,
+} from 'vue'
 import { useI18n, type TranslationKey } from '@/i18n'
 import { clearSearchOnEscape } from '@/keyboard'
 import type { AdminLog } from '@/types'
@@ -8,7 +18,7 @@ import UiSelect, { keepSelected } from './UiSelect.vue'
 import RequestLogCard from './RequestLogCard.vue'
 import StageLogCard from './StageLogCard.vue'
 import LogText from './LogText.vue'
-import { groupLogs, requestSources, type LogRow } from '@/logs'
+import { createLogGrouper, requestSources, type LogGroupSnapshot, type LogRow } from '@/logs'
 import { reducedMotion, standardEase, type CollapseResize } from '@/motion'
 import { useQueryParam, useQueryText } from '@/url'
 
@@ -71,13 +81,17 @@ const outputResize = new ResizeObserver(() => {
 let resizeStartX = 0
 let resizeStartWidth = 0
 
+// active 表示当前页签处于前台，KeepAlive 停用期间跳过后台日志分组与动画帧调度
+const active = ref(true)
+const grouper = createLogGrouper()
+const grouped = computed<LogGroupSnapshot>((previous) => {
+  if (!active.value && previous !== undefined) return previous
+  return grouper.update(props.logs)
+})
+
 // sources 是日志中出现过的来源与当前选中的来源，来源集合不变时沿用原数组，来源下拉不随每批日志重新渲染
 const sources = computed<string[]>((previous) => {
-  const next = keepSelected(
-    Array.from(new Set(props.logs.map((entry) => entry.source).filter(Boolean))).sort(),
-    source.value,
-    'ALL',
-  )
+  const next = keepSelected(grouped.value.sources, source.value, 'ALL')
   return previous?.length === next.length && previous.every((item, index) => item === next[index])
     ? previous
     : next
@@ -129,13 +143,7 @@ function matchLog(entry: AdminLog, query: string): boolean {
   return false
 }
 
-// previousRows 是上次分组的行，事件不变的行沿用原对象，未变化的行不重新渲染
-let previousRows = new Map<string, LogRow>()
-const rows = computed(() => {
-  const next = groupLogs(props.logs, previousRows)
-  previousRows = new Map(next.map((row) => [row.key, row]))
-  return next
-})
+const rows = computed(() => grouped.value.rows)
 // filteredLogs 按级别、来源与搜索筛选日志行，请求卡片的警告、错误与搜索和阶段卡片的任一步骤命中即显示，请求卡片的信息按最终级别筛选
 const filteredLogs = computed(() => {
   const query = search.value.trim().toLowerCase()
@@ -331,6 +339,7 @@ watch([level, source, search], () => {
   displayLimit.value = 200
   pinnedKey.value = undefined
   pinWindow()
+  if (autoScroll.value) void nextTick(scrollToBottom)
 })
 
 // logGridStyle 设置来源列与级别列宽度，未手动拖动时首帧即按容器宽自适应（output 内边距 16 px，170 + 694 - 16 = 848）
@@ -359,7 +368,7 @@ let pinFrame = 0
 
 // scrollToBottom 在下一帧绘制前滚到末尾，布局随这一帧完成，不在更新日志的任务中强制同步布局
 function scrollToBottom(): void {
-  if (!autoScroll.value || glide !== 0 || pinFrame !== 0) return
+  if (!active.value || !autoScroll.value || glide !== 0 || pinFrame !== 0) return
   pinFrame = requestAnimationFrame(() => {
     pinFrame = 0
     output.value!.scrollTop = output.value!.scrollHeight
@@ -523,9 +532,21 @@ watch(autoScroll, (enabled) => {
 })
 onMounted(() => outputResize.observe(output.value!))
 onActivated(() => {
-  const element = output.value!
-  element.scrollTop = autoScroll.value ? element.scrollHeight : scrollTop.value
-  scrollToBottom()
+  active.value = true
+  void nextTick(() => {
+    const element = output.value!
+    element.scrollTop = autoScroll.value ? element.scrollHeight : scrollTop.value
+    scrollToBottom()
+  })
+})
+onDeactivated(() => {
+  active.value = false
+  cancelAnimationFrame(glide)
+  cancelAnimationFrame(pinFrame)
+  cancelAnimationFrame(heightMeasureFrame)
+  glide = 0
+  pinFrame = 0
+  heightMeasureFrame = 0
 })
 onUnmounted(() => {
   cancelAnimationFrame(glide)

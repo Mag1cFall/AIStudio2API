@@ -65,7 +65,12 @@ func (s *server) handleOpenAITranscription(w http.ResponseWriter, r *http.Reques
 	defer r.MultipartForm.RemoveAll()
 	model := strings.TrimPrefix(strings.TrimSpace(r.FormValue("model")), "models/")
 	if model == "" {
-		model = aistudio.DefaultTranscriptionModel
+		models, err := s.service.Models(r.Context())
+		if err != nil {
+			writeOpenAIRequestError(w, err)
+			return
+		}
+		model = defaultTranscriptionModel(models)
 	}
 	responseFormat := strings.TrimSpace(r.FormValue("response_format"))
 	if responseFormat == "" {

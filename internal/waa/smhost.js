@@ -1,6 +1,5 @@
 // smhost.js 为单个 Realm 组装宿主安装脚本所需的 input，桥接计时器、任务队列、品牌检查、惰性全局与无状态原生函数
 // 共享边界：外层逻辑在分片锚点 Realm 内编译一次跨账户复用；同 VM 的顶层与 iframe 共用 shared；各 Realm 持有独立全局与计时器
-// 依据见 aistudio/waa/waa.md「3. 解释器、VM 与 Realm / Realm」与「4. Firefox 宿主与键顺序」
 (() => {
   'use strict';
   const defineProperty = Object.defineProperty;
@@ -14,7 +13,6 @@
   const arrayBufferTransfer = ArrayBuffer.prototype.transfer;
   const arrayBufferDetached = getOwnPropertyDescriptor(ArrayBuffer.prototype, 'detached').get;
   // Firefox 159 iframe 惰性全局名的联动解析组，组内顺序决定属性追加到全局对象末尾的先后
-  // 依据见 aistudio/waa/waa.md「4. Firefox 宿主与键顺序 / 惰性全局名称与内建键顺序」
   const aliases = { Image: 'HTMLImageElement', Audio: 'HTMLAudioElement', Option: 'HTMLOptionElement' };
   const factories = { HTMLImageElement: 'Image', HTMLAudioElement: 'Audio', HTMLOptionElement: 'Option' };
   const numberNames = ['isNaN', 'isFinite', 'parseInt', 'parseFloat', 'NaN', 'Infinity', 'Number'];
@@ -27,7 +25,7 @@
   };
   const record = text => text === null ? null : parseJSON(text);
   // orderKeys 从首个偏离 names 顺序的位置起删除并重定义可配置自有键，将其按目标顺序移至末尾
-  // 不可配置键（如 undefined、NaN、Infinity）保持原位；依据见 aistudio/waa/waa.md「4. Firefox 宿主与键顺序 / 惰性全局名称与内建键顺序」
+  // 不可配置键（如 undefined、NaN、Infinity）保持原位
   const orderKeys = (object, names) => {
     const wanted = new Set(names);
     const current = getOwnPropertyNames(object).filter(name => wanted.has(name));
@@ -125,7 +123,6 @@
   // - 负延迟钳至 0；setInterval 或嵌套第 5 层起（st.nesting >= 4）将小于 4 ms 的延迟钳至 4 ms
   // - 开启 trustedTypes 时非函数回调仅接受已登记的 TrustedScript，其余抛出 CSP TypeError
   // - 计时器 ID 按 Realm 独立递增，回调执行时 this 固定为本 Realm 全局对象
-  // 依据见 aistudio/waa/waa.md「4. Firefox 宿主与键顺序 / Realm 基础能力」
   const startTimer = (st, handler, delayValue, args, repeat) => {
     const callable = typeof handler === 'function';
     let source = '';
@@ -177,7 +174,6 @@
   };
   // resolveFrame 在首次访问时按 Firefox 159 分组规则物化 iframe 惰性全局名，并追加关联标准属性与工厂函数
   // 约束：解析路径不能使用正则，否则会提前触发引擎物化 Array 并改变全局键顺序
-  // 依据见 aistudio/waa/waa.md「4. Firefox 宿主与键顺序 / 惰性全局名称与内建键顺序」
   const resolveFrame = (st, natives, name) => {
     if (!hasFrameLazy(st, natives, name)) return false;
     const defineOne = key => {
@@ -217,7 +213,6 @@
   };
   // enumerateFrame 返回 iframe 尚未物化的惰性全局名（按 frame.freshKeys 表序）
   // 全量枚举（!enumerableOnly）时按 Firefox 行为立即触发 globalThis 解析，使其转入已定义区段
-  // 依据见 aistudio/waa/waa.md「4. Firefox 宿主与键顺序 / 惰性全局名称与内建键顺序」
   const enumerateFrame = (st, natives, names, enumerableOnly) => {
     const hasOwnGlobal = natives.hasOwn;
     if (enumerableOnly) {
@@ -256,7 +251,6 @@
     return true;
   };
   // enumerateTop 按官网采集顺序输出顶层全局键：先列连续数字帧索引（0..N-1），再按 baseTopOrder 输出未物化与已物化键
-  // 依据见 aistudio/waa/waa.md「4. Firefox 宿主与键顺序 / Window 与全局属性」
   const enumerateTop = (st, baseTopOrder, enumerableOnly) => {
     const g = st.g;
     const closureName = st.shared.closureName;
@@ -392,7 +386,6 @@
     input.profile = g.JSON.parse(config.profileJSON);
     // 时间源（单位均为 ms）：timeOrigin 为 Realm 起点 Unix 毫秒，performanceNow 为 VM 相对整数毫秒
     // inputNow 取当前输入任务开始时刻（用于可信事件 timeStamp），preciseNow 保留 3 位小数毫秒供 50 ms 空闲周期计算
-    // 依据见 aistudio/waa/waa.md「3. 解释器、VM 与 Realm / 事件循环」与「4. Firefox 宿主与键顺序 / Realm 基础能力」
     input.timeOrigin = config.timeOrigin;
     if (natives.setRealmClock) natives.setRealmClock(g, started);
     input.performanceNow = () => mathFloor(now() - started);
@@ -404,7 +397,7 @@
       clear: id => clearTimer(st, id),
     };
     // brandCheck 执行 WebIDL 品牌检查：this 为 null/undefined 时绑定到本 Realm 全局对象 g，
-    // 通过同 VM 共享 brands 表与祖先链校验跨 Realm 对象；依据见 aistudio/waa/waa.md「4. Firefox 宿主与键顺序 / 接口对象与品牌检查」
+    // 通过同 VM 共享 brands 表与祖先链校验跨 Realm 对象
     input.brandCheck = (self, iface) => {
       if (self === undefined || self === null) self = g;
       if (typeof self !== 'object' && typeof self !== 'function') return null;
@@ -440,7 +433,6 @@
     // 按 Realm 类型注册 C++ 惰性全局钩子：
     // - frame 以 freshKeys 中的 'Function' 为界，之前为惰性名称表，从 'Function' 起为初始已定义键并按表序重排
     // - top 沿用 shape.top.global 顺序（排除数字键与 @@ 符号键），保持与官网页面一致的枚举顺序
-    // 依据见 aistudio/waa/waa.md「4. Firefox 宿主与键顺序 / 惰性全局名称与内建键顺序」
     if (realmName === 'frame') {
       const freshKeys = shape.frame.freshKeys;
       const split = shape.frame.freshSplit || (shape.frame.freshSplit = freshKeys.indexOf('Function'));

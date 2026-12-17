@@ -1,7 +1,6 @@
 package api
 
 import (
-	"bytes"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -70,30 +69,20 @@ type anthropicMessage struct {
 }
 
 type anthropicTool struct {
-	Type        string                     `json:"type"`
-	Name        string                     `json:"name"`
-	Description string                     `json:"description"`
-	InputSchema json.RawMessage            `json:"input_schema"`
-	Options     map[string]json.RawMessage `json:"-"`
-}
-
-func (tool *anthropicTool) UnmarshalJSON(data []byte) error {
-	type knownTool anthropicTool
-	var known knownTool
-	if err := json.Unmarshal(data, &known); err != nil {
-		return err
-	}
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(data, &fields); err != nil {
-		return err
-	}
-	delete(fields, "type")
-	delete(fields, "name")
-	delete(fields, "description")
-	delete(fields, "input_schema")
-	*tool = anthropicTool(known)
-	tool.Options = fields
-	return nil
+	Type            string          `json:"type"`
+	Name            string          `json:"name"`
+	Description     string          `json:"description"`
+	InputSchema     json.RawMessage `json:"input_schema"`
+	UserLocation    json.RawMessage `json:"user_location"`
+	AllowedDomains  json.RawMessage `json:"allowed_domains"`
+	BlockedDomains  json.RawMessage `json:"blocked_domains"`
+	Strict          json.RawMessage `json:"strict"`
+	MCPServerName   json.RawMessage `json:"mcp_server_name"`
+	DefaultConfig   json.RawMessage `json:"default_config"`
+	Configs         json.RawMessage `json:"configs"`
+	DisplayWidthPx  json.RawMessage `json:"display_width_px"`
+	DisplayHeightPx json.RawMessage `json:"display_height_px"`
+	EnableZoom      json.RawMessage `json:"enable_zoom"`
 }
 
 type anthropicContentBlock struct {
@@ -354,15 +343,20 @@ func (request anthropicRequest) toGenerateRequest(id string) (aistudio.GenerateR
 	contents := make([]aistudio.Content, 0, len(request.Messages))
 	var reminders []aistudio.Part
 	declared := request.Tools
-	known := make(map[string]anthropicTool, len(request.Tools))
-	for _, tool := range request.Tools {
-		known[tool.Name] = tool
-	}
+	var known map[string]anthropicTool
 	messageEffort := ""
 	for _, message := range request.Messages {
-		message.Content, declared, err = anthropicToolChanges(message.Content, declared, known)
-		if err != nil {
-			return aistudio.GenerateRequest{}, fmt.Errorf("%s message: %w", message.Role, err)
+		if hasJSONTokenHint(message.Content, []byte("tool_addition"), []byte("tool_removal")) {
+			if known == nil {
+				known = make(map[string]anthropicTool, len(request.Tools))
+				for _, tool := range request.Tools {
+					known[tool.Name] = tool
+				}
+			}
+			message.Content, declared, err = anthropicToolChanges(message.Content, declared, known)
+			if err != nil {
+				return aistudio.GenerateRequest{}, fmt.Errorf("%s message: %w", message.Role, err)
+			}
 		}
 		if message.Role == "system" {
 			if message.OutputConfig != nil && message.OutputConfig.Effort != "" {
@@ -486,7 +480,7 @@ type anthropicToolChange struct {
 // anthropicToolChanges 按消息中的 tool_addition 与 tool_removal 块更新工具列表并返回剩余内容块
 // 块可通过 tool 指定单个工具或通过 tools 指定多个；tool_definition 记入 known，tool_reference 从 known 恢复，已声明工具不重复加入
 func anthropicToolChanges(raw json.RawMessage, tools []anthropicTool, known map[string]anthropicTool) (json.RawMessage, []anthropicTool, error) {
-	if !bytes.Contains(raw, []byte("tool_addition")) && !bytes.Contains(raw, []byte("tool_removal")) && !bytes.Contains(raw, []byte(`\u`)) {
+	if !hasJSONTokenHint(raw, []byte("tool_addition"), []byte("tool_removal")) {
 		return raw, tools, nil
 	}
 	var blocks []json.RawMessage
@@ -808,14 +802,14 @@ func mapAnthropicTools(tools []anthropicTool, choice json.RawMessage) (aistudio.
 			if err := validateAnthropicServerTool(tool, "web_search"); err != nil {
 				return aistudio.Tools{}, err
 			}
-			search, err := mapSearchOptions("", tool.Options["user_location"], nil)
+			search, err := mapSearchOptions("", tool.UserLocation, nil)
 			if err != nil {
 				return aistudio.Tools{}, err
 			}
-			if search.AllowedDomains, err = anthropicDomains(tool.Options["allowed_domains"]); err != nil {
+			if search.AllowedDomains, err = anthropicDomains(tool.AllowedDomains); err != nil {
 				return aistudio.Tools{}, fmt.Errorf("web_search allowed_domains: %w", err)
 			}
-			if search.BlockedDomains, err = anthropicDomains(tool.Options["blocked_domains"]); err != nil {
+			if search.BlockedDomains, err = anthropicDomains(tool.BlockedDomains); err != nil {
 				return aistudio.Tools{}, fmt.Errorf("web_search blocked_domains: %w", err)
 			}
 			mapped.GoogleSearch = search
@@ -831,10 +825,10 @@ func mapAnthropicTools(tools []anthropicTool, choice json.RawMessage) (aistudio.
 			}
 			var fetch aistudio.URLContextOptions
 			var err error
-			if fetch.AllowedDomains, err = anthropicDomains(tool.Options["allowed_domains"]); err != nil {
+			if fetch.AllowedDomains, err = anthropicDomains(tool.AllowedDomains); err != nil {
 				return aistudio.Tools{}, fmt.Errorf("web_fetch allowed_domains: %w", err)
 			}
-			if fetch.BlockedDomains, err = anthropicDomains(tool.Options["blocked_domains"]); err != nil {
+			if fetch.BlockedDomains, err = anthropicDomains(tool.BlockedDomains); err != nil {
 				return aistudio.Tools{}, fmt.Errorf("web_fetch blocked_domains: %w", err)
 			}
 			if len(fetch.AllowedDomains) > 0 || len(fetch.BlockedDomains) > 0 {
@@ -868,7 +862,7 @@ func mapAnthropicTools(tools []anthropicTool, choice json.RawMessage) (aistudio.
 				return aistudio.Tools{}, fmt.Errorf("tool name is required")
 			}
 			var strict bool
-			if raw := tool.Options["strict"]; rawJSONConfigured(raw) {
+			if raw := tool.Strict; rawJSONConfigured(raw) {
 				if err := json.Unmarshal(raw, &strict); err != nil {
 					return aistudio.Tools{}, fmt.Errorf("tool strict must be a boolean")
 				}
@@ -904,19 +898,25 @@ func anthropicMCPServers(servers []anthropicMCPServer, tools []anthropicTool) ([
 	type toolConfig struct {
 		Enabled *bool `json:"enabled"`
 	}
-	toolsets := make(map[string]anthropicTool)
+	var toolsets map[string]anthropicTool
 	for _, tool := range tools {
 		if tool.Type != "mcp_toolset" {
 			continue
 		}
 		var name string
-		if err := json.Unmarshal(tool.Options["mcp_server_name"], &name); err != nil || name == "" {
+		if err := json.Unmarshal(tool.MCPServerName, &name); err != nil || name == "" {
 			return nil, fmt.Errorf("mcp_toolset requires mcp_server_name")
 		}
 		if !slices.ContainsFunc(servers, func(server anthropicMCPServer) bool { return server.Name == name }) {
 			return nil, fmt.Errorf("mcp_toolset references unknown MCP server %q", name)
 		}
+		if toolsets == nil {
+			toolsets = make(map[string]anthropicTool)
+		}
 		toolsets[name] = tool
+	}
+	if len(servers) == 0 {
+		return nil, nil
 	}
 	mapped := make([]aistudio.MCPServer, 0, len(servers))
 	for _, server := range servers {
@@ -930,13 +930,13 @@ func anthropicMCPServers(servers []anthropicMCPServer, tools []anthropicTool) ([
 		if toolset, ok := toolsets[server.Name]; ok {
 			var defaults toolConfig
 			var configs map[string]toolConfig
-			if rawJSONConfigured(toolset.Options["default_config"]) {
-				if err := json.Unmarshal(toolset.Options["default_config"], &defaults); err != nil {
+			if rawJSONConfigured(toolset.DefaultConfig) {
+				if err := json.Unmarshal(toolset.DefaultConfig, &defaults); err != nil {
 					return nil, fmt.Errorf("mcp_toolset default_config: %w", err)
 				}
 			}
-			if rawJSONConfigured(toolset.Options["configs"]) {
-				if err := json.Unmarshal(toolset.Options["configs"], &configs); err != nil {
+			if rawJSONConfigured(toolset.Configs) {
+				if err := json.Unmarshal(toolset.Configs, &configs); err != nil {
 					return nil, fmt.Errorf("mcp_toolset configs: %w", err)
 				}
 			}
@@ -1005,11 +1005,11 @@ func anthropicClientTool(tool anthropicTool, typeName string) (aistudio.Function
 		declaration.Parameters = json.RawMessage(`{"type":"object","properties":{"command":{"type":"string","enum":[` + commands + `]},"path":{"type":"string"},"file_text":{"type":"string"},"old_str":{"type":"string"},"new_str":{"type":"string"},"insert_line":{"type":"integer"},"insert_text":{"type":"string"},"view_range":{"type":"array","items":{"type":"integer"}}},"required":["command","path"]}`)
 	case strings.HasPrefix(typeName, "computer_"):
 		var width, height int64
-		if json.Unmarshal(tool.Options["display_width_px"], &width) != nil || json.Unmarshal(tool.Options["display_height_px"], &height) != nil {
+		if json.Unmarshal(tool.DisplayWidthPx, &width) != nil || json.Unmarshal(tool.DisplayHeightPx, &height) != nil {
 			return aistudio.FunctionDeclaration{}, fmt.Errorf("tool type %q requires integer display_width_px and display_height_px", tool.Type)
 		}
 		var zoom bool
-		_ = json.Unmarshal(tool.Options["enable_zoom"], &zoom)
+		_ = json.Unmarshal(tool.EnableZoom, &zoom)
 		declaration.Description, declaration.Parameters = anthropicComputerTool(typeName, width, height, zoom)
 	default:
 		declaration.Description = "Read and write persistent memory files in the /memories directory. view reads a file or lists a directory, create writes file_text, str_replace replaces old_str with new_str, insert adds insert_text after insert_line, delete removes path, rename moves old_path to new_path."
@@ -1134,7 +1134,7 @@ func buildAnthropicResponse(id string, model string, result generationResult, se
 
 // anthropicBlocks 用流式状态机生成非流式 Message 的内容块，返回内容块、搜索次数与网址读取次数
 func anthropicBlocks(result generationResult, omitted bool, media mediaOutput, searchKey string) ([]map[string]any, int, int) {
-	collected := anthropicBlockCollector{blocks: []map[string]any{}, inputs: map[int]string{}}
+	collected := anthropicBlockCollector{blocks: []map[string]any{}}
 	writer := &anthropicStreamWriter{send: collected.collect, collector: &collected, searchKey: searchKey, omitted: omitted, media: media, search: true}
 	for _, event := range result.events {
 		_ = writer.live(event)
@@ -1189,7 +1189,6 @@ func anthropicDelta(eventType string, payload any) ([]byte, bool) {
 // anthropicBlockCollector 把流式内容块事件累积为非流式 Message 的内容块
 type anthropicBlockCollector struct {
 	blocks    []map[string]any
-	inputs    map[int]string
 	texts     map[int]*strings.Builder
 	thinkings map[int]*strings.Builder
 	inputBufs map[int]*strings.Builder
@@ -1285,9 +1284,6 @@ func (collector *anthropicBlockCollector) appendDelta(index int, kind, text stri
 		b := collector.inputBufs[index]
 		if b == nil {
 			b = &strings.Builder{}
-			if init := collector.inputs[index]; init != "" {
-				b.WriteString(init)
-			}
 			collector.inputBufs[index] = b
 		}
 		b.WriteString(text)
@@ -1334,8 +1330,6 @@ func (collector *anthropicBlockCollector) collect(eventType string, payload any)
 				collector.blocks[index]["input"] = json.RawMessage(input)
 			}
 			delete(collector.inputBufs, index)
-		} else if input := collector.inputs[index]; input != "" {
-			collector.blocks[index]["input"] = json.RawMessage(input)
 		}
 	}
 	return nil
@@ -1471,7 +1465,7 @@ type anthropicStreamWriter struct {
 }
 
 func (s *server) streamAnthropic(r *http.Request, writer *anthropicStreamWriter, events eventStream) {
-	result, err := collectStreamEvents(r.Context(), events, writer.live, false)
+	result, err := collectStreamEvents(r.Context(), events, writer.live, !writer.search)
 	if err != nil {
 		if shouldWriteRequestError(r, err) {
 			_ = writer.error(err)

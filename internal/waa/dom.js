@@ -1,6 +1,5 @@
 // dom.js 按 Firefox 形状表为单个 Realm 生成 Window、WebIDL 接口对象、原型链与宿主实例
 // 共享边界：外层无状态常量、算法与成员派发表在分片内仅创建一次；通过模块级指针 R 切换活动 Realm，各 Realm 独占原型、构造器与单例表
-// 依据见 aistudio/waa/waa.md「4. Firefox 宿主与键顺序」
 (() => {
   'use strict';
   // ES 为 SpiderMonkey 原生内建构造器集合，直接复用引擎自身实现而非生成 WebIDL 包装类
@@ -11,7 +10,6 @@
   const overloadedObj = Object.assign(Object.create(null), { 'Window.postMessage': true });
   const inputKeys = { Control: { code: 'ControlLeft', keyCode: 17, location: 1, modifier: true }, v: { code: 'KeyV', keyCode: 86, location: 0, modifier: false } };
   // transientActivationMs 为用户瞬时激活窗口时长（单位 ms），与 Firefox 5 秒窗口一致
-  // 依据见 aistudio/waa/waa.md「5. 提示词、事件与受保护请求 / 事件语义」
   const transientActivationMs = 5000;
   // passiveTypes 在 window、document、html 与 body 上未显式传 passive 时默认按 passive: true 注册
   const passiveTypes = new Set(['touchstart', 'touchmove', 'wheel', 'mousewheel', 'DOMMouseScroll', 'MozMousePixelScroll']);
@@ -82,7 +80,6 @@
   // - tableSlot/tableResize/tableAdd/tableRemove：双重散列开放寻址
   //   初槽 hash >>> (32 - log2)，奇数步长 (hash & mask) | 1 向低位递减探测
   // - 扩缩容阈值：初始 log2=3（8 槽），已用加墓碑达 3/4 时扩容（墓碑已达 1/4 则同容重排），墓碑达 1/4 或容量 > 8 且条目 <= 1/4 时收缩
-  // 依据见 aistudio/waa/waa.md「4. Firefox 宿主与键顺序 / 宿主对象行为」
   const keyHash = key => {
     let hash = 0;
     for (let index = 0; index < key.length; index++) hash = Math.imul(0x9E3779B9, ((hash << 5) | (hash >>> 27)) ^ key.charCodeAt(index));
@@ -324,7 +321,6 @@
   // 2. 实例缓存值（brand.cache：对象、数组、函数及 stableValue 判定的稳定值）
   // 3. 宿主特殊 getter，按声明接口 -> 实例接口 -> 通配 '*' 顺序查找
   // 4. 实例取值表 brand.values（同步映射 closureName <-> closure_lm_0），缺失时沿父接口查 shape.defaults
-  // 依据见 aistudio/waa/waa.md「4. Firefox 宿主与键顺序 / 实例取值」
   const readValue = (self, brand, name, declared) => {
     const over = brand.over;
     const ov = over[name];
@@ -389,7 +385,6 @@
   // [4] dispatchStaticMethod  [5] dispatchCtor  [6] dispatchDecode
   // 约束：this 为 null/undefined 时绑定为 R.g
   // isPromise 为真时品牌检查失败、参数不足或同步抛错返回本 Realm rejected Promise，无实现时返回永不完成的 Promise
-  // 依据见 aistudio/waa/waa.md「4. Firefox 宿主与键顺序 / 接口对象与品牌检查」
   const dispatchGet = (rawThis, iface, name, getterName, isPromise) => {
     const self = rawThis == null ? R.g : rawThis;
     if (isPromise) {
@@ -515,7 +510,7 @@
     if (installable(entry)) define(target, keyOf(entry.n), entryDescriptor(target, iface, entry, ctor));
   };
   // ensureProtoSpec 向 C++ 进程级表注册接口原型规格，并在分片共享的 protoSymbols 中缓存建原型时须立即定义的 @@ 符号条目
-  // 其余字符串成员由 C++ LazyProtoClass 在首次访问或枚举时按形状表顺序惰性物化；依据见 aistudio/waa/waa.md「4. Firefox 宿主与键顺序」
+  // 其余字符串成员由 C++ LazyProtoClass 在首次访问或枚举时按形状表顺序惰性物化
   const ensureProtoSpec = iface => {
     if (!R.host.hasProtoSpec(iface)) {
       R.host.registerProtoSpec(iface, R.shape.members(iface), R.shape.promiseObj, overloadedObj);
@@ -575,7 +570,6 @@
   };
   // ensureInterface 按父接口优先惰性创建 WebIDL 构造器与原型：ES 内建类直用引擎实现，其余由 C++ LazyProtoClass 建原型
   // 建原型时仅安装构造器静态成员 st 与原型 @@ 符号成员（@@iterator 为 entries 时复用 proto.entries）
-  // 依据见 aistudio/waa/waa.md「4. Firefox 宿主与键顺序 / 接口对象与品牌检查」
   const ensureInterface = name => {
     const canonical = canonicalOf(name);
     if (R.ctors[canonical]) return true;
@@ -729,7 +723,6 @@
     return node;
   };
   // attached 在节点挂入文档后为未初始化 iframe 建立独立 Realm 并重排数字帧下标
-  // 导航与 about:blank load 规则见 aistudio/waa/waa.md「3. 解释器、VM 与 Realm / Realm」
   const attached = node => {
     const brand = brandFor(node);
     if (brand.iface === 'HTMLIFrameElement' && !brand.contentWindow && R.host.createIframeWindow) {
@@ -748,7 +741,6 @@
   };
   const frameLoaded = node => { const event = create('Event', undefined); brandFor(event).over.isTrusted = true; dispatch(node, event, 'load'); };
   // navigateFrame 经宿主网络载入 iframe 地址，响应到达后提交文档地址并派发可信 load；期间若 iframe 已移除则忽略
-  // 依据见 aistudio/waa/waa.md「3. 解释器、VM 与 Realm / Realm」
   const navigateFrame = (node, brand, address) => {
     const realm = R;
     const view = brand.contentWindow;
@@ -862,7 +854,7 @@
     return R.profile.location ? R.profile.location.href : 'about:blank';
   };
   // documentBaseURI 按 HTML 规范返回文档当前 baseURI：首个带 href 的 <base>、顶层初始 <base> 或文档回退地址
-  // <base> 增删后即时生效；依据见 aistudio/waa/waa.md「4. Firefox 宿主与键顺序 / 接口对象与品牌检查」
+  // <base> 增删后即时生效
   const documentBaseURI = doc => {
     const ownerDoc = doc || R.api.singleton('document');
     const fallback = documentFallbackBaseURI(ownerDoc);
@@ -986,7 +978,7 @@
     const list = nodeBrand.listeners.get(name);
     if (list === undefined || list.length === 0) return;
     eventBrand.over.currentTarget = node;
-    // 异常上报派发期间跳过逐监听器微任务检查点，见 aistudio/waa/waa.md「3. 解释器、VM 与 Realm / 事件循环」
+    // 异常上报派发期间跳过逐监听器微任务检查点
     const checkpoint = !R.reporting;
     for (let i = 0; i < list.length; i++) {
       const entry = list[i];
@@ -1729,7 +1721,6 @@
     return pixels(style.lineHeight) ?? Math.round((pixels(style.fontSize) || 16) * 1.2);
   };
   // trustedImage 按 Firefox 图片状态机加载图片，递增 brand.imageLoadSeq 使前一次未完成加载失效
-  // 规则见 aistudio/waa/waa.md「5. 提示词、事件与受保护请求 / /generate_204 与页面图片」
   const trustedImage = (element, brand, source) => {
     const seq = (brand.imageLoadSeq = (brand.imageLoadSeq || 0) + 1);
     brand.over.complete = false;
@@ -1780,7 +1771,6 @@
     return object;
   };
   // storageArea 返回同 VM 内顶层与 iframe 共享的存储区，账户初始条目按键名排序写入
-  // 依据见 aistudio/waa/waa.md「4. Firefox 宿主与键顺序 / 宿主对象行为」
   const storageArea = brand => {
     const name = brand.area;
     if (!R.host.storage[name]) {
@@ -2031,7 +2021,6 @@
     },
     'Window.getSelection': () => R.api.singleton('selection') || create('Selection'),
     // requestAnimationFrame 时间戳对齐账户刷新率周期 R.frameMs 与每页共享相位 R.framePhase 且单调递增（单位 ms，保留 2 位小数）
-    // 依据见 aistudio/waa/waa.md「4. Firefox 宿主与键顺序 / Realm 基础能力」
     'Window.requestAnimationFrame': (brand, [callback]) => {
       const frame = R.frameMs;
       const now = R.host.performanceNow();
@@ -2291,7 +2280,6 @@
   getters['URL.searchParams'] = brand => brand.params;
   getters['URLSearchParams.size'] = brand => brand.list.length;
   // PerformanceTiming 各属性为本 Realm 导航计时加 timeOrigin 的 Unix 毫秒值；未发生的卸载与重定向阶段保持为 0
-  // 依据见 aistudio/waa/waa.md「4. Firefox 宿主与键顺序 / 宿主对象行为」
   for (const name of ['navigationStart', 'unloadEventStart', 'unloadEventEnd', 'redirectStart', 'redirectEnd', 'fetchStart', 'domainLookupStart', 'domainLookupEnd', 'connectStart', 'connectEnd', 'secureConnectionStart', 'requestStart', 'responseStart', 'responseEnd', 'domLoading', 'domInteractive', 'domContentLoadedEventStart', 'domContentLoadedEventEnd', 'domComplete', 'loadEventStart', 'loadEventEnd']) {
     getters['PerformanceTiming.' + name] = () => {
       if (name === 'navigationStart') return R.host.timeOrigin;
@@ -2433,7 +2421,7 @@
     }
     return object;
   };
-  // doMouseInput 按官网可信指针与焦点动作派发事件序列，见 aistudio/waa/waa.md「5. 提示词、事件与受保护请求 / 事件语义」
+  // doMouseInput 按官网可信指针与焦点动作派发事件序列
   const doMouseInput = (nodes, rects, target, left, point, movement, blurred, focused, types) => {
     for (let i = 0; i < nodes.length; i++) brandFor(nodes[i]).rect = rects[i];
     const clientX = point[0], clientY = point[1];
@@ -2502,7 +2490,7 @@
       dispatch(type === 'focusout' ? blurred : type === 'focusin' ? focused : out ? left : target, event);
     }
   };
-  // doKeyInput 按官网 Ctrl+V 粘贴序列派发可信键盘、剪贴板与输入事件，见 aistudio/waa/waa.md「5. 提示词、事件与受保护请求 / 事件语义」
+  // doKeyInput 按官网 Ctrl+V 粘贴序列派发可信键盘、剪贴板与输入事件
   const doKeyInput = (target, text, types) => {
     const timeStamp = R.host.inputNow();
     for (let i = 0; i < types.length; i++) {
@@ -2593,7 +2581,7 @@
   const eagerStdTop = new Set(['Function', 'Object', 'eval', 'globalThis', 'Array', 'Date', 'RegExp', 'Error', 'EvalError', 'InternalError', 'RangeError', 'ReferenceError', 'SyntaxError', 'TypeError', 'URIError', 'Promise', 'Uint8Array', 'Uint8ClampedArray', 'Int8Array', 'ArrayBuffer', 'DataView', 'Map', 'Set', 'Proxy', 'JSON']);
   const nonConfigStd = new Set(['undefined', 'NaN', 'Infinity']);
   // warmHelper 在顶层 VM 就绪后由宿主任务预热请求路径上的 32 个接口原型、默认值、祖先缓存与 7 个全局属性
-  // 约束：该过程不推进 VM 时钟且保持全局键顺序不变；依据见 aistudio/waa/waa.md「4. Firefox 宿主与键顺序」
+  // 约束：该过程不推进 VM 时钟且保持全局键顺序不变
   const warmHelper = {
     warm: () => {
       for (const name of ['Event', 'UIEvent', 'MouseEvent', 'PointerEvent', 'FocusEvent', 'KeyboardEvent', 'InputEvent', 'ClipboardEvent', 'DataTransfer', 'EventTarget', 'Node', 'Element', 'HTMLElement', 'Document', 'HTMLDocument', 'HTMLTextAreaElement', 'HTMLInputElement', 'HTMLButtonElement', 'HTMLSpanElement', 'HTMLDivElement', 'HTMLFormElement', 'HTMLLIElement', 'HTMLHeadingElement', 'HTMLParagraphElement', 'SVGElement', 'SVGSVGElement', 'SVGGElement', 'SVGPathElement', 'DOMRect', 'DOMRectReadOnly', 'NodeList', 'HTMLCollection']) {
@@ -2715,7 +2703,6 @@
       }
       realm.brands.set(g, windowBrand);
       // 按 Firefox Window 原型链组装：g -> Window.prototype -> WindowProperties -> EventTarget.prototype
-      // 依据见 aistudio/waa/waa.md「4. Firefox 宿主与键顺序 / Window 与全局属性」
       const windowProperties = E.Object.create(getProto('EventTarget'));
       const windowPropertiesLevel = realmShape.chain.find(level => level.name === 'WindowProperties');
       if (windowPropertiesLevel) for (const entry of windowPropertiesLevel.own) installEntry(windowProperties, 'WindowProperties', entry, null);
@@ -2753,7 +2740,6 @@
       // - top：可配置非热标准类与可配置接口/访问器/方法/命名空间进 lazyMap 延后物化，其余（含 eagerStdTop、windowOwnSet、profile.globals）立即定义
       // - frame：以 freshKeys 中 'Function' 为界，之前归惰性（windowOwnSet 先存描述符至 lazyResolved 并列入 lazyDelete），其后立即定义
       // - else：无 resolveStandard 能力时的全量重建回退路径，删除形状表外多余可配置全局键（保留 __waa* 前缀）
-      // 依据见 aistudio/waa/waa.md「4. Firefox 宿主与键顺序 / 惰性全局名称与内建键顺序」
       if (realmName === 'top' && host.resolveStandard) {
         if (!realmShape.topPlan) {
           const planLazyMap = new Map();

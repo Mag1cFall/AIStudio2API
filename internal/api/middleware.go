@@ -69,6 +69,7 @@ type accessLogMetadata struct {
 	proof                  ProofTiming
 	attempts               []RequestAttempt
 	upstreamCalls          []UpstreamCall
+	searched               bool
 	authorized             bool
 	apiKey                 string
 }
@@ -99,7 +100,7 @@ func (writer *accessLogResponseWriter) FlushError() error {
 	if writer.status == 0 {
 		writer.WriteHeader(http.StatusOK)
 	}
-	return http.NewResponseController(writer.ResponseWriter).Flush()
+	return flushResponse(writer.ResponseWriter)
 }
 
 func (writer *accessLogResponseWriter) Unwrap() http.ResponseWriter {
@@ -170,7 +171,7 @@ func (metadata *accessLogMetadata) finished(status int, disconnected bool) Acces
 		Temperature: metadata.temperature, TopP: metadata.topP, Thinking: metadata.thinking, MaxOutputTokens: metadata.maxOutputTokens,
 		RequestID: metadata.requestID, Model: metadata.model, Account: metadata.account, Channel: metadata.channel,
 		FinishReason: metadata.finishReason, Error: metadata.err, Canceled: metadata.canceled, Generation: metadata.generation,
-		Attempts: slices.Clone(metadata.attempts), UpstreamCalls: calls, Authorized: metadata.authorized, APIKey: metadata.apiKey,
+		Attempts: slices.Clone(metadata.attempts), UpstreamCalls: calls, Searched: metadata.searched, Authorized: metadata.authorized, APIKey: metadata.apiKey,
 	}
 }
 
@@ -498,6 +499,18 @@ func AddAccessLogReplyToolContinuation(ctx context.Context) {
 	}
 }
 
+// MarkAccessLogSearch 在上游事件带有 Google 搜索依据时记下本次请求执行了搜索
+func MarkAccessLogSearch(ctx context.Context, grounding *aistudio.GroundingMetadata) {
+	if grounding == nil || grounding.SearchEntryPoint == nil && len(grounding.WebSearchQueries) == 0 && len(grounding.ImageSearchQueries) == 0 {
+		return
+	}
+	if metadata, ok := ctx.Value(accessLogContextKey{}).(*accessLogMetadata); ok {
+		metadata.mu.Lock()
+		metadata.searched = true
+		metadata.mu.Unlock()
+	}
+}
+
 // upstreamCallObserver 返回上游调用观察器：登记每次实际调用，返回的完成回调经 sync.Once 至多记录一次终态
 func (metadata *accessLogMetadata) upstreamCallObserver() func(account, channel string) func(state string, rateLimited bool) {
 	return func(account, channel string) func(state string, rateLimited bool) {
@@ -730,11 +743,15 @@ func apiKeys(configuredKeys string) []string {
 }
 
 func apiKeyCandidates(r *http.Request) []string {
+	queryKey := ""
+	if r.URL.RawQuery != "" {
+		queryKey = r.URL.Query().Get("key")
+	}
 	candidates := []string{
 		r.Header.Get("X-Goog-API-Key"),
 		r.Header.Get("X-API-Key"),
 		bearerToken(r.Header.Get("Authorization")),
-		r.URL.Query().Get("key"),
+		queryKey,
 	}
 	for index, candidate := range candidates {
 		candidates[index] = strings.TrimSpace(candidate)

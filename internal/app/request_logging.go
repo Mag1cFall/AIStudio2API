@@ -132,6 +132,7 @@ func requestRow(entry api.AccessLog, finished time.Time) requestdb.Row {
 		Error:         cmp.Or(data.Error, entry.TrailingError),
 		Attempts:      entry.Attempts,
 		UpstreamCalls: calls,
+		Searched:      entry.Searched,
 	}
 	if usage := data.Usage; usage != nil {
 		row.InputTokens, row.CachedTokens, row.ReasoningTokens, row.ReplyTokens, row.TotalTokens =

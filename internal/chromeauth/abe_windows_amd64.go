@@ -32,6 +32,7 @@ const (
 	abeKeyFileName      = "abe_key.bin"
 	abePollInterval     = 100 * time.Millisecond
 	abeInjectionTimeout = 30 * time.Second
+	abeCleanupTimeout   = 5 * time.Second
 )
 
 const (
@@ -261,7 +262,7 @@ func decryptAppBoundCiphertext(chromePath string, encrypted []byte) ([]byte, err
 	if err != nil {
 		return nil, fmt.Errorf("创建 ABE 临时目录: %w", err)
 	}
-	defer os.RemoveAll(tempDir)
+	defer removeABETempDir(tempDir)
 
 	helperPath := filepath.Join(tempDir, abeHelperDLLName)
 	outputPath := filepath.Join(tempDir, abeKeyFileName)
@@ -303,6 +304,15 @@ func decryptAppBoundCiphertext(chromePath string, encrypted []byte) ([]byte, err
 		time.Sleep(abePollInterval)
 	}
 	return nil, fmt.Errorf("Chrome ABE helper 超时")
+}
+
+// removeABETempDir 删除 ABE 临时目录，失败时每 abePollInterval 重试，最多 abeCleanupTimeout
+// 约束：临时 Chrome 的主进程退出后，Job 内子进程（如 StorageService）在退出前仍以不可共享删除的方式打开 profile 中的文件
+func removeABETempDir(dir string) {
+	deadline := time.Now().Add(abeCleanupTimeout)
+	for os.RemoveAll(dir) != nil && time.Now().Before(deadline) {
+		time.Sleep(abePollInterval)
+	}
 }
 
 // createKillOnCloseJob 将临时 Chrome 绑定到 Kill-on-Close Job，确保关闭或异常退出时一并终止其子进程

@@ -27,7 +27,6 @@ func defaultMaxShards() int {
 }
 
 // maxShards 是进程内共享 SpiderMonkey JSContext 的分片上限，默认取 GOMAXPROCS/2 并钳位到 [2, 6]
-// 分片池设计与隔离边界见 aistudio/waa/waa.md「3. 解释器、VM 与 Realm / 事件循环」
 var maxShards = defaultMaxShards()
 
 // nextVMID 为每个挂载到分片的 VM 分配进程内唯一编号（从 1 起），0 表示无活跃 VM
@@ -134,7 +133,6 @@ func (h *readyVMHeap) Pop() any {
 //   - inited 在 initOnThread 完成后关闭，此后 initErr 对其他 goroutine 只读可见
 //   - done 在空载摘除分片或初始化失败时关闭；exited 在分片 OS 线程退出时关闭；busy 标记非宿主任务执行中供无锁判空
 //
-// 机制与 GC 策略见 aistudio/waa/waa.md「3. 解释器、VM 与 Realm / 事件循环」与「6. 生命周期、运行数据与失败处理 / VM 生命周期」
 type waaShard struct {
 	pool        *shardPool
 	id          int
@@ -149,9 +147,10 @@ type waaShard struct {
 	closed      bool
 	needCloseGC bool
 
-	inited  chan struct{}
-	initErr error
-	busy    atomic.Bool
+	inited          chan struct{}
+	initErr         error
+	busy            atomic.Bool
+	hasDispatchable atomic.Bool
 
 	// 以下字段中 cx 创建后不变（支持跨线程 Interrupt/InterruptVM），其余字段仅在分片锁定的 OS 线程中读写
 	cx               *mozjs.Context
@@ -198,7 +197,10 @@ func (shard *waaShard) initOnThread() error {
 		return err
 	}
 	shard.cx = cx
-	cx.SetAsyncWake(shard.signalWake)
+	cx.SetAsyncWake(func() {
+		shard.hasDispatchable.Store(true)
+		shard.signalWake()
+	})
 	anchor, err := cx.NewGlobal(0, "UTC", "")
 	if err != nil {
 		cx.Close()
@@ -274,7 +276,6 @@ func (shard *waaShard) initSharedAssets() error {
 const closurePlaceholder = "closure_lm_0"
 
 // shardShapeInitScript 在分片锚点 Realm 中解析一次只读形状表并挂载按需懒加载的 defaults/members/iface
-// 形状表拆解与按需加载见 aistudio/waa/waa.md「4. Firefox 宿主与键顺序」
 const shardShapeInitScript = `(shapeJSON, shapeDefaultsJSON, natives) => {
   'use strict';
   const parseJSON = JSON.parse;
@@ -342,10 +343,12 @@ func (shard *waaShard) signalWake() {
 // 所属 VM 已关闭时以 shuttingDown 中止释放任务，不触发回调；队列为空时无锁快返
 func (shard *waaShard) drainDispatchables(lastBusy *time.Time, idleGCDone, longIdleGCDone, needMaybeGC *bool) {
 	for {
+		shard.hasDispatchable.Store(false)
 		vmID, ok := shard.cx.PeekDispatchable()
 		if !ok {
 			return
 		}
+		shard.hasDispatchable.Store(true)
 		if vmID == 0 {
 			shard.cx.RunNextDispatchable(false)
 			continue
@@ -356,6 +359,7 @@ func (shard *waaShard) drainDispatchables(lastBusy *time.Time, idleGCDone, longI
 		for candidate := range shard.vms {
 			if candidate.vmID == vmID && !candidate.closed {
 				vm = candidate
+				vm.running = true
 				started = max(mozjs.Now(), candidate.last)
 				break
 			}
@@ -390,6 +394,7 @@ func (shard *waaShard) drainDispatchables(lastBusy *time.Time, idleGCDone, longI
 		*longIdleGCDone = false
 		shard.mu.Lock()
 		vm.last = clockEnd
+		vm.running = false
 		if len(vm.tasks) > 0 {
 			shard.syncVMReadyLocked(vm)
 		}
@@ -595,6 +600,7 @@ func (shard *waaShard) run() {
 		}
 
 		heap.Pop(&vm.tasks)
+		vm.running = true
 		shard.syncVMReadyLocked(vm)
 		shard.mu.Unlock()
 
@@ -609,6 +615,9 @@ func (shard *waaShard) run() {
 
 		if next.host {
 			next.job()
+			shard.mu.Lock()
+			vm.running = false
+			shard.mu.Unlock()
 			continue
 		}
 		pace := next.pace
@@ -638,15 +647,12 @@ func (shard *waaShard) run() {
 		longIdleGCDone = false
 		shard.mu.Lock()
 		vm.last = clockEnd
-		if len(vm.tasks) > 0 {
-			shard.syncVMReadyLocked(vm)
-		}
-		shard.mu.Unlock()
-
-		if len(next.rest) > 0 && (next.halt == nil || !*next.halt) {
+		if len(next.rest) > 0 && (next.halt == nil || !*next.halt) && !vm.closed && !shard.closed {
 			step := next.rest[0]
-			vm.push(&task{
+			shard.seq++
+			heap.Push(&vm.tasks, &task{
 				at:        started + milliseconds(step.after),
+				seq:       shard.seq,
 				job:       step.job,
 				customRun: step.customRun,
 				pace:      step.pace,
@@ -655,6 +661,11 @@ func (shard *waaShard) run() {
 				halt:      step.halt,
 			})
 		}
+		vm.running = false
+		if len(vm.tasks) > 0 {
+			shard.syncVMReadyLocked(vm)
+		}
+		shard.mu.Unlock()
 	}
 }
 

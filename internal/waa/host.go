@@ -28,7 +28,6 @@ var firefoxShapeGzip []byte
 var smHostJavaScript string
 
 // hostScriptName 是宿主脚本的来源名，SpiderMonkey 按自托管脚本把它们排除在调用栈与调用方定位之外
-// 机制见 aistudio/waa/waa.md「4. Firefox 宿主与键顺序」
 const hostScriptName = "self-hosted"
 
 func gunzip(data []byte) ([]byte, error) {
@@ -46,7 +45,6 @@ func firefoxShapeJSON() (string, error) {
 }
 
 // shapeTable 是进程内准备一次、各 VM 共用的只读形状表，各 VM 仅在首次读取某接口时按需解析
-// 结构见 aistudio/waa/waa.md「4. Firefox 宿主与键顺序 / 形状表结构」
 type shapeTable struct {
 	// parts 将 defaults/builtins 置空、interfaces 压缩为索引后按 Closure 监听表全局名切分，供各 VM 拼入随机名
 	parts []string
@@ -188,7 +186,6 @@ func (table *shapeTable) splitInterfaces(value json.RawMessage) (string, error) 
 }
 
 // Profile 保存账户指纹与页面状态决定的宿主现场值
-// 字段映射见 aistudio/waa/waa.md「2. SpiderMonkey bootstrap 与网络输入 / 账户、指纹与网络形状」
 type Profile struct {
 	PageURL string
 	// BaseURI 是顶层页面首个带 href 属性的 base 元素解析后的地址，没有 base 元素时为空
@@ -225,11 +222,10 @@ type Profile struct {
 var closureListenerMapPattern = regexp.MustCompile(`closure_lm_\d+`)
 
 // frameWindowNames 是 iframe 与顶层页面共享取值的 Window 属性
-// 其余属性取形状表 iframe 取值，见 aistudio/waa/waa.md「2. SpiderMonkey bootstrap 与网络输入 / 账户、指纹与网络形状」
+// 其余属性取形状表 iframe 取值
 var frameWindowNames = []string{"outerWidth", "outerHeight", "screenX", "screenY", "screenLeft", "screenTop", "devicePixelRatio", "mozInnerScreenX"}
 
 // hostJavaScript 为一个 Realm 安装 Function.prototype.toString、计时器与 Firefox DOM，外层逻辑在分片内仅编译一次
-// 计时器与 requestIdleCallback 语义见 aistudio/waa/waa.md「4. Firefox 宿主与键顺序 / Realm 基础能力」
 const hostJavaScript = `
 (() => {
   'use strict';
@@ -536,7 +532,6 @@ func handleOf(value mozjs.Value, err error) (mozjs.Handle, error) {
 
 // installRealm 新建 Realm 全局对象并安装 Firefox 宿主，same 非 0 时与其共用 compartment
 // iframe（name != "top"）不向 Go 侧保留持久句柄，从 DOM 移除后可立即由 GC 回收
-// Realm 隔离与形状见 aistudio/waa/waa.md「3. 解释器、VM 与 Realm / Realm」
 func (state *agent) installRealm(name string, same mozjs.Handle) (*realmHost, error) {
 	cx := state.cx
 	global, err := cx.NewGlobal(same, state.timezone, state.locale)
@@ -743,7 +738,7 @@ func (state *agent) statefulNatives() map[string]hostNative {
 		natives["loadImage"] = hostNative{2, func(call *mozjs.Call) error {
 			address, id := call.ArgString(0), call.ArgNumber(1)
 			state.pending++
-			// 完成回调排在发出时的 VM 时刻加真实网络耗时处，见 aistudio/waa/waa.md「3. 解释器、VM 与 Realm / 事件循环」
+			// 完成回调排在发出时的 VM 时刻加真实网络耗时处
 			issued, started := state.loop.now(), time.Now()
 			go func() {
 				loaded := state.loadImage(address)

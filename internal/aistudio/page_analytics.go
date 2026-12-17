@@ -266,7 +266,7 @@ type analyticsTarget struct {
 	hits, fallbacks int
 }
 
-// pageAnalytics 负责官网页面 GTM 与 gtag 的 GA4 上报，见 aistudio/waa/waa.md「与官网会话的差异」
+// pageAnalytics 负责官网页面 GTM 与 gtag 的 GA4 上报
 // mu 保护其下全部可变字段及各 analyticsTarget 可变字段；网络请求与等待均在锁外执行
 // 锁序：mu -> runtime.session.mu / runtime.bgMu
 type pageAnalytics struct {

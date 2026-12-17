@@ -105,17 +105,27 @@ func (s *server) handleOpenAITranslation(w http.ResponseWriter, r *http.Request)
 // model 命中目录中的非转录模型时用默认转录模型转录并由该模型翻译，其余情况由默认文本模型翻译
 func (s *server) translationModels(ctx context.Context, model string) (string, string, error) {
 	model = strings.TrimPrefix(strings.TrimSpace(model), "models/")
-	if model == "" {
-		return aistudio.DefaultTranscriptionModel, openAITranslationModel, nil
-	}
 	models, err := s.service.Models(ctx)
 	if err != nil {
 		return "", "", err
 	}
+	if model == "" {
+		return defaultTranscriptionModel(models), openAITranslationModel, nil
+	}
 	if entry, ok := LookupPublicModel(models, model); ok && !entry.Capabilities["transcription_output"] {
-		return aistudio.DefaultTranscriptionModel, entry.ID, nil
+		return defaultTranscriptionModel(models), entry.ID, nil
 	}
 	return model, openAITranslationModel, nil
+}
+
+// defaultTranscriptionModel 返回目录中第一个以 generateContent 转录的模型，没有时为空
+func defaultTranscriptionModel(models []aistudio.Model) string {
+	for _, model := range models {
+		if model.Capabilities["transcription_output"] && slices.Contains(model.Methods, "generateContent") {
+			return model.ID
+		}
+	}
+	return ""
 }
 
 // translateSegments 用文本模型把转录分段逐段译为英文，返回与输入数量和顺序相同的译文

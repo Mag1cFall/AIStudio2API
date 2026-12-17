@@ -234,6 +234,8 @@ type ResourceBinding struct {
 	DisplayName string `json:"display_name,omitempty"`
 	// ExpiresAt 是上传文件的到期时间，零值表示不过期
 	ExpiresAt time.Time `json:"expires_at,omitzero"`
+	// Shared 表示上传文件已设为知道链接的任何人可查看
+	Shared bool `json:"shared,omitempty"`
 }
 
 // generatedVideoRetention 是生成视频与其任务自完成起的保留时长
@@ -280,6 +282,8 @@ type VideoResourceMetadata struct {
 	Prompt string `json:"prompt,omitempty"`
 	// CompletedAt 是结果视频登记时的 Unix 秒数
 	CompletedAt int64 `json:"completed_at,omitempty"`
+	// Shared 表示结果视频要设为知道链接的任何人可查看；有结果文件时该文件已分享
+	Shared bool `json:"shared,omitempty"`
 }
 
 type accountRuntimeState struct {
@@ -293,7 +297,19 @@ type accountRuntimeState struct {
 	Restricted string `json:"restricted,omitempty"`
 	// Assistant 是账户的 Build 写代码助手应用与其中可续接的对话
 	Assistant *assistantApplet `json:"assistant,omitempty"`
+	// Drive 是账户最近一次页面载入或 Drive 上传得知的 Google Drive 授权状态
+	Drive DriveAccess `json:"drive,omitempty"`
 }
+
+// DriveAccess 是账户的 Google Drive 授权状态，空串表示还没有得知
+type DriveAccess string
+
+const (
+	// DriveGranted 表示页面载入时取得了 Drive access token 或附件已上传到 Drive
+	DriveGranted DriveAccess = "granted"
+	// DriveDenied 表示页面载入时 GenerateAccessToken 返回 401 或 Drive 因缺少授权拒绝上传
+	DriveDenied DriveAccess = "denied"
+)
 
 // ModelAccessState 表示账户对单个模型的实测调用资格
 type ModelAccessState string
@@ -361,6 +377,14 @@ type Account struct {
 	cachedModelsLen  int
 	cachedModelIDs   []string
 	cachedMigrated   []string
+	// cachedDeviceBound 缓存 DeviceBoundSession 判定，仅在认证代数或 Cookies/扩展切片变化时重算，由 pool.mu 保护
+	cachedDeviceBoundValid bool
+	cachedDeviceBound      bool
+	cachedAuthGen          uint64
+	cachedCookiesPtr       *StateCookie
+	cachedCookiesLen       int
+	cachedAuthExtPtr       *byte
+	cachedAuthExtLen       int
 	// catalogSyncedAt 是目录缓存最近一次同步的时刻，没有一致的缓存时为零值
 	catalogSyncedAt time.Time
 	// hiddenModels 是目录中官网隐藏模型 ID 到依据模型 ID 的映射，hiddenDiscovered 表示该目录同步时探测过官网隐藏模型
@@ -475,11 +499,15 @@ type AccountSelection struct {
 	PreferredAccountIDs []string
 	// PreferIdlePage 为 true 时偏好账户只在当前有空闲页面时优先生效，否则退回当前路由策略
 	PreferIdlePage bool
-	// PreferDrive 为 true 时大附件选号优先路由至未已知无 Drive 能力的账户，同时保持组内路由顺序且在全无可用 Drive 账户时自然回退
-	PreferDrive      bool
-	PlaygroundOnly   bool
-	Channel          Channel
-	PreferredChannel Channel
+	// PreferDrive 为 true 时组内依次先选已授权 Drive、状态未知、Drive 不可用的账户，组间路由顺序不变
+	PreferDrive bool
+	// RequireDrive 为 true 时未指定账户的选号跳过 Drive 不可用的账户，全部不可用或按资源选到的所属账户不可用时返回 ErrNoDriveAccount
+	RequireDrive bool
+	// RequireInteractionDrive 为 true 时未指定账户的选号同样跳过 Drive 不可用的账户，只针对在该账户上经 Interaction 发送 ModelID 的账户
+	RequireInteractionDrive bool
+	PlaygroundOnly          bool
+	Channel                 Channel
+	PreferredChannel        Channel
 	// IgnoreQuotaCooldown 为 true 时套餐限额、每日限额与权限拒绝冷却中的账户照常参与选号，余量多的优先
 	// 拒绝记录有效期内曾拒绝过不大于 RequestSize 的请求的账户除外
 	IgnoreQuotaCooldown bool
@@ -635,7 +663,7 @@ func QuotaDayStart(now time.Time) time.Time {
 }
 
 // AccountPool 按账户能力、通道与 perAccountConcurrency 并发槽位调度请求
-// 锁归属：mu 保护调度表、账户运行态字段与 driveUnavailable；fileBindMu 串行化跨账户文件名查重与绑定；
+// 锁归属：mu 保护调度表、账户运行态字段与 driveFull；fileBindMu 串行化跨账户文件名查重与绑定；
 // shortQuotaObserver 使用原子指针，sessions 合并同账户并发会话检查
 // 锁序：lease.operation -> account.storageMu -> fileBindMu -> account.runtimeMu -> mu
 // 跨进程 runtime.lock 始终在 account.runtimeMu 内且在 mu 之外获取
@@ -666,8 +694,8 @@ type AccountPool struct {
 	fileBindMu sync.Mutex
 	// shortQuotaObserver 在账户收到不带详情的 429 时被调用，由运行时在后台刷新该账户的订阅状态
 	shortQuotaObserver atomic.Pointer[func(string)]
-	// driveUnavailable 记录已知无 Drive 授权或存储空间满的账户及其过期时间，由 mu 保护
-	driveUnavailable map[string]driveUnavailableEntry
+	// driveFull 记录 Drive 存储空间已满的账户及其过期时间，由 mu 保护
+	driveFull map[string]driveFullEntry
 }
 
 // SetShortQuotaObserver 设置账户收到不带详情的 429 时的回调，fn 为空时清除
@@ -1387,7 +1415,7 @@ func (p *AccountPool) Remove(accountID string, deleteDirectory func(*Account) er
 		}
 	}
 	delete(p.byID, accountID)
-	delete(p.driveUnavailable, accountID)
+	delete(p.driveFull, accountID)
 	for index, candidate := range p.accounts {
 		if candidate.ID == accountID {
 			p.accounts = append(p.accounts[:index], p.accounts[index+1:]...)
@@ -1399,8 +1427,9 @@ func (p *AccountPool) Remove(accountID string, deleteDirectory func(*Account) er
 	return account, releaseErr
 }
 
-// AcquireAccount 为管理操作获取指定账户的独占租约，等待在途请求与认证刷新结束，不受调度状态与冷却限制
-func (p *AccountPool) AcquireAccount(ctx context.Context, accountID string) (*AccountLease, error) {
+// BeginExclusiveAccount 立即登记指定账户的独占等待者以阻挡后续新普通租约，返回完成独占获取的函数
+// 调用方必须调用返回函数（或在不再等待时传已取消的 ctx 调用）以释放等待计数
+func (p *AccountPool) BeginExclusiveAccount(accountID string) (func(context.Context) (*AccountLease, error), error) {
 	accountID = strings.TrimSpace(accountID)
 	p.mu.Lock()
 	waitingAccount := p.byID[accountID]
@@ -1411,12 +1440,32 @@ func (p *AccountPool) AcquireAccount(ctx context.Context, accountID string) (*Ac
 	waitingAccount.exclusiveWaiters++
 	p.notifyLocked()
 	p.mu.Unlock()
-	defer func() {
-		p.mu.Lock()
-		waitingAccount.exclusiveWaiters--
-		p.notifyLocked()
-		p.mu.Unlock()
-	}()
+	var releaseOnce sync.Once
+	releaseWaiter := func() {
+		releaseOnce.Do(func() {
+			p.mu.Lock()
+			waitingAccount.exclusiveWaiters--
+			p.notifyLocked()
+			p.mu.Unlock()
+		})
+	}
+	return func(ctx context.Context) (*AccountLease, error) {
+		defer releaseWaiter()
+		return p.waitExclusiveAccount(ctx, accountID)
+	}, nil
+}
+
+// AcquireAccount 为管理操作获取指定账户的独占租约，等待在途请求与认证刷新结束，不受调度状态与冷却限制
+func (p *AccountPool) AcquireAccount(ctx context.Context, accountID string) (*AccountLease, error) {
+	wait, err := p.BeginExclusiveAccount(accountID)
+	if err != nil {
+		return nil, err
+	}
+	return wait(ctx)
+}
+
+// waitExclusiveAccount 在已登记 exclusiveWaiters 的前提下等待在途请求与认证刷新结束并获取账户独占租约
+func (p *AccountPool) waitExclusiveAccount(ctx context.Context, accountID string) (*AccountLease, error) {
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -3642,6 +3691,30 @@ func (account *Account) sortedModelIDsLocked() ([]string, []string) {
 	return account.cachedModelIDs, account.cachedMigrated
 }
 
+// deviceBoundLocked 返回账户是否处于设备绑定会话，认证代数与凭据切片未变时复用缓存；调用方须持有 pool.mu
+func (account *Account) deviceBoundLocked() bool {
+	cookiesPtr := unsafe.SliceData(account.StorageState.Cookies)
+	cookiesLen := len(account.StorageState.Cookies)
+	ext := account.StorageState.extra[authExtensionKey]
+	extPtr := unsafe.SliceData(ext)
+	extLen := len(ext)
+	if !account.cachedDeviceBoundValid ||
+		account.cachedAuthGen != account.authGeneration ||
+		account.cachedCookiesPtr != cookiesPtr ||
+		account.cachedCookiesLen != cookiesLen ||
+		account.cachedAuthExtPtr != extPtr ||
+		account.cachedAuthExtLen != extLen {
+		account.cachedDeviceBound = account.StorageState.DeviceBoundSession()
+		account.cachedAuthGen = account.authGeneration
+		account.cachedCookiesPtr = cookiesPtr
+		account.cachedCookiesLen = cookiesLen
+		account.cachedAuthExtPtr = extPtr
+		account.cachedAuthExtLen = extLen
+		account.cachedDeviceBoundValid = true
+	}
+	return account.cachedDeviceBound
+}
+
 // status 返回账户池的脱敏状态，filterID 非空时只返回该账户，withCallable 为 true 时填写目标账户的 CallableModels
 func (p *AccountPool) status(filterID string, withCallable bool) []AccountStatus {
 	p.mu.Lock()
@@ -3715,7 +3788,7 @@ func (p *AccountPool) status(filterID string, withCallable bool) []AccountStatus
 			HiddenDiscovered:     account.hiddenDiscovered,
 			HiddenModels:         len(account.hiddenModels),
 			VerificationRequired: state == AccountRestricted && verificationRestriction(account.runtime.Restricted),
-			DeviceBoundSession:   account.StorageState.DeviceBoundSession(),
+			DeviceBoundSession:   account.deviceBoundLocked(),
 			MigratedModels:       migrated,
 			CallableModels:       callable[account.ID],
 		}
@@ -3845,11 +3918,7 @@ func (p *AccountPool) tryAcquireLocked(selection AccountSelection, now time.Time
 	}
 	if selection.PreferDrive {
 		sort.SliceStable(candidates, func(left, right int) bool {
-			leftAcc := p.accounts[candidates[left].index]
-			rightAcc := p.accounts[candidates[right].index]
-			leftUnavail, _ := p.driveUnavailableLocked(leftAcc.ID, leftAcc, now)
-			rightUnavail, _ := p.driveUnavailableLocked(rightAcc.ID, rightAcc, now)
-			return !leftUnavail && rightUnavail
+			return p.driveRankLocked(p.accounts[candidates[left].index], now) < p.driveRankLocked(p.accounts[candidates[right].index], now)
 		})
 	}
 	preferred := selection.PreferredAccountIDs
@@ -4110,6 +4179,9 @@ func (p *AccountPool) selectionIndicesLocked(selection AccountSelection) ([]int,
 		if accountID != "" && accountID != owner {
 			return nil, resourceOwnerError(selection.ResourceID, owner, accountID)
 		}
+		if account := p.byID[owner]; accountID == "" && selection.RequireDrive && account != nil && p.driveRankLocked(account, time.Now()) == driveRankUnavailable {
+			return nil, ErrNoDriveAccount
+		}
 		accountID = owner
 	}
 	if accountID != "" {
@@ -4126,13 +4198,22 @@ func (p *AccountPool) selectionIndicesLocked(selection AccountSelection) ([]int,
 		return nil, fmt.Errorf("%w：账户 %s 不存在", ErrNoEligibleAccount, accountID)
 	}
 	indices := make([]int, 0, len(p.accounts))
+	now := time.Now()
+	withoutDrive := 0
 	for index, account := range p.accounts {
 		if allowed != nil {
 			if _, exists := allowed[account.ID]; !exists {
 				continue
 			}
 		}
+		if (selection.RequireDrive || selection.RequireInteractionDrive && p.interactionModelRouteLocked(account, selection.ModelID)) && p.driveRankLocked(account, now) == driveRankUnavailable {
+			withoutDrive++
+			continue
+		}
 		indices = append(indices, index)
+	}
+	if len(indices) == 0 && withoutDrive > 0 {
+		return nil, ErrNoDriveAccount
 	}
 	if p.routingStrategy == "round-robin" {
 		scope := selectionAccessScope(selection)
@@ -4316,58 +4397,6 @@ func (p *AccountPool) InteractionModel(modelID string) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.modelCapabilityLocked(modelID, "interaction_model") || p.modelCapabilityLocked(modelID, "interaction_stream")
-}
-
-// HasOtherDriveEligibleAccount 判断除 attempted 外是否还有此刻可调度且未已知无 Drive 能力的候选账户
-func (p *AccountPool) HasOtherDriveEligibleAccount(ctx context.Context, selection AccountSelection, attempted map[string]struct{}) bool {
-	probe := p.ScopedSelection(ctx, selection)
-	probe.AccountID = ""
-	probe.ResourceID = ""
-	probe.PreferredAccountID = ""
-	probe.PreferredAccountIDs = nil
-	probe.PreferIdlePage = false
-	probe.PreferDrive = false
-	now := time.Now()
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	var allowedSet map[string]struct{}
-	if probe.AllowedAccountIDs != nil {
-		allowedSet = make(map[string]struct{}, len(probe.AllowedAccountIDs))
-		for _, id := range probe.AllowedAccountIDs {
-			allowedSet[strings.TrimSpace(id)] = struct{}{}
-		}
-	}
-	var filtered []string
-	for _, account := range p.accounts {
-		if !account.Config.Enabled || account.State != AccountReady {
-			continue
-		}
-		if _, tried := attempted[account.ID]; tried {
-			continue
-		}
-		if allowedSet != nil {
-			if _, ok := allowedSet[account.ID]; !ok {
-				continue
-			}
-		}
-		if probe.keyAllowed != nil && !slices.Contains(probe.keyAllowed, account.ID) {
-			continue
-		}
-		if unavailable, _ := p.driveUnavailableLocked(account.ID, account, now); unavailable {
-			continue
-		}
-		filtered = append(filtered, account.ID)
-	}
-	if len(filtered) == 0 {
-		return false
-	}
-	probe.AllowedAccountIDs = filtered
-	groups, err := p.classifyCandidatesLocked(probe, nil)
-	if err != nil {
-		return false
-	}
-	return len(groups.WarmReady)+len(groups.WarmAvailable)+len(groups.WarmBusy)+
-		len(groups.StandbyReady)+len(groups.StandbyBusy) > 0
 }
 
 // SlotBusy 表示账户此刻没有空闲的普通槽位，取槽位的操作要等在途请求结束；账户不存在时为 false
@@ -5168,6 +5197,7 @@ func cloneRuntime(value accountRuntimeState) accountRuntimeState {
 		CatalogFingerprint: value.CatalogFingerprint,
 		Proxy:              value.Proxy,
 		Restricted:         value.Restricted,
+		Drive:              value.Drive,
 	}
 	if value.Assistant != nil {
 		applet := *value.Assistant

@@ -1,5 +1,4 @@
 // clock.cpp 实现 clock.h：performance.now、事件时间戳与 Date 共用的线程 VM 时钟
-// 依据见 aistudio/waa/waa.md「3. 解释器、VM 与 Realm / 事件循环」与「不变量」
 #include "clock.h"
 
 #include "mozjs.h"

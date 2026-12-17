@@ -4,7 +4,7 @@ package mozjs
 import "C"
 
 // SetClock 将当前 OS 线程的 VM 时钟重置为 base（毫秒），按线程 CPU 时间的 pace 倍推进至上限 limit（毫秒）
-// 线程归属：仅在持有 JSContext 的锁定 OS 线程调用；依据见 aistudio/waa/waa.md「3. 解释器、VM 与 Realm / 事件循环」
+// 线程归属：仅在持有 JSContext 的锁定 OS 线程调用
 func SetClock(base, pace, limit float64) {
 	C.mz_set_clock(C.double(base), C.double(pace), C.double(limit))
 }

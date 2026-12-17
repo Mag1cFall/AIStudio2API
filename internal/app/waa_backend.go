@@ -32,13 +32,14 @@ func effectiveCamoufoxOptions(cfg config.Config, hasDisplay bool) (headed bool, 
 	if cfg.WAABackend != config.WAABackendCamoufox {
 		return false, false, false
 	}
+	sharedBrowser = cfg.CamoufoxBrowserMode == config.CamoufoxBrowserModeShared
 	if cfg.CamoufoxHeaded {
 		if hasDisplay {
-			return true, false, false
+			return true, sharedBrowser, false
 		}
-		noDisplayFallback = true
+		return false, sharedBrowser, true
 	}
-	return false, cfg.CamoufoxBrowserMode == config.CamoufoxBrowserModeShared, noDisplayFallback
+	return false, sharedBrowser, false
 }
 
 // camoufoxHostCleanupOnce 保证每进程仅在启动时后台清理一次宿主机遗留 Camoufox 快捷方式、跳转列表与通知标识
@@ -47,7 +48,7 @@ var camoufoxHostCleanupOnce sync.Once
 // camoufoxWorkerPath 是 Camoufox 后端 Worker 选项中的可执行文件路径，Worker 启动时换成已就绪的 Camoufox
 const camoufoxWorkerPath = "camoufox"
 
-// prepareWAABackend 按 WAA 后端返回 Worker 路径与登录驱动（见 aistudio/waa/waa.md「1. 后端与职责边界」）
+// prepareWAABackend 按 WAA 后端返回 Worker 路径与登录驱动
 // SpiderMonkey 返回空路径并后台清理账户 Camoufox 缓存；Camoufox 后台下载并返回占位路径；登录始终用 Camoufox
 func prepareWAABackend(cfg config.Config, requests *requestRegistry, accounts []*aistudio.Account, proxy func() string) (string, aistudio.IsolatedLoginDriver) {
 	go removeStaleCamoufoxProfiles(requests)
@@ -102,7 +103,7 @@ func removeStaleCamoufoxHostArtifactsAsync(requests *requestRegistry) {
 }
 
 // newWAAWorker 按 ExecutablePath 启动账户 Worker：空路径走 SpiderMonkey，非空经 ReadyPath 取 Camoufox
-// Camoufox 尚未就绪时返回准备进度或失败原因（见 aistudio/waa/waa.md「1. 后端与职责边界」）
+// Camoufox 尚未就绪时返回准备进度或失败原因
 func newWAAWorker(ctx context.Context, accountID string, options camoufoxnative.Options) (*aistudio.NativeWorker, error) {
 	if options.ExecutablePath == "" {
 		return aistudio.NewSpiderMonkeyWorker(ctx, accountID, options)

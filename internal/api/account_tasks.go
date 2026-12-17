@@ -31,6 +31,8 @@ type AccountTaskItem struct {
 	Step  string `json:"step,omitempty"`
 	Code  string `json:"code,omitempty"`
 	Error string `json:"error,omitempty"`
+	// Note 是进行中的条目最近一次核对没有成功的原因，核对成功或条目结束时清空
+	Note string `json:"note,omitempty"`
 }
 
 // 账户任务中一个账户的步骤：等待在浏览器中登录、读取浏览器里的登录状态、检查 AI Studio 访问、保存账户、核对验证状态、等待在验证页完成验证
@@ -49,6 +51,8 @@ type taskLabelContextKey struct{}
 
 type taskLabelReportContextKey struct{}
 
+type taskNoteContextKey struct{}
+
 // TaskLabel 返回 ctx 所属账户任务当前处理的账户标签，未关联任务时返回空串
 func TaskLabel(ctx context.Context) string {
 	label, _ := ctx.Value(taskLabelContextKey{}).(string)
@@ -59,6 +63,13 @@ func TaskLabel(ctx context.Context) string {
 func ReportTaskStep(ctx context.Context, step string) {
 	if report, ok := ctx.Value(taskStepContextKey{}).(func(string)); ok {
 		report(step)
+	}
+}
+
+// ReportTaskNote 更新 ctx 所属账户任务中当前账户最近一次核对没有成功的原因，空串表示清除
+func ReportTaskNote(ctx context.Context, note string) {
+	if report, ok := ctx.Value(taskNoteContextKey{}).(func(string)); ok {
+		report(note)
 	}
 }
 
@@ -227,12 +238,15 @@ func runAccountTaskItems(ctx context.Context, update accountTaskUpdate, count in
 				}
 				update(func(task *AccountTask) { task.Items[index].Label = nextLabel })
 			})
+			itemCtx = context.WithValue(itemCtx, taskNoteContextKey{}, func(note string) {
+				update(func(task *AccountTask) { task.Items[index].Note = note })
+			})
 			account, err := run(context.WithValue(itemCtx, taskStepContextKey{}, func(step string) {
 				update(func(task *AccountTask) { task.Items[index].Step = step })
 			}), index)
 			update(func(task *AccountTask) {
 				item := &task.Items[index]
-				item.Step = ""
+				item.Step, item.Note = "", ""
 				if err != nil {
 					item.State, item.Code, item.Error = "failed", codeFromError(err, ""), err.Error()
 					return

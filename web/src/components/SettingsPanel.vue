@@ -90,6 +90,9 @@ const sections: {
       'auth_states',
       'media_output',
       'media_base_url',
+      'file_sharing',
+      'file_sharing_uploads',
+      'file_sharing_videos',
     ],
   },
   {
@@ -105,6 +108,7 @@ const sections: {
       'account_order',
       'max_account_switches',
       'max_quota_switches',
+      'max_high_demand_switches',
       'account_switch_interval',
     ],
   },
@@ -137,6 +141,7 @@ const sections: {
       'model_accounts',
       'nonstream_keepalive',
       'fake_stream',
+      'output_continuation_step',
       'youtube_links',
       'search_model_aliases',
       'discover_hidden_models',
@@ -196,16 +201,24 @@ const camoufoxBrowserModeOptions: {
   { value: 'isolated', label: 'settings.camoufoxBrowserModeIsolated' },
   { value: 'shared', label: 'settings.camoufoxBrowserModeShared' },
 ]
-// camoufoxHeadedActive 表示已请求有头模式且宿主机具备图形界面
-const camoufoxHeadedActive = computed(
-  () => form.camoufox_headed && props.config?.camoufox_display_available === true,
-)
-const effectiveCamoufoxBrowserMode = computed<ServiceConfig['camoufox_browser_mode']>({
-  get: () => (camoufoxHeadedActive.value ? 'isolated' : form.camoufox_browser_mode),
-  set: (value) => {
-    form.camoufox_browser_mode = value
+// fileSharingKinds 是文件分享链接打开后出现的各类文件：上传的文件与生成的视频，各自决定没有指定 share 的请求是否分享，example 是结果里多出的字段
+const fileSharingKinds: {
+  field: 'file_sharing_uploads' | 'file_sharing_videos'
+  label: TranslationKey
+  example: string
+}[] = [
+  {
+    field: 'file_sharing_uploads',
+    label: 'settings.fileSharingUploads',
+    example: '"drive_link": "https://drive.google.com/file/d/1AbC…/preview"',
   },
-})
+  {
+    field: 'file_sharing_videos',
+    label: 'settings.fileSharingVideos',
+    example:
+      '"status": "completed",\n"drive_link": "https://drive.google.com/file/d/1XyZ…/preview"',
+  },
+]
 const userMessageRewriteOptions: {
   value: ServiceConfig['user_message_rewrite']
   label: TranslationKey
@@ -390,6 +403,13 @@ const quotaSwitchesMode = computed({
   get: () => (form.max_quota_switches === 'off' ? 'off' : 'custom'),
   set: (mode: string) => {
     form.max_quota_switches = mode === 'custom' ? '1' : 'off'
+  },
+})
+
+const highDemandSwitchesMode = computed({
+  get: () => (form.max_high_demand_switches === 'shared' ? 'shared' : 'custom'),
+  set: (mode: string) => {
+    form.max_high_demand_switches = mode === 'custom' ? '0' : 'shared'
   },
 })
 
@@ -721,11 +741,7 @@ async function saveConfig(): Promise<void> {
   adminPasswordError.value = ''
   saving.value = true
   const restartFields =
-    changedFields.value.has('waa_backend') ||
-    changedFields.value.has('auth_states') ||
-    (form.waa_backend === 'camoufox' &&
-      (changedFields.value.has('camoufox_headed') ||
-        changedFields.value.has('camoufox_browser_mode')))
+    changedFields.value.has('waa_backend') || changedFields.value.has('auth_states')
   const sessionFields =
     changedFields.value.has('admin_auth_enabled') ||
     changedFields.value.has('admin_username') ||
@@ -1035,6 +1051,37 @@ async function saveConfig(): Promise<void> {
                 spellcheck="false"
               />
             </SettingRow>
+            <SettingRow
+              :label="t('settings.fileSharing')"
+              control-id="setting-file-sharing"
+              :description="t('settings.fileSharingHelp')"
+              effect="immediate"
+              :changed="changedFields.has('file_sharing')"
+              :env="environmentKey('file_sharing')"
+            >
+              <UiSwitch id="setting-file-sharing" v-model="form.file_sharing" />
+            </SettingRow>
+            <div v-if="form.file_sharing" class="ml-1 border-l border-line pl-4">
+              <SettingRow
+                v-for="kind in fileSharingKinds"
+                :key="kind.field"
+                :label="t(kind.label)"
+                :control-id="`setting-${kind.field.replaceAll('_', '-')}`"
+                effect="immediate"
+                :changed="changedFields.has(kind.field)"
+                :env="environmentKey(kind.field)"
+              >
+                <template #note>
+                  <pre
+                    class="mt-2 overflow-x-auto rounded-md bg-black/30 px-3 py-2 font-mono text-xs text-gray-300"
+                    >{{ kind.example }}</pre>
+                </template>
+                <UiSwitch
+                  :id="`setting-${kind.field.replaceAll('_', '-')}`"
+                  v-model="form[kind.field]"
+                />
+              </SettingRow>
+            </div>
           </template>
 
           <template v-else-if="section === 'capacity'">
@@ -1157,6 +1204,36 @@ async function saveConfig(): Promise<void> {
                 <input
                   id="setting-max-quota-switches-count"
                   v-model.trim="form.max_quota_switches"
+                  :class="inputClass"
+                  :aria-label="t('settings.maxQuotaSwitchesCount')"
+                  inputmode="numeric"
+                  autocomplete="off"
+                />
+                <span class="shrink-0 text-sm text-gray-400">{{
+                  t('settings.maxQuotaSwitchesUnit')
+                }}</span>
+              </div>
+            </SettingRow>
+            <SettingRow
+              :label="t('settings.maxHighDemandSwitches')"
+              control-id="setting-max-high-demand-switches"
+              :description="t('settings.maxHighDemandSwitchesHelp')"
+              effect="immediate"
+              :changed="changedFields.has('max_high_demand_switches')"
+              :env="environmentKey('max_high_demand_switches')"
+            >
+              <UiSelect
+                id="setting-max-high-demand-switches"
+                v-model="highDemandSwitchesMode"
+                :class="inputClass"
+              >
+                <option value="shared">{{ t('settings.maxHighDemandSwitchesShared') }}</option>
+                <option value="custom">{{ t('settings.firstEventHedgeCustom') }}</option>
+              </UiSelect>
+              <div v-if="highDemandSwitchesMode === 'custom'" class="mt-2 flex items-center gap-2">
+                <input
+                  id="setting-max-high-demand-switches-count"
+                  v-model.trim="form.max_high_demand_switches"
                   :class="inputClass"
                   :aria-label="t('settings.maxQuotaSwitchesCount')"
                   inputmode="numeric"
@@ -1575,6 +1652,23 @@ async function saveConfig(): Promise<void> {
               <UiSwitch id="setting-fake-stream" v-model="form.fake_stream" />
             </SettingRow>
             <SettingRow
+              :label="t('settings.outputContinuationStep')"
+              control-id="setting-output-continuation-step"
+              :description="t('settings.outputContinuationStepHelp')"
+              effect="immediate"
+              :changed="changedFields.has('output_continuation_step')"
+              :env="environmentKey('output_continuation_step')"
+            >
+              <UiSelect
+                id="setting-output-continuation-step"
+                v-model="form.output_continuation_step"
+                :class="inputClass"
+              >
+                <option value="official">{{ t('settings.outputContinuationStepOfficial') }}</option>
+                <option value="model">{{ t('settings.outputContinuationStepModel') }}</option>
+              </UiSelect>
+            </SettingRow>
+            <SettingRow
               :label="t('settings.youtubeLinks')"
               control-id="setting-youtube-links"
               :description="t('settings.youtubeLinksHelp')"
@@ -1916,7 +2010,7 @@ async function saveConfig(): Promise<void> {
               :label="t('settings.camoufoxHeaded')"
               control-id="setting-camoufox-headed"
               :description="t('settings.camoufoxHeadedHelp')"
-              effect="service"
+              effect="immediate"
               :changed="changedFields.has('camoufox_headed')"
               :env="environmentKey('camoufox_headed')"
               :disabled="form.waa_backend !== 'camoufox'"
@@ -1940,20 +2034,15 @@ async function saveConfig(): Promise<void> {
               :label="t('settings.camoufoxBrowserMode')"
               control-id="setting-camoufox-browser-mode"
               :description="t('settings.camoufoxBrowserModeHelp')"
-              effect="service"
+              effect="immediate"
               :changed="changedFields.has('camoufox_browser_mode')"
               :env="environmentKey('camoufox_browser_mode')"
-              :disabled="form.waa_backend !== 'camoufox' || camoufoxHeadedActive"
+              :disabled="form.waa_backend !== 'camoufox'"
             >
-              <template v-if="form.waa_backend === 'camoufox' && camoufoxHeadedActive" #note>
-                <p class="mt-1 text-xs leading-5 text-gray-400">
-                  {{ t('settings.camoufoxBrowserModeHeadedNote') }}
-                </p>
-              </template>
               <UiSelect
                 id="setting-camoufox-browser-mode"
-                v-model="effectiveCamoufoxBrowserMode"
-                :disabled="form.waa_backend !== 'camoufox' || camoufoxHeadedActive"
+                v-model="form.camoufox_browser_mode"
+                :disabled="form.waa_backend !== 'camoufox'"
                 :class="inputClass"
               >
                 <option

@@ -160,17 +160,18 @@ func (s *server) serveBidi(w http.ResponseWriter, r *http.Request, mode aistudio
 	clientMessages := make(chan bidiClientMessage, 8)
 	readerDone := make(chan struct{})
 	go readBidiClientMessages(ctx, cancel, connection, clientMessages, readerDone)
-	session, err := service.OpenBidi(ctx, request)
+	opened, err := service.OpenBidi(ctx, request)
 	if err != nil {
 		SetAccessLogError(r.Context(), err)
 		_ = writeBidiJSON(connection, bidiErrorMessage(err))
 		finishBidiSession(r, cancel, connection, nil, false, readerDone, nil)
 		return
 	}
+	session := wrapLiveRelay(service, request, opened, nil)
 	writerDone := make(chan struct{})
 	senderDone := make(chan struct{})
 	go s.writeBidiEvents(
-		ctx, connection, r, session.Model(), session.Events(), startedAt, writerDone,
+		ctx, connection, r, opened.Model(), session.Events(), startedAt, writerDone,
 	)
 	go sendBidiClientMessages(
 		ctx, cancel, session, inputModalities, len(request.Tools) > 0, clientMessages, senderDone,
@@ -380,7 +381,7 @@ func closeBidiTooBig(connection *websocket.Conn) {
 func sendBidiClientMessages(
 	ctx context.Context,
 	cancel context.CancelCauseFunc,
-	session *aistudio.BidiSession,
+	session liveUpstream,
 	inputModalities map[string]bool,
 	toolsEnabled bool,
 	messages <-chan bidiClientMessage,

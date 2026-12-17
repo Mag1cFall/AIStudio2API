@@ -457,6 +457,9 @@ func mcpApprovalFunction(label string, tool string) string {
 // mcpApprovalTools 将需批准的 MCP 工具展开为函数声明由服务代执行，同服务器免批工具仍交上游直调
 // tool_choice 为 none 或指向普通函数时不展开，限定工具列表时仅展开命中的服务器与工具
 func (s *server) mcpApprovalTools(ctx context.Context, tools []responsesTool, choice json.RawMessage, request aistudio.GenerateRequest) (aistudio.GenerateRequest, error) {
+	if !slices.ContainsFunc(tools, func(tool responsesTool) bool { return tool.Type == "mcp" }) {
+		return request, nil
+	}
 	config, allowed, err := openAIToolChoice(choice)
 	if err != nil || config.Mode == "none" || allowed == nil && len(config.AllowedFunctionNames) > 0 {
 		return request, err

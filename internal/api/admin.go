@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -195,6 +196,8 @@ type AccessLog struct {
 	Authorized             bool
 	// APIKey 是请求所用 API key 的标识，没有配置 key 时为空
 	APIKey string
+	// Searched 表示上游响应带有 Google 搜索依据
+	Searched bool
 }
 
 type AdminAccountCounts struct {
@@ -361,6 +364,9 @@ type RuntimeConfig struct {
 	NonstreamKeepalive        bool                 `json:"nonstream_keepalive"`
 	FakeStream                bool                 `json:"fake_stream"`
 	YouTubeLinks              bool                 `json:"youtube_links"`
+	FileSharing               bool                 `json:"file_sharing"`
+	FileSharingUploads        bool                 `json:"file_sharing_uploads"`
+	FileSharingVideos         bool                 `json:"file_sharing_videos"`
 	StripThoughtSignatures    bool                 `json:"strip_thought_signatures"`
 	SearchModelAliases        bool                 `json:"search_model_aliases"`
 	DiscoverHiddenModels      bool                 `json:"discover_hidden_models"`
@@ -370,6 +376,7 @@ type RuntimeConfig struct {
 	FirstEventTimeout         string               `json:"first_event_timeout"`
 	ContinuationRewrite       bool                 `json:"continuation_rewrite"`
 	ContinuationPrompt        string               `json:"continuation_prompt"`
+	OutputContinuationStep    string               `json:"output_continuation_step"`
 	ReplyTool                 bool                 `json:"reply_tool"`
 	UserMessageRewrite        string               `json:"user_message_rewrite"`
 	ThinkingGuard             bool                 `json:"thinking_guard"`
@@ -399,6 +406,7 @@ type RuntimeConfig struct {
 	MaxAccountSwitches        int                  `json:"max_account_switches"`
 	AccountSwitchInterval     string               `json:"account_switch_interval"`
 	MaxQuotaSwitches          string               `json:"max_quota_switches"`
+	MaxHighDemandSwitches     string               `json:"max_high_demand_switches"`
 	UpstreamChannels          []string             `json:"upstream_channels"`
 	ModelMapping              string               `json:"model_mapping"`
 	ModelChannels             string               `json:"model_channels"`
@@ -444,6 +452,8 @@ type AdminRequest struct {
 	LastDataAt time.Time `json:"last_data_at,omitzero"`
 }
 
+// AdminEvent 是管理事件流中的一个事件
+// Data 为 json.RawMessage 时是已编码的事件数据，管理事件流原样写出
 type AdminEvent struct {
 	Type string `json:"type"`
 	Data any    `json:"data"`
@@ -755,6 +765,28 @@ func (s *server) handleCancelRequest(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
+// adminEventBatchLimit 是单次管理事件流写入合并的最大事件数
+const adminEventBatchLimit = 64
+
+func appendAdminEventSSE(buf *bytes.Buffer, event AdminEvent) error {
+	buf.WriteString("data: ")
+	if encoded, ok := event.Data.(json.RawMessage); ok {
+		buf.WriteString(`{"type":`)
+		buf.Write(appendJSONString(nil, event.Type))
+		buf.WriteString(`,"data":`)
+		buf.Write(encoded)
+		buf.WriteString("}\n\n")
+		return nil
+	}
+	data, err := json.Marshal(event)
+	if err != nil {
+		return err
+	}
+	buf.Write(data)
+	buf.WriteString("\n\n")
+	return nil
+}
+
 func (s *server) handleAdminEvents(w http.ResponseWriter, r *http.Request) {
 	events, err := s.config.Admin.Events(r.Context())
 	if err != nil {
@@ -765,6 +797,19 @@ func (s *server) handleAdminEvents(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	tasks := s.accountTasks.subscribe(r.Context())
+	var buf bytes.Buffer
+	buf.Grow(4096)
+	flushBuf := func() error {
+		if buf.Len() == 0 {
+			return nil
+		}
+		_, writeErr := w.Write(buf.Bytes())
+		buf.Reset()
+		if writeErr != nil {
+			return writeErr
+		}
+		return flushResponse(w)
+	}
 	for {
 		select {
 		case <-r.Context().Done():
@@ -773,11 +818,36 @@ func (s *server) handleAdminEvents(w http.ResponseWriter, r *http.Request) {
 			if !ok {
 				return
 			}
-			if err := writeSSE(w, "", event); err != nil {
+			if err := appendAdminEventSSE(&buf, event); err != nil {
+				return
+			}
+			closed := false
+			for count := 1; count < adminEventBatchLimit; count++ {
+				select {
+				case next, nextOK := <-events:
+					if !nextOK {
+						closed = true
+						count = adminEventBatchLimit
+						break
+					}
+					if err := appendAdminEventSSE(&buf, next); err != nil {
+						return
+					}
+				default:
+					count = adminEventBatchLimit
+				}
+			}
+			if err := flushBuf(); err != nil {
+				return
+			}
+			if closed {
 				return
 			}
 		case list := <-tasks:
-			if err := writeSSE(w, "", AdminEvent{Type: "account_tasks", Data: map[string][]AccountTask{"tasks": list}}); err != nil {
+			if err := appendAdminEventSSE(&buf, AdminEvent{Type: "account_tasks", Data: map[string][]AccountTask{"tasks": list}}); err != nil {
+				return
+			}
+			if err := flushBuf(); err != nil {
 				return
 			}
 		}

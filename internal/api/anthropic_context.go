@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -59,11 +60,41 @@ type anthropicBlockHead struct {
 	ToolUseID string `json:"tool_use_id"`
 }
 
+// hasJSONLowerASCIIEscape 返回 JSON 字节流是否包含小写 ASCII 字母或下划线的 \u00XX 转义
+// 排除 encoding/json 常见的 \u003c/\u003e/\u0026 等符号转义，避免代码对话误触发慢路径
+func hasJSONLowerASCIIEscape(raw []byte) bool {
+	for i := 0; i+5 < len(raw); {
+		offset := bytes.Index(raw[i:], []byte(`\u00`))
+		if offset < 0 {
+			return false
+		}
+		pos := i + offset
+		if pos+5 < len(raw) {
+			hi, lo := raw[pos+4], raw[pos+5]
+			if hi == '6' || hi == '7' || (hi == '5' && (lo == 'f' || lo == 'F')) {
+				return true
+			}
+		}
+		i = pos + 4
+	}
+	return false
+}
+
+// hasJSONTokenHint 返回 JSON 字节流是否包含任一 ASCII 小写/下划线标识符或其 \u00XX 转义形式
+func hasJSONTokenHint(raw []byte, needles ...[]byte) bool {
+	for _, needle := range needles {
+		if bytes.Contains(raw, needle) {
+			return true
+		}
+	}
+	return hasJSONLowerASCIIEscape(raw)
+}
+
 // anthropicCompactedMessages 丢弃最后一个 compaction 块之前的全部内容，摘要成为首个 user 消息
 func anthropicCompactedMessages(messages []anthropicMessage) []anthropicMessage {
 	for index := len(messages) - 1; index >= 0; index-- {
-		content := messages[index].Content
-		if len(content) == 0 || content[0] != '[' {
+		content := bytes.TrimSpace(messages[index].Content)
+		if len(content) == 0 || content[0] != '[' || !hasJSONTokenHint(content, []byte("compaction")) {
 			continue
 		}
 		var heads []anthropicBlockHead

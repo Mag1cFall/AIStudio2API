@@ -131,6 +131,7 @@
 - 管理页面在桌面窗口中打开；启动时先显示启动画面，管理服务就绪后进入管理页面
 - 关闭窗口后程序在系统托盘继续运行：双击托盘图标显示窗口，右键打开托盘菜单；菜单可以显示窗口、在浏览器中打开管理页面、开关开机自启动或退出
 - 再次双击 `aistudio2api.exe` 唤回已运行的窗口
+- 删除程序前先在托盘菜单关闭开机自启动；删除解压目录后，`%LocalAppData%\AIStudio2API\` 中的窗口数据与账户锁文件需要手动删除
 
 从源码启动时：
 
@@ -186,6 +187,8 @@ sudo apt install ./aistudio2api-<版本>-linux-amd64.deb
 
 - macOS：`~/Library/Application Support/AIStudio2API/`
 - Linux：`~/.config/AIStudio2API/`
+
+删除应用前先在托盘菜单关闭开机自启动；删除应用后，上面的目录与用户缓存目录中的 `AIStudio2API/`（macOS 为 `~/Library/Caches/AIStudio2API/`，Linux 为 `~/.cache/AIStudio2API/`）保留，需要时手动删除。
 
 `setup` 等命令在终端中运行桌面版的可执行文件，例如 `/Applications/AIStudio2API.app/Contents/MacOS/aistudio2api setup --login`；deb 安装的可执行文件为 `aistudio2api`。
 
@@ -289,8 +292,8 @@ docker compose up -d
 
 设置的生效时机：
 
-- 绝大多数设置保存后对下一次请求立即生效（包括本地 API 密钥、管理登录、默认代理与代理池、上游通道、隐藏模型探测、超时、首字对冲、换号策略、请求改写与日志设置）；进行中的请求沿用开始时的设置，默认代理变更会在各账户在途请求结束后自动切换 Worker
-- 重启生成服务后生效：`WAA_BACKEND`、`CAMOUFOX_HEADED`、`CAMOUFOX_BROWSER_MODE` 与 `AISTUDIO_AUTH_STATES`（生成服务运行时可在设置页直接点击重启生成服务）
+- 绝大多数设置保存后对下一次请求立即生效（包括本地 API 密钥、管理登录、默认代理与代理池、上游通道、隐藏模型探测、超时、首字对冲、换号策略、请求改写与日志设置）；进行中的请求沿用开始时的设置，默认代理、`CAMOUFOX_HEADED` 与 `CAMOUFOX_BROWSER_MODE` 变更会在各账户在途请求结束后自动切换 Worker
+- 重启生成服务后生效：`WAA_BACKEND` 与 `AISTUDIO_AUTH_STATES`（生成服务运行时可在设置页直接点击重启生成服务）
 - 重启管理进程后生效：`LISTEN_ADDR` 与 `PREVIEW_LISTEN_ADDR`
 - 下次启动程序时生效：`AUTO_START`
 
@@ -371,7 +374,7 @@ curl http://127.0.0.1:2048/v1/chat/completions \
 $env:ANTHROPIC_BASE_URL = "http://127.0.0.1:2048"
 $env:ANTHROPIC_API_KEY = "<PROXY_API_KEY>"
 $env:ANTHROPIC_MODEL = "gemini-3.8-flash"
-$env:ANTHROPIC_DEFAULT_FABLE_MODEL = "gemini-4-argon"
+$env:ANTHROPIC_DEFAULT_FABLE_MODEL = "gemini-4-neon"
 $env:ANTHROPIC_DEFAULT_OPUS_MODEL = "gemini-3.1-pro-preview"
 $env:ANTHROPIC_DEFAULT_SONNET_MODEL = "gemini-3.8-flash"
 $env:ANTHROPIC_DEFAULT_HAIKU_MODEL = "gemini-3.5-flash-lite"
@@ -422,8 +425,8 @@ agy
 | 能力 | 端点 |
 | --- | --- |
 | 模型 | `GET /v1/models`、`GET /v1/models/{model}`、`GET /v1beta/models`、`GET /v1beta/models/{model}` |
-| OpenAI Chat | `POST /v1/chat/completions` |
-| OpenAI Responses | `POST /v1/responses`、`POST /v1/responses/input_tokens`、`POST /v1/responses/compact`、`GET`/`DELETE /v1/responses/{id}`、`GET /v1/responses/{id}/input_items`、`POST /v1/responses/{id}/cancel` |
+| OpenAI&nbsp;Chat | `POST /v1/chat/completions` |
+| OpenAI&nbsp;Responses | `POST /v1/responses`、`POST /v1/responses/input_tokens`、`POST /v1/responses/compact`、`GET`/`DELETE /v1/responses/{id}`、`GET /v1/responses/{id}/input_items`、`POST /v1/responses/{id}/cancel` |
 | Files | `POST /v1/files`、`GET /v1/files`、`GET /v1/files/{id}`、`GET /v1/files/{id}/content`、`DELETE /v1/files/{id}`（OpenAI 与 Anthropic 格式）；`POST /upload/v1beta/files`、`GET /v1beta/files`、`GET`/`DELETE /v1beta/files/{id}` |
 | Anthropic | `POST /v1/messages`、`POST /v1/messages/count_tokens` |
 | Gemini | `POST /v1beta/models/{model}:generateContent`、`:streamGenerateContent`、`:countTokens`；`POST`/`GET /v1beta/cachedContents`、`GET`/`PATCH`/`DELETE /v1beta/cachedContents/{id}` |
@@ -431,11 +434,17 @@ agy
 | 图片 | `POST /v1/images/generations`、`POST /v1/images/edits`、Imagen `POST /v1beta/models/{model}:predict` |
 | 语音 | `POST /v1/audio/speech`；声音 `GET`/`POST /v1beta/voices`、`GET`/`DELETE /v1beta/voices/{id}` |
 | 转录与翻译 | `POST /v1/audio/transcriptions`、`POST /v1/audio/translations` |
-| 音乐 | Gemini `generateContent` + `responseModalities: ["AUDIO"]` |
+| 音乐 | 各生成端点与 `POST /v1/audio/speech` |
 | 视频 | `POST /v1/videos`、`GET /v1/videos`、`GET`/`DELETE /v1/videos/{id}`、`GET /v1/videos/{id}/content` |
-| Gemini 视频 | `POST /v1beta/models/{model}:predictLongRunning`、`GET /v1beta/operations/{id}` |
-| Live（含实时翻译、实时转录与实时音乐）/ Robotics | `GET /v1/live`、`GET /v1/robotics/stream` |
-| Gemini Live（Google Gen AI SDK） | `GET /ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent`，`v1alpha` 与 `v1` 同样可用 |
+| Gemini&nbsp;视频 | `POST /v1beta/models/{model}:predictLongRunning`、`GET /v1beta/operations/{id}` |
+| Live | `GET /v1/live` |
+| Robotics | `GET /v1/robotics/stream` |
+| Gemini&nbsp;Live | `GET /ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent` |
+| Live&nbsp;Interactions | `POST /v1beta/interactions`、`POST /v1beta/interactions/{id}/auth_tokens`、`DELETE /v1beta/interactions/{id}/auth_tokens/{token}`、`GET /v1beta/interactions/live` |
+
+- `/v1/live` 提供实时对话、实时翻译、实时转录与实时音乐
+- Gemini Live 与 Live Interactions 供 Google Gen AI SDK 连接；Gemini Live 的 `v1alpha` 与 `v1` 路径同样可用
+- Live Interactions 用于 `gemini-live-1` 与 `gemini-live-duplex-1`，创建时带 `store: false`，`/v1beta/interactions/live` 为 WebSocket
 
 Gemini 的 `/v1beta` 路径在 `/v1` 下同样可用，Google Gen AI SDK 3.x 默认使用 `/v1`。`/v1/models` 与 `/v1/files` 的请求带 `x-goog-api-key` 请求头或 `key` 参数且不带 `Authorization` 时按 Gemini 格式返回，其余按 OpenAI 格式返回。
 
@@ -574,7 +583,7 @@ curl http://127.0.0.1:2048/v1beta/decisions \
 - `noul`：返回为真的概率 `noul`，`criteria` 可写 `true_description` 与 `false_description`
 - `choice`：`criteria` 为选项 ID 到说明，返回 `choice` 与各选项的 `probabilities`
 - `score`：`criteria` 为从低到高的等级说明，返回期望等级 `score`、各等级的 `probabilities` 与 `legend`
-- `input` 接受字符串或 Interactions 内容块，图片、音频、视频与 PDF 以 `data`（Base64）或 `uri`（HTTPS 链接或本服务 Files API 的文件）给出并写明 `mime_type`
+- `input` 接受字符串或 Interactions 内容块，图片、音频、视频与 PDF 以 `data`（Base64）或 `uri`（HTTPS 链接或本服务 Files API 的文件）给出并写明 `mime_type`，视频也可以是 YouTube 链接
 - Google Gen AI SDK 以 `client.decisions.create` 调用
 
 `gemini-decision-1` 在 AI Studio 官网中隐藏：官网 Playground 选这个模型时只显示示例应用，不能直接对话；本服务可以直接使用，每次使用在运行日志中提醒。
@@ -588,13 +597,13 @@ curl http://127.0.0.1:2048/v1beta/decisions \
 | `gemini-4-hydrogen` | Gemini 4 Hydrogen | 文本 | 1048576 | 65536 |
 | `gemini-4-carbon` | Gemini 4 Carbon | 文本 | 1048576 | 32768 |
 | `gemini-4-neon` | Gemini 4 Neon | 文本 | 1048576 | 65536 |
-| `gemini-4-argon` | Gemini 4 Argon | 文本 | 1048576 | 32768 |
 | `gemini-3.8-flash` | Gemini 3.8 Flash | 文本 | 1048576 | 65536 |
 | `gemini-3.5-flash-lite` | Gemini 3.5 Flash Lite | 文本 | 1048576 | 65536 |
 | `gemma-4-31b-it` | Gemma 4 31B IT | 文本 | 262144 | 32768 |
 | `gemini-omni-1.2-flash` | Gemini Omni 1.2 Flash | 文本与视频 | 131072 | 65536 |
 | `deep-research-preview-04-2026` | Deep Research Preview | 深度研究 | 1048576 | 65536 |
 | `deep-research-max-preview-04-2026` | Deep Research Max Preview | 深度研究 | 1048576 | 65536 |
+| `gemini-decision-2` | Gemini Decision 2 | 决策 | 262144 | 1 |
 | `gemini-decision-1` | Gemini Decision 1 | 决策 | 262144 | 1 |
 | `gemini-nano-banana-2.1` | Nano Banana 2.1 | 图片 | 65536 | 65536 |
 | `gemini-3.1-flash-lite-image` | Nano Banana 2 Lite | 图片 | 65536 | 65536 |
@@ -603,21 +612,22 @@ curl http://127.0.0.1:2048/v1beta/decisions \
 | `gemini-3.8-flash-lite-tts` | Gemini 3.8 Flash Lite TTS | 语音合成 | 8192 | 16384 |
 | `gemini-transcribe-1` | Gemini Transcribe 1 | 转录 | 1048576 | 262144 |
 | `gemini-3.5-transcribe` | Gemini 3.5 Transcribe | 转录 | 98304 | 32768 |
-| `lyria-3.5` | Lyria 3.5 | 音乐 | 1048576 | 65536 |
-| `lyria-3-pro-preview` | Lyria 3 Pro Preview | 音乐 | 1048576 | 65536 |
+| `lyria-4` | Lyria 4 | 音乐 | 1048576 | 65536 |
+| `gemini-live-1` | Gemini Live 1 | 实时对话 | 131072 | 65536 |
+| `gemini-live-duplex-1` | Gemini Live Duplex 1 | 实时对话 | 1048576 | 65536 |
 | `gemini-3.8-live` | Gemini 3.8 Live | 实时对话 | 131072 | 65536 |
 | `gemini-transcribe-live-1` | Gemini Transcribe Live 1 | 实时转录 | 32768 | 8192 |
 | `gemini-3.5-live-translate-preview` | Gemini 3.5 Live Translate Preview | 实时翻译 | 16384 | 32768 |
 
-目录中另有 `-latest` 别名、Robotics-ER、Gemini 3 系列与早期版本的图片、TTS、Live 模型，各文本与图片模型带 Google 搜索的 `-search` 变体，以及 Build 通道的 `-build` 模型。只对付费 API key 开放的模型（如 Genie 4，`genie-4`）本服务调用不了，管理端模型目录标注“仅限付费 API key”，公开目录不列出。
+目录中另有 `-latest` 别名、Robotics-ER、Gemini 3 系列与早期版本的图片、TTS、Live 与音乐模型，各文本与图片模型带 Google 搜索的 `-search` 变体，以及 Build 通道的 `-build` 模型。只对付费 API key 开放的模型（如 Genie 4，`genie-4`）本服务调用不了，管理端模型目录标注“仅限付费 API key”，公开目录不列出。
 
 公开端点实现标准 `generateContent`、`countTokens`、`embedContent`、`batchEmbedContents`、`predictLongRunning` 和 `createDecision`（`/v1beta/decisions`）；`bidiGenerateContent` 模型经 `/v1/live` 或标准 Live 端点调用，`bidiGenerateMusic` 模型经 `/v1/live` 调用。
 
 `/v1/models` 与 `/v1beta/models` 原样汇总各账户实时上游目录中本服务调用得了的模型；调度按目录明确提供的模型 ID、方法、能力字段和账户当前运行状态选择账户。
 
 - 启用账户的订阅都不满足的模型（如只对 Google AI Ultra 开放的模型）同样列在目录中、不含 `channels`，调用时返回 403 并写明所需订阅
-- 能力含 `output_continuation` 的模型（如 Gemini 4 Argon）与官网一样接受到 `input_token_limit` 的输出上限：未指定输出上限时取 `input_token_limit`，超过 32768 时分轮自动续写，各轮输出合并为一个响应
-- 模型名可以带思考后缀，例如 `gemini-4-argon(low)`：括号内为 `none`、`minimal`、`low`、`medium`、`high`、`xhigh`、`extra_high`、`max`、`auto` 或思考预算 token 数，后缀优先于请求体中的思考参数
+- Gemini 4 Hydrogen、Carbon、Neon 的输出超过每轮上限时自动续写，各轮输出合并为一个响应，`max_tokens` 最高可设到 1048576，未指定时即取这个值；每轮上限默认与官网相同为 32768，可改为表中的单轮上限，见 [环境变量配置](#环境变量配置) 的 `OUTPUT_CONTINUATION_STEP`
+- 模型名可以带思考后缀，例如 `gemini-4-neon(low)`：括号内为 `none`、`minimal`、`low`、`medium`、`high`、`xhigh`、`extra_high`、`max`、`auto` 或思考预算 token 数，后缀优先于请求体中的思考参数
 - 客户端写死的模型名可用 `MODEL_MAPPING` 映射到目录中的模型，例如 `MODEL_MAPPING=claude-haiku-5-5:gemini-3.8-flash`，别名以目标模型的字段列在模型目录中
 
 ## 项目架构
@@ -698,6 +708,7 @@ cp .env.example .env
 | `MAX_ACCOUNT_SWITCHES` | `3` | 上游返回 403、5xx 等非额度错误时一个请求最多换几次账户重试，`0` 为不换号 |
 | `ACCOUNT_SWITCH_INTERVAL` | `off` | 同一请求内前一个账户失败后，下一个账户向 Google 发出请求前从上次失败起等待的最短秒数；`off` 为不等待，正整数为秒数 |
 | `MAX_QUOTA_SWITCHES` | `off` | 同一请求内因额度用尽（429）切换账户的次数上限；`off` 为不限制，依次尝试全部账户，`0` 为不换号，正整数为最多换号次数，超出后返回最后一次 429 |
+| `MAX_HIGH_DEMAND_SWITCHES` | `shared` | 上游返回 503（模型当前负载过高）后同一请求的换号次数上限，取值 `shared`、`0` 或正整数 |
 | `UPSTREAM_CHANNELS` | `playground` | 生成请求使用的上游通道，`playground`、`build` 逗号分隔；`build` 为旧通道，上游已停用其生成 |
 | `MODEL_MAPPING` | 空 | 客户端模型名到目录模型的映射，每项写成 `别名:模型 ID`，逗号分隔多项 |
 | `MODEL_CHANNELS` | 空 | 限定模型只走一个通道，每项写成 `模型 ID:playground` 或 `模型 ID:build`；也可在“模型目录”的模型详情中选择 |
@@ -710,7 +721,11 @@ cp .env.example .env
 | `BUILD_CHAT_ACCOUNTS` | 空 | 专用于 `-build` 对话模型的账户，账户 ID 逗号分隔；`-build` 模型只用这些账户，其余模型不再使用它们；留空时全部账户共用 |
 | `NONSTREAM_KEEPALIVE` | `true` | 非流式请求等待结果超过 10 秒时先返回 200 并定时写出换行保持连接 |
 | `FAKE_STREAM` | `false` | 流式请求先按非流式取得完整结果再按流式格式输出，中途失败时换号重发，等待期间照常发送心跳 |
+| `OUTPUT_CONTINUATION_STEP` | `official` | 自动续写模型每轮的输出上限：`official` 与官网相同（32768），`model` 为模型单轮上限 |
 | `YOUTUBE_LINKS` | `false` | 用户消息文本中的 YouTube 链接作为视频发送给模型，并从文本中移除 |
+| `FILE_SHARING` | `false` | 允许把上传的文件与生成的视频设为“知道链接的任何人可查看” |
+| `FILE_SHARING_UPLOADS` | `true` | `FILE_SHARING=true` 时没有指定 `share` 的上传也分享 |
+| `FILE_SHARING_VIDEOS` | `true` | `FILE_SHARING=true` 时没有指定 `share` 的视频任务也分享结果视频 |
 | `STRIP_THOUGHT_SIGNATURES` | `false` | 发往上游前去掉对话历史中的思考签名 |
 | `SEARCH_MODEL_ALIASES` | `true` | 提供支持搜索的模型的 `-search` 型号，使用该型号时启用 Google 搜索 |
 | `DISCOVER_HIDDEN_MODELS` | `false` | 同步账户模型目录时找出 AI Studio 官网尚未公开的模型并加入目录 |
@@ -722,11 +737,11 @@ cp .env.example .env
 | `SILLYTAVERN_API_KEYS` | 空 | `REPLY_TOOL`、`THINKING_GUARD` 与 `USER_MESSAGE_REWRITE` 只作用于使用这些本地 API key 的请求，逗号分隔；为空时作用于全部请求 |
 | `USER_MESSAGE_REWRITE` | `off` | 发送前将用户消息中的中文改写为繁体中文或火星文，取值 `off`、`traditional` 或 `martian` |
 | `FIRST_EVENT_HEDGE` | `off` | 原请求迟迟没有首字时用空闲账户发起一个备用请求，取值 `off`、`auto` 或等待秒数 |
-| `FIRST_EVENT_HEDGE_MODELS` | `gemini-4-argon` | 发起备用请求的模型 ID，逗号分隔；备用请求同样计入账户额度 |
+| `FIRST_EVENT_HEDGE_MODELS` | 空 | 发起备用请求的模型 ID，逗号分隔，留空时为可自动续写的模型 |
 | `FIRST_EVENT_TIMEOUT` | `off` | 单次尝试从取得账户起等待首个上游事件的最长时间，到时取消并换号，取值 `off` 或正整数秒 |
 | `WAA_BACKEND` | `spidermonkey` | WAA 运行的位置，`spidermonkey` 或 `camoufox` |
 | `CAMOUFOX_HEADED` | `false` | 仅 `WAA_BACKEND=camoufox` 时生效：`true` 以可见浏览器窗口启动 Worker，便于实时查看页面与排查问题；无图形界面（如无 `DISPLAY` 的 Linux 或 Docker）时记录原因并按无头运行 |
-| `CAMOUFOX_BROWSER_MODE` | `isolated` | 仅 `WAA_BACKEND=camoufox` 时生效：`isolated` 每个账户一个浏览器（默认）；`shared` 多个账户共用一个浏览器（3 个以上账户内存与启动更省，多个请求同时进行时响应更慢）；有头模式开启时按 `isolated` 运行 |
+| `CAMOUFOX_BROWSER_MODE` | `isolated` | 仅 `WAA_BACKEND=camoufox` 时生效：`isolated` 每个账户一个浏览器（默认）；`shared` 多个账户共用一个浏览器（3 个以上账户内存与启动更省，多个请求同时进行时响应更慢）；两种方式都可开启有头模式 |
 | `MEDIA_OUTPUT` | `inline` | Chat Completions 与 Messages 正文中生成图片与音频的引用方式，`inline` 或 `url` |
 | `MEDIA_BASE_URL` | 空 | 媒体 URL 使用的服务地址，例如 `https://ai.example.com`；留空时使用每个请求访问的地址，经反向代理时跟随 `X-Forwarded-Proto` |
 
@@ -736,7 +751,10 @@ cp .env.example .env
 - `AUTO_START`：网络等原因启动失败时按 5 秒起、翻倍至 5 分钟的间隔重试，手动启动或停止后不再重试
 - `MAX_ACCOUNT_SWITCHES`：登录失效与额度用尽不计入；额度用尽的换号次数由 `MAX_QUOTA_SWITCHES` 单独控制（默认不限）
 - `ACCOUNT_SWITCH_INTERVAL`：切往冷备账户时先等满间隔再启动 Worker，就绪后直接发送，不重复等待；等待期间客户端断开即结束
+- `MAX_HIGH_DEMAND_SWITCHES`：`shared` 与 `MAX_ACCOUNT_SWITCHES` 共用次数，`0` 为不换号、直接返回 503，正整数为单独计数的最多换号次数
 - `NONSTREAM_KEEPALIVE`：返回 200 后每 10 秒写出一个换行直到写出 JSON 正文，经 Cloudflare 等反向代理时连接不会因长时间无数据断开；此后才出现的错误以协议错误正文返回
+- `OUTPUT_CONTINUATION_STEP`：长函数调用想一轮写完时选 `model`
+- `FILE_SHARING`：分享的文件与视频在结果中带 `drive_link`（Gemini 为 `driveLink`）预览链接；请求以 `share=true/false` 指定单个上传或视频任务是否分享
 - `STRIP_THOUGHT_SIGNATURES`：函数调用带 `skip_thought_signature_validator`；之前各轮的思考内容不随签名发给模型，长对话的输入 token 较少
 - `GENERATE_CONTENT_ACCOUNTS`：Google 已把部分账户的 `gemini-4` 等模型迁到任务接口，官网对这些账户改发 `CreateInteraction` 后台任务，服务默认与官网一致；设置页“运行与通道”标出被迁移的账户，尚未被迁移的账户也可以预先选中
 - `BUILD_CHAT_PROTOCOL`：`auto` 与官网对该账户的做法一致，`agency` 固定为新协议，`legacy` 固定为旧协议，见 [Build 通道](docs/build.md)
@@ -748,6 +766,7 @@ cp .env.example .env
 - `USER_MESSAGE_REWRITE`：不改模型历史回答，并在系统指令中要求模型默认以简体中文回复
 - `FIRST_EVENT_HEDGE`：
   - 备用请求优先用其他账户，没有时用原账户的空闲槽位；先出首字的一方继续，另一方取消
+  - 备用请求同样计入账户额度
   - `auto` 按各模型与通道近 24 小时首字等待的 p95，请求少于 20 次的模型与通道不发起
   - 正整数为等待秒数，设置页选自定义时填入请求最多的模型的近期 p95
 - `FIRST_EVENT_TIMEOUT`：

@@ -218,6 +218,9 @@ export const messages: Record<TranslationKey, string> = {
   'accounts.selectAll': '모두 선택',
   'accounts.deselectAll': '모두 선택 해제',
   'accounts.reason': '원인',
+  'accounts.verifyCheckFailed': '확인 실패',
+  'accounts.verifyCheckNext':
+    '인증을 마친 뒤 창을 닫으면 다시 확인합니다. 작업을 취소하고 AI Studio 웹사이트에서 인증한 뒤 계정 페이지에서 이 계정을 새로고침할 수도 있습니다',
   'accounts.refresh': '지금 새로고침',
   'accounts.refreshAll': '모두 새로고침',
   'accounts.refreshed': '{name} 새로고침 완료: 요금제 {tier}, 모델 {models}개',
@@ -603,11 +606,9 @@ export const messages: Record<TranslationKey, string> = {
     '이 기기에는 그래픽 화면이 없어(데스크톱이 없는 Linux 또는 Docker 등) 켜도 헤드리스 모드로 실행됩니다',
   'settings.camoufoxBrowserMode': '브라우저 인스턴스 방식',
   'settings.camoufoxBrowserModeHelp':
-    '“계정당 하나”(기본값)는 계정마다 브라우저를 따로 엽니다. “하나의 브라우저 공유”는 여러 계정을 한 브라우저 안에서 서로 격리해 실행하며, 계정이 3개 이상이면 시작이 빠르고 메모리 사용량이 적지만, 여러 요청이 동시에 처리될 때는 “계정당 하나”보다 응답이 느립니다. 계정이 1~2개라면 “계정당 하나”가 더 가볍습니다',
+    '“계정당 하나”(기본값)는 계정마다 브라우저를 따로 엽니다. “하나의 브라우저 공유”는 여러 계정을 한 브라우저 안에서 서로 격리해 실행하며(브라우저 창 표시가 켜져 있으면 계정마다 별도의 창이 열립니다), 계정이 3개 이상이면 시작이 빠르고 메모리 사용량이 적습니다. 계정이 1~2개라면 “계정당 하나”가 더 가볍습니다',
   'settings.camoufoxBrowserModeIsolated': '계정당 하나',
   'settings.camoufoxBrowserModeShared': '하나의 브라우저 공유',
-  'settings.camoufoxBrowserModeHeadedNote':
-    '브라우저 창 표시(headed)가 켜져 있으면 계정마다 자체 브라우저를 사용하므로 이 설정이 적용되지 않습니다',
   'settings.helpFor': '{label} 설명',
   'settings.section.runtime': '실행 및 채널',
   'settings.section.models': '모델 및 프로토콜',
@@ -631,6 +632,15 @@ export const messages: Record<TranslationKey, string> = {
   'settings.maxQuotaSwitchesOff': '무제한',
   'settings.maxQuotaSwitchesCount': '전환 횟수',
   'settings.maxQuotaSwitchesUnit': '회',
+  'settings.fileSharing': '공유 링크',
+  'settings.fileSharingHelp':
+    '켜면 업로드한 파일과 생성한 동영상을 "링크가 있는 모든 사용자가 볼 수 있음"으로 설정하고 결과에 Google Drive 링크를 넣어 로그인하지 않아도 바로 미리 보거나 재생할 수 있습니다. 요청마다 share=true 또는 share=false로 따로 지정할 수 있으며, 끄면 공유하지 않고 share=true 요청은 오류가 납니다',
+  'settings.fileSharingUploads': '업로드한 파일',
+  'settings.fileSharingVideos': '생성한 동영상',
+  'settings.maxHighDemandSwitches': '높은 부하 시 계정 전환 한도',
+  'settings.maxHighDemandSwitchesHelp':
+    'Google이 503(모델 부하가 높음)을 반환했을 때 요청 하나가 계정을 전환하는 최대 횟수입니다. 계정 전환 한도와 같으면 두 종류의 실패가 횟수를 함께 씁니다. 0이면 전환하지 않고 503을 클라이언트에 전달합니다',
+  'settings.maxHighDemandSwitchesShared': '계정 전환 한도와 동일',
   'settings.accountSwitchInterval': '계정 전환 최소 간격',
   'settings.accountSwitchIntervalHelp':
     '요청이 계정을 전환할 때 다음 계정은 최소 이 시간만큼 기다린 뒤 Google에 요청을 보내므로, 몇 초 만에 모든 계정을 소진하지 않습니다',
@@ -2205,7 +2215,7 @@ export const messages: Record<TranslationKey, string> = {
   'settings.accountSearch': '계정 검색',
   'settings.accountNone': '일치하는 계정이 없습니다',
   'settings.keyAccountsClear': '모든 계정 사용',
-  'settings.hedgeModelsNone': '선택한 모델 없음',
+  'settings.hedgeModelsNone': '자동 이어쓰기 지원 모델',
   'settings.hedgeModelsSome': '선택한 모델',
   'settings.modelSearch': '모델 검색',
   'settings.modelNone': '일치하는 모델이 없습니다',
@@ -2262,6 +2272,11 @@ export const messages: Record<TranslationKey, string> = {
     '결과를 기다리는 동안 10초마다 줄바꿈을 보내 리버스 프록시가 연결을 유지하게 함',
   'settings.fakeStreamHelp':
     '스트리밍 요청은 전체 결과를 받은 뒤 스트림으로 출력하며, 대기 중 하트비트를 보내고 생성에 실패하면 다른 계정으로 재시도',
+  'settings.outputContinuationStep': '긴 출력의 라운드당 상한',
+  'settings.outputContinuationStepHelp':
+    '매우 긴 출력을 지원하는 모델은 하나의 답변을 여러 라운드로 나눠 생성합니다. "AI Studio와 동일"은 라운드당 최대 32768토큰으로 AI Studio 공식 웹과 같은 요청을 보냅니다. 긴 함수 호출을 한 라운드에 끝내려면 "모델 라운드당 상한"을 선택하세요',
+  'settings.outputContinuationStepOfficial': 'AI Studio와 동일',
+  'settings.outputContinuationStepModel': '모델 라운드당 상한',
   'settings.youtubeLinksHelp': '사용자 메시지 본문의 YouTube 링크를 동영상으로 모델에 전송',
   'settings.initTimeoutHelp': '계정별 WAA 초기화에 허용하는 최대 시간입니다.',
   'settings.requestTimeoutHelp':
@@ -2379,6 +2394,13 @@ export const messages: Record<TranslationKey, string> = {
   'usage.successRateHelp':
     '성공 ÷ (요청 − 클라이언트 취소). 도구 호출, 출력 한도 도달, 업스트림 중단은 성공으로 계산합니다',
   'usage.tokens': '토큰',
+  'usage.upstreamCalls': '업스트림 호출',
+  'usage.upstreamCallsHelp':
+    'AI Studio로 보낸 생성 호출 수입니다. 실패 후 다른 계정으로 다시 시도한 호출과 예비 요청도 각각 세며, 각 호출에 사용한 계정으로 집계합니다',
+  'usage.upstreamRate': '업스트림 성공률',
+  'usage.upstreamRateHelp': '업스트림 호출 중 성공한 비율(취소된 호출 제외)',
+  'usage.searches': '검색',
+  'usage.searchesHelp': 'Google 검색을 실행한 요청 수(답변에 검색 출처가 있는 요청)',
   'usage.throughput': '현재 처리량',
   'usage.throughputHelp': '최근 {minutes}분 동안 분당 평균으로 완료된 요청 수와 토큰 수',
   'usage.recentMinutes': '최근 {minutes}분',

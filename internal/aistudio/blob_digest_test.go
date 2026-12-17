@@ -203,14 +203,19 @@ func TestParseGenerateBodyMeta(t *testing.T) {
 }
 
 func TestInlineMediaFallbackBound(t *testing.T) {
-	if got := inlineFallbackLimit(context.Background()); got != maxInlineMediaFallbackBytes {
-		t.Fatalf("default limit=%d want %d", got, maxInlineMediaFallbackBytes)
-	}
-	if got := inlineFallbackLimit(ContextWithInlineFallbackOtherAccounts(context.Background(), true)); got != inlineMediaPreferDriveBytes {
-		t.Fatalf("hasOther limit=%d want %d", got, inlineMediaPreferDriveBytes)
-	}
-	if got := inlineFallbackLimit(ContextWithInlineFallbackOtherAccounts(context.Background(), false)); got != maxInlineMediaFallbackBytes {
-		t.Fatalf("lastAccount limit=%d want %d", got, maxInlineMediaFallbackBytes)
+	for _, tc := range []struct {
+		pending   int64
+		keepImage bool
+		want      bool
+	}{
+		{8<<20 + 1, false, true},
+		{maxInlineMediaFallbackBytes, false, true},
+		{maxInlineMediaFallbackBytes + 1, false, false},
+		{1, true, false},
+	} {
+		if got := inlineFallbackAllowed(tc.pending, tc.keepImage); got != tc.want {
+			t.Fatalf("inlineFallbackAllowed(%d,%v)=%v want %v", tc.pending, tc.keepImage, got, tc.want)
+		}
 	}
 	payload := bytes.Repeat([]byte("a"), 16)
 	data, tooLarge, err := readBoundedInlineMedia(bytes.NewReader(payload), int64(len(payload)), 16)
@@ -736,21 +741,14 @@ func TestUploadDriveMultipartRawBase64Parity(t *testing.T) {
 	}
 }
 
-func TestPreferDriveAndHasOtherDriveEligibleAccount(t *testing.T) {
-	no1 := &Account{ID: "nodrive1@example.com", Config: AccountConfig{Label: "nd1", Enabled: true}, State: AccountReady}
-	no2 := &Account{ID: "nodrive2@example.com", Config: AccountConfig{Label: "nd2", Enabled: true}, State: AccountReady}
-	dr1 := &Account{ID: "drive1@example.com", Config: AccountConfig{Label: "d1", Enabled: true}, State: AccountReady}
-	dr2 := &Account{ID: "drive2@example.com", Config: AccountConfig{Label: "d2", Enabled: true}, State: AccountReady}
-	pool := NewAccountPool([]*Account{no1, no2, dr1, dr2}, 1)
+func TestInlineMediaPreferDriveRoundRobin(t *testing.T) {
+	none := &Account{ID: "nodrive@example.com", Config: AccountConfig{Label: "nd", Enabled: true}, State: AccountReady, runtime: accountRuntimeState{Drive: DriveDenied}}
+	first := &Account{ID: "drive-a@example.com", Config: AccountConfig{Label: "da", Enabled: true}, State: AccountReady, runtime: accountRuntimeState{Drive: DriveGranted}}
+	second := &Account{ID: "drive-b@example.com", Config: AccountConfig{Label: "db", Enabled: true}, State: AccountReady, runtime: accountRuntimeState{Drive: DriveGranted}}
+	pool := NewAccountPool([]*Account{none, first, second}, 1)
 	pool.SetRoutingStrategy("round-robin")
-
-	pool.markDriveUnavailable(no1, time.Hour, false)
-	pool.markDriveUnavailable(no2, time.Hour, false)
-	defer pool.clearDriveUnavailable(no1)
-	defer pool.clearDriveUnavailable(no2)
-
-	// 混合池大附件 PreferDrive 应跳过已知无 Drive 的 no1/no2，在 dr1/dr2 间轮询（0 次无效换号）
-	sel := AccountSelection{Method: "generateContent", PreferDrive: true}
+	contents := []Content{{Role: RoleUser, Parts: []Part{{InlineData: NewBlob("application/pdf", bytes.Repeat([]byte{1}, 9<<20))}}}}
+	sel := AccountSelection{Method: "generateContent", PreferDrive: RequestPrefersDrive(contents, false)}
 	var picked []string
 	for range 4 {
 		lease, err := pool.AcquireFor(context.Background(), sel)
@@ -760,21 +758,47 @@ func TestPreferDriveAndHasOtherDriveEligibleAccount(t *testing.T) {
 		picked = append(picked, lease.Account().ID)
 		_ = lease.Release()
 	}
-	want := []string{dr1.ID, dr2.ID, dr1.ID, dr2.ID}
-	if !slices.Equal(picked, want) {
+	if want := []string{first.ID, second.ID, first.ID, second.ID}; !slices.Equal(picked, want) {
+		t.Fatalf("PreferDrive round-robin picked=%v want=%v", picked, want)
+	}
+}
+
+func TestInlineMediaDriveAccountSelection(t *testing.T) {
+	no1 := &Account{ID: "nodrive1@example.com", Config: AccountConfig{Label: "nd1", Enabled: true}, State: AccountReady, runtime: accountRuntimeState{Drive: DriveDenied}}
+	no2 := &Account{ID: "nodrive2@example.com", Config: AccountConfig{Label: "nd2", Enabled: true}, State: AccountReady, runtime: accountRuntimeState{Drive: DriveDenied}}
+	dr1 := &Account{ID: "drive1@example.com", Config: AccountConfig{Label: "d1", Enabled: true}, State: AccountReady, runtime: accountRuntimeState{Drive: DriveGranted}}
+	dr2 := &Account{ID: "drive2@example.com", Config: AccountConfig{Label: "d2", Enabled: true}, State: AccountReady}
+	pool := NewAccountPool([]*Account{no1, no2, dr1, dr2}, 1)
+	pool.SetRoutingStrategy("round-robin")
+
+	// PreferDrive 先选已授权的 dr1；dr1 不可调度时选状态未知的 dr2，再之后才是没有 Drive 的账户
+	sel := AccountSelection{Method: "generateContent", PreferDrive: true}
+	pick := func() []string {
+		var picked []string
+		for range 3 {
+			lease, err := pool.AcquireFor(context.Background(), sel)
+			if err != nil {
+				t.Fatal(err)
+			}
+			picked = append(picked, lease.Account().ID)
+			_ = lease.Release()
+		}
+		return picked
+	}
+	if picked, want := pick(), []string{dr1.ID, dr1.ID, dr1.ID}; !slices.Equal(picked, want) {
 		t.Fatalf("PreferDrive picked=%v want=%v", picked, want)
 	}
-
-	// HasOtherDriveEligibleAccount：dr1/dr2 不可用（冷却或需重新认证）时返回 false，避免无 Drive 账户白换号
 	pool.mu.Lock()
 	dr1.State = AccountAuthRequired
-	dr2.runtime.Cooldowns = map[string]CooldownState{globalCooldownKey: {Until: time.Now().Add(time.Hour), Reason: "cooldown"}}
 	pool.mu.Unlock()
-	if pool.HasOtherDriveEligibleAccount(context.Background(), AccountSelection{Method: "generateContent"}, map[string]struct{}{no1.ID: {}}) {
-		t.Fatal("when all Drive accounts are auth-required or cooling, HasOtherDriveEligibleAccount must be false")
+	if picked, want := pick(), []string{dr2.ID, dr2.ID, dr2.ID}; !slices.Equal(picked, want) {
+		t.Fatalf("PreferDrive without dr1 picked=%v want=%v", picked, want)
 	}
 
-	// 所有 Drive 账户不可用时，PreferDrive 仍可自然回退到无 Drive 账户（供 <=200 MiB 兜底内联）
+	// Drive 账户都不可调度时 PreferDrive 照常选没有 Drive 的账户，由它内联发送
+	pool.mu.Lock()
+	dr2.runtime.Cooldowns = map[string]CooldownState{globalCooldownKey: {Until: time.Now().Add(time.Hour), Reason: "cooldown"}}
+	pool.mu.Unlock()
 	fallback, err := pool.AcquireFor(context.Background(), sel)
 	if err != nil {
 		t.Fatalf("PreferDrive fallback failed: %v", err)
@@ -784,21 +808,26 @@ func TestPreferDriveAndHasOtherDriveEligibleAccount(t *testing.T) {
 	}
 	_ = fallback.Release()
 
-	// 恢复 dr2 后 HasOtherDriveEligibleAccount 返回 true；标记 dr2 空间满后返回 false，重导新指针自动清零
+	// RequireDrive 跳过没有 Drive 的账户；空间已满在有效期内同样跳过，重导的新账户指针不继承
 	pool.mu.Lock()
 	dr2.runtime.Cooldowns = nil
 	pool.mu.Unlock()
-	if !pool.HasOtherDriveEligibleAccount(context.Background(), AccountSelection{Method: "generateContent"}, map[string]struct{}{no1.ID: {}}) {
-		t.Fatal("expected HasOtherDriveEligibleAccount=true when dr2 is ready")
+	required := AccountSelection{Method: "generateContent", RequireDrive: true}
+	lease, err := pool.AcquireFor(context.Background(), required)
+	if err != nil || lease.Account().ID != dr2.ID {
+		t.Fatalf("RequireDrive picked=%v err=%v want %s", lease, err, dr2.ID)
 	}
-	pool.markDriveUnavailable(dr2, time.Hour, true)
-	defer pool.clearDriveUnavailable(dr2)
-	if pool.HasOtherDriveEligibleAccount(context.Background(), AccountSelection{Method: "generateContent"}, map[string]struct{}{no1.ID: {}}) {
-		t.Fatal("expected HasOtherDriveEligibleAccount=false when dr2 is quota-full")
+	_ = lease.Release()
+	pool.markDriveFull(dr2)
+	pool.mu.Lock()
+	dr1.runtime.Drive = DriveDenied
+	pool.mu.Unlock()
+	if _, err := pool.AcquireFor(context.Background(), required); !errors.Is(err, ErrNoDriveAccount) || !errors.Is(err, ErrNoEligibleAccount) {
+		t.Fatalf("RequireDrive with only no-drive accounts err=%v want ErrNoDriveAccount", err)
 	}
 	reimported := &Account{ID: dr2.ID, Config: dr2.Config, State: AccountReady}
 	if unavail, _ := pool.driveUnavailableState(reimported.ID, reimported, time.Now()); unavail {
-		t.Fatal("reimported *Account pointer should clear prior driveUnavailable mark")
+		t.Fatal("reimported *Account pointer should not inherit the quota-full mark")
 	}
 }
 

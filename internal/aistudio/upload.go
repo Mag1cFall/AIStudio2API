@@ -67,12 +67,35 @@ type UploadRequest struct {
 	ResolveFields func(context.Context) (UploadFields, error)
 	// Folder 是 GetAppFolder 返回的应用文件夹 ID，已知长度的上传放入该文件夹
 	Folder string
+	// Share 是请求是否把文件设为知道链接的任何人可查看，nil 时按设置
+	Share *bool
 }
 
 // UploadFields 是上传请求中可以位于文件内容之后的字段
 type UploadFields struct {
 	Purpose      string
 	ExpiresAfter time.Duration
+	// Share 是请求是否分享文件，nil 时按设置
+	Share *bool
+}
+
+// ErrFileSharingDisabled 表示请求要求分享文件而设置里没有允许分享
+var ErrFileSharingDisabled = fmt.Errorf("%w: share links are off in Settings → Service → Share links", ErrInvalidArgument)
+
+// DriveFileLink 返回 Drive 文件可嵌入播放与预览的链接
+func DriveFileLink(fileID string) string {
+	return "https://drive.google.com/file/d/" + url.PathEscape(fileID) + "/preview"
+}
+
+// shareFile 按请求的 share 与设置决定是否分享文件，share 为空时取 byDefault；设置不允许分享而请求要求分享时返回 ErrFileSharingDisabled
+func shareFile(options RequestOptions, share *bool, byDefault bool) (bool, error) {
+	if share == nil {
+		return options.FileSharing && byDefault, nil
+	}
+	if *share && !options.FileSharing {
+		return false, ErrFileSharingDisabled
+	}
+	return *share, nil
 }
 
 type uploadTooLargeError struct {
@@ -171,6 +194,8 @@ type FileMetadata struct {
 	VideoDuration time.Duration
 	// ExpiresAt 是文件的到期时间，零值表示不过期
 	ExpiresAt time.Time
+	// Shared 表示文件已设为知道链接的任何人可查看，链接由 DriveFileLink 给出
+	Shared bool
 }
 
 // MediaStream 表示需要调用方关闭的媒体响应流
@@ -791,11 +816,21 @@ func (c *Client) deleteDriveFile(ctx context.Context, accountID string, token st
 	return c.transport.(DriveTransport).DeleteDrive(ctx, accountID, token, fileID)
 }
 
+// DriveSharer 负责把 Drive 文件设为知道链接的任何人可查看
+type DriveSharer interface {
+	ShareDrive(ctx context.Context, accountID string, token string, fileID string) error
+}
+
+func (c *Client) shareDriveFile(ctx context.Context, accountID string, token string, fileID string) error {
+	return c.transport.(DriveSharer).ShareDrive(ctx, accountID, token, fileID)
+}
+
 // UploadFile 获取账户并发槽位（按 perAccountConcurrency 分配）完成 Drive 上传并持久化资源绑定
 // 未指定账户且未在上下文固定租约时按空闲槽位优先遍历候选账户，仅在尚未读取请求体且遇确定认证失效时换号重试
 func (s *PooledService) UploadFile(ctx context.Context, request UploadRequest) (FileRef, error) {
-	fields := UploadFields{Purpose: request.Purpose, ExpiresAfter: request.ExpiresAfter}
+	fields := UploadFields{Purpose: request.Purpose, ExpiresAfter: request.ExpiresAfter, Share: request.Share}
 	resolved := request.ResolveFields == nil
+	opts := s.requestOptions()
 	selection := AccountSelection{AccountID: request.AccountID}
 	_, pinned := AccountLeaseFromContext(ctx)
 	automatic := request.AccountID == "" && !pinned
@@ -803,9 +838,9 @@ func (s *PooledService) UploadFile(ctx context.Context, request UploadRequest) (
 	maxAttempts := 1
 	var candidateAccountIDs []string
 	if automatic {
-		candidateAccountIDs = s.pool.fileUploadAccountIDs(ctx)
-		if len(candidateAccountIDs) == 0 {
-			return FileRef{}, ErrNoEligibleAccount
+		var err error
+		if candidateAccountIDs, err = s.pool.fileUploadAccountIDs(ctx); err != nil {
+			return FileRef{}, err
 		}
 		maxAttempts = len(candidateAccountIDs)
 	}
@@ -832,12 +867,20 @@ func (s *PooledService) UploadFile(ctx context.Context, request UploadRequest) (
 			fields, uploadErr = request.ResolveFields(attemptCtx)
 			resolved = uploadErr == nil
 		}
+		var share bool
+		if uploadErr == nil {
+			share, uploadErr = shareFile(opts, fields.Share, opts.FileSharingUploads)
+		}
+		if uploadErr == nil && share {
+			uploadErr = s.client.shareDriveFile(attemptCtx, request.AccountID, token, file.ID)
+		}
 		if uploadErr == nil {
 			metadata := counter.metadata(fields.Purpose, request.Alias)
 			metadata.CreatedAt = time.Now().UTC()
 			if fields.ExpiresAfter > 0 {
 				metadata.ExpiresAt = metadata.CreatedAt.Add(fields.ExpiresAfter)
 			}
+			metadata.Shared = share
 			uploadErr = lease.BindFileResource(attemptCtx, file, metadata)
 		}
 		if uploadErr != nil && file.ID != "" {
@@ -849,6 +892,15 @@ func (s *PooledService) UploadFile(ctx context.Context, request UploadRequest) (
 			}
 		}
 		authFailure := DefinitiveAuthenticationFailure(uploadErr)
+		driveUnavailable := false
+		switch {
+		case driveAuthorizationMissing(uploadErr):
+			s.pool.recordDriveAccess(lease.Account(), DriveDenied)
+			driveUnavailable = true
+		case driveStorageQuotaExceeded(uploadErr):
+			s.pool.markDriveFull(lease.Account())
+			driveUnavailable = true
+		}
 		stateErr := error(nil)
 		if authFailure {
 			stateErr = lease.ConfirmAuthenticationFailure(ctx, uploadErr)
@@ -866,33 +918,51 @@ func (s *PooledService) UploadFile(ctx context.Context, request UploadRequest) (
 			releaseErr = lease.Release()
 			uploadErr = errors.Join(uploadErr, releaseErr)
 		}
-		if uploadErr == nil || !automatic || !authFailure || counter.count != 0 || stateErr != nil || releaseErr != nil {
+		if uploadErr == nil || !automatic || !authFailure && !driveUnavailable || counter.count != 0 || stateErr != nil || releaseErr != nil {
 			return file, uploadErr
 		}
 	}
 	return file, uploadErr
 }
 
-// fileUploadAccountIDs 返回请求所属 API key 可用的上传候选账户，有空闲并发槽位的账户在前
-func (p *AccountPool) fileUploadAccountIDs(ctx context.Context) []string {
+// fileUploadAccountIDs 返回请求所属 API key 可用且 Drive 可用的上传候选账户，有空闲并发槽位的在前，同组内已授权 Drive 的在前
+// 候选账户都没有可用的 Drive 时返回 ErrNoDriveAccount，没有候选账户时返回 ErrNoEligibleAccount
+func (p *AccountPool) fileUploadAccountIDs(ctx context.Context) ([]string, error) {
 	selection := p.ScopedSelection(ctx, AccountSelection{})
+	selection.RequireDrive = true
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	available := make([]string, 0, len(p.accounts))
-	busy := make([]string, 0, len(p.accounts))
-	indices, _ := p.selectionIndicesLocked(selection)
+	available := make([]*Account, 0, len(p.accounts))
+	busy := make([]*Account, 0, len(p.accounts))
+	indices, err := p.selectionIndicesLocked(selection)
+	if err != nil {
+		return nil, err
+	}
 	for _, index := range indices {
 		account := p.accounts[index]
 		if !account.Config.Enabled || account.State != AccountReady {
 			continue
 		}
 		if account.active < p.perAccountConcurrency {
-			available = append(available, account.ID)
+			available = append(available, account)
 			continue
 		}
-		busy = append(busy, account.ID)
+		busy = append(busy, account)
 	}
-	return append(available, busy...)
+	now := time.Now()
+	ids := make([]string, 0, len(available)+len(busy))
+	for _, group := range [][]*Account{available, busy} {
+		slices.SortStableFunc(group, func(left, right *Account) int {
+			return p.driveRankLocked(left, now) - p.driveRankLocked(right, now)
+		})
+		for _, account := range group {
+			ids = append(ids, account.ID)
+		}
+	}
+	if len(ids) == 0 {
+		return nil, ErrNoEligibleAccount
+	}
+	return ids, nil
 }
 
 // FileMetadata 返回公开上传文件的持久元数据
@@ -936,6 +1006,7 @@ func (p *AccountPool) bindFileResource(ctx context.Context, file FileRef, accoun
 		runtimeState.Resources[file.ID] = ResourceBinding{
 			Kind: "drive-file", Name: file.Name, MIME: file.MIME, Size: metadata.Size, Purpose: metadata.Purpose, CreatedAt: createdAt,
 			Alias: metadata.Alias, SHA256: metadata.SHA256, VideoDuration: metadata.VideoDuration, ExpiresAt: metadata.ExpiresAt,
+			Shared: metadata.Shared,
 		}
 		return true, nil, nil
 	})
@@ -969,6 +1040,7 @@ func (binding ResourceBinding) fileMetadata(fileID string) FileMetadata {
 	return FileMetadata{
 		ID: fileID, Name: binding.Name, MIME: binding.MIME, Purpose: binding.Purpose, Size: binding.Size, CreatedAt: binding.CreatedAt,
 		Alias: binding.Alias, SHA256: binding.SHA256, VideoDuration: binding.VideoDuration, ExpiresAt: binding.ExpiresAt,
+		Shared: binding.Shared,
 	}
 }
 
@@ -1186,11 +1258,11 @@ func driveAuthorizationMissing(err error) bool {
 	})
 }
 
-// driveStorageQuotaExceeded 判断错误（及合并错误的全部子错误）均因 Drive 账户存储空间已满被拒绝
+// driveStorageQuotaExceeded 判断错误（及合并错误的全部子错误）均因 Drive 账户存储空间已满被拒绝，包括续传的初始化与分块上传
 func driveStorageQuotaExceeded(err error) bool {
 	return allErrorsMatch(err, func(item error) bool {
 		var rpcError *RPCError
-		return errors.As(item, &rpcError) && rpcError.Method == "DriveUpload" &&
+		return errors.As(item, &rpcError) && slices.Contains([]string{"DriveUpload", "DriveUploadInit", "DriveUploadChunk"}, rpcError.Method) &&
 			rpcError.StatusCode == http.StatusForbidden && strings.Contains(rpcError.Message, `"storageQuotaExceeded"`)
 	})
 }
@@ -1632,11 +1704,14 @@ const inlineAsyncDriveTotalMaxBytes int64 = 6 << 20
 // inlineAsyncUploadTimeout 是首轮内联后后台异步上传 Drive 的单次超时上限
 const inlineAsyncUploadTimeout = 2 * time.Minute
 
-// inlineMediaPreferDriveBytes 是仍有其他可换账户时，Drive 不可用账户保持内联的原始媒体门槛
+// inlineMediaPreferDriveBytes 是选号时组内先选已授权 Drive 账户的原始媒体总量门槛
 const inlineMediaPreferDriveBytes int64 = 8 << 20
 
-// maxInlineMediaFallbackBytes 是无其他可换账户时允许回退内联发送的原始媒体上限（测到能成功的最大值，非上游硬上限）
+// maxInlineMediaFallbackBytes 是 Drive 不可用的账户内联发送附件的原始媒体上限（测到能成功的最大值，非上游硬上限）
 const maxInlineMediaFallbackBytes int64 = 200 << 20
+
+// ErrNoDriveAccount 表示请求的附件只能经 Google Drive 发送，而可选的账户都没有可用的 Drive
+var ErrNoDriveAccount = fmt.Errorf("%w：没有可用 Google Drive 的账户", ErrNoEligibleAccount)
 
 // InlineMediaDriveRequiredError 表示附件无法走内联路径（超限或该模型非图片附件需引用 Google Drive）
 // 且当前账户无法使用 Google Drive（无授权或空间已满）
@@ -1691,14 +1766,6 @@ func formatInlineBytes(n int64) string {
 	return fmt.Sprintf("%d bytes", n)
 }
 
-type inlineFallbackOtherAccountsKey struct{}
-
-// ContextWithInlineFallbackOtherAccounts 标记请求是否还有其他未尝试的可调度账户
-// 用于在 Drive 不可用时选择 8 MiB 换号门槛或 200 MiB 兜底内联上限
-func ContextWithInlineFallbackOtherAccounts(ctx context.Context, hasOther bool) context.Context {
-	return context.WithValue(ctx, inlineFallbackOtherAccountsKey{}, hasOther)
-}
-
 // AsyncUploadGate 协调首轮内联的后台 Drive 上传时机：主请求收到首事件后再启动，避免与首轮 GenerateContent 争抢上行带宽
 type AsyncUploadGate struct {
 	done    chan struct{}
@@ -1744,64 +1811,117 @@ func asyncUploadGateFrom(ctx context.Context) *AsyncUploadGate {
 	return gate
 }
 
-func inlineFallbackLimit(ctx context.Context) int64 {
-	if hasOther, ok := ctx.Value(inlineFallbackOtherAccountsKey{}).(bool); ok && hasOther {
-		return inlineMediaPreferDriveBytes
-	}
-	return maxInlineMediaFallbackBytes
+// driveQuotaFullTTL 是 Drive 存储空间已满的账户不再尝试上传的时长
+const driveQuotaFullTTL = 15 * time.Minute
+
+type driveFullEntry struct {
+	account *Account
+	until   time.Time
 }
 
-// Drive 不可用负缓存有效期：存储空间已满 15 分钟，缺少 Drive 授权 30 分钟
-const (
-	driveQuotaUnavailableTTL = 15 * time.Minute
-	driveAuthUnavailableTTL  = 30 * time.Minute
-)
-
-type driveUnavailableEntry struct {
-	account       *Account
-	until         time.Time
-	quotaExceeded bool
-}
-
-func (p *AccountPool) markDriveUnavailable(account *Account, ttl time.Duration, quotaExceeded bool) {
-	if account == nil || ttl <= 0 {
-		return
-	}
-	until := time.Now().Add(ttl)
-	p.mu.Lock()
-	if p.driveUnavailable == nil {
-		p.driveUnavailable = make(map[string]driveUnavailableEntry)
-	}
-	if cur, ok := p.driveUnavailable[account.ID]; !ok || cur.account != account || until.After(cur.until) {
-		p.driveUnavailable[account.ID] = driveUnavailableEntry{account: account, until: until, quotaExceeded: quotaExceeded}
-	}
-	p.mu.Unlock()
-}
-
-func (p *AccountPool) clearDriveUnavailable(account *Account) {
+// markDriveFull 记下账户 Drive 存储空间已满，driveQuotaFullTTL 内该账户的附件直接内联
+func (p *AccountPool) markDriveFull(account *Account) {
 	if account == nil {
 		return
 	}
 	p.mu.Lock()
-	if cur, ok := p.driveUnavailable[account.ID]; ok && cur.account == account {
-		delete(p.driveUnavailable, account.ID)
+	if p.driveFull == nil {
+		p.driveFull = make(map[string]driveFullEntry)
 	}
+	p.driveFull[account.ID] = driveFullEntry{account: account, until: time.Now().Add(driveQuotaFullTTL)}
 	p.mu.Unlock()
 }
 
+// recordDriveUpload 记下账户实测上传 Drive 成功：授权状态记为已授权，并清除空间已满的记录
+func (p *AccountPool) recordDriveUpload(account *Account) {
+	if account == nil {
+		return
+	}
+	p.mu.Lock()
+	if entry, ok := p.driveFull[account.ID]; ok && entry.account == account {
+		delete(p.driveFull, account.ID)
+	}
+	p.mu.Unlock()
+	p.recordDriveAccess(account, DriveGranted)
+}
+
+// recordDriveAccess 记下账户的 Drive 授权状态并写入 runtime-state.json，状态不变时不落盘
+func (p *AccountPool) recordDriveAccess(account *Account, access DriveAccess) {
+	if account == nil || access == "" {
+		return
+	}
+	p.mu.Lock()
+	same := p.byID[account.ID] != account || account.runtime.Drive == access
+	p.mu.Unlock()
+	if same {
+		return
+	}
+	if _, err := p.updateRuntime(account.ID, func(_ *Account, runtimeState *accountRuntimeState) (bool, func(*Account), error) {
+		changed := runtimeState.Drive != access
+		runtimeState.Drive = access
+		return changed, nil, nil
+	}); err != nil {
+		slog.Warn("账户 Drive 授权状态保存失败", "account", account.ID, "error", err)
+	}
+}
+
+// ObservePageDriveAccess 在后台等账户页面载入时的 GenerateAccessToken 返回，把得知的 Drive 授权状态记入账户运行态
+func (p *AccountPool) ObservePageDriveAccess(accountID string, worker *NativeWorker) {
+	p.mu.Lock()
+	account := p.byID[accountID]
+	p.mu.Unlock()
+	if account == nil || worker == nil {
+		return
+	}
+	go func() {
+		p.recordDriveAccess(account, worker.pageDriveAccess())
+	}()
+}
+
+// pageDriveAccess 等当前页面载入时的 GenerateAccessToken 返回，返回它表明的 Drive 授权状态，请求失败时为空串
+func (worker *NativeWorker) pageDriveAccess() DriveAccess {
+	if page, ok := worker.current().(*goWAARuntime); ok && page.tokenReady != nil {
+		<-page.tokenReady
+	}
+	return accountPageDrive(worker.accountID)
+}
+
+// driveRank 是 PreferDrive 选号时账户的先后：已授权 Drive、状态未知、Drive 不可用
+const (
+	driveRankGranted = iota
+	driveRankUnknown
+	driveRankUnavailable
+)
+
+func (p *AccountPool) driveRankLocked(account *Account, now time.Time) int {
+	if unavailable, _ := p.driveUnavailableLocked(account.ID, account, now); unavailable {
+		return driveRankUnavailable
+	}
+	if account.runtime.Drive == DriveGranted || accountPageDrive(account.ID) == DriveGranted {
+		return driveRankGranted
+	}
+	return driveRankUnknown
+}
+
+// driveUnavailableLocked 判断账户此刻不能经 Drive 发送附件，第二个返回值表示原因是存储空间已满
+// 依据依次为空间已满的记录、常驻页面载入时的令牌结果与 runtime-state.json 中的授权状态
 func (p *AccountPool) driveUnavailableLocked(accountID string, account *Account, now time.Time) (bool, bool) {
-	if accountDriveDenied(accountID) {
+	if entry, ok := p.driveFull[accountID]; ok {
+		if (account == nil || entry.account == account) && now.Before(entry.until) {
+			return true, true
+		}
+		delete(p.driveFull, accountID)
+	}
+	switch accountPageDrive(accountID) {
+	case DriveDenied:
 		return true, false
-	}
-	entry, ok := p.driveUnavailable[accountID]
-	if !ok {
+	case DriveGranted:
 		return false, false
 	}
-	if account != nil && entry.account != account || !now.Before(entry.until) {
-		delete(p.driveUnavailable, accountID)
-		return false, false
+	if account == nil {
+		account = p.byID[accountID]
 	}
-	return true, entry.quotaExceeded
+	return account != nil && account.runtime.Drive == DriveDenied, false
 }
 
 func (p *AccountPool) driveUnavailableState(accountID string, account *Account, now time.Time) (bool, bool) {
@@ -1811,22 +1931,44 @@ func (p *AccountPool) driveUnavailableState(accountID string, account *Account, 
 	return unavailable, quota
 }
 
-// RequestPrefersDrive 判断请求携带的待传 Drive 内联媒体总大小是否超过换号门槛（8 MiB）
-func RequestPrefersDrive(contents []Content, keepImages bool) bool {
-	var total int64
+// inlineMediaTotal 返回请求中经 Drive 或内联发送的附件原始字节总数，keepImages 为真时不计 Interactions 可内联的图片
+// nonImage 表示 keepImages 为真时含有只能经 Drive 引用的非图片附件
+func inlineMediaTotal(contents []Content, keepImages bool) (total int64, nonImage bool) {
 	for i := range contents {
 		for j := range contents[i].Parts {
 			blob := contents[i].Parts[j].InlineData
-			if blob == nil || keepImages && InteractionInlineMIME(blob.MIME) {
+			if blob == nil || keepImages && interactionInline(contents[i].Role, blob.MIME) {
 				continue
 			}
 			total += int64(blob.Size())
-			if total > inlineMediaPreferDriveBytes {
-				return true
-			}
+			nonImage = nonImage || keepImages
 		}
 	}
-	return false
+	return total, nonImage
+}
+
+// RequestPrefersDrive 判断请求的附件总量超过 inlineMediaPreferDriveBytes，选号时组内先选已授权 Drive 的账户
+func RequestPrefersDrive(contents []Content, keepImages bool) bool {
+	total, _ := inlineMediaTotal(contents, keepImages)
+	return total > inlineMediaPreferDriveBytes
+}
+
+// RequestDriveRequirement 返回请求的附件只能经 Drive 发送时的报错：附件总量超过内联上限，或 keepImages 为真时含非图片附件；可以内联时返回 nil
+func RequestDriveRequirement(contents []Content, keepImages bool) *InlineMediaDriveRequiredError {
+	return driveRequirement(inlineMediaTotal(contents, keepImages))
+}
+
+// driveRequirement 返回 total 字节附件只能经 Drive 发送时的报错，nonImage 表示含 Interactions 只能经 Drive 引用的非图片附件
+func driveRequirement(total int64, nonImage bool) *InlineMediaDriveRequiredError {
+	if inlineFallbackAllowed(total, nonImage) {
+		return nil
+	}
+	return &InlineMediaDriveRequiredError{SizeBytes: total, InlineLimit: maxInlineMediaFallbackBytes, InlineUnsupported: nonImage}
+}
+
+// inlineFallbackAllowed 判断 Drive 不可用的账户能否内联发送 pending 字节的附件，keepImages 为真时待传附件都是只能经 Drive 引用的非图片
+func inlineFallbackAllowed(pending int64, keepImages bool) bool {
+	return !keepImages && pending <= maxInlineMediaFallbackBytes
 }
 
 // RequestNeedsSyncDriveUpload 判断请求携带的内联附件在新账户上是否需要同步上传到 Drive
@@ -1838,7 +1980,7 @@ func RequestNeedsSyncDriveUpload(contents []Content, keepImages bool) bool {
 		for j := range contents[i].Parts {
 			part := contents[i].Parts[j]
 			blob := part.InlineData
-			if blob == nil || keepImages && InteractionInlineMIME(blob.MIME) {
+			if blob == nil || keepImages && interactionInline(contents[i].Role, blob.MIME) {
 				continue
 			}
 			if keepImages {
@@ -1869,20 +2011,25 @@ func RequestNeedsSyncDriveUpload(contents []Content, keepImages bool) bool {
 	return false
 }
 
-// accountDriveDenied 非阻塞查询账户常驻页面缓存中已知的无 Drive 授权状态
-func accountDriveDenied(accountID string) bool {
+// accountPageDrive 非阻塞读取账户常驻页面载入时 GenerateAccessToken 表明的 Drive 授权状态，没有页面或未返回时为空串
+func accountPageDrive(accountID string) DriveAccess {
 	worker := pageWorker(accountID)
 	if worker == nil {
-		return false
+		return ""
 	}
 	switch page := worker.current().(type) {
 	case *goWAARuntime:
-		denied, known := page.driveDeniedFast()
-		return known && denied
+		return page.driveAccessFast()
 	case camoufoxRuntime:
-		return page.driveDenied(context.Background())
+		token, _, denied := page.Worker.DriveAccessToken()
+		switch {
+		case token != "":
+			return DriveGranted
+		case denied:
+			return DriveDenied
+		}
 	}
-	return false
+	return ""
 }
 
 // readBoundedInlineMedia 按上限读取待回退内联发送的媒体数据，超限时立即停读并返回 tooLarge=true
@@ -2291,7 +2438,6 @@ func (s *PooledService) uploadAndBindInlineMedia(
 				if err != nil {
 					return FileRef{}, err
 				}
-				s.pool.clearDriveUnavailable(targetAccount)
 				cleanupOrphan := func() {
 					if uploaded.ID == "" {
 						return
@@ -2374,6 +2520,7 @@ func (s *PooledService) uploadAndBindInlineMedia(
 				boundIDs = append(boundIDs, file.ID)
 				uploadedCount++
 			}
+			s.pool.recordDriveUpload(targetAccount)
 		}
 	}
 	if len(failures) == 0 && canceledErr != nil {
@@ -2438,8 +2585,11 @@ func (s *PooledService) startBackgroundInlineMediaUpload(
 			cancelLookup()
 			if err != nil || folderErr != nil {
 				joined := errors.Join(err, folderErr)
-				if driveAuthorizationMissing(joined) {
-					s.pool.markDriveUnavailable(targetAccount, driveAuthUnavailableTTL, false)
+				var lookupSummary uploadFailureSummary
+				lookupSummary.add(err, bgCtx.Err() != nil)
+				lookupSummary.add(folderErr, bgCtx.Err() != nil)
+				if lookupSummary.allAuthMissing() {
+					s.pool.recordDriveAccess(targetAccount, DriveDenied)
 				} else if DefinitiveAuthenticationFailure(joined) {
 					s.client.InvalidateDriveCache(targetID)
 				}
@@ -2452,9 +2602,9 @@ func (s *PooledService) startBackgroundInlineMediaUpload(
 		_, _, _, uploadErr := s.uploadAndBindInlineMedia(bgCtx, targetID, targetAccount, targetAuthGen, state, jobs, &summary, true)
 		if uploadErr != nil {
 			if summary.allAuthMissing() {
-				s.pool.markDriveUnavailable(targetAccount, driveAuthUnavailableTTL, false)
+				s.pool.recordDriveAccess(targetAccount, DriveDenied)
 			} else if summary.allQuotaExceeded() {
-				s.pool.markDriveUnavailable(targetAccount, driveQuotaUnavailableTTL, true)
+				s.pool.markDriveFull(targetAccount)
 			} else if summary.authErr != nil {
 				s.client.InvalidateDriveCache(targetID)
 			}
@@ -2497,7 +2647,7 @@ func (s *PooledService) UploadInlineMediaToLease(
 	for contentIndex := range rewritten {
 		for index := range rewritten[contentIndex].Parts {
 			part := &rewritten[contentIndex].Parts[index]
-			if part.InlineData == nil || keepImages && InteractionInlineMIME(part.InlineData.MIME) {
+			if part.InlineData == nil || keepImages && interactionInline(rewritten[contentIndex].Role, part.InlineData.MIME) {
 				continue
 			}
 			if part.InlineData.MIME == "" || part.InlineData.Empty() {
@@ -2565,12 +2715,11 @@ func (s *PooledService) UploadInlineMediaToLease(
 	for _, job := range pending {
 		pendingBytes += int64(job.blob.Size())
 	}
-	fallbackLimit := inlineFallbackLimit(ctx)
-	allowInlineFallback := !keepImages && pendingBytes <= fallbackLimit
+	allowInlineFallback := inlineFallbackAllowed(pendingBytes, keepImages)
 	driveRequiredErr := func(quotaExceeded bool) error {
 		return &InlineMediaDriveRequiredError{
 			SizeBytes:         pendingBytes,
-			InlineLimit:       fallbackLimit,
+			InlineLimit:       maxInlineMediaFallbackBytes,
 			QuotaExceeded:     quotaExceeded,
 			InlineUnsupported: keepImages,
 		}
@@ -2648,13 +2797,13 @@ func (s *PooledService) UploadInlineMediaToLease(
 		if len(staged) > 0 {
 			pageRuntime.beforeUploadNonBlocking(targetCtx, rerun)
 		}
-		denied, known := pageRuntime.driveDeniedFast()
-		if !known {
+		access := pageRuntime.driveAccessFast()
+		if access == "" {
 			if current, ok := worker.current().(*goWAARuntime); ok {
-				denied, known = current.driveDeniedFast()
+				access = current.driveAccessFast()
 			}
 		}
-		if known && denied {
+		if access == DriveDenied {
 			if !allowInlineFallback {
 				return nil, nil, errors.Join(driveRequiredErr(false), temporary.Cleanup())
 			}
@@ -2671,7 +2820,7 @@ func (s *PooledService) UploadInlineMediaToLease(
 		}
 	case deferredPage:
 		if current, ok := worker.current().(*goWAARuntime); ok {
-			if denied, known := current.driveDeniedFast(); known && denied {
+			if current.driveAccessFast() == DriveDenied {
 				if !allowInlineFallback {
 					return nil, nil, errors.Join(driveRequiredErr(false), temporary.Cleanup())
 				}
@@ -2753,7 +2902,7 @@ func (s *PooledService) UploadInlineMediaToLease(
 		lookupSummary.add(err, callerCanceled)
 		lookupSummary.add(folderErr, callerCanceled)
 		if lookupSummary.allAuthMissing() {
-			s.pool.markDriveUnavailable(targetAccount, driveAuthUnavailableTTL, false)
+			s.pool.recordDriveAccess(targetAccount, DriveDenied)
 			if allowInlineFallback {
 				temporary.release = s.useInlineMedia(used)
 				replaceUploaded()
@@ -2813,7 +2962,7 @@ func (s *PooledService) UploadInlineMediaToLease(
 	}
 	temporary.release = s.useInlineMedia(used)
 	if summary.allAuthMissing() {
-		s.pool.markDriveUnavailable(targetAccount, driveAuthUnavailableTTL, false)
+		s.pool.recordDriveAccess(targetAccount, DriveDenied)
 		if allowInlineFallback {
 			replaceUploaded()
 			inlineOnPage()
@@ -2822,7 +2971,7 @@ func (s *PooledService) UploadInlineMediaToLease(
 		return nil, nil, errors.Join(driveRequiredErr(false), temporary.Cleanup())
 	}
 	if summary.allQuotaExceeded() {
-		s.pool.markDriveUnavailable(targetAccount, driveQuotaUnavailableTTL, true)
+		s.pool.markDriveFull(targetAccount)
 		if allowInlineFallback {
 			replaceUploaded()
 			inlineOnPage()
@@ -3201,7 +3350,6 @@ type DriveFileReader interface {
 const driveFileURL = "https://content.googleapis.com/drive/v3/files/%s?supportsAllDrives=true&fields=id%%2C%%20mimeType%%2C%%20name%%2C%%20thumbnailLink&key=%s&%%24unique=gc719"
 
 // ReadDriveFile 经 gapi 读取 Drive discovery、文件元数据与去掉尺寸后缀的缩略图，失败仅记录告警日志
-// 依据见 aistudio/waa/waa.md「与官网会话的差异」
 func (t *MakerSuiteHTTPTransport) ReadDriveFile(ctx context.Context, accountID, token, fileID string) {
 	if err := t.getDriveFile(ctx, accountID, token, fileID); err != nil {
 		slog.Warn("读取对话附件失败", "account", accountID, "error", err)
@@ -3578,6 +3726,41 @@ func (t *MakerSuiteHTTPTransport) DeleteDrive(ctx context.Context, accountID str
 	}
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		return driveUploadRPCError("DriveDelete", response.StatusCode, responseBody)
+	}
+	return nil
+}
+
+// ShareDrive 通过账户固定出口以 Drive API 为文件添加“知道链接的任何人可查看”的权限
+func (t *MakerSuiteHTTPTransport) ShareDrive(ctx context.Context, accountID string, token string, fileID string) (err error) {
+	lease, owned, err := resolveAccountLease(ctx, t.pool, AccountSelection{AccountID: accountID})
+	if err != nil {
+		return err
+	}
+	if owned {
+		defer func() { err = errors.Join(err, lease.Release()) }()
+	}
+	body := strings.NewReader(`{"role":"reader","type":"anyone"}`)
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, driveAPIBase+"/"+url.PathEscape(fileID)+"/permissions", body)
+	if err != nil {
+		return err
+	}
+	request.Header.Set("Authorization", "Bearer "+token)
+	request.Header.Set("Content-Type", "application/json")
+	client, err := t.clientForAccount(lease.Account())
+	if err != nil {
+		return err
+	}
+	response, err := sendHTTP(client, request)
+	if err != nil {
+		return fmt.Errorf("分享 Drive 文件: %w", err)
+	}
+	defer response.Body.Close()
+	responseBody, err := io.ReadAll(response.Body)
+	if err != nil {
+		return err
+	}
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		return driveUploadRPCError("DriveShare", response.StatusCode, responseBody)
 	}
 	return nil
 }

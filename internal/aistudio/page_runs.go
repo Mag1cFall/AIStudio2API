@@ -12,7 +12,7 @@ type pageRunKey struct {
 }
 
 // pageRuns 记录各账户页面运行过的对话，并发安全（由 mu 保护）
-// 同一账户再次运行同一对话时按 Rerun 处理且输入框为空，见 aistudio/waa/waa.md「与官网会话的差异」
+// 同一账户再次运行同一对话时按 Rerun 处理且输入框为空
 type pageRuns struct {
 	mu      sync.Mutex
 	entries map[pageRunKey]struct{}

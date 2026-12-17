@@ -38,6 +38,10 @@ func interactionMedia(media aistudio.Blob, audioFormat string) (map[string]any, 
 		if audioFormat == "wav" {
 			content["mime_type"] = "audio/wav"
 		}
+		if audioFormat == "mp3" {
+			content["data"] = base64.StdEncoding.EncodeToString(data)
+			return content, nil
+		}
 		if rate, parseErr := strconv.Atoi(parameters["rate"]); parseErr == nil {
 			content["sample_rate"] = rate
 		}
@@ -79,7 +83,7 @@ func interactionStep(event aistudio.Event, audio outputAudioFormat) (map[string]
 		content = map[string]any{"type": "text", "text": event.Text}
 		if event.InlineData != nil {
 			var err error
-			if content, err = interactionMedia(*event.InlineData, audio.container()); err != nil {
+			if content, err = interactionMedia(*event.InlineData, audio.container(*event.InlineData)); err != nil {
 				return nil, nil, err
 			}
 		}
@@ -118,7 +122,7 @@ func interactionStep(event aistudio.Event, audio outputAudioFormat) (map[string]
 				return nil, nil, err
 			}
 		}
-		content, err = interactionMedia(media, audio.container())
+		content, err = interactionMedia(media, audio.container(media))
 		if err != nil {
 			return nil, nil, err
 		}
@@ -255,9 +259,38 @@ func interactionSteps(result generationResult, audio outputAudioFormat, summarie
 	var current *interactionText
 	var codeIDs codeExecutionIDs
 	source := 0
+	type pendingText struct {
+		stepIdx int
+		field   string
+		itemIdx int
+		item    map[string]any
+		buf     strings.Builder
+	}
+	var active pendingText
+	active.stepIdx = -1
+	flushActive := func() {
+		if active.stepIdx >= 0 {
+			active.item["text"] = active.buf.String()
+			active.buf.Reset()
+			active.item = nil
+			active.stepIdx = -1
+		}
+	}
+	startActive := func(stepIdx int, field string, itemIdx int, item map[string]any) {
+		flushActive()
+		active.stepIdx = stepIdx
+		active.field = field
+		active.itemIdx = itemIdx
+		active.item = item
+		active.buf.Reset()
+		if text, ok := item["text"].(string); ok {
+			active.buf.WriteString(text)
+		}
+	}
 	for _, event := range result.events {
 		event.Part = codeIDs.assign(event.Part)
 		if signature := interactionOutputSignature(event); signature != "" {
+			flushActive()
 			steps = append(steps, map[string]any{"type": "thought", "signature": signature})
 		}
 		if event.Kind == aistudio.EventReasoning && !summaries {
@@ -285,7 +318,8 @@ func interactionSteps(result generationResult, audio outputAudioFormat, summarie
 			continue
 		}
 		if len(steps) > 0 && step["type"] == steps[len(steps)-1]["type"] && (step["type"] == "model_output" || step["type"] == "thought") {
-			previous := steps[len(steps)-1]
+			stepIdx := len(steps) - 1
+			previous := steps[stepIdx]
 			field := "content"
 			if step["type"] == "thought" {
 				field = "summary"
@@ -294,8 +328,11 @@ func interactionSteps(result generationResult, audio outputAudioFormat, summarie
 			prior, _ := previous[field].([]map[string]any)
 			for _, item := range items {
 				if len(prior) > 0 && item["type"] == "text" && prior[len(prior)-1]["type"] == "text" {
-					last := prior[len(prior)-1]
-					prevText := last["text"].(string)
+					itemIdx := len(prior) - 1
+					last := prior[itemIdx]
+					if active.stepIdx != stepIdx || active.field != field || active.itemIdx != itemIdx {
+						startActive(stepIdx, field, itemIdx, last)
+					}
 					nextText := item["text"].(string)
 					sep := ""
 					if event.Kind == aistudio.EventText && current != nil {
@@ -303,12 +340,17 @@ func interactionSteps(result generationResult, audio outputAudioFormat, summarie
 					}
 					if words, _ := item["annotations"].([]map[string]any); len(words) > 0 {
 						annotations, _ := last["annotations"].([]map[string]any)
-						last["annotations"] = append(annotations, shiftWordInfos(words, len(prevText)+len(sep))...)
+						last["annotations"] = append(annotations, shiftWordInfos(words, active.buf.Len()+len(sep))...)
 					}
-					last["text"] = prevText + sep + nextText
+					active.buf.WriteString(sep)
+					active.buf.WriteString(nextText)
 				} else {
+					flushActive()
 					prior = append(prior, item)
 					current = nil
+					if item["type"] == "text" {
+						startActive(stepIdx, field, len(prior)-1, item)
+					}
 					if field == "content" && item["type"] == "text" {
 						current = &interactionText{content: item}
 						if event.Kind == aistudio.EventText {
@@ -325,22 +367,33 @@ func interactionSteps(result generationResult, audio outputAudioFormat, summarie
 				previous["signature"] = signature
 			}
 		} else {
+			flushActive()
 			steps = append(steps, step)
+			stepIdx := len(steps) - 1
 			current = nil
 			if content, _ := step["content"].([]map[string]any); step["type"] == "model_output" && len(content) == 1 && content[0]["type"] == "text" {
+				startActive(stepIdx, "content", 0, content[0])
 				current = &interactionText{content: content[0]}
 				if event.Kind == aistudio.EventText {
 					current.spacing.Separator(event.Text, event.Transcript != nil)
 				}
 				texts = append(texts, current)
+			} else if summary, _ := step["summary"].([]map[string]any); step["type"] == "thought" && len(summary) == 1 && summary[0]["type"] == "text" {
+				startActive(stepIdx, "summary", 0, summary[0])
 			}
 		}
 		if event.Kind == aistudio.EventText && current != nil {
-			text := current.content["text"].(string)
-			current.spans = appendTextSpan(current.spans, textSpan{source: source, output: len(text) - len(event.Text), length: len(event.Text)})
+			textLen := 0
+			if active.stepIdx >= 0 && active.field == "content" {
+				textLen = active.buf.Len()
+			} else if text, ok := current.content["text"].(string); ok {
+				textLen = len(text)
+			}
+			current.spans = appendTextSpan(current.spans, textSpan{source: source, output: textLen - len(event.Text), length: len(event.Text)})
 			source += len(event.Text)
 		}
 	}
+	flushActive()
 	annotateInteractionTexts(texts, result.citations)
 	return steps, nil
 }
@@ -364,6 +417,10 @@ func interactionTextDelta(kind string, value map[string]any, eventID string) ([]
 
 // streamInteraction 输出创建、步骤增量、步骤结束与交互终态，返回生成失败的错误；客户端流的响应头由调用方写出
 func (s *server) streamInteraction(w http.ResponseWriter, r *http.Request, request interactionRequest, generate aistudio.GenerateRequest, audioExpected bool, previous responseHistory, current []aistudio.Content, created string, events <-chan aistudio.Event) error {
+	return s.streamInteractionEvents(w, r, request, generate, audioExpected, previous, current, created, eventStream{ch: events})
+}
+
+func (s *server) streamInteractionEvents(w http.ResponseWriter, r *http.Request, request interactionRequest, generate aistudio.GenerateRequest, audioExpected bool, previous responseHistory, current []aistudio.Content, created string, events eventStream) error {
 	sequence := 0
 	send := func(kind string, value map[string]any) error {
 		eventID := ""
@@ -499,7 +556,7 @@ func (s *server) streamInteraction(w http.ResponseWriter, r *http.Request, reque
 		}
 		return send("step.delta", map[string]any{"index": index, "delta": map[string]any{"type": "text_annotation_delta", "annotations": shiftWordInfos(words, textLength-len(delta["text"].(string)))}})
 	}
-	result, err := consumeStreamEvents(r.Context(), events, func(event aistudio.Event) error {
+	result, err := collectStreamEvents(r.Context(), events, func(event aistudio.Event) error {
 		if event.Kind == aistudio.EventMedia && event.InlineData != nil && strings.HasPrefix(event.InlineData.MIME, "audio/") && !audio.streams(*event.InlineData) {
 			return nil
 		}
@@ -513,7 +570,7 @@ func (s *server) streamInteraction(w http.ResponseWriter, r *http.Request, reque
 			return nil
 		}
 		return emit(event)
-	})
+	}, false)
 	if err == nil {
 		for _, media := range result.media {
 			if !strings.HasPrefix(media.MIME, "audio/") || audio.streams(media) {

@@ -223,6 +223,9 @@ export const messages: Record<TranslationKey, string> = {
   'accounts.selectAll': 'Tout sélectionner',
   'accounts.deselectAll': 'Tout désélectionner',
   'accounts.reason': 'Raison',
+  'accounts.verifyCheckFailed': 'Vérification échouée',
+  'accounts.verifyCheckNext':
+    'Une fois la validation terminée, fermez la fenêtre pour que le compte soit revérifié. Vous pouvez aussi annuler la tâche, valider sur le site AI Studio, puis actualiser ce compte dans la page Comptes',
   'accounts.refresh': 'Actualiser maintenant',
   'accounts.refreshAll': 'Tout actualiser',
   'accounts.refreshed': '{name} actualisé : forfait {tier}, {models} modèles',
@@ -612,11 +615,9 @@ export const messages: Record<TranslationKey, string> = {
     'Cet appareil n’a pas d’affichage graphique (par exemple Linux sans bureau ou Docker) ; les navigateurs continuent de tourner en mode headless',
   'settings.camoufoxBrowserMode': 'Instances de navigateur',
   'settings.camoufoxBrowserModeHelp':
-    '« Un par compte » (par défaut) ouvre un navigateur distinct pour chaque compte. « Un navigateur partagé » exécute les comptes isolés les uns des autres dans un même navigateur : à partir de 3 comptes, le démarrage est plus rapide et la mémoire utilisée plus faible, mais lorsque plusieurs requêtes s’exécutent en même temps, les réponses sont plus lentes qu’avec « Un par compte ». Avec 1 ou 2 comptes, « Un par compte » est plus léger',
+    '« Un par compte » (par défaut) ouvre un navigateur distinct pour chaque compte. « Un navigateur partagé » exécute les comptes isolés les uns des autres dans un même navigateur (chaque compte garde sa propre fenêtre visible lorsque le mode fenêtre visible est activé) : à partir de 3 comptes, le démarrage est plus rapide et la mémoire utilisée plus faible. Avec 1 ou 2 comptes, « Un par compte » est plus léger',
   'settings.camoufoxBrowserModeIsolated': 'Un par compte',
   'settings.camoufoxBrowserModeShared': 'Un navigateur partagé',
-  'settings.camoufoxBrowserModeHeadedNote':
-    'En mode headed, chaque compte utilise son propre navigateur ; ce réglage est sans effet',
   'settings.helpFor': 'À propos de {label}',
   'settings.section.runtime': 'Exécution et canaux',
   'settings.section.models': 'Modèles et protocoles',
@@ -640,6 +641,15 @@ export const messages: Record<TranslationKey, string> = {
   'settings.maxQuotaSwitchesOff': 'Illimité',
   'settings.maxQuotaSwitchesCount': 'Nombre de changements',
   'settings.maxQuotaSwitchesUnit': 'changements',
+  'settings.fileSharing': 'Liens de partage',
+  'settings.fileSharingHelp':
+    'Activé, les fichiers importés et les vidéos générées sont accessibles à « Tous les utilisateurs disposant du lien » et le résultat contient un lien Google Drive à prévisualiser ou lire sans connexion. Une requête peut préciser share=true ou share=false ; désactivé, rien n’est partagé et les requêtes avec share=true échouent',
+  'settings.fileSharingUploads': 'Fichiers importés',
+  'settings.fileSharingVideos': 'Vidéos générées',
+  'settings.maxHighDemandSwitches': 'Limite de changements en cas de forte demande',
+  'settings.maxHighDemandSwitchesHelp':
+    'Nombre maximal de changements de compte pour une requête lorsque Google renvoie 503 (le modèle connaît une forte demande). Identique à la limite de changements de compte, les deux types d’échec partagent le même compteur ; 0 renvoie le 503 au client sans changer de compte',
+  'settings.maxHighDemandSwitchesShared': 'Identique à la limite de changements de compte',
   'settings.accountSwitchInterval': 'Intervalle minimal entre changements',
   'settings.accountSwitchIntervalHelp':
     'Quand une requête change de compte, le compte suivant attend au moins ce délai avant de contacter Google, pour ne pas épuiser tous les comptes en quelques secondes',
@@ -2272,7 +2282,7 @@ export const messages: Record<TranslationKey, string> = {
   'settings.accountSearch': 'Rechercher un compte',
   'settings.accountNone': 'Aucun compte correspondant',
   'settings.keyAccountsClear': 'Utiliser tous les comptes',
-  'settings.hedgeModelsNone': 'Aucun modèle choisi',
+  'settings.hedgeModelsNone': 'Modèles à poursuite automatique',
   'settings.hedgeModelsSome': 'Modèles choisis',
   'settings.modelSearch': 'Rechercher un modèle',
   'settings.modelNone': 'Aucun modèle correspondant',
@@ -2331,6 +2341,11 @@ export const messages: Record<TranslationKey, string> = {
     'Envoie un saut de ligne toutes les 10 secondes pendant l’attente pour que les proxys inverses gardent la connexion',
   'settings.fakeStreamHelp':
     'Les requêtes en streaming diffusent le résultat une fois complet, avec des pulsations pendant l’attente et un autre compte en cas d’échec',
+  'settings.outputContinuationStep': 'Limite par tour des réponses longues',
+  'settings.outputContinuationStepHelp':
+    'Les modèles qui prennent en charge les sorties très longues génèrent une réponse en plusieurs tours. « Comme AI Studio » limite chaque tour à 32768 jetons, comme les requêtes du site AI Studio ; choisissez « Limite par tour du modèle » pour qu’un long appel de fonction s’écrive en un seul tour',
+  'settings.outputContinuationStepOfficial': 'Comme AI Studio',
+  'settings.outputContinuationStepModel': 'Limite par tour du modèle',
   'settings.youtubeLinksHelp':
     'Les liens YouTube du texte des messages utilisateur sont envoyés au modèle sous forme de vidéo',
   'settings.initTimeoutHelp': 'Durée maximale de l’initialisation WAA d’un compte.',
@@ -2452,6 +2467,14 @@ export const messages: Record<TranslationKey, string> = {
   'usage.successRateHelp':
     'Réussies ÷ (requêtes − annulations client). Les appels d’outils, les limites de sortie atteintes et les arrêts en amont comptent comme des réussites',
   'usage.tokens': 'Jetons',
+  'usage.upstreamCalls': 'Appels en amont',
+  'usage.upstreamCallsHelp':
+    'Appels de génération envoyés à AI Studio, y compris chaque nouvel essai sur un autre compte après un échec et chaque requête de secours, comptés pour le compte utilisé par chaque appel',
+  'usage.upstreamRate': 'Réussite en amont',
+  'usage.upstreamRateHelp': 'Part des appels en amont réussis, hors appels annulés',
+  'usage.searches': 'Recherches',
+  'usage.searchesHelp':
+    'Requêtes ayant lancé une recherche Google (la réponse contient des sources de recherche)',
   'usage.throughput': 'Débit actuel',
   'usage.throughputHelp':
     'Requêtes et jetons traités en moyenne par minute sur les {minutes} dernières minutes',

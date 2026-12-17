@@ -881,6 +881,15 @@ function showTaskError(task: AccountTask, item: AccountTaskItem): void {
   }
 }
 
+// showTaskNote 显示进行中的账户最近一次核对验证状态没有成功的原因与可以做的操作
+function showTaskNote(task: AccountTask, item: AccountTaskItem): void {
+  reason.value = {
+    title: item.label || t(taskTitles[task.kind]),
+    kind: `${t(taskTitles[task.kind])} · ${t('accounts.verifyCheckFailed')}`,
+    text: `${errorText(new ApiError(item.note ?? '', 0, ''))}\n\n${t('accounts.verifyCheckNext')}`,
+  }
+}
+
 // dismissTask 取消进行中的任务或关闭已结束的任务
 async function dismissTask(task: AccountTask): Promise<void> {
   try {
@@ -1661,6 +1670,12 @@ watch(
                     >{{ taskFinished(task) }}/{{ task.items.length }}</span
                   >
                 </span>
+                <span
+                  v-if="task.items.length > 1 && task.state === 'running'"
+                  v-tooltip.overflow="taskStatus(task)"
+                  class="min-w-0 truncate text-xs whitespace-nowrap text-gray-500 tabular-nums"
+                  >{{ taskStatus(task) }}</span
+                >
                 <div class="ml-auto grid shrink-0 place-items-center">
                   <span
                     class="invisible inline-flex h-7 items-center border border-transparent px-2.5 text-xs whitespace-nowrap [grid-area:1/1]"
@@ -1687,11 +1702,14 @@ watch(
                   </button>
                 </div>
               </div>
-              <div class="mt-1 flex h-5 items-center gap-x-2 pl-[23px] text-xs">
+              <div
+                v-if="task.items.length === 1"
+                class="mt-1 flex h-5 items-center gap-x-2 pl-[23px] text-xs"
+              >
                 <span
-                  v-tooltip.overflow="task.items.length === 1 ? task.items[0]!.label : ''"
+                  v-tooltip.overflow="task.items[0]!.label"
                   class="min-w-24 flex-1 basis-0 truncate text-gray-400"
-                  >{{ task.items.length === 1 ? task.items[0]!.label : '' }}</span
+                  >{{ task.items[0]!.label }}</span
                 >
                 <span
                   v-if="task.state === 'running'"
@@ -1700,12 +1718,20 @@ watch(
                   >{{ taskStatus(task) }}</span
                 >
                 <button
-                  v-if="task.items.length === 1 && task.items[0]!.state === 'failed'"
+                  v-if="task.items[0]!.state === 'failed'"
                   type="button"
                   :class="reasonClass"
                   @click="showTaskError(task, task.items[0]!)"
                 >
                   {{ t('accounts.reason') }}
+                </button>
+                <button
+                  v-else-if="task.items[0]!.state === 'running' && task.items[0]!.note"
+                  type="button"
+                  :class="reasonClass"
+                  @click="showTaskNote(task, task.items[0]!)"
+                >
+                  {{ t('accounts.verifyCheckFailed') }}
                 </button>
                 <button
                   v-if="task.state === 'running' && task.view"
@@ -1722,14 +1748,13 @@ watch(
                   }}
                 </button>
               </div>
-              <div class="mt-2 h-1">
-                <CamoufoxProgressBar
-                  v-if="waitsForCamoufox(task, camoufox)"
-                  :label="t('accounts.downloadingBrowser')"
-                  :percent="camoufoxPercent"
-                  :size-text="camoufoxSize"
-                />
-              </div>
+              <CamoufoxProgressBar
+                v-if="waitsForCamoufox(task, camoufox)"
+                class="absolute inset-x-4 bottom-1"
+                :label="t('accounts.downloadingBrowser')"
+                :percent="camoufoxPercent"
+                :size-text="camoufoxSize"
+              />
               <ul
                 v-if="task.items.length > 1"
                 class="mt-2 max-h-40 space-y-1 overflow-y-auto border-t border-line/60 pt-2"

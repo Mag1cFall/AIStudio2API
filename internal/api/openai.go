@@ -482,8 +482,17 @@ func chatMessageContent(message chatMessage) (aistudio.Content, error) {
 }
 
 func openAIAssistantContentParts(raw json.RawMessage, fallback []aistudio.Part) ([]aistudio.Part, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '"' {
+		return fallback, nil
+	}
 	var text string
-	if json.Unmarshal(raw, &text) != nil {
+	if len(fallback) == 1 && fallback[0].Text != "" && !fallback[0].Thought && fallback[0].InlineData == nil && fallback[0].File == nil {
+		text = fallback[0].Text
+	} else if json.Unmarshal(trimmed, &text) != nil {
+		return fallback, nil
+	}
+	if !strings.Contains(text, "data:image/") {
 		return fallback, nil
 	}
 	matches := assistantImagePattern.FindAllStringSubmatchIndex(text, -1)
@@ -600,6 +609,13 @@ type openAIBlock struct {
 		Data   jsonSlice `json:"data"`
 		Format string    `json:"format"`
 	} `json:"input_audio"`
+	Execution   string    `json:"execution"`
+	VideoID     string    `json:"video_id"`
+	AudioURL    jsonSlice `json:"audio_url"`
+	AudioFormat *struct {
+		Type       string `json:"type"`
+		SampleRate int    `json:"sample_rate"`
+	} `json:"format"`
 }
 
 func openAIContentPart(block openAIBlock) (aistudio.Part, error) {
@@ -638,6 +654,14 @@ func openAIContentBlock(block openAIBlock) (aistudio.Part, string, error) {
 		}
 		part, err := fileOrInlineBytes(rawValue, "")
 		return part, detail, err
+	case "input_video_reference":
+		if block.Execution == "client" {
+			return aistudio.Part{Text: fmt.Sprintf("[video video_id=%q]", block.VideoID)}, "", nil
+		}
+		if block.FileID == "" {
+			return aistudio.Part{}, "", fmt.Errorf("input_video_reference with execution server requires file_id")
+		}
+		return aistudio.Part{File: &aistudio.FileRef{ID: block.FileID}}, "", nil
 	case "file", "input_file":
 		if block.File != nil {
 			block.FileID, block.Filename, block.FileData = block.File.FileID, block.File.Filename, block.File.FileData
@@ -655,6 +679,9 @@ func openAIContentBlock(block openAIBlock) (aistudio.Part, string, error) {
 		}
 		return aistudio.Part{File: &aistudio.FileRef{ID: block.FileID, Name: block.Filename}}, "", nil
 	case "input_audio":
+		if block.InputAudio == nil && (block.FileID != "" || block.AudioURL.hasValue()) {
+			return responsesAudioPart(block)
+		}
 		if block.InputAudio == nil {
 			return aistudio.Part{}, "", fmt.Errorf("input_audio is required")
 		}
@@ -791,6 +818,39 @@ func detectMediaType(name string, data []byte) string {
 	return detected
 }
 
+// responsesAudioPart 把 Responses 以 audio_url（base64 data URL）或 file_id 给出的音频输入映射为 Part，format 为 audio/pcm 时按 sample_rate 写成单声道 L16
+func responsesAudioPart(block openAIBlock) (aistudio.Part, string, error) {
+	var mime string
+	if format := block.AudioFormat; format != nil {
+		mime = format.Type
+		if mime == "audio/pcm" {
+			if format.SampleRate == 0 {
+				return aistudio.Part{}, "", fmt.Errorf("format.sample_rate is required for audio/pcm")
+			}
+			mime = fmt.Sprintf("audio/l16;rate=%d;channels=1", format.SampleRate)
+		}
+	}
+	if block.FileID != "" {
+		return aistudio.Part{File: &aistudio.FileRef{ID: block.FileID, MIME: mime}}, "", nil
+	}
+	raw, err := block.AudioURL.stringBytes()
+	if err != nil {
+		return aistudio.Part{}, "", fmt.Errorf("audio_url: %w", err)
+	}
+	part, err := fileOrInlineBytes(raw, "")
+	if err != nil {
+		return aistudio.Part{}, "", fmt.Errorf("audio_url: %w", err)
+	}
+	switch {
+	case mime == "":
+	case part.InlineData != nil:
+		part.InlineData = aistudio.NewBlob(mime, part.InlineData.Data)
+	case part.File != nil:
+		part.File.MIME = mime
+	}
+	return part, "", nil
+}
+
 func audioMIME(format string) string {
 	switch strings.ToLower(format) {
 	case "mp3", "mpeg":
@@ -894,9 +954,7 @@ func openAIToolChoice(raw json.RawMessage) (aistudio.ToolConfig, []toolReference
 		}
 		config := aistudio.ToolConfig{Mode: object.Mode}
 		for _, tool := range object.Tools {
-			if name := tool.functionName(); name != "" {
-				config.AllowedFunctionNames = append(config.AllowedFunctionNames, name)
-			}
+			config.AllowedFunctionNames = append(config.AllowedFunctionNames, tool.functionNames()...)
 		}
 		return config, append([]toolReference{}, object.Tools...), nil
 	case "mcp":
@@ -927,8 +985,10 @@ var hostedGoogleTools = map[string]string{
 func restrictAllowedTools(tools aistudio.Tools, allowed []toolReference) aistudio.Tools {
 	names, google := make(map[string]bool), make(map[string]bool)
 	for _, reference := range allowed {
-		if name := reference.functionName(); name != "" {
-			names[name] = true
+		if functions := reference.functionNames(); len(functions) > 0 {
+			for _, name := range functions {
+				names[name] = true
+			}
 		} else if tool := hostedGoogleTools[reference.Type]; tool != "" {
 			google[tool] = true
 		}
@@ -1023,12 +1083,24 @@ func (reference toolReference) functionName() string {
 			name = namespacedName(reference.Namespace, name)
 		}
 		return name
-	case "local_shell", "shell", "apply_patch":
+	case "local_shell", "shell", "apply_patch", "video_read":
 		return reference.Type
 	case "computer", "computer_use", "computer_use_preview":
 		return "computer"
 	}
 	return ""
+}
+
+// functionNames 返回引用对应的全部声明函数名，客户端 video_read 工具声明为 video_metadata 与 video_read 两个函数
+func (reference toolReference) functionNames() []string {
+	switch name := reference.functionName(); {
+	case name == "":
+		return nil
+	case name == "video_read":
+		return []string{"video_metadata", "video_read"}
+	default:
+		return []string{name}
+	}
 }
 
 // openAIServiceTier 把 OpenAI service_tier 转为 Gemini 服务等级，auto、default 与 scale 使用上游默认等级
@@ -1264,9 +1336,14 @@ func (s *server) streamChatCompletion(w http.ResponseWriter, r *http.Request, re
 		}
 	}
 	format, _, _ := request.audioOutput()
+	streamed := format == ""
 	results, err := choices.run(func(index int, stream eventStream) (generationResult, error) {
-		choice := &chatStreamChoice{server: s, tools: request.Tools, index: index, writer: writer, media: media, audioFormat: format, audioID: newID("audio")}
-		result, err := collectStreamEvents(choices.ctx, stream, choice.emit, false)
+		audioID := ""
+		if format != "" {
+			audioID = newID("audio")
+		}
+		choice := &chatStreamChoice{server: s, tools: request.Tools, index: index, writer: writer, media: media, audioFormat: format, audioID: audioID}
+		result, err := collectStreamEvents(choices.ctx, stream, choice.emit, streamed)
 		if err == nil {
 			err = choice.finishAudio(result)
 		}
@@ -1274,7 +1351,13 @@ func (s *server) streamChatCompletion(w http.ResponseWriter, r *http.Request, re
 			return result, err
 		}
 		if len(result.citations) > 0 {
-			rendered, spans := renderedContent(result.events, media)
+			var rendered string
+			var spans []textSpan
+			if streamed {
+				rendered, spans = choice.rendered.text.String(), choice.rendered.spans
+			} else {
+				rendered, spans = renderedContent(result.events, media)
+			}
 			_ = writer.write(index, map[string]any{"annotations": openAICitations(result.citations, rendered, spans)}, nil)
 		}
 		finish := chatFinishReason(result, request.Tools)
@@ -1372,6 +1455,7 @@ type chatStreamChoice struct {
 	audioFormat string
 	audioID     string
 	audio       []aistudio.Blob
+	rendered    chatContent
 }
 
 // finishAudio 输出缓存的整段音频，或在逐块输出的 PCM 之后补充过期时间
@@ -1400,6 +1484,7 @@ func (choice *chatStreamChoice) emit(event aistudio.Event) error {
 		if choice.audioFormat != "" {
 			return choice.writer.write(choice.index, map[string]any{"audio": map[string]any{"id": choice.audioID, "transcript": event.Text}}, nil)
 		}
+		choice.rendered.add(event, choice.media)
 		if len(event.Text) > 0 {
 			choice.hasOutput = true
 			choice.endsWithNL = event.Text[len(event.Text)-1] == '\n'
@@ -1433,19 +1518,23 @@ func (choice *chatStreamChoice) emit(event aistudio.Event) error {
 			return choice.writer.write(choice.index, map[string]any{"audio": map[string]any{"id": choice.audioID, "data": base64.StdEncoding.EncodeToString(data)}}, nil)
 		}
 		var piece string
-		switch event.Kind {
-		case aistudio.EventMedia:
-			piece = choice.media.markdown(event.Part)
-		case aistudio.EventExecutableCode, aistudio.EventCodeExecutionResult:
-			if piece = renderCodeExecution(event); piece != "" {
-				piece += "\n"
+		if choice.audioFormat == "" {
+			piece = choice.rendered.add(event, choice.media)
+		} else {
+			switch event.Kind {
+			case aistudio.EventMedia:
+				piece = choice.media.markdown(event.Part)
+			case aistudio.EventExecutableCode, aistudio.EventCodeExecutionResult:
+				if piece = renderCodeExecution(event); piece != "" {
+					piece += "\n"
+				}
+			}
+			if piece != "" && choice.hasOutput && !choice.endsWithNL {
+				piece = "\n" + piece
 			}
 		}
 		if piece == "" {
 			return nil
-		}
-		if choice.hasOutput && !choice.endsWithNL {
-			piece = "\n" + piece
 		}
 		choice.hasOutput = true
 		choice.endsWithNL = piece[len(piece)-1] == '\n'

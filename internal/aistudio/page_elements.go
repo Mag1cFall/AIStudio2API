@@ -466,7 +466,7 @@ func (runtime *goWAARuntime) loadStarters(ctx context.Context, dependency, modul
 	runtime.elements.starters(runtime.pageCache.starters(module))
 }
 
-// pageElements 是一次页面载入的官网界面元素日志（2712），规则见 aistudio/waa/waa.md「与官网会话的差异」
+// pageElements 是一次页面载入的官网界面元素日志（2712）
 // mu 保护 mu 以下全部可变字段及关联 pageTurn/pageChips
 // 锁序：mu -> elementsMu / session.mu / storage.mu / pageCache.mu / bgMu
 type pageElements struct {
@@ -1447,7 +1447,7 @@ func (turn *pageTurn) showBlock(shown time.Time) {
 }
 
 // grew 记录点击 Run 的回答在 at 到达增量正文 text，首次估算超出视口时在扫描中曝光两个滚动条（273488）
-// 回答占位时已超出视口、Rerun 或提交函数结果不再触发，排版参数见 aistudio/waa/waa.md「与官网会话的差异」
+// 回答占位时已超出视口、Rerun 或提交函数结果不再触发
 func (turn *pageTurn) grew(at time.Time, text string) {
 	log := turn.log
 	log.mu.Lock()

@@ -157,6 +157,35 @@ const promptValueFunction = `() => {` + pageDOMHelpers + `
 // clipboardSandbox 是写入剪贴板使用的独立 BiDi sandbox，避免带用户激活的调用污染主世界激活态
 const clipboardSandbox = "aistudio2api-clipboard"
 
+// refreshClipboardActivation 发送被预载脚本拦下的 Pause 键刷新页面瞬时用户激活
+// 返回是否已装 preload 并成功发送 Pause 键
+func refreshClipboardActivation(ctx context.Context, client *bidiClient, contextID string) (bool, error) {
+	page := client.pageHandleFor(contextID)
+	if page == "" {
+		return false, nil
+	}
+	armedRemote, armErr := client.callFunction(ctx, contextID, pastePauseArmFunction, page)
+	if armErr != nil {
+		return false, nil
+	}
+	armed, _ := armedRemote["value"].(bool)
+	if !armed {
+		return false, nil
+	}
+	defer func() {
+		releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), pageReleaseTimeout)
+		defer cancel()
+		_, _ = client.callFunction(releaseCtx, contextID, pastePauseReleaseFunction, page)
+	}()
+	if _, err := client.command(ctx, "input.performActions", map[string]any{
+		"context": contextID,
+		"actions": protectedSendKey,
+	}); err != nil {
+		return true, err
+	}
+	return true, nil
+}
+
 // writeClipboard 在独立 sandbox 中写入剪贴板，按以下顺序获取瞬时用户激活：
 //  1. 不带 userActivation 直接写入（已有瞬时激活时单次完成）
 //  2. 遇 NotAllowedError 时优先借早期捕获的 Pause 键刷新激活并重试
@@ -182,29 +211,17 @@ func writeClipboard(ctx context.Context, client *bidiClient, contextID, text str
 		return nil
 	}
 	if status == "err:NotAllowedError" {
-		if page := client.pageHandleFor(contextID); page != "" {
-			armedRemote, armErr := client.callFunction(ctx, contextID, pastePauseArmFunction, page)
-			if armErr == nil {
-				if armed, _ := armedRemote["value"].(bool); armed {
-					defer func() {
-						releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), pageReleaseTimeout)
-						defer cancel()
-						_, _ = client.callFunction(releaseCtx, contextID, pastePauseReleaseFunction, page)
-					}()
-					if _, err := client.command(ctx, "input.performActions", map[string]any{
-						"context": contextID,
-						"actions": protectedSendKey,
-					}); err != nil {
-						return err
-					}
-					status, err = writeOnce(false)
-					if err != nil {
-						return err
-					}
-					if status == "ok" {
-						return nil
-					}
-				}
+		activated, actErr := refreshClipboardActivation(ctx, client, contextID)
+		if actErr != nil {
+			return actErr
+		}
+		if activated {
+			status, err = writeOnce(false)
+			if err != nil {
+				return err
+			}
+			if status == "ok" {
+				return nil
 			}
 		}
 		status, err = writeOnce(true)
@@ -471,15 +488,18 @@ func (client *bidiClient) pointerToRect(ctx context.Context, contextID string, t
 	return err
 }
 
-// dismissOverlaysExpression 返回当前可见且可交互的官网已知启动弹层按钮选择器列表
-// 覆盖 G1 欢迎对话框、引导浏览浮层与 Cookie 提示条（有拒绝按钮时优先拒绝，只有确认按钮时确认）
-const dismissOverlaysExpression = `(() => {` + pageDOMHelpers + `
-  const selectors = [
+// knownOverlaySelectorsJS 是官网已知启动弹层按钮的 JS 选择器数组字面量
+const knownOverlaySelectorsJS = `[
     'ms-g1-welcome-dialog button',
     'button.xap-tour-exit-button',
     '#glue-cookie-notification-bar-1 .glue-cookie-notification-bar__reject',
     '#glue-cookie-notification-bar-1:not(:has(.glue-cookie-notification-bar__reject)) .glue-cookie-notification-bar__accept'
-  ];
+  ]`
+
+// dismissOverlaysExpression 返回当前可见且可交互的官网已知启动弹层按钮选择器列表
+// 覆盖 G1 欢迎对话框、引导浏览浮层与 Cookie 提示条（有拒绝按钮时优先拒绝，只有确认按钮时确认）
+const dismissOverlaysExpression = `(() => {` + pageDOMHelpers + `
+  const selectors = ` + knownOverlaySelectorsJS + `;
   const targets = [];
   for (const selector of selectors) {
     const button = uniqueVisible(selector, '启动弹层按钮');
@@ -502,11 +522,39 @@ func findKnownOverlays(ctx context.Context, client *bidiClient, contextID string
 	return selectors, nil
 }
 
-func dismissKnownOverlays(ctx context.Context, client *bidiClient, contextID string) (int, error) {
-	selectors, err := findKnownOverlays(ctx, client, contextID)
+// turnPreflightExpression 在单次只读求值中同时采集生成态、启动弹层与输入框焦点状态
+const turnPreflightExpression = `(() => {` + pageDOMHelpers + `
+  const runBtn = uniqueVisible('ms-run-button button', '官网 Run 按钮');
+  const running = Boolean(runBtn && runBtn.querySelector('.spin'));
+  const selectors = ` + knownOverlaySelectorsJS + `;
+  const overlays = [];
+  for (const selector of selectors) {
+    const button = uniqueVisible(selector, '启动弹层按钮');
+    if (button && buttonEnabled(button)) overlays.push(selector);
+  }
+  const focused = Boolean(document.activeElement && document.activeElement.matches('` + promptBoxSelector + `'));
+  return JSON.stringify({ running, overlays, focused });
+})()`
+
+type turnPreflightState struct {
+	Running  bool     `json:"running"`
+	Overlays []string `json:"overlays"`
+	Focused  bool     `json:"focused"`
+}
+
+func readTurnPreflight(ctx context.Context, client *bidiClient, contextID string) (turnPreflightState, error) {
+	var state turnPreflightState
+	raw, err := client.evaluateString(ctx, contextID, turnPreflightExpression)
 	if err != nil {
-		return 0, err
+		return state, err
 	}
+	if err := json.Unmarshal([]byte(raw), &state); err != nil {
+		return state, err
+	}
+	return state, nil
+}
+
+func dismissOverlaySelectors(ctx context.Context, client *bidiClient, contextID string, selectors []string) (int, error) {
 	clicked := 0
 	for _, selector := range selectors {
 		found, err := client.pointer(ctx, contextID, selector, "", true, pointerMoveDuration)
@@ -518,4 +566,12 @@ func dismissKnownOverlays(ctx context.Context, client *bidiClient, contextID str
 		}
 	}
 	return clicked, nil
+}
+
+func dismissKnownOverlays(ctx context.Context, client *bidiClient, contextID string) (int, error) {
+	selectors, err := findKnownOverlays(ctx, client, contextID)
+	if err != nil {
+		return 0, err
+	}
+	return dismissOverlaySelectors(ctx, client, contextID, selectors)
 }

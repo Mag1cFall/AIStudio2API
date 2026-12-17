@@ -56,6 +56,11 @@ go run ./cmd/aistudio2api
 - 浏览器以退出码 0 正常退出（关闭了 Camoufox 登录窗口）：`登录窗口已关闭，登录没有完成`
 - 浏览器以其他退出码退出：`登录浏览器意外退出: Camoufox 已退出，退出码 <退出码>`，并附 Camoufox 最近的输出；退出码的含义见 [Camoufox 后端](#camoufox-后端)
 
+Google 要求验证账户时，登录窗口与验证账户的窗口停在验证页，页面回到 AI Studio 时或距上次核对满 10 秒时发一次生成请求核对验证状态：
+
+- 一次核对最长 3 分钟，到期时任务卡显示“核对没成功”，点开是停在哪一步（等账户的在途请求结束、账户页面没有载入完成、核对用的生成请求没有返回）与下一步操作
+- 一次核对到期后，同一窗口停止自动核对；关闭窗口后再核对一次
+
 `setup` 提供以下五种命令行导入入口：
 
 | 入口 | 命令 | 适用场景 |
@@ -189,12 +194,18 @@ web/                     Vue 3、TypeScript、Vite+ 和 Tailwind CSS 源码
 docs/                    开发流程与私有协议说明
 build/                   应用图标、Windows 资源、macOS Info.plist 与 Linux 打包配置
 auth/                    每账户配置、认证状态和可恢复运行状态
+auth/.leases/            跨进程账户请求锁与 runtime-state.json 事务锁，账户目录删除后启动清理时删除
+auth/.waa-interpreters/  SpiderMonkey 后端按 hash 缓存的 WAA 解释器，启动清理时只保留最新 4 个与 24 小时内写入的
+auth/.camoufox-startup-cache/ 按 Camoufox 版本与语言共享的 profile 启动缓存，写入新版本时删除其他版本的
 runtime/camoufox/           Release 使用的 Camoufox 运行时
 runtime/camoufox-win-fonts/ Linux 与 macOS 跨版本复用的 Windows 指纹字体分包
 runtime/requests.db      请求用量账本与可选正文
 runtime/states.db        Responses、Interactions 与 Chat 音频回复的续接节点
 runtime/prompts.db       Playground 对话
 runtime/media/           MEDIA_OUTPUT=url 时按内容命名保存的生成媒体，总量超过 1 GB 时删除最久未使用的文件
+runtime/prompt-media/    Playground 对话的附件媒体，不再被对话引用的由回收任务删除
+runtime/logs/            LOG_FILE=true 时的服务日志，按 LOG_MAX_TOTAL_MB 删除最旧的文件
+runtime/admin-sessions.json 管理端“30 天内保持登录”的会话
 ```
 
 主依赖方向：
@@ -328,6 +339,34 @@ Camoufox 运行中与服务的 WebDriver BiDi 连接断开时，服务最多等 
 
 其他 MakerSuite、Drive 与媒体控制面请求使用账户固定出口的 Go HTTP transport。
 
+#### 有头模式：页面显示与实际请求的对应
+
+开启 `CAMOUFOX_HEADED=true`（`WAA_BACKEND=camoufox` 且本机存在图形界面时生效）后，浏览器以可见窗口运行，可与 `CAMOUFOX_BROWSER_MODE=isolated` 或 `shared` 任意组合。页面生成 WAA proof 并发出 `XMLHttpRequest`，发送时正文替换为 Go 编码的实际请求。
+
+| 项目 | 页面显示 | 实际请求 |
+| --- | --- | --- |
+| 模型 | 默认模型，请求后空闲 5 秒异步切换 | Go 编码客户端请求的模型 ID |
+| 运行设置 | 保持默认控件值 | Go 编码采样、思考、安全、上限与格式参数 |
+| 系统指令 | System Instructions 栏为空 | Go 编码系统指令与中途提醒 |
+| 历史与提示词 | 仅最后一轮用户文本开头，完成后点 New chat 清空 | Go 编码完整多轮上下文与完整文本 |
+| 附件 | 无文件卡片，纯附件时输入框显示 `.` | Go 编码内联数据或 Drive 引用 |
+| 工具与函数调用 | 右侧开关默认；函数调用保留对话并提交结果块 | Go 编码工具声明与开关；结果块原生提交 |
+| 续写轮 | 原生与自动续写无界面变化；改写续写显示续写片段 | 原生与自动续写走页面后台请求；改写续写经 Run 发送 |
+| 截断与网址 | 达到输出上限时正常结束；新开对话后网址去掉 `temporary=true` | 浏览器桥按真实结束块收尾页面续写，对话保持临时状态 |
+| 页面已吐字但客户端未收到 | 页面先出现思考或正文 | 服务实时转发，差异来自思考配置或非流式 |
+| 换号、并发与窗口尺寸 | 按账户分窗铺满显示；同账户多路开多标签页 | 每账户独立容器、Cookie、存储、指纹与代理 |
+| 非界面请求 | 聊天区无变化 | 后台 `XMLHttpRequest` 或 Go HTTP 发出 |
+| 两个 WAA 后端 | SpiderMonkey 无窗口；Camoufox 无界面时回退无头 | 仅 Camoufox 启动浏览器进程 |
+
+说明：
+
+- **模型、运行设置、系统指令与工具开关**：所有请求参数由 Go 编码写入 `GenerateContent` 正文；页面模型卡片在请求结束后的空闲窗口内异步切换，面板中缺少该模型或请求连续到达时保持当前卡片。
+- **历史、提示词与附件**：输入框仅粘贴最后一轮用户文本开头（上限 25000 个 UTF-16 码元，含 Google 文档、云端硬盘、YouTube 或 Figma 链接时按 Ctrl+Shift+V 保留纯文本），纯附件轮次写入 `.` 以启用 Run 按钮；返回 200 且非函数调用结束后，后台点击 New chat 回到空白临时对话供下一轮复用。
+- **续写轮、截断与网址**：支持原生续写的模型收到以 assistant 轮结尾的请求，以及长输出触发的多轮自动续写，均经页面后台 `XMLHttpRequest` 直接发出；改写续写（`CONTINUATION_REWRITE`）按文本轮次粘贴续写提示词片段触发 Run。上游达到输出上限返回 `MAX_TOKENS` 与续写游标时，页面自行发出的续写请求由浏览器网络桥按上一轮真实结束块结构返回正常结束响应（HTTP 200），页面保持正常完成状态。后台点击 New chat 后网址由 `new_chat?temporary=true` 变为 `new_chat`，页面保持临时对话状态（可见临时对话标识）。
+- **页面已吐字但客户端尚未收到**：服务收到上游流式分块后立即转发；当客户端关闭思考输出（`includeThoughts: false`）、忽略 `reasoning_content` 或发起非流式请求时，页面会先渲染思考摘要或流式正文，客户端则等到正式正文首块或整轮结束后才显示。
+- **换号、多路并发与窗口尺寸**：`isolated` 下每账户独立进程与窗口，`shared` 下共用单浏览器进程、每账户独立顶层窗口；窗口按账户指纹的外框尺寸打开，页面铺满窗口内容区；同一账户并发多个界面请求时在同一窗口内增开标签页，空闲后回收多余标签页。
+- **非界面请求与后端差异**：`CountTokens` 与无界面文本轮次的受保护生成由页面在后台借可信 Pause 键触发 `XMLHttpRequest` 发出，模型目录、文件上传等控制面请求经 Go HTTP 发出。`WAA_BACKEND=spidermonkey` 在服务进程内执行 WAA 与 Go HTTP 请求，只有 `WAA_BACKEND=camoufox` 启动浏览器窗口。
+
 ### SpiderMonkey 后端
 
 `WAA_BACKEND=spidermonkey` 时 WAA 全部在服务进程内完成，生成服务不需要 Camoufox；账户页的浏览器登录在首次使用时准备 Camoufox。每个账户 runtime 依次：
@@ -342,6 +381,31 @@ Camoufox 运行中与服务的 WebDriver BiDi 连接断开时，服务最多等 
 - 页面子资源与解释器按 Firefox HTTP 缓存的新鲜度与条件请求规则发送，缓存元数据写入账户目录的 `spidermonkey-cache.json`
 - 带页面提示词的 GenerateContent 先在宿主页面的输入框填入提示词并点击 Run，再生成 proof
 - 受保护请求携带 Firefox 请求头与账户 Cookie，由账户固定出口的 Go HTTP transport 发送，响应 Cookie 写回账户状态
+
+### 数据目录以外的落盘
+
+| 位置 | 内容 | 写入时机 | 删除时机 |
+| --- | --- | --- | --- |
+| 用户缓存目录 `AIStudio2API/runtime-leases/<账户>.lock` | 同一账户只由一个进程运行 WAA runtime 的文件锁，空文件 | 账户 runtime 启动 | 保留，每个用过的账户一个；删除程序后由用户手动删除 |
+| `%LocalAppData%\AIStudio2API\WebView2\` | Windows 桌面版的 WebView2 数据 | 桌面版打开窗口 | 保留；删除程序后由用户手动删除 |
+| 临时目录 `aistudio-camoufox-*` | Camoufox Worker 的临时 profile | Worker 启动 | Worker 关闭时；进程被强制结束留下的在生成服务下次启动时 |
+| 临时目录 `aistudio2api-account-login-*` | 账户页浏览器登录的 profile | 开始登录 | 登录结束时；遗留的同上 |
+| 临时目录 `aistudio2api-pairing-*`、`aistudio2api-account-verify-*`、`aistudio2api-login-*` | 配对指纹、账户验证与 `setup` 登录的临时文件 | 对应操作开始 | 操作结束时 |
+| 临时目录 `aistudio2api-abe-*`、`aistudio2api-webdata-*` | Windows 从 Chrome 导入时的临时 Chrome profile 与 Web Data 副本 | 导入开始 | 导入结束时，见表下说明 |
+| 临时目录 `aistudio2api-upload-*` | Files API 分段上传的缓冲 | 第一段到达 | 上传完成或会话过期时 |
+| 临时目录 `MicrosoftEdgeWebview2Setup-*.exe`、`aistudio2api-*.deb` | WebView2 引导程序、Linux 桌面版更新包 | 安装或更新开始 | 安装结束时 |
+| `HKCU\...\Run`、`~/.config/autostart/`、macOS 登录项 | 开机自启动 | 托盘菜单打开开关 | 关闭开关时，见“开机自启动”；退出程序时保留，开着开关删除程序会留下指向原路径的项 |
+| 开始菜单、跳转列表与通知注册表中指向本产品 Camoufox 的项 | Camoufox 运行时由 Firefox 自动创建 | Camoufox 运行 | 生成服务每次启动时 |
+
+从 Chrome 导入的临时 Chrome 的子进程仍占用 profile 文件时，等其退出后删除，最多等 5 秒。
+
+`requests.db`、`states.db` 与 `prompts.db` 没有版本号，打开时由 `internal/sqlitedb` 按代码中的建表语句同步：
+
+- `PRAGMA user_version` 保存建表语句的指纹，指纹相同时跳过比对
+- 指纹不同时在内存库中建出目标结构，为已有表补上缺少的列（`ALTER TABLE ADD COLUMN`，新增列须有默认值或可为空）
+- 定义变化的索引与可由账本重建的汇总表（`requests.db` 的 `hours`、`days`、`attempt_hours`、`attempt_days`）删除重建，建表语句中没有的表、索引、视图与触发器删除
+- 已有列的类型与约束不改写；表改名或拆分时旧表随之删除，其中的数据不保留
+- 旧版本打开新版本写过的库时，新版本新增的表被删除，新增的列保留；写入 `requests` 时写明列名，新增的列取默认值；v0.4.0 及更早版本按列的位置写入，打开新版本写过的库后无法记录请求
 
 ## 3. 配置、账户和持久状态
 
@@ -372,6 +436,7 @@ Camoufox 运行中与服务的 WebDriver BiDi 连接断开时，服务最多等 
 | `ROUTING_STRATEGY` | 账户选择策略 | `round-robin` |
 | `ACCOUNT_ORDER` | `fill-first` 的账户顺序 | 空 |
 | `MAX_ACCOUNT_SWITCHES` | 非额度失败的换号次数上限 | `3` |
+| `MAX_HIGH_DEMAND_SWITCHES` | 上游 503 后的换号次数上限，`shared` 为与 `MAX_ACCOUNT_SWITCHES` 共用 | `shared` |
 | `UPSTREAM_CHANNELS` | 生成请求的上游通道 | `playground` |
 | `MODEL_MAPPING` | 模型别名映射 | 空 |
 | `MODEL_CHANNELS` | 按模型指定上游通道 | 空 |
@@ -384,7 +449,11 @@ Camoufox 运行中与服务的 WebDriver BiDi 连接断开时，服务最多等 
 | `BUILD_CHAT_ACCOUNTS` | 专用于 `-build` 对话模型的账户 | 空 |
 | `NONSTREAM_KEEPALIVE` | 非流式请求保活 | `true` |
 | `FAKE_STREAM` | 假流式输出 | `false` |
+| `OUTPUT_CONTINUATION_STEP` | 长输出每轮上限 | `official` |
 | `YOUTUBE_LINKS` | YouTube 链接作为视频发送 | `false` |
+| `FILE_SHARING` | 允许分享上传的文件与生成的视频 | `false` |
+| `FILE_SHARING_UPLOADS` | 没有指定 `share` 的上传也分享 | `true` |
+| `FILE_SHARING_VIDEOS` | 没有指定 `share` 的视频任务也分享结果视频 | `true` |
 | `STRIP_THOUGHT_SIGNATURES` | 去掉历史中的思考签名 | `false` |
 | `SEARCH_MODEL_ALIASES` | 提供 `-search` 型号 | `true` |
 | `DISCOVER_HIDDEN_MODELS` | 探测官网隐藏模型 | `false` |
@@ -392,9 +461,11 @@ Camoufox 运行中与服务的 WebDriver BiDi 连接断开时，服务最多等 
 | `CONTINUATION_REWRITE` | 末尾 assistant 轮改写为续写 | `true` |
 | `CONTINUATION_PROMPT` | 续写提示词 | 内置英文续写句 |
 | `FIRST_EVENT_HEDGE` | 首字超时备用请求阈值 | `off` |
-| `FIRST_EVENT_HEDGE_MODELS` | 发起备用请求的模型 | `gemini-4-argon` |
+| `FIRST_EVENT_HEDGE_MODELS` | 发起备用请求的模型 | 空（目录能力含 `output_continuation` 的模型） |
 | `FIRST_EVENT_TIMEOUT` | 单次尝试首字超时换号阈值 | `off` |
 | `WAA_BACKEND` | WAA 后端 | `spidermonkey` |
+| `CAMOUFOX_HEADED` | Camoufox 可见浏览器窗口 | `false` |
+| `CAMOUFOX_BROWSER_MODE` | Camoufox 浏览器实例方式 | `isolated` |
 | `MEDIA_OUTPUT` | 生成媒体的引用方式 | `inline` |
 | `MEDIA_BASE_URL` | 媒体 URL 的服务地址 | 空 |
 
@@ -429,6 +500,7 @@ Camoufox 运行中与服务的 WebDriver BiDi 连接断开时，服务最多等 
 - `BUILD_CHAT_ACCOUNTS`：逗号分隔的账户 ID；其中有号池现有的账户且 `BUILD_CHAT_MODELS` 开启时，`-build` 模型的自动选号只在这些账户中进行，其余模型的自动选号排除这些账户，再与 `MODEL_ACCOUNTS`、`API_KEY_ACCOUNTS` 取交集；指定账户与绑定文件的请求、没有模型的操作（文件上传、目录读取）不受此限制；保存后立即生效
 - `NONSTREAM_KEEPALIVE`：非流式请求等待结果期间每 10 秒写出一个换行
 - `FAKE_STREAM`：流式请求按非流式取得完整结果后再以流式输出
+- `OUTPUT_CONTINUATION_STEP`：`official`（每轮 32768，与官网相同）或 `model`（模型目录的 `outputTokenLimit`），规则见 [协议规范](protocol.md)「自动续写」；保存后下一次请求生效
 - `YOUTUBE_LINKS`：用户消息文本中的 YouTube 链接作为视频外部媒体发送
 - `STRIP_THOUGHT_SIGNATURES`：发往上游前去掉对话历史中的思考签名，函数调用带 `skip_thought_signature_validator`；保存后停止再启动生成服务生效
 - `SEARCH_MODEL_ALIASES`：为支持搜索的模型提供 `-search` 型号，使用该型号时启用 Google 搜索；保存后立即作用于新请求
@@ -437,11 +509,11 @@ Camoufox 运行中与服务的 WebDriver BiDi 连接断开时，服务最多等 
 - `CONTINUATION_REWRITE`：以 assistant 轮结尾的请求在不支持原生续写的模型上改写为续写请求，规则见 [协议规范](protocol.md)；保存后停止再启动生成服务生效
 - `CONTINUATION_PROMPT`：改写时与末尾 assistant 正文一起写入系统指令；键存在且为空时，末尾 assistant 正文作为最后一轮 user；保存后停止再启动生成服务生效
 - `FIRST_EVENT_HEDGE`：`off`、`auto`（各模型与通道近 24 小时原请求首字等待的 p95）或正整数秒
-- `FIRST_EVENT_HEDGE_MODELS`：模型 ID，逗号分隔
+- `FIRST_EVENT_HEDGE_MODELS`：模型 ID，逗号分隔；留空时为目录能力含 `output_continuation` 的模型
 - `FIRST_EVENT_TIMEOUT`：`off` 或正整数秒，每次尝试从取得账户起到首个语义事件的上限；保存后停止再启动生成服务生效
 - `WAA_BACKEND`：`spidermonkey` 或 `camoufox`
-- `CAMOUFOX_HEADED`：`true` 或 `false`（默认 `false`），仅 `WAA_BACKEND=camoufox` 时生效；开启后以可见窗口启动 Worker，无图形界面（无 `DISPLAY`/`WAYLAND_DISPLAY` 或容器环境）时记录日志并按无头运行；保存后停止再启动生成服务生效
-- `CAMOUFOX_BROWSER_MODE`：`isolated`（默认，每个账户独立浏览器）或 `shared`（多个账户共用一个浏览器，3 个以上账户启动更快、内存更低，多个请求同时进行时响应更慢），仅 `WAA_BACKEND=camoufox` 时生效；有头模式开启时按 `isolated` 运行；保存后停止再启动生成服务生效
+- `CAMOUFOX_HEADED`：`true` 或 `false`（默认 `false`），仅 `WAA_BACKEND=camoufox` 时生效；开启后以可见窗口启动 Worker，可与 `isolated` 或 `shared` 自由组合，无图形界面（无 `DISPLAY`/`WAYLAND_DISPLAY` 或容器环境）时记录日志并按无头运行；保存后下一次请求生效，账户有在途请求时待在途请求结束后切换
+- `CAMOUFOX_BROWSER_MODE`：`isolated`（默认，每个账户独立浏览器）或 `shared`（多个账户共用一个浏览器进程，每个账户独立容器、独立指纹、独立代理与独立窗口），仅 `WAA_BACKEND=camoufox` 时生效；保存后下一次请求生效，账户有在途请求时待在途请求结束后切换
 - `MEDIA_OUTPUT`：Chat Completions 与 Messages 正文中生成媒体的引用方式，`inline` 或 `url`
 - `MEDIA_BASE_URL`：`http` 或 `https`；留空时取请求的协议与 Host
 
@@ -457,17 +529,21 @@ Camoufox 运行中与服务的 WebDriver BiDi 连接断开时，服务最多等 
 
 | 字段 | 语义 |
 | --- | --- |
-| `auth_states`、`proxy`、`init_timeout`、`request_timeout` | 下一次启动生成服务时使用的保存值 |
+| `auth_states` | 下一次启动生成服务时使用的账户目录 |
+| `proxy` | 保存后立即作用于新请求的默认代理，账户有在途请求时待在途请求结束后切换 Worker |
+| `init_timeout`、`request_timeout` | 保存后立即作用于新请求的初始化与请求超时 |
 | `warm_worker_limit`、`max_active_workers`、`warm_startup_concurrency`、`per_account_concurrency` | 保存后立即作用于当前生成服务的容量参数 |
-| `waa_backend`、`camoufox_headed`、`camoufox_browser_mode`、`upstream_channels`、`build_native_nonstream` | 下一次启动生成服务时使用的 WAA、Camoufox 启动方式与上游通道配置 |
+| `waa_backend` | 下一次启动生成服务时使用的 WAA 后端 |
+| `upstream_channels`、`build_native_nonstream` | 保存后立即作用于新请求的上游通道配置 |
+| `camoufox_headed`、`camoufox_browser_mode` | 保存后作用于下一次新请求的 Camoufox 可见窗口与浏览器实例方式，账户有在途请求时待在途请求结束后切换 |
 | `nonstream_keepalive`、`fake_stream` | 保存后立即作用于新请求的非流式保活与假流式设置 |
-| `youtube_links` | 下一次启动生成服务时使用的 YouTube 链接识别设置 |
+| `youtube_links` | 保存后立即作用于新请求的 YouTube 链接识别设置 |
 | `search_model_aliases` | 保存后立即作用于新请求与模型列表的搜索后缀型号开关 |
-| `discover_hidden_models` | 下一次启动生成服务时使用的官网隐藏模型探测开关 |
+| `discover_hidden_models` | 保存后立即作用于模型目录的官网隐藏模型探测开关 |
 | `google_search` | 保存后立即作用于新请求的全模型 Google 搜索开关 |
-| `continuation_rewrite`、`continuation_prompt` | 下一次启动生成服务时使用的末尾 assistant 轮改写开关与续写提示词 |
-| `first_event_hedge`、`first_event_hedge_models`、`first_event_timeout` | 下一次启动生成服务时使用的首字超时备用请求与单次首字超时设置 |
-| `strip_thought_signatures` | 下一次启动生成服务时使用的思考签名去除开关 |
+| `continuation_rewrite`、`continuation_prompt` | 保存后立即作用于新请求的末尾 assistant 轮改写开关与续写提示词 |
+| `first_event_hedge`、`first_event_hedge_models`、`first_event_timeout` | 保存后立即作用于新请求的首字超时备用请求与单次首字超时设置 |
+| `strip_thought_signatures` | 保存后立即作用于新请求的思考签名去除开关 |
 | `routing_strategy`、`account_order` | 保存后立即作用于账户选择的策略与 `fill-first` 顺序 |
 | `max_account_switches`、`account_switch_interval`、`max_quota_switches` | 保存后立即作用于换号次数上限、换号间隔与额度用尽换号上限 |
 | `api_key_accounts` | 保存后立即作用于新请求的 API key 账户绑定 |
@@ -511,10 +587,10 @@ Camoufox 运行中与服务的 WebDriver BiDi 连接断开时，服务最多等 
 
 配置保存使用临时文件、`Sync` 和原子替换。保存后的生效时机：
 
-- 监听地址、本地 API key 和管理登录配置由管理进程持有，进程重启后应用
+- 监听地址由管理进程持有，进程重启后应用；本地 API key 与管理登录配置保存后立即生效
 - 换号次数上限作用于之后的换号判断
-- 模型映射、非流式保活、假流式、搜索型号、全模型搜索、媒体输出方式与媒体服务地址在每个请求开始时读取，作用于新请求，进行中的请求沿用开始时的值
-- 其余配置在停止并再次启动生成服务后应用
+- 模型映射、非流式保活、假流式、搜索型号、全模型搜索、媒体输出方式、媒体服务地址、Camoufox 可见窗口与浏览器实例方式在每个请求开始时读取，作用于新请求，进行中的请求沿用开始时的值
+- `WAA_BACKEND` 与 `AISTUDIO_AUTH_STATES` 在停止并再次启动生成服务后应用，其余配置保存后作用于新请求
 
 管理登录开启后，`/api` 使用独立的 HttpOnly、SameSite=Strict 会话 Cookie：
 
@@ -597,7 +673,10 @@ POST /api/control/start
 - `ROUTING_STRATEGY=round-robin` 按最久未用在可用账户之间轮转，只有请求指定账户、Drive 文件绑定（`ResourceID`）与 `-build` 对话续接固定账户；策略为轮询且启用账户多于常驻数时，没载入的账户会在后台启动并加入轮转，同时载入的数量以峰值上限为限（峰值已满且存在空闲长冷却 Worker 时替换冷却 Worker）
 - `fill-first` 持续使用 `ACCOUNT_ORDER` 顺序（未列出的账户在后并按 ID 排序）中的首个可用账户，在该账户并发槽位用满、冷却或不可用时切换到下一个；需同步上传到 Drive 的大附件（单图超过 6 MiB、非图片超过 4 MiB、整批超过 6 MiB，或 Interactions 模型的非图片附件）优先选择已持有对应 Drive 缓存的账户，该账户并发槽位用满、冷却或不可用时再按策略选择
 - 已有生成请求在等待或生成 WAA proof（Camoufox 后端界面运行时到页面发出请求为止）的账户排在其余已就绪账户之后：会话粘性没有指定账户时，请求按策略先在没有 proof 排队的账户中选择，都在排队时再在全部有空槽位的账户中选择
-- 超过 8 MiB 的附件把已知没有 Drive 的账户排到最后
+- 附件总量超过 8 MiB 时，同组账户依次先选已授权 Drive、状态未知、没有 Drive 的账户
+- 只能经 Drive 发送的附件（总量超过 200 MiB，或在该账户上经 Interactions 发送的模型的非图片附件，`GENERATE_CONTENT_ACCOUNTS` 中改走 GenerateContent 的账户不在此列）只选 Drive 可用的账户，引用文件所属账户 Drive 不可用时同样换到 Drive 可用的账户，全都不可用时直接返回需要 Drive 的错误
+- 账户的 Drive 授权状态写在账户目录的 `runtime-state.json`（`drive` 为 `granted` 或 `denied`），每次页面载入按 `GenerateAccessToken` 的结果更新（取得令牌为已授权，401 为未授权），附件上传成功或因缺少授权被拒时同样更新
+- Drive 空间已满在 15 分钟内视为不可用，其间该账户上传成功时恢复
 - 后台启动失败的账户 1 分钟内不再后台启动
 
 上游通道：
@@ -618,6 +697,7 @@ POST /api/control/start
 换号与重放：
 
 - 未固定账户的请求遇到可重试的 401、403、404、429、5xx、收到响应前的连接断开或单账户初始化超时时，可以在首个上游语义事件前继续切换尚未尝试的同能力账户；额度以外的失败最多换 `MAX_ACCOUNT_SWITCHES` 次，额度失败不计入
+- 上游对生成请求返回 404、协议错误码 5（WAA 运行态与续接上游 interaction 的 404 除外）时，同时重新载入该账户与其余启用、空闲、仍列出该模型且本次请求还没试过的账户的页面刷新目录，正忙与已试过的账户在后台刷新，停用与需要重新登录的账户不刷新；同一账户已有重新载入在进行时等它完成。任一账户刷新后仍列出该模型、或有正忙的可用账户仍列出它时照常换号，空闲账户刷新后都不再列出时以模型不存在结束
 - 上游以 403、协议错误码 7 拒绝账户（官网不跳转拒绝页的情形）时，自上次成功后第一次被拒只换号；没有其他账户可换时在该账户上重试一次；连续第二次被拒起，该账户在该模型上冷却 1、5、15、30、60 分钟，成功一次后重新计数
 - Drive 引用随需要临时复制到生成账户，显式账户和视频任务保持账户绑定
 - Chrome 导入状态保留续签材料，HTTP `401` 时在同一固定出口续签一次、重建该账户 WAA runtime 并重放请求
@@ -650,7 +730,7 @@ Worker 容量由热池目标、活动上限和单账户并发共同约束。
 - 该账户退出预热与调度候选，首次 5 秒后重新探测，每次仍被占用时间隔翻倍、上限 1 分钟，每段占用只记录一条日志
 - 指定该账户或只剩该类账户的请求返回账户正在使用的错误
 
-`FIRST_EVENT_HEDGE` 不为 `off` 时，`FIRST_EVENT_HEDGE_MODELS` 列出的模型的生成请求，原请求从取得账户起等待首个语义事件达到阈值后，为该请求发起一个备用请求。
+`FIRST_EVENT_HEDGE` 不为 `off` 时，`FIRST_EVENT_HEDGE_MODELS` 列出的模型（留空时为目录能力含 `output_continuation` 的模型）的生成请求，原请求从取得账户起等待首个语义事件达到阈值后，为该请求发起一个备用请求。
 
 阈值：
 
@@ -968,7 +1048,7 @@ Windows 桌面版的 WebView2 数据写入 `%LocalAppData%\AIStudio2API\WebView2
 
 主窗口在显示时创建，关闭时连同 WebView 一起销毁，进程只保留托盘；再次运行或从托盘显示窗口时，以上次关闭前的位置、大小与最大化状态重新创建，并直接打开关闭前所在的管理页面路由。
 
-页面经 `busy:1`、`busy:0` 消息告知桌面壳是否需要保留：有进行中的生成或管理写请求、待写入或写入失败的对话、未发送的对话输入、未保存的设置，或只存在于页面的生成图片与音频时，关闭窗口只隐藏窗口，页面报告空闲后再销毁，在此之前从托盘显示窗口取回原页面。托盘菜单在页面加载前按系统语言显示，页面加载后跟随界面语言。
+页面经 `busy:1`、`busy:0` 消息告知桌面壳是否需要保留：有进行中的生成或管理写请求、待写入或写入失败的对话、未发送的对话输入、未保存的设置，或只存在于页面的生成图片与音频时，关闭窗口只隐藏窗口，页面报告空闲后再销毁，在此之前从托盘显示窗口取回原页面；隐藏期间按 Alt 或 F10 不进入窗口菜单。托盘菜单在页面加载前按系统语言显示，页面加载后跟随界面语言。
 
 Windows 与 Linux 的主窗口无边框，标题栏由页面绘制。Windows 上 WebView2 以合成托管方式运行，标题栏与最小化、最大化、关闭按钮作为非客户区参与系统命中测试：悬停最大化按钮时显示贴靠布局，右键标题栏打开系统菜单，双击标题栏最大化或还原。
 

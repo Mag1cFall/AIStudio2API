@@ -4,9 +4,12 @@ import (
 	_ "embed"
 	"encoding/json"
 	"io"
+	"math"
+	"net/http"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
 	"github.com/Mag1cFall/AIStudio2API/internal/jsonscan"
@@ -18,12 +21,14 @@ var fieldOrderJSON []byte
 // fieldOrder 定义单个公开协议输出对象的官方字段排序规则
 // Global 为全协议统一顺序，Kinds 按对象类型或父键给出顺序，TypeFirst 将 type 置首其余按字母序，Opaque 列出不重排其内部字段的父键
 type fieldOrder struct {
-	Global    []string            `json:"global"`
-	Kinds     map[string][]string `json:"kinds"`
-	TypeFirst bool                `json:"typeFirst"`
-	Opaque    []string            `json:"opaque"`
-	global    map[string]int
-	kinds     map[string]map[string]int
+	Global      []string            `json:"global"`
+	Kinds       map[string][]string `json:"kinds"`
+	TypeFirst   bool                `json:"typeFirst"`
+	Opaque      []string            `json:"opaque"`
+	global      map[string]int
+	typeKinds   map[string]map[string]int
+	objectKinds map[string]map[string]int
+	keyKinds    map[string]map[string]int
 }
 
 // fieldOrders 是 gemini、chat、openai、responses、anthropic 与 interactions 输出的字段顺序
@@ -36,9 +41,19 @@ func loadFieldOrders() map[string]*fieldOrder {
 	}
 	for _, order := range orders {
 		order.global = fieldRanks(order.Global)
-		order.kinds = make(map[string]map[string]int, len(order.Kinds))
+		order.typeKinds = make(map[string]map[string]int)
+		order.objectKinds = make(map[string]map[string]int)
+		order.keyKinds = make(map[string]map[string]int)
 		for kind, keys := range order.Kinds {
-			order.kinds[kind] = fieldRanks(keys)
+			ranks := fieldRanks(keys)
+			switch {
+			case strings.HasPrefix(kind, "type:"):
+				order.typeKinds[kind[len("type:"):]] = ranks
+			case strings.HasPrefix(kind, "object:"):
+				order.objectKinds[kind[len("object:"):]] = ranks
+			case strings.HasPrefix(kind, "key:"):
+				order.keyKinds[kind[len("key:"):]] = ranks
+			}
 		}
 	}
 	return orders
@@ -83,14 +98,56 @@ type orderedValue struct {
 	parent string
 }
 
+// orderedBufPool 复用 orderedWriter 的编码缓冲，容量超过 64 KiB 时不放回以防常驻大块内存
+var orderedBufPool = sync.Pool{New: func() any {
+	buf := make([]byte, 0, 4096)
+	return &buf
+}}
+
+func getOrderedBuf() *[]byte {
+	bp := orderedBufPool.Get().(*[]byte)
+	*bp = (*bp)[:0]
+	return bp
+}
+
+func putOrderedBuf(bp *[]byte) {
+	if cap(*bp) <= 65536 {
+		*bp = (*bp)[:0]
+		orderedBufPool.Put(bp)
+	}
+}
+
 // WriteJSONTo 按官方字段顺序流式写入 w，大内联媒体零拷贝直写不整体缓冲，结尾补换行与 json.Encoder 一致
 func (o orderedValue) WriteJSONTo(w io.Writer) error {
-	sw := orderedWriter{w: w, buf: make([]byte, 0, 4096)}
-	if err := sw.writeValue(o.order, o.value, o.parent); err != nil {
-		return err
+	bp := getOrderedBuf()
+	sw := orderedWriter{w: w, buf: *bp}
+	err := sw.writeValue(o.order, o.value, o.parent)
+	if err == nil {
+		sw.buf = append(sw.buf, '\n')
+		err = sw.flush()
 	}
-	sw.buf = append(sw.buf, '\n')
-	return sw.flush()
+	*bp = sw.buf
+	putOrderedBuf(bp)
+	return err
+}
+
+// writeSSETo 将 orderedValue 按官方字段顺序直接编码为单段 SSE 帧写出，避免 MarshalJSON 与 json.Marshal 二次拷贝
+func (o orderedValue) writeSSETo(w http.ResponseWriter, event string) error {
+	bp := getOrderedBuf()
+	buf := (*bp)[:0]
+	if event != "" {
+		buf = append(append(append(buf, "event: "...), event...), '\n')
+	}
+	buf = append(buf, "data: "...)
+	sw := orderedWriter{buf: buf}
+	err := sw.writeValue(o.order, o.value, o.parent)
+	if err == nil {
+		sw.buf = append(sw.buf, "\n\n"...)
+		err = writeSSEFrame(w, sw.buf)
+	}
+	*bp = sw.buf
+	putOrderedBuf(bp)
+	return err
 }
 
 // MarshalJSON 复用 orderedWriter 按官方字段顺序编码为单段 JSON 字节切片
@@ -152,6 +209,30 @@ func (sw *orderedWriter) writeValue(order *fieldOrder, value any, parent string)
 	case bool:
 		sw.buf = strconv.AppendBool(sw.buf, v)
 		return nil
+	case float64:
+		if !math.IsNaN(v) && !math.IsInf(v, 0) {
+			abs := math.Abs(v)
+			fmtByte := byte('f')
+			if abs != 0 && (abs < 1e-6 || abs >= 1e21) {
+				fmtByte = 'e'
+			}
+			sw.buf = strconv.AppendFloat(sw.buf, v, fmtByte, -1, 64)
+			return nil
+		}
+	case []string:
+		if v == nil {
+			sw.buf = append(sw.buf, "null"...)
+			return nil
+		}
+		sw.buf = append(sw.buf, '[')
+		for i, item := range v {
+			if i > 0 {
+				sw.buf = append(sw.buf, ',')
+			}
+			sw.buf = jsonscan.AppendString(sw.buf, item)
+		}
+		sw.buf = append(sw.buf, ']')
+		return sw.maybeFlush()
 	case aistudio.BlobBase64JSON:
 		if sw.w != nil {
 			if err := sw.flush(); err != nil {
@@ -300,12 +381,12 @@ func (order *fieldOrder) ranksFor(object map[string]any, parent string) map[stri
 		return nil
 	}
 	if name := mapString(object, "type"); name != "" {
-		return order.kinds["type:"+name]
+		return order.typeKinds[name]
 	}
 	if name := mapString(object, "object"); name != "" {
-		return order.kinds["object:"+name]
+		return order.objectKinds[name]
 	}
-	return order.kinds["key:"+parent]
+	return order.keyKinds[parent]
 }
 
 func (order *fieldOrder) ranksForStringMap(object map[string]string, parent string) map[string]int {
@@ -316,12 +397,12 @@ func (order *fieldOrder) ranksForStringMap(object map[string]string, parent stri
 		return nil
 	}
 	if name := object["type"]; name != "" {
-		return order.kinds["type:"+name]
+		return order.typeKinds[name]
 	}
 	if name := object["object"]; name != "" {
-		return order.kinds["object:"+name]
+		return order.objectKinds[name]
 	}
-	return order.kinds["key:"+parent]
+	return order.keyKinds[parent]
 }
 
 func (order *fieldOrder) ranksForRawMap(object map[string]json.RawMessage, parent string) map[string]int {
@@ -331,15 +412,19 @@ func (order *fieldOrder) ranksForRawMap(object map[string]json.RawMessage, paren
 	if order.TypeFirst {
 		return nil
 	}
-	for _, field := range [2]string{"type", "object"} {
-		if raw := object[field]; len(raw) > 0 {
-			var name string
-			if json.Unmarshal(raw, &name) == nil && name != "" {
-				return order.kinds[field+":"+name]
-			}
+	if raw := object["type"]; len(raw) > 0 {
+		var name string
+		if json.Unmarshal(raw, &name) == nil && name != "" {
+			return order.typeKinds[name]
 		}
 	}
-	return order.kinds["key:"+parent]
+	if raw := object["object"]; len(raw) > 0 {
+		var name string
+		if json.Unmarshal(raw, &name) == nil && name != "" {
+			return order.objectKinds[name]
+		}
+	}
+	return order.keyKinds[parent]
 }
 
 // compare 比较同一对象中的两个字段：TypeFirst 时 type 置首，表内字段按表序在前，其余按字母序

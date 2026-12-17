@@ -72,12 +72,10 @@ mz_context* mz_context_new(uintptr_t id, uint32_t heap_bytes, size_t stack_quota
 void mz_context_free(mz_context* mz);
 
 // mz_set_locale 同步更新当前线程的 Camoufox 区域覆盖与运行时默认区域（为空时复位）
-// 依据见 aistudio/waa/waa.md「4. Firefox 宿主与键顺序 / 时区与 Intl」
 void mz_set_locale(mz_context* mz, const char* locale);
 
 // mz_global_new 新建 Window 全局对象并返回其句柄，失败返回 0
 // same 非 0 时共用其 compartment 与 Zone，否则新建；timezone 与 locale 非空时写入 Realm 覆盖
-// 依据见 aistudio/waa/waa.md「3. 解释器、VM 与 Realm / Realm」
 uint32_t mz_global_new(mz_context* mz, uint32_t same, const char* timezone, const char* locale);
 
 // mz_set_non_live 标记全局对象所属 Realm 已停用并清空其 Window 保留槽
@@ -148,7 +146,7 @@ bool mz_install_host_natives(mz_context* mz, uint32_t target);
 bool mz_install_window_natives(mz_context* mz, uint32_t global);
 
 // mz_set_trusted_types 设置 TrustedScript 源码 WeakMap 句柄与字符串代码编译拦截开关
-// registry 为 0 时停用登记表校验；依据见 aistudio/waa/waa.md「4. Firefox 宿主与键顺序 / Realm 基础能力」
+// registry 为 0 时停用登记表校验
 void mz_set_trusted_types(mz_context* mz, uint32_t registry, bool block_strings);
 
 // mz_call_arg 读取第 index 个调用参数写入 out，越界时为 MZ_UNDEFINED
@@ -198,7 +196,6 @@ void mz_request_interrupt(mz_context* mz);
 double mz_now(void);
 
 // mz_gc 执行一次完整 GC，shrink 时收缩堆、归还空闲内存并丢弃 JIT 代码，否则保留 JIT 代码
-// 依据见 aistudio/waa/waa.md「6. 生命周期、运行数据与失败处理 / VM 生命周期」
 void mz_gc(mz_context* mz, bool shrink);
 
 // mz_maybe_gc 触发 SpiderMonkey 堆阈值检查并按需执行常规 GC，须在任务时钟之外调用

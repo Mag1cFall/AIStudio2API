@@ -97,21 +97,22 @@ type anthropicSearchHead struct {
 
 // decodeAnthropicSearchHistory 将搜索历史改写为文本块，查询与其结果合并到同一块
 func (s *server) decodeAnthropicSearchHistory(request *anthropicRequest) error {
-	aead := anthropicSearchCipher(s.config.APIKeys())
+	var aead cipher.AEAD
 	for index := range request.Messages {
 		message := &request.Messages[index]
-		if !bytes.HasPrefix(bytes.TrimSpace(message.Content), []byte("[")) {
+		trimmed := bytes.TrimSpace(message.Content)
+		if len(trimmed) == 0 || trimmed[0] != '[' {
 			continue
 		}
 		var heads []anthropicSearchHead
-		searched := bytes.Contains(message.Content, []byte(`"server_tool_use"`)) || bytes.Contains(message.Content, []byte(`"web_search_tool_result"`)) || bytes.Contains(message.Content, []byte(`\u`))
-		if !searched || json.Unmarshal(message.Content, &heads) == nil && !slices.ContainsFunc(heads, func(head anthropicSearchHead) bool {
+		searched := hasJSONTokenHint(trimmed, []byte(`"server_tool_use"`), []byte(`"web_search_tool_result"`))
+		if !searched || json.Unmarshal(trimmed, &heads) == nil && !slices.ContainsFunc(heads, func(head anthropicSearchHead) bool {
 			return head.Type == "server_tool_use" || head.Type == "web_search_tool_result"
 		}) {
 			continue
 		}
 		var blocks []json.RawMessage
-		if err := json.Unmarshal(message.Content, &blocks); err != nil {
+		if err := json.Unmarshal(trimmed, &blocks); err != nil {
 			return err
 		}
 		calls := make(map[string]int)
@@ -133,6 +134,9 @@ func (s *server) decodeAnthropicSearchHistory(request *anthropicRequest) error {
 				calls[block.ID] = len(converted)
 				converted = append(converted, anthropicContentBlock{Type: "text", Text: "Web search: " + input.Query})
 			case "web_search_tool_result":
+				if aead == nil {
+					aead = anthropicSearchCipher(s.config.APIKeys())
+				}
 				text, err := anthropicSearchResultText(aead, block.Content)
 				if err != nil {
 					return err

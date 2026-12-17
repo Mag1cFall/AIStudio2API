@@ -9,6 +9,7 @@ import (
 	"math"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/waa/mozjs"
@@ -28,12 +29,12 @@ type Options struct {
 	Pointer *Pointer
 	// Rhythm 是账户点击与粘贴的事件节奏
 	Rhythm rhythm.Rhythm
-	// Start 是页面 load 事件结束的时刻，晚于现在时真实等到这一时刻再新建 VM，见 aistudio/waa/waa.md「不变量」
+	// Start 是页面 load 事件结束的时刻，晚于现在时真实等到这一时刻再新建 VM
 	Start time.Time
 }
 
 // Pointer 记录页面上可信指针与焦点所在位置，由同一页面先后新建的 VM 共用
-// 所有状态由内部 mu 保护，可跨 goroutine 安全访问；状态迁移见 aistudio/waa/waa.md「5. 提示词、事件与受保护请求 / 事件语义」
+// 所有状态由内部 mu 保护，可跨 goroutine 安全访问
 type Pointer struct {
 	mu sync.Mutex
 	// at 是指针所在位置，未进入页面时为空
@@ -84,6 +85,12 @@ type Runtime struct {
 	nextResult float64
 	// metrics 是上次取出以来按官网包装层记录的 BotGuard 指标，只在事件循环中读写
 	metrics []BotGuardMetric
+	// hasMetrics 标记 metrics 是否非空，用于空闲 TakeMetrics 无唤醒快速返回
+	hasMetrics atomic.Bool
+	// lastProofAsync 标记最近一次 snapshot 是否经异步分片完成
+	lastProofAsync atomic.Bool
+	// pendingResults 记录已发出尚未结算回调的 snapshot 数量，非零时 TakeMetrics 须经事件循环排队
+	pendingResults atomic.Int32
 	// operationMu 串行化同一 VM 上的取 proof 与刷新 snapshot 操作
 	operationMu sync.Mutex
 	pointer     *Pointer
@@ -91,14 +98,13 @@ type Runtime struct {
 	closeOnce   sync.Once
 }
 
-// idleGCDelay 为整条分片空闲后执行普通 GC（保留 JIT）的等待时长，见 aistudio/waa/waa.md「6. 生命周期、运行数据与失败处理 / VM 生命周期」
+// idleGCDelay 为整条分片空闲后执行普通 GC（保留 JIT）的等待时长
 const idleGCDelay = 5 * time.Minute
 
 // longIdleGCDelay 为整条分片长时间无请求后执行收缩 GC 回收 JIT 代码与空闲内存的等待时长
 var longIdleGCDelay = 30 * time.Minute
 
 // pageControlsFactoryScript 在分片内仅编译一次，为每个顶层 Realm 生成提示词、鼠标、键盘、清空与 localStorage 操作函数
-// 元素布局与事件目标见 aistudio/waa/waa.md「5. 提示词、事件与受保护请求 / 事件语义」
 const pageControlsFactoryScript = `(() => {
   'use strict';
   const typesCache = Object.create(null);
@@ -401,7 +407,6 @@ type keyStep struct {
 }
 
 // pasteKeys 返回按账户节奏的单次采样在官网输入框按 Ctrl+V 粘贴的各组事件：按下 Control、按下 V 并粘贴、抬起 V、抬起 Control
-// 事件序列见 aistudio/waa/waa.md「5. 提示词、事件与受保护请求 / 事件语义」
 func (runtime *Runtime) pasteKeys() []keyStep {
 	step := runtime.rhythm.Sample()
 	return []keyStep{
@@ -416,7 +421,6 @@ func (runtime *Runtime) pasteKeys() []keyStep {
 // 按下时焦点移到指针下的元素，确认框的 Discard and continue 按钮不取得焦点
 // Run 按钮切换为 Stop 或切换回 Run 时指针下为新按钮
 // Rerun 后最后一轮被移除时指针下为对话区，焦点随按钮移除而不在页面元素上，不派发 focusout
-// 事件转移规则见 aistudio/waa/waa.md「5. 提示词、事件与受保护请求 / 事件语义」
 func (pointer *Pointer) events(step pointerStep, at time.Time) (from, to, blurred, focused string, rounds int, types []string) {
 	pointer.mu.Lock()
 	defer pointer.mu.Unlock()
@@ -498,7 +502,6 @@ func (pointer *Pointer) events(step pointerStep, at time.Time) (from, to, blurre
 }
 
 // runSnapScript 在各账户自己的顶层 Realm 中求值，使 snapshot 回调与 4 元素稠密选项数组均归属账户顶层 Realm
-// 调用约定见 aistudio/waa/waa.md「5. 提示词、事件与受保护请求 / snapshot、proof 与发送」
 const runSnapScript = `((snapshot, digest, deliver, id) => {
   const arg = digest === undefined ? undefined : { content: digest };
   const opts = [arg, undefined, undefined, undefined];
@@ -621,7 +624,7 @@ func newRuntime(ctx context.Context, options Options, prelude string) (*Runtime,
 			<-loop.exited
 			return nil, err
 		}
-		// 启动就绪后经宿主维护任务预热请求路径热接口，再执行保留 JIT 的普通 GC，见 aistudio/waa/waa.md「4. Firefox 宿主与键顺序」
+		// 启动就绪后经宿主维护任务预热请求路径热接口，再执行保留 JIT 的普通 GC
 		loop.postHost(func() {
 			if runtime.agent.warm != 0 {
 				warm := runtime.agent.warm
@@ -644,7 +647,6 @@ func newRuntime(ctx context.Context, options Options, prelude string) (*Runtime,
 }
 
 // start 仅在分片线程调用，安装顶层 Realm、执行解释器并调用 BotGuard 初始化函数，snapshot 就绪时调用 complete
-// 参数顺序见 aistudio/waa/waa.md「3. 解释器、VM 与 Realm / 初始化调用」
 func (runtime *Runtime) start(options Options, sourceName, prelude string, complete func(error)) error {
 	state := runtime.agent
 	cx := state.cx
@@ -705,14 +707,14 @@ func (runtime *Runtime) start(options Options, sourceName, prelude string, compl
 	}
 	defer cx.ReleaseValue(signals)
 	initStarted := runtime.loop.now()
-	runtime.metrics = append(runtime.metrics, BotGuardMetric{Metric: "ec", Label: "t", Value: 1})
+	runtime.appendMetrics(BotGuardMetric{Metric: "ec", Label: "t", Value: 1})
 	callback, cbSlot, err := cx.NewFunctionTracked(top.global, "", 2, func(call *mozjs.Call) error {
 		snapshot := call.Arg(0)
 		if snapshot.Kind != mozjs.KindHandle {
 			complete(errors.New("WAA 解释器未返回 snapshot 函数"))
 			return nil
 		}
-		runtime.metrics = append(runtime.metrics, BotGuardMetric{Metric: "el", Label: "t", Value: math.Floor(runtime.loop.now() - initStarted)})
+		runtime.appendMetrics(BotGuardMetric{Metric: "el", Label: "t", Value: math.Floor(runtime.loop.now() - initStarted)})
 		runtime.snapshot = snapshot.Handle
 		if shutdown := call.Arg(1); shutdown.Kind == mozjs.KindHandle {
 			runtime.shutdown = shutdown.Handle
@@ -735,7 +737,7 @@ func (runtime *Runtime) start(options Options, sourceName, prelude string, compl
 		if label.Kind == mozjs.KindNumber {
 			text = fmt.Sprint(label.Number)
 		}
-		runtime.metrics = append(runtime.metrics, BotGuardMetric{Metric: call.ArgString(0), Label: text, Value: call.ArgNumber(2)})
+		runtime.appendMetrics(BotGuardMetric{Metric: call.ArgString(0), Label: text, Value: call.ArgNumber(2)})
 		return nil
 	})
 	if err != nil {
@@ -785,6 +787,7 @@ func (runtime *Runtime) newDeliver() (mozjs.Handle, error) {
 		if finish, ok := runtime.results[id]; ok {
 			delete(runtime.results, id)
 			finish(text)
+			runtime.pendingResults.Add(-1)
 		}
 		return nil
 	})
@@ -796,7 +799,6 @@ func (runtime *Runtime) newDeliver() (mozjs.Handle, error) {
 }
 
 // experimentSignals 按官网规则从 client experiments blob 派生 signal lists 与持久状态
-// 派生规则见 aistudio/waa/waa.md「2. SpiderMonkey bootstrap 与网络输入 / client experiments」
 func experimentSignals(cx *mozjs.Context, global mozjs.Handle, blob string) (mozjs.Value, mozjs.Value, error) {
 	state := mozjs.Undefined()
 	if blob == "" {
@@ -1019,7 +1021,7 @@ func actionsNeed(actions []action) float64 {
 	return total
 }
 
-// fillPrompt 返回向页面提示词输入框写入文本并派发 input/change 的一步，见 aistudio/waa/waa.md「5. 提示词、事件与受保护请求 / 提示词写入」
+// fillPrompt 返回向页面提示词输入框写入文本并派发 input/change 的一步
 func (runtime *Runtime) fillPrompt(prompt string) []action {
 	prompt = textareaValue(prompt)
 	return []action{{run: func() error {
@@ -1069,7 +1071,6 @@ type SettingStep struct {
 // newChat 不为 nil 且连同运行设置与粘贴都放得下时先点顶栏 New chat 并在确认框点 Discard and continue
 // 放不下时这次不点 New chat，两次点击计入跳过步数；点击确认后以 click 事件发生时的 VM 墙上时刻调用 newChat
 // 做过运行设置时隔 back 以可信指针点击提示词输入框；各步按 VM 时钟排进空闲区间，不足时仅真实等待差额
-// 操作顺序见 aistudio/waa/waa.md「3. 解释器、VM 与 Realm / 静置与 Run」
 func (runtime *Runtime) RunProofAfter(ctx context.Context, digest string, prompt string, newChat func(at time.Time), groups [][]SettingStep, back time.Duration) (string, error) {
 	return runtime.proof(ctx, digest, prompt, func(text string, idle float64) []action {
 		click := runtime.click("prompt")
@@ -1186,7 +1187,7 @@ func (runtime *Runtime) settingActions(steps []SettingStep) []action {
 }
 
 // SubmitProof 按官网提交函数结果的顺序点击函数响应输入框、粘贴 result 并提交，随后为 SHA-256 digest 生成 fresh proof
-// rounds 为当前对话轮数，用于定位最后一轮函数调用块；依据见 aistudio/waa/waa.md「5. 提示词、事件与受保护请求 / 事件语义」
+// rounds 为当前对话轮数，用于定位最后一轮函数调用块
 func (runtime *Runtime) SubmitProof(ctx context.Context, digest string, result string, rounds int) (string, error) {
 	runtime.pointer.mu.Lock()
 	runtime.pointer.rounds = rounds
@@ -1474,7 +1475,7 @@ func (runtime *Runtime) SetLocalStorage(ctx context.Context, key, value string) 
 }
 
 // RefreshSnapshot 生成官网刷新 Waa/Create 时携带的无绑定 snapshot
-// 按官网取 proof 耗时抽值并排进此前空闲区间，见 aistudio/waa/waa.md「6. 生命周期、运行数据与失败处理 / VM 生命周期」
+// 按官网取 proof 耗时抽值并排进此前空闲区间
 func (runtime *Runtime) RefreshSnapshot(ctx context.Context) (string, error) {
 	runtime.operationMu.Lock()
 	defer runtime.operationMu.Unlock()
@@ -1500,17 +1501,29 @@ type snapshotResult struct {
 	err   error
 }
 
+// LastProofAsync 返回最近一次 snapshot 是否经异步分片完成
+func (runtime *Runtime) LastProofAsync() bool {
+	return runtime.lastProofAsync.Load()
+}
+
+// appendMetrics 仅在分片线程调用，追加指标并置位 hasMetrics
+func (runtime *Runtime) appendMetrics(items ...BotGuardMetric) {
+	runtime.metrics = append(runtime.metrics, items...)
+	runtime.hasMetrics.Store(true)
+}
+
 // runSnapshotTimed 仅在分片线程调用，在单次 cgo 中完成设表、调用 snapshot、排空微任务与处理拒绝
 // 同步返回时当场记录指标并调用 finish；异步完成时暂存同步阶段 CPU 耗时，待 deliver 回调再结算
 func (runtime *Runtime) runSnapshotTimed(started, pace, limit float64, digest string, hasDigest bool, finish func(string, error)) (float64, error) {
 	state := runtime.agent
 	runtime.nextResult++
 	id := runtime.nextResult
-	runtime.metrics = append(runtime.metrics, BotGuardMetric{Metric: "ec", Label: "n", Value: 1})
+	runtime.appendMetrics(BotGuardMetric{Metric: "ec", Label: "n", Value: 1})
 	var syncCPU float64
+	runtime.pendingResults.Add(1)
 	runtime.results[id] = func(value string) {
 		recordSnapshotCost(syncCPU)
-		runtime.metrics = append(runtime.metrics,
+		runtime.appendMetrics(
 			BotGuardMetric{Metric: "el", Label: "n", Value: math.Floor(runtime.loop.now() - started)},
 			BotGuardMetric{Metric: "frs", Value: float64(len(value))})
 		finish(value, nil)
@@ -1520,16 +1533,19 @@ func (runtime *Runtime) runSnapshotTimed(started, pace, limit float64, digest st
 	state.depth--
 	if err != nil {
 		delete(runtime.results, id)
+		runtime.pendingResults.Add(-1)
 		state.release(err)
 		return res.ClockEnd, fmt.Errorf("执行 WAA snapshot: %w", err)
 	}
+	runtime.lastProofAsync.Store(!res.Done)
 	if res.Done {
 		delete(runtime.results, id)
 		recordSnapshotCost(res.CPUMS)
-		runtime.metrics = append(runtime.metrics,
+		runtime.appendMetrics(
 			BotGuardMetric{Metric: "el", Label: "n", Value: math.Floor(res.ClockEnd - started)},
 			BotGuardMetric{Metric: "frs", Value: float64(len(res.Proof))})
 		finish(res.Proof, nil)
+		runtime.pendingResults.Add(-1)
 	} else {
 		syncCPU = res.CPUMS
 	}
@@ -1538,11 +1554,23 @@ func (runtime *Runtime) runSnapshotTimed(started, pace, limit float64, digest st
 
 // TakeMetrics 以宿主维护任务取出上次以来记录的 BotGuard 指标，不推进 VM 时钟且不占用空闲区间
 // 排在当前时刻之前已入队的任务之后执行，对应官网包装层以 setTimeout(0) 上报的时机
+// VM 空闲、无待决 snapshot 且无积攒指标时直接返回 nil，避免唤醒空闲分片线程
 func (runtime *Runtime) TakeMetrics(ctx context.Context) ([]BotGuardMetric, error) {
+	if !runtime.hasMetrics.Load() && runtime.pendingResults.Load() == 0 {
+		if idle, closed := runtime.loop.idle(); closed {
+			return nil, errors.New("WAA runtime 已关闭")
+		} else if idle && !runtime.hasMetrics.Load() && runtime.pendingResults.Load() == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			return nil, nil
+		}
+	}
 	result := make(chan []BotGuardMetric, 1)
 	if !runtime.loop.postHost(func() {
 		taken := runtime.metrics
 		runtime.metrics = nil
+		runtime.hasMetrics.Store(false)
 		result <- taken
 	}) {
 		return nil, errors.New("WAA runtime 已关闭")
@@ -1574,12 +1602,15 @@ func (runtime *Runtime) cleanupOnThread() {
 	cx.Release(runtime.deliver)
 	runtime.snapshot, runtime.shutdown, runtime.prompt, runtime.mouse, runtime.key, runtime.clear, runtime.setStorage, runtime.runSnap, runtime.deliver = 0, 0, 0, 0, 0, 0, 0, 0, 0
 	clear(runtime.results)
+	runtime.pendingResults.Store(0)
+	runtime.metrics = nil
+	runtime.hasMetrics.Store(false)
 	runtime.agent.close()
 }
 
 // Close 幂等结束 VM 生命周期并停止事件循环，可跨 goroutine 调用
 // 先尝试执行 shutdown 回调（最多等 1 秒），再关闭循环并等待退出（最多等 1 秒）
-// 超时仍未退出时按 vmID 调用 InterruptVM 定向中断，见 aistudio/waa/waa.md「6. 生命周期、运行数据与失败处理 / VM 生命周期」
+// 超时仍未退出时按 vmID 调用 InterruptVM 定向中断
 func (runtime *Runtime) Close() {
 	runtime.closeOnce.Do(func() {
 		if runtime.shutdown != 0 {

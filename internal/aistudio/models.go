@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -514,6 +515,10 @@ func decodeModelRow(raw json.RawMessage, rowIndex int, intern *catalogInterner) 
 	}
 	if routing.IsModel() {
 		capabilities["interaction_model"] = true
+	}
+	if LiveInteractionModel(model) && !slices.Contains(model.Methods, "bidiGenerateContent") {
+		// 官网 Live 页经 createInteractionBidiStream 提供这类模型，目录不列方法；服务以标准 Live 端点提供
+		model.Methods = append(slices.Clip(model.Methods), "bidiGenerateContent")
 	}
 	defaults, err := decodeGenerationDefaults(row, path, raw, capabilities, routing)
 	if err != nil {

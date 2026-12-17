@@ -3,15 +3,56 @@ package aistudio
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/dlclark/regexp2/v2"
 	"github.com/santhosh-tekuri/jsonschema/v6"
 )
+
+// compiledToolSchemaCache 按参数原文缓存已编译的严格 JSON Schema，current 满时转为 previous
+// 内嵌 Mutex 保护 current 与 previous，编译在锁外执行；缓存中的 *jsonschema.Schema 只读且并发安全
+var compiledToolSchemaCache = struct {
+	sync.Mutex
+	current, previous map[string]*jsonschema.Schema
+}{current: map[string]*jsonschema.Schema{}}
+
+func lookupCompiledToolSchema(raw json.RawMessage) (*jsonschema.Schema, bool) {
+	if len(raw) > toolSchemaCacheMaxBytes {
+		return nil, false
+	}
+	compiledToolSchemaCache.Lock()
+	defer compiledToolSchemaCache.Unlock()
+	if schema, ok := compiledToolSchemaCache.current[string(raw)]; ok {
+		return schema, true
+	}
+	if schema, ok := compiledToolSchemaCache.previous[string(raw)]; ok {
+		rememberCompiledToolSchemaLocked(string(raw), schema)
+		return schema, true
+	}
+	return nil, false
+}
+
+func rememberCompiledToolSchemaLocked(key string, schema *jsonschema.Schema) {
+	if len(compiledToolSchemaCache.current) >= toolSchemaCacheLimit {
+		compiledToolSchemaCache.previous, compiledToolSchemaCache.current = compiledToolSchemaCache.current, make(map[string]*jsonschema.Schema, toolSchemaCacheLimit)
+	}
+	compiledToolSchemaCache.current[strings.Clone(key)] = schema
+}
+
+func storeCompiledToolSchema(raw json.RawMessage, schema *jsonschema.Schema) {
+	if len(raw) > toolSchemaCacheMaxBytes {
+		return
+	}
+	compiledToolSchemaCache.Lock()
+	rememberCompiledToolSchemaLocked(string(raw), schema)
+	compiledToolSchemaCache.Unlock()
+}
 
 // toolContract 保存客户端显式要求的调用模式与参数约束
 type toolContract struct {
@@ -77,6 +118,12 @@ func prepareToolRequestWithReplyTool(request GenerateRequest, compile bool, repl
 		if !declaration.Strict && config.Mode != "validated" {
 			continue
 		}
+		if schema, ok := lookupCompiledToolSchema(declaration.Parameters); ok {
+			if compile && schema != nil {
+				contract.schemas[declaration.Name] = schema
+			}
+			continue
+		}
 		raw, err := normalizeFunctionParameters(declaration.Parameters)
 		if err != nil {
 			return request, nil, err
@@ -96,9 +143,13 @@ func prepareToolRequestWithReplyTool(request GenerateRequest, compile bool, repl
 		if err := compiler.AddResource(resource, document); err != nil {
 			return request, nil, err
 		}
-		if schema, err := compiler.Compile(resource); err == nil {
+		schema, err := compiler.Compile(resource)
+		if err == nil {
 			contract.schemas[declaration.Name] = schema
+		} else {
+			schema = nil
 		}
+		storeCompiledToolSchema(declaration.Parameters, schema)
 	}
 	for _, name := range config.AllowedFunctionNames {
 		if !contract.names[name] {

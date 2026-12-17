@@ -1,6 +1,5 @@
 // clock.h 声明按线程隔离的 VM 时钟 C 接口，供 performance.now、事件时间戳与 Date 共用
 // 线程归属：时钟状态存于 thread_local，所有接口须在对应事件循环线程调用
-// 依据见 aistudio/waa/waa.md「3. 解释器、VM 与 Realm / 事件循环」
 #ifndef MOZJS_CLOCK_H
 #define MOZJS_CLOCK_H
 

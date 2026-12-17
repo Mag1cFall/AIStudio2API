@@ -320,7 +320,13 @@ resource value 为 `{kind?,name?,mime?,size?,purpose?,created_at,video?:{model,s
 | 2 | Ultra | `X-AIStudio-G1-Tier: TIER2` |
 | 3 | Plus | 无 |
 
-官网为 `GenerateContent`、`CountTokens`、Interaction、Code Assistant 与 `StreamExtractVideoFrames` 注入该 header。模型 field 83 描述访问方式：`1` 为付费 API key，`3` 为 Pro/Ultra 订阅，`4` 为 Ultra 订阅。公开模型目录合并全部账户的实时 `ListModels` 记录；账户调度使用 AccessModes、BenefitTier 与成功调用历史选择具体账户。
+官网为 `GenerateContent`、`CountTokens`、Interaction、Code Assistant 与 `StreamExtractVideoFrames` 注入该 header。模型 field 83 描述访问方式：`1` 为付费 API key，`3` 为 Pro/Ultra 订阅，`4` 为 Ultra 订阅。
+
+权益为 Pro 或 Ultra 且响应 field 3 为否时账户的订阅是试用订阅，field 3 为真或没有该字段时为付费订阅；Free 账户的 field 3 为否（`[null,null,0]`），Free 与 Plus 账户按各自的权益判断，不判试用。
+
+模型 field 96 为真时该模型只对付费订阅开放：官网前端对试用订阅账户不按 field 83 的 `3`、`4` 放行这类模型，弹出“Unlock {model}”对话框（`{model} is available on a paid Google AI plan, or with a Gemini API key.`）。服务在试用订阅账户的目录中从这类模型的 field 83 去掉 `3` 与 `4`，调度不为这些模型选用该账户。
+
+公开模型目录合并全部账户的实时 `ListModels` 记录；账户调度使用 AccessModes、BenefitTier 与成功调用历史选择具体账户。
 
 ### 条款同意
 
@@ -469,6 +475,9 @@ field 1 是 `request_key`，field 2 是 `botguard_response`。正确 proof、损
 | 59 | private Interaction route | 85 | TTS 分段说话人 |
 | 69 | Agentic 视频理解 | | |
 | 46 | Live 实时翻译 | 48 | Build 写代码助手可选 |
+| 93 | 语音库中的声音 | 95 | 没有 SDK 示例代码 |
+| 99 | 全双工 Live | 104 | 按提示词设计的声音 |
+| 105 | 复刻的声音 | 108 | 按附件设置媒体分辨率 |
 
 未知能力码按原值保留为 `capability_code_<N>` 或 `secondary_capability_code_<N>`。
 
@@ -741,15 +750,15 @@ generation config 字段：
 - 模型只有 thinking level 能力时，显式 budget 按 0、1024、8192 以内与更大预算分别退化为 minimal、low、medium、high
 - 没有 thinking level 能力的模型忽略其余 effort；两类能力都缺少时同时忽略 budget
 
-生成与计数请求的模型名可以带思考后缀 `<模型 ID>(<值>)`，例如 `gemini-4-argon(low)`、`gemini-2.5-pro(16384)`：
+生成与计数请求的模型名可以带思考后缀 `<模型 ID>(<值>)`，例如 `gemini-4-neon(low)`、`gemini-2.5-pro(16384)`：
 
 - 值不区分大小写：`none`、`minimal`、`low`、`medium`、`high`、`xhigh`、`extra_high`、`max` 作为思考强度，非负整数作为思考预算，`auto` 与 `-1` 使用模型默认思考设置，其他值返回 400
 - 后缀覆盖请求体中的思考强度与预算，去掉后缀的模型 ID 用于调度、请求日志与用量统计
-- Claude Code 1M 上下文模式加在模型名末尾的 `[1m]`（不区分大小写）在完整模型名不是 `MODEL_MAPPING` 别名时去掉，例如 `gemini-4-argon(low)[1m]` 按 `gemini-4-argon(low)` 处理
+- Claude Code 1M 上下文模式加在模型名末尾的 `[1m]`（不区分大小写）在完整模型名不是 `MODEL_MAPPING` 别名时去掉，例如 `gemini-4-neon(low)[1m]` 按 `gemini-4-neon(low)` 处理
 
 能力码 48 的模型在目录中另有 `<模型 ID>-build` 条目，经 Build 写代码助手生成，思考后缀写在 `-build` 之后，例如 `gemini-3.8-flash-build(low)`；`BUILD_CHAT_MODELS` 为 `true` 时公开；条目定义、请求与流格式见 [Build 通道](build.md)。
 
-模型名等于 `MODEL_MAPPING` 中的别名（可带 `models/` 前缀）时，生成、计数、embedding、Live、视频与转录请求先换成映射的模型名，再解析思考后缀，映射目标可以带后缀，例如 `fast:gemini-4-argon(low)`；别名本身带后缀时以该后缀替换目标自带的后缀，例如 `fast(high)` 按 `gemini-4-argon(high)` 处理。同一别名写了多次时以第一项为准，映射只替换一次。`/v1/models` 与 `/v1beta/models` 在目录之后列出目标在目录中的别名，字段取自目标模型；与目录 ID 同名的别名替换该条目。
+模型名等于 `MODEL_MAPPING` 中的别名（可带 `models/` 前缀）时，生成、计数、embedding、Live、视频与转录请求先换成映射的模型名，再解析思考后缀，映射目标可以带后缀，例如 `fast:gemini-4-neon(low)`；别名本身带后缀时以该后缀替换目标自带的后缀，例如 `fast(high)` 按 `gemini-4-neon(high)` 处理。同一别名写了多次时以第一项为准，映射只替换一次。`/v1/models` 与 `/v1beta/models` 在目录之后列出目标在目录中的别名，字段取自目标模型；与目录 ID 同名的别名替换该条目。
 
 `HIDE_MODELS` 列出的模型不出现在 `/v1/models` 与 `/v1beta/models`，目标为这些模型的别名同样不列出；生成、计数、embedding、Live、视频与转录请求的模型名换成映射目标并去掉思考后缀与 `models/` 前缀后命中隐藏模型时返回 404 `Model <模型> is hidden in settings`；`-build` 模型在 `BUILD_CHAT_MODELS` 关闭时同样不列出，请求返回 404 `Build chat model <模型> is turned off in settings`。
 
@@ -985,19 +994,20 @@ Anthropic 流式 `message_start` 在首个上游帧带输入用量时写入该�
 
 ### 自动续写
 
-ListModels 能力码 91（目录能力 `output_continuation`）的模型由官网分轮生成超过 32768 token 的输出，输出长度上限为该模型的 `inputTokenLimit`：
+ListModels 能力码 91（目录能力 `output_continuation`）的模型分轮生成超过单轮上限的输出，输出长度上限为该模型的 `inputTokenLimit`。官网页面的单轮上限对全部这类模型都是 32768（`gemini-4-neon`、`gemini-4-hydrogen`、`gemini-4-carbon` 的首轮请求现场相同）。服务的单轮上限由 `OUTPUT_CONTINUATION_STEP` 决定：`official`（默认）为 32768，请求与官网相同；`model` 为该模型目录的 `outputTokenLimit`（field 7），不超过它的输出与函数调用在一轮内写完：
 
-1. 请求的 generation config field 46 为 `1`，根 field 11 省略（无后续字段时根数组省略末尾空项，最短 5 项至 field 5 proof）；max output 大于 32768 时首轮发送 32768
+1. 请求的 generation config field 46 为 `1`，根 field 11 省略（无后续字段时根数组省略末尾空项，最短 5 项至 field 5 proof）；max output 大于单轮上限时首轮发送单轮上限
 2. 候选 field 9（JSON 索引 8）给出续写 token。完成帧以 `max_tokens` 结束且同一帧带 token、本轮上限小于请求的输出总量，或以终止原因 22 结束时，本轮不形成终态
-3. 下一轮复制原请求，沿用首轮写入的 field 5 proof，根消息 field 17 写入最近的 token，max output 为 `min(输出总量, (轮次 + 1) × 32768)`，轮次从 0 计
+3. 下一轮复制原请求，沿用首轮写入的 field 5 proof，根消息 field 17 写入最近的 token，max output 为 `min(输出总量, (轮次 + 1) × 单轮上限)`，轮次从 0 计
 4. 终止原因 22 而响应没有 token 时请求失败
 
 - 各轮正文、思考与工具事件按顺序输出为一个响应，终态取最后一轮
 - usage 以最后一轮为基础，visible output、thought 与 tool tokens 逐轮累加，total 为最后一轮 total 加之前各轮的这三项
-- 未指定输出上限时，输出总量为模型的 `inputTokenLimit`
-- 输出总量超过 32768 的自动续写请求只经 Playground 调度；未指定输出上限且含 File Search、`serviceTier`、`store:false` 等经 Build 通道发送的设置时仍可经 Build，按 Build 的单轮上限发送
+- 未指定输出上限时，输出总量为模型的 `inputTokenLimit`；官网页面的默认值为模型的 `outputTokenLimit`
+- 输出总量超过单轮上限的自动续写请求只经 Playground 调度；未指定输出上限且含 File Search、`serviceTier`、`store:false` 等经 Build 通道发送的设置时仍可经 Build，按 Build 的单轮上限发送
 - 上游连续 `REQUEST_TIMEOUT` 没有数据时请求以超时结束，续写轮之间等待响应的时间同样计入
 - 每个续写轮在日志中记一条“上游调用”，模式后附 `续写=<轮次>`
+- 单轮上限小于模型目录的 `outputTokenLimit`、请求经两轮以上仍以 `max_tokens` 结束时，日志记一条提示，说明可在设置中把长输出每轮上限改为模型单轮上限
 
 续写 token 可由其他账户接续：续写轮以 401、403、429 或 5xx 失败时，未指定账户、不含文件与内联媒体的请求换到本请求续写轮尚未失败的其他账户，以该账户的新 proof 重发同一续写轮，之后各轮沿用这个 proof。额度失败的账户按额度冷却规则冷却，用量明细记为最后生成的账户。
 
@@ -1308,12 +1318,12 @@ GET clients6.google.com Drive v3 discovery（每个账户第一次上传前一�
 | 上传 | bearer token | `Sec-Fetch-Site: cross-site`、`Sec-Fetch-Storage-Access: none` |
 | discovery | Cookie、SAPISID 签名与 `X-Goog-AuthUser` | `Sec-Fetch-Site: same-site` |
 
-Drive token、上传和下载使用文件所属账户的固定出口。文件 ID 与账户绑定写入 `runtime-state.json`；生成请求可以组合不同账户的文件，其他账户的文件会临时复制到本次生成账户；失败尝试的副本随即回收，成功尝试的副本在请求结束后回收。副本的绑定带自复制起 48 小时的 `expires_at`，服务在请求进行中退出时由到期资源回收删除。
+Drive token、上传和下载使用文件所属账户的固定出口。文件 ID 与账户绑定写入 `runtime-state.json`；生成请求可以组合不同账户的文件，其他账户的文件会临时复制到本次生成账户，复制只选 Drive 可用的账户；失败尝试的副本随即回收，成功尝试的副本在请求结束后回收。副本的绑定带自复制起 48 小时的 `expires_at`，服务在请求进行中退出时由到期资源回收删除。
 
 生成请求的内联附件按大小决定首轮内联或同步上传到本次生成账户的 Drive（复用已上传的缓存时直接引用 Drive file Part）：
 
 - 未命中已上传缓存且单张图片 ≤ 6 MiB、其他附件 ≤ 4 MiB、单次请求待传附件总大小 ≤ 6 MiB（且非只接受内联图片的 `CreateInteractionStream` 模型非图片附件）时，首轮直接以内联数据发送，并在后台异步上传到该账户的 Drive（超时 2 分钟）供后续同内容请求复用；超出该阈值时先同步上传到 Drive，正文使用 Drive file Part
-- 待传内联附件总大小大于 8 MiB 时，调度优先选择有 Drive 能力的账户；账户缺少 Drive 授权或 Drive 空间已满且仍有其他可换账户时，超过 8 MiB 会换号重试，没有其他可换账户时最高允许 200 MiB 以内联回退发送
+- 待传内联附件总大小大于 8 MiB 时，调度优先选择已授权 Drive 的账户；选到缺少 Drive 授权或 Drive 空间已满的账户时，200 MiB 以内的附件在该账户直接内联发送，超过 200 MiB 的附件只调度到 Drive 可用的账户，没有这样的账户时返回需要 Drive 的错误
 - 上传的文件以请求给出的文件名命名，没有文件名时为 `inline-media-<序号>`，模型以这个名称引用附件
 - 上传的文件以 `inline-media` 绑定写入该账户的 `runtime-state.json`，记录 MIME、内容的 SHA-256、请求给出的文件名与最近使用时间；这类文件只供生成请求使用，公开文件接口不列出它们
 - 同一账户之后的请求中 MIME、内容与文件名都相同、闲置不到 1 小时的附件直接引用该文件；同一请求中相同的附件只上传一次
@@ -1338,7 +1348,7 @@ MIME 与内容：
 
 ### Gemini Transcribe
 
-`gemini-transcribe-1`、`gemini-3.5-transcribe` 等离线转录模型使用 Drive file Part（账户缺少 Drive 授权或 Drive 空间已满时与内联媒体路径一致：仍有其他可换账户且文件超过 8 MiB 时换号重试，否则 200 MiB 以内直接内联、超过返回需要 Drive 的错误）与 GenerateContent generation config field 32。转录配置子字段如下：
+`gemini-transcribe-1`、`gemini-3.5-transcribe` 等离线转录模型使用 Drive file Part（账户缺少 Drive 授权或 Drive 空间已满时与内联媒体路径一致：200 MiB 以内直接内联，超过时只调度到 Drive 可用的账户，没有时返回需要 Drive 的错误）与 GenerateContent generation config field 32。转录配置子字段如下：
 
 | protobuf field | 内容 |
 | ---: | --- |
@@ -1386,7 +1396,7 @@ speech config：
 
 ### Decision
 
-`CreateDecision` 发给实时目录中带 `createDecision` 方法的模型，请求头带权益档位，WAA proof 位于 field 5，binding 为输入中各文本、Base64 数据或 URI 以空格连接：
+`CreateDecision` 发给实时目录中带 `createDecision` 方法的模型，请求头带权益档位，WAA proof 位于 field 5，binding 为输入中各文本、Base64 数据或 URI（含 YouTube 链接）以空格连接：
 
 ```json
 [
@@ -1398,7 +1408,7 @@ speech config：
 ]
 ```
 
-Content 只写一项：field 1 文本 `[["<TEXT>"]]`，field 2 至 5 依次为图片、音频、文档与视频 `[<MIME 枚举>, "<BASE64>", "<URI>", <分辨率>]`，MIME 枚举与 Omni Interaction 相同，URI 为 HTTPS 链接。
+Content 只写一项：field 1 文本 `[["<TEXT>"]]`，field 2 至 5 依次为图片、音频、文档与视频 `[<MIME 枚举>, "<BASE64>", "<URI>", <分辨率>]`，MIME 枚举与 Omni Interaction 相同，URI 为 HTTPS 链接或视频 field 中的 YouTube 链接（MIME 枚举 `1`）。枚举表没有 `audio/webm`，WebM 音频以 Opus 枚举 `11` 发送，上游按内容识别封装。
 
 问题只写类型对应的一项，末尾的 null 省略：noul 为 `[]` 或 `[["<TRUE_DESCRIPTION>", "<FALSE_DESCRIPTION>"]]`，choice 为 `[[["<OPTION_ID>", "<DESCRIPTION>"]...]]`，score 为 `[["<LEVEL_0>", "<LEVEL_1>"...]]`。
 
@@ -1429,6 +1439,8 @@ Content 只写一项：field 1 文本 `[["<TEXT>"]]`，field 2 至 5 依次为�
 | 17 | `["models/<MODEL_ID>", [null,null,null,null,null,<THINKING_LEVEL>,1,<MAX_OUTPUT_TOKENS>]]`，历史中没有模型输出时配置索引 24 为 `[]`，设置视频任务时为 `[<TASK>]`（`1`–`5` 依次为 text_to_video、image_to_video、reference_to_video、edit、extend） |
 | 26 | `[[<STEP>...]]`，用户 step 为 `[[<CONTENT>...]]`，模型 step 为 `[null,[<CONTENT>...]]`；文本 content 为 `[[<TEXT>]]`，内联图片 content 为 `[null,[<MIME 枚举>,"<BASE64>"]]`，Drive 附件 content 为 `[null×8,["<DRIVE_FILE_ID>"]]` |
 | 53 | 输出格式 `[[[null,null,null,[null,null,null,<ASPECT>,[<SECONDS>],<RESOLUTION>]]]]`：宽高比 `1` 为 16:9、`2` 为 9:16，分辨率 `1`–`4` 为 360p、720p、1080p、4k，省略时取模型 `video_output_resolutions` 的第一项；任务为 `edit` 时 interaction 只到索引 26 |
+
+音乐模型（`lyria-4`）与官网音乐页相同：外层为 `[1, null, null, <INTERACTION>, "<WAA_PROOF>", 1]`，interaction 索引 13 的输出模态始终为 `[3]`，模型轮的音频在签名步骤 `[null,null,["<SIGNATURE>"]]` 之后以内联 content `[null,null,[<MIME 枚举>,"<BASE64>",null,null,null,null,"<MIME>"]]` 回放。
 
 图片模型的配置索引 12 为 `[<ASPECT>,<SIZE>,null,null,<TASK>]`：分辨率省略时取目录 field 91 的默认值，`auto` 时不发，放大任务为 `1`；指定背景时 interaction 索引 54 为 `[null,null,[null,null,null,null,null,<BACKGROUND>]]`（`1` auto、`2` transparent、`3` opaque），同时另有输出格式时并入索引 53 的列表。
 
@@ -1587,7 +1599,7 @@ JSON 根值包含 repeated `[serverAID,payload]` envelope：
 - 首次 backchannel 建立后的临时读取失败保留 SID、gsessionid 与已提交 AID 并重新连接；首次建立失败、协议终态、显式 close 或不可恢复错误进入关闭链
 - 会话状态为 `new -> handshaking -> ready -> reconnecting -> ready`，关闭路径依次进入 `closing -> closed`
 
-`tool_call` 事件携带单个函数调用；一条上游消息包含多个调用时按顺序发送多条事件。`tool_call_cancellation.tool_call_ids` 携带被取消的调用 ID。新的 `session_resumption.session_token` 原子替换上一枚 token；后续 setup 携带该 token 时绑定原账户恢复。
+`tool_call` 事件携带单个函数调用；一条上游消息包含多个调用时按顺序发送多条事件。`tool_call_cancellation.tool_call_ids` 携带被取消的调用 ID。新的 `session_resumption.session_token` 原子替换上一枚 token；后续 setup 携带该 token 时绑定原账户恢复；本服务没有签发或已过期的 token 以参数错误结束（标准 Live 关闭码 1007），原因为会话恢复句柄不存在或已过期。
 
 Live 纯文本与实时音乐使用模型 scope，Live 音频/图像和 Robotics 使用 `bidi-media:<modelID>` scope，经 Build 通道时 scope 前加 `build:`。上游 Code 7 通过 `error` 事件返回并结束当前连接，Code 13 以 HTTP 500 的 `error` 事件结束连接。
 
@@ -1707,6 +1719,78 @@ setup 与每个后续客户端 wire 都在发送前把 fresh WAA proof 写入外
 
 - 没有输入约 2 分钟后上游以 code 10 与 `Session closed due to client inactivity.` 结束会话
 - 实时翻译会话持续约 10 分钟时上游以 code 14 与 `The service is currently unavailable.` 结束会话
+
+### Interactions Live 会话
+
+目录带 Live 路由（能力 `live_route`）且 field 79 为流式 Interactions 路由的模型（如 `gemini-live-1`、全双工的 `gemini-live-duplex-1`）不列方法，官网 Live 页经 WebChannel `createInteractionBidiStream` 会话；服务为这类模型在目录中补上 `bidiGenerateContent`，Live 会话走同一条流。握手、前向合并发送与 backchannel 分帧与上一节相同，地址为 `https://webchannel-alkalimakersuite-pa.clients6.google.com/v1/createInteractionBidiStream`。
+
+客户端消息只有 setup 带 WAA proof：
+
+| 外层 field | 内容 |
+| ---: | --- |
+| 1 | setup `[model, systemInstruction?, voice?, tools?, thinkingLevel?]`：模型为 `models/<MODEL_ID>`；系统指令为纯文本；音色省略时取目录默认音色；工具为 Interactions Tool，函数声明 `[[name, description?, parametersValue?]]`，Google 搜索 `[null,null,null,null,null,[]]`；思考档位 minimal=`1`、low=`2`、medium=`3`、high=`4`，省略时取目录默认档位 |
+| 2 | 实时音频或图像 `[mime, base64]`，音频 MIME 为 `audio/pcm`（16 kHz） |
+| 3 | 实时文本 |
+| 4 | WAA proof，binding 为模型、系统指令与音色以单个空格连接 |
+| 5 | 函数响应 `[name, Struct, id]`，每条一个消息 |
+| 8 | 内容轮 `[[part, ...]]`，文本 part `[text]`，内联媒体 part `[null,[mime,base64]]` |
+
+官网默认设置的 `gemini-live-1` setup：
+
+```json
+[["models/gemini-live-1",null,"Fola",null,1],null,null,"<proof>"]
+```
+
+服务端业务消息每条只有一个字段，映射与官网前端把它转成 BidiGenerateContent 服务端消息的做法相同：
+
+| 字段 | 内容 | 映射 |
+| ---: | --- | --- |
+| 1 | `[interactionId]` | setup complete |
+| 2 | `["audio/pcm;rate=24000", base64]` | model turn 的 inlineData |
+| 3 | 转写 `[text, final, source, null, transcriptId]`，source `1` 为用户、`2` 为模型 | 模型转写为 output transcription；用户最终转写为 input transcription，非最终为 interim input transcription；同一来源换了 transcriptId 且前一段不以空白结尾、本段不以空白或标点开头时在本段前补一个空格 |
+| 4 | 思考文本 | `thought: true` 的文本 part |
+| 5 | 状态 `[[code, message?]]` | code 非 0 为错误，否则为 generation complete 与 turn complete |
+| 6 | 函数调用 `[name, Struct, id]` | tool call |
+| 7 | grounding metadata | grounding |
+
+- 上游在一轮回答结束时不发送状态消息：一轮从模型转写、思考文本或搜索来源开始，此后这三类消息与含非零样本的音频都算模型输出（全双工模型不说话时持续下发全零或低电平音频，它的音频不算）；没有等待中的函数调用时，模型输出停止 4 秒即发出 generation complete 与 turn complete，之后的模型输出属于新的一轮；上游发来状态消息时以它为准
+- 全双工模型（目录能力码 `99`）的 `clientContent` 与官网一样逐个 part 发送实时输入：媒体为 field 2，文本为 field 3
+
+setup 只有上表五个字段，标准 Live、`/v1/live` 与 Live Interactions 三个入口的其余字段按下表处理：
+
+| 字段 | 处理 |
+| --- | --- |
+| 模型、系统指令、音色、思考档位、函数声明、Google 搜索 | 照发 |
+| 实时音频、图像、文本，`clientContent` 的 user 轮，函数响应 | 照发 |
+| 创建时 `input`（`input_mode: "silent"`） | 写进系统指令 |
+| `contextUpdate`、`interaction.update` | 重建会话 |
+| `sessionResumption.handle`，重新连接同一 Live Interactions 会话 | 重建会话 |
+| 手动语音检测与 `activityStart`、`activityEnd` | 服务转发 |
+| `activityHandling: NO_INTERRUPTION` | 服务暂存音频 |
+| `audioStreamEnd` | 补发 2 秒静音 |
+| `clientContent` 的 `turnComplete: false` 批次 | 服务攒到 `true` 时一起发送 |
+| `input.audio.stop` | 不发送 |
+| `proactiveAudio: true`、默认的 `turnCoverage` 与 `activityHandling` | 接受 |
+| `contextWindowCompression`、`sessionResumption` 空对象 | 接受，不发送 |
+| 采样与输出参数（`temperature`、`topP`、`seed`、`maxOutputTokens` 等） | 接受，不发送 |
+| `speechConfig.languageCode`、`speech_config.language` | 接受，不发送，记日志 |
+| 转写的 `languageCodes`、`customVocabulary` 及同义字段 | 接受，不发送，记日志 |
+| 自动语音检测的灵敏度、`prefixPaddingMs`、`silenceDurationMs` | 接受，不发送，记日志 |
+| `mediaResolution` | 接受，不发送，记日志 |
+| 手动语音检测同时带检测参数 | 参数错误 |
+| 全双工模型的语音检测设置与 `activityHandling` | 参数错误 |
+| `TEXT` 输出、`enableAffectiveDialog`、翻译、非默认 `turnCoverage` | 参数错误 |
+| 转写的模式、说话人标注、时间戳 | 参数错误 |
+| `proactiveVideo`、`replicatedVoiceConfig` | 参数错误 |
+| 代码执行、网址上下文、地图等其他工具 | 参数错误 |
+
+- 写进系统指令：已有对话追加在客户端系统指令之后，以 `Earlier conversation in this session, provided as context only; do not reply to it:` 引出，每轮一行 `User: …` 或 `Model: …`
+- 重建会话：以更新后的系统指令与工具和此前的对话打开新的上游会话，新会话就绪后关闭原会话，客户端连接与事件流不中断。对话取自双方的最终转写与文本输入，每轮结束时保存；标准 Live 请求了 `sessionResumption` 时，每轮结束发出 `sessionResumptionUpdate`，`newHandle` 为这份对话的 ID，24 小时内可用于恢复
+- 服务转发：手动语音检测下只发送 `activityStart` 与 `activityEnd` 之间的音频，`activityEnd` 后补发 2 秒 16 kHz 静音，由上游语音检测结束本轮
+- 服务暂存音频：模型回答期间的用户音频不发给上游，回答结束时按顺序补发
+- `audioStreamEnd` 补发的静音让上游语音检测处理已发送的音频
+- 记日志：建连时服务日志写一行“Live 会话的这些设置在 AI Studio 网页通道上没有生效”，列出这些字段
+- 参数错误写明字段与原因
 
 ## 7. 公开端点、状态映射与实现
 
@@ -1931,7 +2015,7 @@ GET/DELETE /v1beta/files/{file}
 | `AdminLog` | `time`、`level`、`source`、`message`、`event`；带字段的事件携带 `fields`，分阶段运行事件携带 `stage`；请求事件携带 `request`，包含 `id`、`state`、HTTP `status`、`model`、`duration_ms`、`tool_calls`、`usage` 与诊断字段，字段口径见 [logging.md](logging.md) |
 | `AdminEvent` | `type`、`data` |
 | `UsageLatency` | `avg_ms`、`p50_ms`、`p95_ms`、`p99_ms` |
-| `UsageStats` | `requests`、`succeeded`、`failed`、`canceled`、`rate_limited`、`input_tokens`、`cached_tokens`、`reasoning_tokens`、`reply_tokens`、`total_tokens`、`duration`、`first_event`、`queue_avg_ms`、可选 `last_at` |
+| `UsageStats` | `requests`、`succeeded`、`failed`、`canceled`、`rate_limited`、`input_tokens`、`cached_tokens`、`reasoning_tokens`、`reply_tokens`、`total_tokens`、`duration`、`first_event`、`queue_avg_ms`、可选 `last_at`、`searches` |
 | `UsageReport` | `from`、`to`、`bucket_seconds`、`generated_at`、可选 `latest_at`、`totals`、`previous`、`recent`、`cost`、`previous_cost`、`unpriced_models`、`buckets`、`stack_by`、`series`、`groups`、`options` |
 | `UsagePair` | `account`、`model` 与 `UsageStats` 的字段 |
 | `UsageRecord` | `id`、`time`、`protocol`、`path`、`model`、`account`、`channel`、`status`、`state`、`duration_ms`、`first_event_ms`、`queue_ms`、`proof_ms`、`proof_phases`（`lock_ms`、`interaction_ms`、`refresh_ms`、`compute_ms`、可选 `settings_skipped`：空闲时间不够而没有做的界面操作步数）、`input_tokens`、`cached_tokens`、`reasoning_tokens`、`reply_tokens`、`total_tokens`、`tool_calls`、`error`、`attempts`、`has_body` |
@@ -1977,9 +2061,9 @@ GET/DELETE /v1beta/files/{file}
 
 - `buckets` 从包含 `from` 的对齐分桶开始，空分桶补零
 - `previous` 是紧邻 `from` 之前的等长周期；`recent` 统计最近 5 分钟
-- `succeeded` 包含 `completed`、`tool_calls`、`limited` 与 `blocked`；`rate_limited` 是 HTTP 429 的失败数
+- `succeeded` 包含 `completed`、`tool_calls`、`limited` 与 `blocked`；`rate_limited` 是 HTTP 429 的失败数；`searches` 是上游响应带有 Google 搜索依据的请求数
 - `duration` 与 `first_event` 只统计成功请求，分位数相对误差约 0.5%
-- `groups` 按 `model`、`account`、`channel`、`protocol`、`state`、`api_key` 与 HTTP 状态码 `status` 列出全部取值；`series` 取请求数前 8 的取值，其余合并为 `other: true` 的一组
+- `groups` 按 `model`、`account`、`channel`、`protocol`、`state`、`api_key` 与 HTTP 状态码 `status` 列出全部取值；`model` 与 `account` 的每一项另有 `upstream`（`calls`、`succeeded`、`failed`、`canceled`），按每次实际发往上游的生成调用统计，换号前失败与对冲落败的调用记在各自所用的账户下，只有这类调用的账户也列出，其请求数为 0；`series` 取请求数前 8 的取值，其余合并为 `other: true` 的一组
 - `options` 列出范围内出现过的维度取值，不受筛选影响
 - `latest_at` 是账本中最新一条记录的完成时间
 
@@ -2617,8 +2701,9 @@ input item 字段为 `type`、`id`、`role`、`content`、`call_id`、`name`、`
 | `input_text`、`output_text` | `text` |
 | `input_image` | `image_url` string 或 `{url}`；也可只给 `file_id` |
 | `input_file` | `file_id`、`file_url`，或 `filename` + `file_data`，`filename` 为附件给模型的名称 |
-| `input_audio` | `input_audio:{data,format}` |
+| `input_audio` | `input_audio:{data,format}`；或 `audio_url`（base64 data URL 或 http(s) 链接）、`file_id` 加可选的 `format:{type,sample_rate}`，链接下载时以 `format` 推出 MIME，`audio/pcm` 按 `sample_rate` 作为单声道 16 位 PCM，省略 `sample_rate` 时返回 400 |
 | `input_video` | `video_url` string 或 `{url}`；也可只给 `file_id` |
+| `input_video_reference` | `execution` 为 `server` 时的 `file_id`，作为视频文件；`execution` 为 `client` 时为文本 `[video video_id="<video_id>"]`，由客户端执行的 `video_read` 读取 |
 | `refusal` | `refusal`，作为所在消息的文本 |
 
 Responses 的图片、视频与文件 Part 复用上述 data URL、file ID 与 YouTube 规则。
@@ -2637,7 +2722,7 @@ Responses 的图片、视频与文件 Part 复用上述 data URL、file ID 与 Y
 | `reasoning` | `encrypted_content` 作为随后函数调用的签名，没有 `encrypted_content` 的 reasoning 项不改变待用的签名 |
 | `computer_call` | `computer` 函数调用，参数为 `action`，或 `{"actions":[...]}` |
 | `tool_search_call`、`tool_search_output`（`execution` 为 `client`） | `tool_search` 函数的调用与按 `call_id` 关联的结果，结果为 `{"status","tools":[<工具名>]}`；`tool_search_output.tools` 中的工具并入请求的工具列表，与已有工具同名时只声明一次，同名命名空间合并成员，结果中的命名空间列出 `<命名空间>.<成员>` |
-| `web_search_call`、`code_interpreter_call`、`file_search_call`、`mcp_call`、`mcp_list_tools`、`mcp_approval_request`、服务端执行的 `tool_search_call` 与 `tool_search_output`、`program`、`program_output` | assistant 文本摘要 `<type> <JSON>`；输入含 `mcp_approval_response` 时 `mcp_approval_request` 为 `mcp__<server_label>__<name>` 函数调用，带 `approval_request_id` 的 `mcp_call` 并入对应函数结果 |
+| `web_search_call`、`code_interpreter_call`、`file_search_call`、`mcp_call`、`mcp_list_tools`、`mcp_approval_request`、服务端执行的 `tool_search_call` 与 `tool_search_output`、`program`、`program_output`、`clock_call`、`clock_call_output`、`current_time_reminder`、`reasoning_deadline`、服务端执行的 `video_metadata_call`、`video_metadata_call_output`、`video_read_call`、`video_read_call_output` | assistant 文本摘要 `<type> <JSON>`；`video_read_call_output` 的 `output` 中的帧图片与音频按顺序作为媒体附在摘要后；输入含 `mcp_approval_response` 时 `mcp_approval_request` 为 `mcp__<server_label>__<name>` 函数调用，带 `approval_request_id` 的 `mcp_call` 并入对应函数结果 |
 | `additional_tools` | `tools` 并入请求的工具列表 |
 | `configuration_update` | 最后一个带 `reasoning.effort` 的项覆盖请求的推理强度 |
 | `image_generation_call` | assistant 文本摘要与 `result` 图片 |
@@ -2667,7 +2752,8 @@ Responses tool 字段：
 | `computer_use_preview`、`computer` | 名为 `computer` 的函数；`computer_use_preview` 的 `display_width`、`display_height` 与 `environment` 写入描述，参数为单个 `action`，`computer` 的参数为 `actions` 列表 |
 | `mcp` | 上游 MCP 服务器：`server_label`、`server_url`、`authorization`、`headers`、`allowed_tools`（数组或 `tool_names`），`server_description` 写入系统指令 |
 | `tool_search`（`execution:"client"`） | 名为 `tool_search` 的函数，说明与参数取声明中的 `description` 与 `parameters`，没有时参数为 `query` 与 `limit` |
-| `file_search`、服务端执行的 `tool_search`、`programmatic_tool_calling` | 接受但不声明 |
+| `file_search`、服务端执行的 `tool_search`、`programmatic_tool_calling`、`clock`、服务端执行的 `video_read` | 接受但不声明 |
+| 客户端执行的 `video_read` | 函数 `video_metadata`（参数 `video_id`）与 `video_read`（参数 `video_id`、`start_seconds`、`end_seconds`、`modalities`、`frames`）；调用输出为 `execution:"client"` 的 `video_metadata_call` 与 `video_read_call`，回传的这两种调用为函数调用，`video_metadata_call_output` 与 `video_read_call_output` 为函数结果，读取结果的帧图片与音频按顺序作为媒体附在结果后 |
 
 - web search 工具的 `search_context_size`、`user_location` 与 `filters.allowed_domains` 写入搜索指令，域名限制使用 `site:` 查询；上游 grounding query 与 sources 原样返回
 - `search_content_types` 只含 `image` 时只开启图片搜索，同时含 `text` 时同时开启网页搜索；图片搜索调用同样输出为 `web_search_call`（上游未返回查询词时 `action` 为 `{"type":"search"}`）
@@ -2681,6 +2767,7 @@ Responses tool 字段：
   - `additional_tools` 输入项中的 `mcp` 工具与 `tools` 中的相同
   - `connector_id` 返回 400
   - `allowed_tools.read_only:true` 时服务经出口代理以 `server_url` 与请求头读取该服务器的 `tools/list`，只允许 `annotations.readOnlyHint` 为 true 的工具；同时给出 `tool_names` 时取交集；没有允许的工具时跳过该服务器；`tools/list` 失败返回 400 并说明原因
+- `allowed_tools` 引用客户端执行的 `video_read` 时允许 `video_metadata` 与 `video_read` 两个函数；mode 为 `required` 而限定后没有函数、Google 工具与 MCP 服务器时（如只列出 `clock`）按 `auto` 发送
 - namespace 的 `description` 写在其中各函数描述之前
 - `code_interpreter.container` 为容器 ID 字符串时忽略；为对象时其 `file_ids` 作为文件引用附到最后一个 user 轮，没有 user 轮时作为新的 user 轮
 
@@ -3113,9 +3200,9 @@ delta 联合类型为 `text_delta{text}`、`citations_delta{citation}`、`thinki
 - MCP 调用输出为 `{type:"mcp_server_tool_call",id,name,server_name,arguments}`，结果为 `{type:"mcp_server_tool_result",call_id,result}`，`result` 为 MCP 内容项数组 `[{type:"text",text}|{type:"image"|"audio",data,mime_type}]`
 - interaction 默认保存；`previous_interaction_id` 重建前序内容，指向同一 agent 的后台任务时改为以上游 interaction 续接（见[后台 Interaction 任务](#后台-interaction-任务)），`store:false` 仅返回本次响应，不能检索或续接；interaction 与 Responses 响应共用最多 256 个保存节点，超出时淘汰最早的节点，服务重启后保留
 
-音频 `mime_type` 为 `audio/wav`、`audio/l16`、`audio/mp3`、`audio/ogg_opus`、`audio/alaw` 或 `audio/mulaw`，非流式默认 `audio/wav`，流式默认 `audio/l16`。输出内容的 `mime_type` 依次为 `audio/wav`、`audio/l16`、`audio/mp3`、`audio/ogg`、`audio/alaw`、`audio/mulaw`，`sample_rate` 与 `channels` 为实际值。
+音频 `mime_type` 为 `audio/wav`、`audio/l16`、`audio/mp3`、`audio/ogg_opus`、`audio/alaw` 或 `audio/mulaw`，非流式默认 `audio/wav`，流式默认 `audio/l16`；上游返回 MP3（Lyria）且请求没有指定 `mime_type` 时与官方音乐文档一样原样返回 `audio/mpeg`，不带 `sample_rate` 与 `channels`。输出内容的 `mime_type` 依次为 `audio/wav`、`audio/l16`、`audio/mp3`、`audio/ogg`、`audio/alaw`、`audio/mulaw`，`sample_rate` 与 `channels` 为实际值。
 
-- TTS 上游为 24 kHz、16-bit 小端、单声道 PCM，Lyria 等返回的 MP3 先解码为 PCM；请求 `audio/mp3` 且未改采样率、未指定 `bit_rate` 时原样返回上游 MP3
+- TTS 上游为 24 kHz、16-bit 小端、单声道 PCM，Lyria 返回 48 kHz 立体声 MP3，指定其他格式时先解码为 PCM；请求 `audio/mp3` 且未改采样率、未指定 `bit_rate` 时原样返回上游 MP3
 - `sample_rate` 省略时使用上游采样率，指定时重采样；MP3 取 32、44.1、48 kHz，Ogg Opus 取 8、12、16、24、48 kHz，均为不低于目标采样率的最小值，超出时取最高值
 - `bit_rate` 以 bit/s 计，用于 MP3（CBR 32000–320000 取最接近值，默认 192000）与 Opus
 - 上游为 PCM 且不重采样时，`audio/l16`、`audio/alaw`、`audio/mulaw` 逐块输出，其余情况在音频汇总完成后发送一个完整块
@@ -3504,6 +3591,10 @@ CachedContent 为 `{name:"cachedContents/<id>",model,displayName?,createTime,upd
 - filename 与非空 file 必需；`purpose` 省略或为空时为 `user_data`
 - `expires_after[anchor]` 只接受 `created_at`，`expires_after[seconds]` 为 3600–2592000 的整数，文件在上传后经过该秒数到期；两个字段无效时返回 400 `invalid_request_error`，文件不保存
 - 省略 `expires_after` 时 `purpose` 为 `batch` 的文件 30 天后到期，其余文件长期保留；到期的文件由到期资源回收删除（见“账户持久状态”节）
+- 扩展字段 `share` 为 `true` 或 `false`，指定这个文件是否分享；省略时按设置 `FILE_SHARING_UPLOADS`。`/upload/v1beta/files` 以查询参数 `share` 指定（可续传上传写在开始请求上）
+- 分享时，服务在 Drive 上传完成后以 Drive API `POST /drive/v3/files/{id}/permissions`（`{"role":"reader","type":"anyone"}`）把文件设为知道链接的任何人可查看，再登记文件；分享失败时删除已上传的文件并返回 Drive 的错误；`FILE_SHARING=false` 时 `share=true` 返回 400，`/upload/v1beta/files` 在开始上传之前返回
+- 分享过的文件在 OpenAI 与 Anthropic 文件对象中带扩展字段 `drive_link`，Gemini File 资源带 `driveLink`，值为 `https://drive.google.com/file/d/<Drive 文件 ID>/preview`
+- 自动选号的上传跳过已知没有 Drive 授权或 Drive 空间已满的账户，已授权 Drive 的账户在前；账户在读取文件内容之前因缺少 Drive 授权或空间已满被拒时记下这一状态并换下一个账户
 
 MIME 识别：Content-Type 为空、无效、不含子类型或为 `application/octet-stream` 时，优先按图片魔数与文件前缀检测不带参数的 MIME，Ogg 前缀记为 `audio/ogg`，WAV 前缀记为 `audio/wav`；前缀无法识别时依次按 FLAC 头、MPEG 音频帧头与扩展名（图片扩展名与音频扩展名 `aac`、`aif`、`aiff`、`flac`、`l16`、`m4a`、`mp3`、`mp4`、`mpeg`、`mpg`、`mpga`、`oga`、`ogg`、`opus`、`pcm`、`wav`、`webm`，其余扩展名查系统 MIME 表）确定。
 
@@ -3573,7 +3664,7 @@ File 为 `{name:"files/<id>",displayName,mimeType,sizeBytes,createTime,updateTim
 | 字段 | 取值与处理 |
 | --- | --- |
 | `file` | 必需非空；`audio/*`、`video/mp4`、`video/webm`；最大 512 MiB；分段 Content-Type 按 `POST /v1/files` 的规则识别；`video/webm` 改以 `audio/webm` 发送上游 |
-| `model` | 默认 `gemini-transcribe-1`；接受可选 `models/` 前缀 |
+| `model` | 默认为目录中第一个以 `generateContent` 转录的模型；接受可选 `models/` 前缀 |
 | `response_format` | `json`、`text`、`srt`、`verbose_json`、`vtt`、`diarized_json`；默认 `json` |
 | `language`、`languages[]` | 语言码（可重复文本字段或 JSON string array）；`detect` 与 `auto` 过滤为空自动检测 |
 | `temperature` | `0..2` |
@@ -3584,7 +3675,7 @@ File 为 `{name:"files/<id>",displayName,mimeType,sizeBytes,createTime,updateTim
 | `stream` | `true` 时以 SSE 返回 |
 | `prompt`、`chunking_strategy` | 当前 wire 无对应字段，接受并忽略 |
 
-`smart_transcription=true` 与显式 true 的 word timestamps 或 speaker labels 互斥，冲突组合返回 `400 invalid_request`。默认转录模型为 `gemini-transcribe-1`。每次账户尝试优先上传为临时 Drive file，生成结束、失败或取消后在同账户删除；临时文件的绑定不带 purpose，不出现在文件接口中，带自上传起 48 小时的 `expires_at`，服务在请求进行中退出时由到期资源回收删除。账户缺少 Google Drive 授权或 Drive 空间已满时与内联媒体路径一致：仍有其他可换账户且文件超过 8 MiB 时换号重试，否则 200 MiB 以内在当前账户直接以 `inlineData` 发送，超过 200 MiB 返回需要 Drive 的错误。多说话人相邻转录分段拼接按官网规则补空格。
+`smart_transcription=true` 与显式 true 的 word timestamps 或 speaker labels 互斥，冲突组合返回 `400 invalid_request`。每次账户尝试优先上传为临时 Drive file，生成结束、失败或取消后在同账户删除；临时文件的绑定不带 purpose，不出现在文件接口中，带自上传起 48 小时的 `expires_at`，服务在请求进行中退出时由到期资源回收删除。账户缺少 Google Drive 授权或 Drive 空间已满时与内联媒体路径一致：200 MiB 以内在当前账户直接以 `inlineData` 发送；超过 200 MiB 的文件只调度到 Drive 可用的账户，没有这样的账户时返回需要 Drive 的错误。多说话人相邻转录分段拼接按官网规则补空格。
 
 各 `response_format` 的输出：
 
@@ -3620,8 +3711,8 @@ File 为 `{name:"files/<id>",displayName,mimeType,sizeBytes,createTime,updateTim
 
 | `model` | 转录模型 | 翻译模型 |
 | --- | --- | --- |
-| 省略或转录模型 | `model`（默认 `gemini-transcribe-1`） | `gemini-flash-latest` |
-| 其他模型 | `gemini-transcribe-1` | `model` |
+| 省略或转录模型 | `model`（省略时为默认转录模型） | `gemini-flash-latest` |
+| 其他模型 | 默认转录模型 | `model` |
 
 - `srt`、`vtt` 与 `verbose_json` 请求词级时间戳并逐段翻译，保留每段起止时间；`json` 与 `text` 整段翻译
 - 翻译请求用 JSON Schema 要求输出与分段数相同的字符串数组；`prompt` 作为译文的上下文与风格说明，`temperature` 作用于翻译
@@ -3729,17 +3820,61 @@ Gemini `POST /v1beta/models/{model}:predict` 以 Imagen 模型生成图片，`{m
 | 字段 | 取值与处理 |
 | --- | --- |
 | `model` | 模型 ID，可带 `models/` 前缀 |
-| `input` | 字符串、单个内容块或内容块数组；内容块为 Interactions 的 `text`、`image`、`audio`、`video` 与 `document`，媒体以 `data` 或 `uri` 给出并带 `mime_type`，`image` 与 `video` 可带 `resolution` |
+| `input` | 字符串、单个内容块或内容块数组，内容块的处理见下表 |
 | `questions` | 问题 ID 到问题的映射，按 ID 排序发送 |
 | `type` | `noul`、`choice` 或 `score` |
 | `instructions` | 字符串、`text` 内容块或其数组 |
 | `criteria` | noul 为可选的 `true_description` 与 `false_description`；choice 为选项 ID 到说明，按 ID 排序发送；score 为从低到高的等级说明 |
 
-- 本服务 Files API 的文件下载后以内联数据发送，HTTPS 链接原样发送
+| 内容块与字段 | 处理 |
+| --- | --- |
+| `text` | 照发 |
+| 媒体 `data` | 照发 |
+| HTTPS `uri` | 照发 |
+| 本服务 Files API 的 `uri` | 下载后内联发送 |
+| YouTube `uri` | 照发 |
+| `audio/webm` | 以 Opus 枚举发送 |
+| `resolution` | 照发 |
+| 视频与文档的 `ultra_high` | 上游返回 400 |
+| `processing` | 不发送 |
+| `function_call`、`function_result` | 写成 JSON 文本 |
+| `thought` | 不发送 |
+
+- 官方文档列出的媒体 MIME 之外的类型返回 400
+- Decision 模型只有 `createDecision` 方法，`generateContent`、`countTokens`、Chat 与 Interactions 请求返回官方原文的 404
 - 回答按问题 ID 返回，字段依次为 `type`、`noul`/`choice`/`score`、`legend`、`probabilities` 与 `confidence`；choice 的 `probabilities` 按概率从高到低，score 的 `probabilities` 与 `legend` 按等级序号
 - `usage` 为 `total_input_tokens`、`input_tokens_by_modality`、`total_output_tokens`（始终为 0）与 `total_tokens`
 - 输入被上游拦截时与官方一样返回 400，错误体为 `{"error":{"code":"<类别>","message":"<上游说明>"}}`，类别为 `safety`、`prohibited_content`、`blocklist`、`image_safety`，其余原因为 `content_blocked`
 - 其他上游错误按 Gemini 错误体返回
+
+### Lyria 4
+
+`lyria-4` 经 `CreateInteractionStream` 生成音乐，各入口的字段处理：
+
+| 入口与字段 | 处理 |
+| --- | --- |
+| 文本提示词 | 照发 |
+| 音频参考 | 上传 Drive 后引用 |
+| 图片输入 | 上游返回 400 |
+| 系统指令 | 写在首个用户轮开头 |
+| 输出模态含 `TEXT` | 只发 `AUDIO` |
+| `seed` | 照发 |
+| 温度、topP、输出上限 | 不发送 |
+| 思考设置与工具 | 不发送 |
+| 模型轮的音频与思考签名 | 签名步骤加内联音频 |
+| `countTokens` | 照发 |
+| Gemini 输出 | 文本加 MP3 |
+| Gemini `responseFormat.audio` | 转码 |
+| Interactions 省略 `response_format` | MP3 原样返回 |
+| Interactions `response_format` 音频 | 转码 |
+| Interactions `previous_interaction_id` | 重建前序内容 |
+| Chat、Anthropic 输出 | 正文加媒体链接 |
+| Chat `audio.format` | 转码为 `message.audio` |
+| Responses 输出 | `output_text` 中的媒体链接 |
+| `/v1/audio/speech` | 按 `response_format` 编码 |
+
+- 系统指令包括 Gemini `systemInstruction`、Interactions `system_instruction`、Chat 与 Anthropic 的 system、Responses `instructions`；上游对 interaction 索引 6 返回 `Developer instruction is not enabled for this model`
+- 流式请求在音频生成完后一次输出音频
 
 ### Video
 
@@ -3879,12 +4014,13 @@ duration、aspect ratio 与 resolution 的取值：
 
 任务生成失败时 operation 带 `error:{code,message,status}`，`code` 为 `google.rpc.Code` 数值，例如 `RESOURCE_EXHAUSTED` 为 8；服务重启前没有生成完成的任务带 `error:{"code":5,"message":"服务重启前任务没有生成完成","status":"NOT_FOUND"}`；查询任务状态失败时返回该错误。
 
-两个入口按模型 ID 或目录别名找到能输出视频的模型（`generateContent` 模型列出 `video_output_resolutions`，如 `gemini-omni-1.1-flash`），在可调用该模型的账户上创建 `omni-` 开头的任务 ID 并立即返回，服务在后台按 [Omni Interaction](#omni-interaction) 生成；模型不输出视频时返回 404：
+两个入口按模型 ID 或目录别名找到能输出视频的模型（`generateContent` 模型列出 `video_output_resolutions`，如 `gemini-omni-1.1-flash`），在可调用该模型且 Drive 可用的账户上创建 `omni-` 开头的任务 ID 并立即返回，服务在后台按 [Omni Interaction](#omni-interaction) 生成；模型不输出视频时返回 404：
 
 - 宽高比与分辨率换成模型选项中最接近的取值，时长换成 `video_duration_range` 范围内的秒数
 - 按输入核对模型目录的 `video_tasks`：有参考图时为 `reference_to_video`，只有起始图时为 `image_to_video`，没有图片时为 `text_to_video`，目录没有列出该任务时返回 400；请求带参考图或起始图任务，文字生成视频以及提示词为空、只有图片时与官网一样不带任务；图片在提示词之前，提示词为空时内容只有图片；反向提示词以 `\n\nNegative prompt: <文本>` 附加在提示词末尾；尾帧返回 400
 - 内联图片与其他账户的文件引用上传到生成账户的 Drive，文件名为 `<任务 ID>-image-<序号>`，purpose 为 `assistants`，带自上传起 48 小时的 `expires_at`，生成结束后删除，服务在生成进行中退出时由到期资源回收删除；生成账户自己的文件引用直接使用
 - 生成的 MP4 上传到创建账户的 Drive，以官网视频页的文件名绑定为任务结果，查询、下载、列出与删除见上文
+- 扩展参数 `share` 为 `true` 或 `false`，指定结果视频是否分享，省略时按设置 `FILE_SHARING_VIDEOS`；OpenAI 写在请求 JSON 或表单字段中，Gemini 以 `predictLongRunning` 的查询参数 `share` 指定；`FILE_SHARING=false` 时 `share=true` 返回 400。分享的结果视频在上传后以与上传文件相同的 Drive 权限设为知道链接的任何人可查看，分享失败时删除该 MP4，任务以 Drive 的错误结束；完成后 OpenAI 视频对象带扩展字段 `drive_link`，Gemini operation 的 `generatedSamples[].video` 带 `driveLink`
 - 请求没有指定账户时，生成账户在冷却中或上游返回 401、403、429 与 5xx 时换另一个能运行该模型的账户重新生成，图片输入重新上传到该账户，任务与结果仍属于创建账户；指定账户时以该错误结束
 - 生成失败时 Gemini operation 为 `done` 并带 `error:{code,message,status}`，OpenAI 对象 status 为 `failed` 并带 `error:{"code":"video_generation_failed","message"}`
 - 服务重启时尚未完成的任务为已结束且没有结果，说明为 `服务重启前任务没有生成完成`
@@ -3921,7 +4057,8 @@ duration、aspect ratio 与 resolution 的取值：
 | `inputAudioTranscription` | 输入转写；`sourceText`、`wordTimestamp`、`diarization`、`languageCodes`、`customVocabulary` 与 `mode: SMART` 对应 `transcription` |
 | `outputAudioTranscription` | 请求输出转写事件 |
 
-- AI Studio 的 Live 不提供的 `speechConfig.voiceConfig.replicatedVoiceConfig` 以参数错误结束连接，原因为 `AI Studio Live does not provide speechConfig.voiceConfig.replicatedVoiceConfig`；`realtimeInput.activityStart` 与 `activityEnd` 透传为上游活动起止帧
+- AI Studio 的 Live 不提供的 `speechConfig.voiceConfig.replicatedVoiceConfig` 以参数错误结束连接，原因为 `speechConfig.voiceConfig.replicatedVoiceConfig is unsupported (presets only)`；`realtimeInput.activityStart` 与 `activityEnd` 透传为上游活动起止帧
+- `gemini-live-1` 等走 `createInteractionBidiStream` 的模型按“Interactions Live 会话”节的字段表换成上游消息，表中参数错误的字段以参数错误结束连接
 - 实时转录模型省略 `responseModalities` 时默认使用 `TEXT`，省略 `inputAudioTranscription` 时仍输出 `inputTranscription` 与 `interimInputTranscription`；`mediaResolution` 忽略，`sessionResumption` 与 `contextWindowCompression` 透传上游
 - `systemInstruction` 只取文本 part，`clientContent.turns` 只取文本与 `inlineData` part，含其他 part 时以参数错误结束连接；`tools` 中 `functionDeclarations` 与 `googleSearch` 之外的工具同样以参数错误结束连接
 - 服务端消息按 Gemini 官方字段顺序编码：
@@ -3939,6 +4076,37 @@ duration、aspect ratio 与 resolution 的取值：
 | 请求无效，含模型不支持的设置（HTTP 400 类） | 1007 |
 | 认证、权限，模型不存在或没有 `bidiGenerateContent` 方法（HTTP 401、403、404 类） | 1008 |
 | 其他错误 | 1011 |
+
+### Live Interactions
+
+`gemini-live-1`、`gemini-live-duplex-1` 等走 `createInteractionBidiStream` 的模型另有 Gemini API 的 Live Interactions 入口，`/v1` 与 `/v1beta` 都可用：
+
+| 端点 | 内容 |
+| --- | --- |
+| `POST /v1beta/interactions` | 模型为这类模型时保存会话配置并返回 `{id, object, model, status, created}`，连接 WebSocket 时才打开上游会话；须 `store: false` |
+| `POST /v1beta/interactions/{id}/auth_tokens` | 签发绑定该会话的临时令牌 `auth_tokens/<64 位十六进制>`，`expire_time` 缺省为 30 分钟、最长 20 小时；返回 `{auth_token, expires_at}` |
+| `DELETE /v1beta/interactions/{id}/auth_tokens/{token}` | 撤销令牌 |
+| `GET /v1beta/interactions/live` | WebSocket；以 API key 或 `auth_token` 查询参数鉴权，令牌只能连接它绑定的会话 |
+| `POST /v1beta/interactions/{id}:webrtc` | 501：上游是网页的 WebChannel，没有 RTP 媒体通道 |
+
+会话配置取 `model`、`system_instruction`、`tools`（`function` 与 `google_search`）、`input`（`input_mode: "silent"`，文本）与 `generation_config` 的 `thinking_level`、`speech_config`（对象、一项数组或 `speakers` 的 `voice` 与 `language`）、`audio_config`（`input_stream` 为 `audio/pcm;rate=<N>`，缺省 16 kHz，其他采样率重采样到 16 kHz；`vad_mode`；`activity_handling`）、`proactivity_config`、`transcription_config`、`tool_choice`（`"auto"`；`"none"` 时不声明工具）与采样参数，按“Interactions Live 会话”节的字段表换成 setup；`previous_interaction_id`、`store` 不为 `false`、`video_config`、`image_config` 与该表中参数错误的字段返回参数错误。
+
+WebSocket 首个客户端事件为 `interaction.connect`（`id`）或 `interaction.create`（会话配置同上）。客户端事件：
+
+| 事件 | 会话消息 |
+| --- | --- |
+| `input` | `content` 的文本与内联媒体合成一个 user 轮 |
+| `input.audio.append` | 实时音频 |
+| `input.video.append` | 实时图像，PNG 与 WebP 转成 JPEG |
+| `input.audio.stop` | 不发送 |
+| `input.audio.activity_start`、`input.audio.activity_end` | `vad_mode: "manual"` 的服务转发；自动语音检测时以 `error` 事件结束连接 |
+| `function_result` | 函数响应，`is_error` 为真时响应为 `{"error": result}` |
+| `interaction.update` | 以 `system_instruction`、`tools` 重建会话；以 `auth_token` 连接时返回 `PERMISSION_DENIED` 的 `error` 事件，连接保持 |
+| `interaction.complete`、`interaction.cancel`、`interaction.disconnect` | 结束上游会话，前两者先发送 `interaction.completed`、`interaction.cancelled` |
+
+断开后重新连接同一会话时，此前的对话按“Interactions Live 会话”节的重建会话写进新会话。
+
+服务端事件：setup complete 为 `interaction.connected`（`interaction.create` 时为带会话对象的 `interaction.created`）；音频为 `output.audio.start`（`mime_type`、`stream_id`）、`output.audio.append`（`data`）与 `output.audio.stop`；转写按片段 ID 为 `output.transcript.start`（`transcript_id`、`source` 为 `user` 或 `model`）、`output.transcript.delta`（`text`、`transcription_type` 为 `final` 或 `interim`）与 `output.transcript.stop`（同一来源换片段、一轮结束或会话结束时）；函数调用为 `function_call`（`call_id`、`name`、`arguments`）；一轮结束（“Interactions Live 会话”节的 turn complete）时先发 `output.audio.stop` 与 `output.transcript.stop`，再发 `interaction.status_update`（`status: "idle"`）；错误为 `error`（`error.code`、`error.message`）后按标准 Live 端点的关闭码关闭连接。
 
 ### Live 与 Robotics 公开帧
 
@@ -4023,7 +4191,7 @@ setup 之后的客户端对象统一字段为 `type`、可选 `text`、`mime_typ
 - `audio` 与 `image` 省略 `mime_type` 时分别使用 `audio/pcm` 与 `image/jpeg`
 - `music_config` 的键可用 snake_case 或 camelCase
 - 实时音乐会话只接受 `music_prompts`、`music_config`、`playback` 与 `close`，Live 与 Robotics 会话不接受这三种帧
-- `context_update` 在会话进行中更新系统指令与工具：缺省的字段不更新，`tools` 与 `google_search` 整体替换工具，`tools` 为空数组且 `google_search` 为假时清空工具；系统指令与工具的更新分别要求模型目录带有能力码 100 与 101
+- `context_update` 在会话进行中更新系统指令与工具：缺省的字段不更新，`tools` 与 `google_search` 整体替换工具，`tools` 为空数组且 `google_search` 为假时清空工具；系统指令与工具的更新分别要求模型目录带有能力码 100 与 101；走 `createInteractionBidiStream` 的模型按“Interactions Live 会话”节重建会话
 - `tool_response` 批量发送函数结果，保留调用的 `id` 与 `name`
 - setup 的函数声明可带 `behavior`：`NON_BLOCKING` 的函数在模型继续对话时异步执行；对它的调用回复 `will_continue: true` 的中间结果后，同一调用还能继续回复，最后一次回复省略 `will_continue`
 

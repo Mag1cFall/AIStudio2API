@@ -59,8 +59,6 @@ func openBrowser(url string) error {
 	if err := command.Start(); err != nil {
 		return fmt.Errorf("打开管理界面: %w", err)
 	}
-	if err := command.Process.Release(); err != nil {
-		return fmt.Errorf("释放管理界面启动进程: %w", err)
-	}
+	go func() { _ = command.Wait() }()
 	return nil
 }

@@ -646,6 +646,9 @@ func geminiCamelKeys(raw []byte) ([]byte, error) {
 	if len(value) == 0 || value[0] != '{' && value[0] != '[' {
 		return raw, nil
 	}
+	if !bytes.ContainsRune(value, '_') && !hasJSONLowerASCIIEscape(value) && json.Valid(value) {
+		return raw, nil
+	}
 	if camel, err := geminiKeysCamel(value); err == nil && camel {
 		return raw, nil
 	}
@@ -1124,7 +1127,8 @@ func (s *server) deliverMedia(ctx context.Context, delivery geminiDelivery, even
 	if !ok {
 		return event, errors.New("file upload is unavailable")
 	}
-	metadata, err := uploadGeminiFile(ctx, service, "", event.ResponseID, media.MIME, bytes.NewReader(media.Bytes()))
+	share := false
+	metadata, err := uploadGeminiFile(ctx, service, "", event.ResponseID, media.MIME, bytes.NewReader(media.Bytes()), &share)
 	if err != nil {
 		return event, err
 	}
@@ -2090,50 +2094,32 @@ func (stream *geminiStream) write(value map[string]any) error {
 	return stream.writeJSON(data)
 }
 
-// geminiTextChunk 编码只含单个文本 Part（仅允许 text、thought、thoughtSignature 字段）的流式响应块
-// 输出字节与 officialOrder 编码一致，usage 与 turnToken 为空时省略；含其他字段时返回 ok=false
-func geminiTextChunk(index int, part map[string]any, model, responseID, turnToken string, usage *aistudio.Usage) (chunk []byte, ok bool, err error) {
-	text, textual := part["text"].(string)
-	thought, thinking := part["thought"].(bool)
-	signature, signed := part["thoughtSignature"].(string)
-	keys := 1
-	if thinking {
-		keys++
-	}
-	if signed {
-		keys++
-	}
-	if !textual || len(part) != keys {
-		return nil, false, nil
-	}
-	chunk = appendJSONString(append(make([]byte, 0, 256+len(text)+len(signature)), `{"candidates":[{"content":{"parts":[{"text":`...), text)
-	if thinking {
-		chunk = strconv.AppendBool(append(chunk, `,"thought":`...), thought)
-	}
-	if signed {
-		chunk = appendJSONString(append(chunk, `,"thoughtSignature":`...), signature)
-	}
-	chunk = append(strconv.AppendInt(append(chunk, `}],"role":"model"},"index":`...), int64(index), 10), "}]"...)
-	if usage != nil {
-		metadata, err := json.Marshal(geminiUsage(usage))
-		if err != nil {
-			return nil, false, err
+func appendModalityTokenCounts(dst []byte, counts []aistudio.ModalityTokenCount) []byte {
+	dst = append(dst, '[')
+	for i, item := range counts {
+		if i > 0 {
+			dst = append(dst, ',')
 		}
-		chunk = append(append(chunk, `,"usageMetadata":`...), metadata...)
+		dst = append(dst, `{"modality":`...)
+		dst = appendJSONString(dst, item.Modality)
+		if item.TokenCount != 0 {
+			dst = append(dst, `,"tokenCount":`...)
+			dst = strconv.AppendInt(dst, item.TokenCount, 10)
+		}
+		dst = append(dst, '}')
 	}
-	chunk = appendJSONString(append(chunk, `,"modelVersion":`...), model)
-	chunk = appendJSONString(append(chunk, `,"responseId":`...), responseID)
-	if turnToken != "" {
-		chunk = appendJSONString(append(chunk, `,"turnToken":`...), turnToken)
-	}
-	return append(chunk, '}'), true, nil
+	return append(dst, ']')
 }
 
-// appendGeminiSimpleUsage 无明细字段时按 geminiUsageMetadata 字段顺序零分配写出 usageMetadata
-func appendGeminiSimpleUsage(dst []byte, usage *aistudio.Usage) []byte {
+// appendGeminiUsage 按 geminiUsageMetadata 字段顺序零分配写出 usageMetadata，含罕见原始 JSON 扩展字段时返回 false 回退 json.Marshal
+func appendGeminiUsage(dst []byte, usage *aistudio.Usage) ([]byte, bool) {
+	details := usage.Details
+	if details != nil && (len(details.BilledToolCalls) > 0 || len(details.ToolCallStats) > 0 || len(details.ModelInvocationTokenCounts) > 0 || len(details.NonGroundingModelInvocationTokenCounts) > 0) {
+		return dst, false
+	}
 	dst = append(dst, '{')
 	needComma := false
-	addField := func(name string, val int64) {
+	addInt := func(name string, val int64) {
 		if val == 0 {
 			return
 		}
@@ -2146,13 +2132,45 @@ func appendGeminiSimpleUsage(dst []byte, usage *aistudio.Usage) []byte {
 		dst = append(dst, `":`...)
 		dst = strconv.AppendInt(dst, val, 10)
 	}
-	addField("promptTokenCount", usage.InputTokens)
-	addField("candidatesTokenCount", usage.OutputTokens)
-	addField("totalTokenCount", usage.TotalTokens)
-	addField("cachedContentTokenCount", usage.CachedTokens)
-	addField("toolUsePromptTokenCount", usage.ToolTokens)
-	addField("thoughtsTokenCount", usage.ReasoningTokens)
-	return append(dst, '}')
+	addCounts := func(name string, counts []aistudio.ModalityTokenCount) {
+		if len(counts) == 0 {
+			return
+		}
+		if needComma {
+			dst = append(dst, ',')
+		}
+		needComma = true
+		dst = append(dst, '"')
+		dst = append(dst, name...)
+		dst = append(dst, `":`...)
+		dst = appendModalityTokenCounts(dst, counts)
+	}
+	addInt("promptTokenCount", usage.InputTokens)
+	addInt("candidatesTokenCount", usage.OutputTokens)
+	addInt("totalTokenCount", usage.TotalTokens)
+	addInt("cachedContentTokenCount", usage.CachedTokens)
+	if details != nil {
+		addCounts("promptTokensDetails", details.PromptTokensDetails)
+		addCounts("cacheTokensDetails", details.CacheTokensDetails)
+		addCounts("candidatesTokensDetails", details.CandidatesTokensDetails)
+	}
+	addInt("toolUsePromptTokenCount", usage.ToolTokens)
+	if details != nil {
+		addCounts("toolUsePromptTokensDetails", details.ToolUsePromptTokensDetails)
+	}
+	addInt("thoughtsTokenCount", usage.ReasoningTokens)
+	if details != nil {
+		if details.ServiceTier != "" {
+			if needComma {
+				dst = append(dst, ',')
+			}
+			needComma = true
+			dst = append(dst, `"serviceTier":`...)
+			dst = appendJSONString(dst, details.ServiceTier)
+		}
+		addInt("rawPromptTokenCount", details.RawPromptTokenCount)
+	}
+	return append(dst, '}'), true
 }
 
 // writeTextPart 复用 stream.scratch 零分配写出单文本/思考 Part 的流式响应块，字节与 officialOrder 编码完全一致
@@ -2181,9 +2199,8 @@ func (stream *geminiStream) writeTextPart(index int, text string, thought bool, 
 	buf = append(strconv.AppendInt(append(buf, `}],"role":"model"},"index":`...), int64(index), 10), "}]"...)
 	if usage != nil {
 		buf = append(buf, `,"usageMetadata":`...)
-		if usage.Details == nil {
-			buf = appendGeminiSimpleUsage(buf, usage)
-		} else {
+		var ok bool
+		if buf, ok = appendGeminiUsage(buf, usage); !ok {
 			metadata, err := json.Marshal(geminiUsage(usage))
 			if err != nil {
 				return err
@@ -2296,13 +2313,6 @@ func (s *server) streamGemini(w http.ResponseWriter, r *http.Request, request ai
 			var usage *aistudio.Usage
 			if event.FrameUsage != nil {
 				usage = output.cache.usage(event.FrameUsage)
-			}
-			chunk, ok, err := geminiTextChunk(index, part, cmp.Or(event.ProviderModel, request.Model), cmp.Or(event.ResponseID, request.ID), event.TurnToken, usage)
-			if err != nil {
-				return err
-			}
-			if ok {
-				return stream.writeJSON(chunk)
 			}
 			candidate := map[string]any{"index": index, "content": map[string]any{"role": "model", "parts": []any{part}}}
 			frame := map[string]any{"responseId": cmp.Or(event.ResponseID, request.ID), "modelVersion": cmp.Or(event.ProviderModel, request.Model), "candidates": []any{candidate}}

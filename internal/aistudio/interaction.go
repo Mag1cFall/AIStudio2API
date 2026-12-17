@@ -85,10 +85,10 @@ func interactionImageCode(mime string) (int64, bool) {
 	return 0, false
 }
 
-// InteractionInlineMIME 表示该 MIME 的附件经 Interaction 模型路径与官网一样以内联数据发送，范围为图片枚举表中的类型
-func InteractionInlineMIME(mime string) bool {
+// interactionInline 表示附件经 Interaction 模型路径与官网一样以内联数据发送：图片枚举表中的图片，以及模型轮中回放的音频
+func interactionInline(role Role, mime string) bool {
 	_, ok := interactionImageCode(mime)
-	return ok
+	return ok || role == RoleAssistant && strings.HasPrefix(strings.ToLower(mime), "audio/")
 }
 
 // interactionMIME 是一类媒体的 MIME 枚举与枚举缺省或不在表中时的 MIME
@@ -248,7 +248,12 @@ func buildInteractionRequestWire(request GenerateRequest, model Model, defaults 
 	if err != nil {
 		return nil, nil, err
 	}
-	return []any{streamFlag, int64(1), taskFlag, interaction, nil, int64(1)}, binding, nil
+	// 官网音乐页的外层 field 2 为空
+	second := any(int64(1))
+	if model.Capabilities["music_route"] {
+		second = nil
+	}
+	return []any{streamFlag, second, taskFlag, interaction, nil, int64(1)}, binding, nil
 }
 
 // encodeModelInteraction 编码 ListModels field 79 kind == 2 模型目标的 Interaction 正文
@@ -265,6 +270,10 @@ func encodeModelInteraction(request GenerateRequest, model Model, defaults Gener
 		// 续接上游 interaction 时只发送最后一个模型轮之后的新输入与工具结果，保留前序调用名供结果补齐
 		priorCallNames = functionCallNames(request.Contents)
 		contents = AgentInput(request.Contents, true)
+	}
+	system := request.System
+	if model.Capabilities["music_route"] {
+		contents, system = promptWithSystem(contents, system), nil
 	}
 	nativeTools := model.Capabilities["function_declarations"]
 	steps, binding, hasModelTurn, err := encodeInteractionSteps(contents, nativeTools, continued, priorCallNames)
@@ -360,7 +369,6 @@ func encodeModelInteraction(request GenerateRequest, model Model, defaults Gener
 	}
 	config = trimWireNil(config)
 
-	system := request.System
 	responseMIME := strings.TrimSpace(request.Config.ResponseMIMEType)
 	var textFormat []any
 	if schema := request.Config.responseSchema(); len(schema) > 0 {
@@ -400,8 +408,8 @@ func encodeModelInteraction(request GenerateRequest, model Model, defaults Gener
 		}
 	}
 	var modalities []int64
-	if len(request.Config.ResponseModalities) > 0 {
-		modalities, err = encodeResponseModalities(request.Config.ResponseModalities)
+	if len(request.Config.ResponseModalities) > 0 || model.Capabilities["music_route"] {
+		modalities, err = encodeResponseModalities(EffectiveResponseModalities(request.Config.ResponseModalities, model))
 		if err != nil {
 			return nil, nil, err
 		}
@@ -458,6 +466,24 @@ func encodeModelInteraction(request GenerateRequest, model Model, defaults Gener
 		interaction[53] = []any{formats}
 	}
 	return trimWireNil(interaction), binding, nil
+}
+
+// promptWithSystem 把系统指令文本写在第一个用户轮的开头，供不接受系统指令的音乐模型使用
+func promptWithSystem(contents []Content, system []string) []Content {
+	text := strings.TrimSpace(SystemText(system))
+	index := slices.IndexFunc(contents, func(content Content) bool { return content.Role == RoleUser })
+	if text == "" || index < 0 {
+		return contents
+	}
+	contents = slices.Clone(contents)
+	parts := slices.Clone(contents[index].Parts)
+	if first := slices.IndexFunc(parts, func(part Part) bool { return part.Text != "" && !part.Thought }); first >= 0 {
+		parts[first].Text = text + "\n\n" + parts[first].Text
+	} else {
+		parts = append([]Part{{Text: text}}, parts...)
+	}
+	contents[index].Parts = parts
+	return contents
 }
 
 // interactionTextMIMEType 将文本响应 MIME 映射为 TextResponseFormat.mimeType 枚举（1 JSON、2 纯文本）
@@ -809,6 +835,18 @@ func encodeInteractionSteps(contents []Content, nativeTools bool, continued bool
 					continue
 				}
 				code, ok := interactionImageCode(part.InlineData.MIME)
+				if !ok && model && strings.HasPrefix(strings.ToLower(part.InlineData.MIME), "audio/") {
+					// 模型轮的音频与官网多轮一样先写思考签名步骤，再以 Content field 3 内联回放，值为 MIME 枚举、Base64 数据与 field 7 的 MIME
+					flushText()
+					if sig := cmp.Or(part.ThoughtSignature, signature); sig != "" {
+						wire = append(wire, []any{nil, nil, []any{sig}})
+						signature = ""
+					}
+					_, audioCode, _ := interactionMediaCode(part.InlineData.MIME)
+					appendTextPart(true, []any{nil, nil, []any{audioCode, BlobBase64JSON{blob: part.InlineData}, nil, nil, nil, nil, part.InlineData.MIME}})
+					bindingParts = append(bindingParts, Part{InlineData: part.InlineData})
+					continue
+				}
 				if !ok {
 					return nil, nil, false, fmt.Errorf("Interaction 模型的 contents[%d] 内联附件只接受图片，收到 %s", index, part.InlineData.MIME)
 				}

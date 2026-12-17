@@ -47,6 +47,11 @@ func (c *Client) ApplyPageCatalog(ctx context.Context, accountID string, page ca
 	if source := withInteractionModels(raw, page.InteractionModels, page.InteractionBackground); source != nil {
 		raw = source
 	}
+	if (tier == BenefitTierPro || tier == BenefitTierUltra) && trialBenefit(page.Tier) {
+		if source := withTrialAccess(raw); source != nil {
+			raw = source
+		}
+	}
 	catalog, err := parseModelCatalogBytes(raw, true)
 	if err != nil {
 		return BenefitTierFree, nil, err
