@@ -307,7 +307,7 @@ func interactionList[T any](raw json.RawMessage) ([]T, error) {
 		return nil, nil
 	}
 	var values []T
-	if strings.HasPrefix(strings.TrimSpace(string(raw)), "[") {
+	if bytes.HasPrefix(bytes.TrimSpace(raw), []byte("[")) {
 		err := json.Unmarshal(raw, &values)
 		return values, err
 	}
@@ -877,7 +877,7 @@ func interactionSpeech(raw json.RawMessage) (*aistudio.SpeechConfig, error) {
 		Mode     string  `json:"mode"`
 		Speakers []voice `json:"speakers"`
 	}
-	if strings.HasPrefix(strings.TrimSpace(string(raw)), "[") {
+	if bytes.HasPrefix(bytes.TrimSpace(raw), []byte("[")) {
 		if err := json.Unmarshal(raw, &config.Speakers); err != nil {
 			return nil, err
 		}
@@ -922,6 +922,8 @@ type outputAudioFormat struct {
 	MIME       string
 	SampleRate int
 	BitRate    int
+	// Default 表示请求没有指定 MIME、采样率与码率，上游的 MP3 原样输出
+	Default bool
 }
 
 // outputAudioEncodings 为音频输出 MIME 对应的编码格式与返回内容的 MIME
@@ -930,9 +932,9 @@ var outputAudioEncodings = map[string]struct{ format, content string }{
 	"audio/ogg_opus": {"opus", "audio/ogg"}, "audio/alaw": {"alaw", "audio/alaw"}, "audio/mulaw": {"mulaw", "audio/mulaw"},
 }
 
-// audioFormat 返回音频输出配置，未指定 MIME 时非流式为 WAV、流式为 L16
+// audioFormat 返回音频输出配置，没有指定 MIME、采样率与码率时上游 MP3 原样输出，其余未指定 MIME 的音频非流式为 WAV、流式为 L16
 func (request interactionRequest) audioFormat() outputAudioFormat {
-	audio := outputAudioFormat{MIME: "audio/wav"}
+	audio := outputAudioFormat{MIME: "audio/wav", Default: true}
 	if request.Stream {
 		audio.MIME = "audio/l16"
 	}
@@ -940,6 +942,7 @@ func (request interactionRequest) audioFormat() outputAudioFormat {
 	for _, format := range formats {
 		if format.Type == "audio" {
 			audio.SampleRate, audio.BitRate = format.SampleRate, format.BitRate
+			audio.Default = format.MIME == "" && format.SampleRate == 0 && format.BitRate == 0
 			if format.MIME != "" {
 				audio.MIME = format.MIME
 			}
@@ -948,8 +951,11 @@ func (request interactionRequest) audioFormat() outputAudioFormat {
 	return audio
 }
 
-// container 返回 interactionMedia 的封装方式，WAV 封装 PCM，其余格式原样输出编码结果
-func (audio outputAudioFormat) container() string {
+// container 返回 interactionMedia 的封装方式，WAV 封装 PCM，未指定 MIME 时 MP3 原样输出，其余格式原样输出编码结果
+func (audio outputAudioFormat) container(media aistudio.Blob) string {
+	if baseType, _, _ := mime.ParseMediaType(media.MIME); audio.Default && baseType == "audio/mpeg" {
+		return "mp3"
+	}
 	if audio.MIME == "audio/wav" {
 		return "wav"
 	}
@@ -960,7 +966,7 @@ func (audio outputAudioFormat) container() string {
 // 编码与采样率（MP3 还须未指定码率）已一致时直接复用原字节
 func (audio outputAudioFormat) encode(media aistudio.Blob) (aistudio.Blob, error) {
 	baseType, _, _ := mime.ParseMediaType(media.MIME)
-	if baseType != "audio/l16" && baseType != "audio/wav" && baseType != "audio/x-wav" && baseType != "audio/mpeg" {
+	if baseType != "audio/l16" && baseType != "audio/wav" && baseType != "audio/x-wav" && baseType != "audio/mpeg" || audio.Default && baseType == "audio/mpeg" {
 		return media, nil
 	}
 	source, err := mediaPCM(media)
@@ -982,7 +988,7 @@ func (audio outputAudioFormat) encode(media aistudio.Blob) (aistudio.Blob, error
 // output 把上游音频转换为请求的编码与采样率，WAV 输出封装为 RIFF WAVE
 func (audio outputAudioFormat) output(media aistudio.Blob) (aistudio.Blob, error) {
 	encoded, err := audio.encode(media)
-	if err != nil || audio.container() != "wav" || strings.HasPrefix(encoded.MIME, "audio/wav") {
+	if err != nil || audio.container(encoded) != "wav" || strings.HasPrefix(encoded.MIME, "audio/wav") {
 		return encoded, err
 	}
 	pcm, err := mediaPCM(encoded)

@@ -227,6 +227,17 @@ func decisionInput(raw json.RawMessage) ([]aistudio.Part, error) {
 	}
 	var parts []aistudio.Part
 	for _, content := range contents {
+		if content.Type == "thought" {
+			// 思考块与 Interactions 入口一样不进入模型上下文
+			continue
+		}
+		if text, ok, err := decisionTranscript(content); ok {
+			if err != nil {
+				return nil, err
+			}
+			parts = append(parts, aistudio.Part{Text: text})
+			continue
+		}
 		converted, err := content.parts()
 		if err != nil {
 			return nil, err
@@ -237,6 +248,19 @@ func decisionInput(raw json.RawMessage) ([]aistudio.Part, error) {
 		return nil, fmt.Errorf("at least one content block is required")
 	}
 	return parts, nil
+}
+
+// decisionTranscript 把 Decisions API 不接受的函数调用与函数结果写成文本，与官方文档建议的把多轮上下文序列化为文本相同；其余块 ok 为 false
+func decisionTranscript(content interactionInput) (text string, ok bool, err error) {
+	switch content.Type {
+	case "function_call":
+		text, err = aistudio.ToolPartTranscript(aistudio.Part{FunctionCall: &aistudio.FunctionCall{ID: content.ID, Name: content.Name, Arguments: content.Arguments}})
+	case "function_result":
+		text, err = aistudio.ToolPartTranscript(aistudio.Part{FunctionResult: &aistudio.FunctionResult{ID: content.CallID, Name: content.Name, Content: content.Result}})
+	default:
+		return "", false, nil
+	}
+	return text, true, err
 }
 
 // inlineDecisionFiles 把经本服务 Files API 上传的文件下载为内联数据，http 与 https 链接原样交给上游

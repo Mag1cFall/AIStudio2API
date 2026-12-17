@@ -97,12 +97,57 @@ func playgroundSchema(schema map[string]any, emit, branchEmit bool) []any {
 	return wire
 }
 
+// allowedSchemaKeywords 是 Gemini API Schema 允许出现的 JSON Schema 字段名
+var allowedSchemaKeywords = map[string]bool{
+	"type": true, "format": true, "description": true, "nullable": true,
+	"enum": true, "items": true, "properties": true, "required": true,
+	"minItems": true, "maxItems": true, "minProperties": true, "maxProperties": true,
+	"minimum": true, "maximum": true, "minLength": true, "maxLength": true,
+	"pattern": true, "example": true, "oneOf": true, "anyOf": true,
+	"allOf": true, "not": true, "propertyOrdering": true,
+	"$schema": true, "additionalProperties": true, "default": true, "exclusiveMinimum": true,
+	"exclusiveMaximum": true, "uniqueItems": true, "multipleOf": true, "examples": true,
+	"deprecated": true, "readOnly": true, "writeOnly": true,
+	"propertyNames": true, "prefixItems": true,
+}
+
+// schemaNullStrippable 列出取值为 null 时在清洗阶段删除的可选 Schema 字段
+var schemaNullStrippable = map[string]bool{
+	"type": true, "format": true, "description": true, "nullable": true,
+	"enum": true, "items": true, "properties": true, "required": true,
+	"minItems": true, "maxItems": true, "minProperties": true, "maxProperties": true,
+	"minimum": true, "maximum": true, "exclusiveMinimum": true, "exclusiveMaximum": true,
+	"uniqueItems": true, "multipleOf": true, "minLength": true, "maxLength": true,
+	"pattern": true, "oneOf": true, "anyOf": true, "allOf": true,
+	"not": true, "propertyOrdering": true,
+}
+
+var (
+	schemaIntegerFields = [...]string{"minItems", "maxItems", "minProperties", "maxProperties", "minLength", "maxLength"}
+	schemaBeyondTokens  = [...][]byte{
+		[]byte(`"prefixItems"`), []byte(`"propertyNames"`), []byte(`"exclusiveMinimum"`),
+		[]byte(`"exclusiveMaximum"`), []byte(`"multipleOf"`), []byte(`"additionalProperties"`), []byte(`"uniqueItems"`),
+	}
+	schemaPropertiesToken  = []byte(`"properties"`)
+	schemaDefsToken        = []byte(`"$defs"`)
+	schemaDefinitionsToken = []byte(`"definitions"`)
+	schemaEnumToken        = []byte(`"enum"`)
+)
+
 // geminiSchema 把 JSON Schema 规范化为 Gemini API Schema 对象
 func geminiSchema(raw json.RawMessage) (map[string]any, error) {
-	var err error
-	raw, err = cleanSchemaInput(raw, false)
+	cleaned, err := cleanSchemaInput(raw, false)
 	if err != nil {
 		return nil, err
+	}
+	return geminiSchemaCleaned(cleaned)
+}
+
+// geminiSchemaCleaned 规范化已经顶层 cleanSchemaInput 清洗过的 Schema 节点
+func geminiSchemaCleaned(raw json.RawMessage) (map[string]any, error) {
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 || bytes.Equal(raw, []byte("null")) {
+		raw = json.RawMessage(`{"type":"object"}`)
 	}
 	if bytes.Equal(raw, []byte("true")) {
 		return openSchema(), nil
@@ -111,7 +156,9 @@ func geminiSchema(raw json.RawMessage) (map[string]any, error) {
 		return nil, fmt.Errorf("schema false %w", errSchemaForbidsAll)
 	}
 	var schema map[string]json.RawMessage
-	_ = json.Unmarshal(raw, &schema)
+	if json.Unmarshal(raw, &schema) != nil || schema == nil {
+		return nil, fmt.Errorf("schema 必须是 JSON object 或 boolean")
+	}
 	if err := normalizeConstAndMetadata(schema); err != nil {
 		return nil, err
 	}
@@ -134,20 +181,8 @@ func geminiSchema(raw json.RawMessage) (map[string]any, error) {
 		schema["items"], schema["maxItems"] = json.RawMessage("true"), json.RawMessage("0")
 	}
 	normalizeImplicitType(schema)
-	allowed := map[string]bool{
-		"type": true, "format": true, "description": true, "nullable": true,
-		"enum": true, "items": true, "properties": true, "required": true,
-		"minItems": true, "maxItems": true, "minProperties": true, "maxProperties": true,
-		"minimum": true, "maximum": true, "minLength": true, "maxLength": true,
-		"pattern": true, "example": true, "oneOf": true, "anyOf": true,
-		"allOf": true, "not": true, "propertyOrdering": true,
-		"$schema": true, "additionalProperties": true, "default": true, "exclusiveMinimum": true,
-		"exclusiveMaximum": true, "uniqueItems": true, "multipleOf": true, "examples": true,
-		"deprecated": true, "readOnly": true, "writeOnly": true,
-		"propertyNames": true, "prefixItems": true,
-	}
 	for name := range schema {
-		if !allowed[name] {
+		if !allowedSchemaKeywords[name] {
 			return nil, &UnverifiedProtocolError{Feature: "JSON schema 字段 " + name}
 		}
 	}
@@ -192,13 +227,13 @@ func geminiSchema(raw json.RawMessage) (map[string]any, error) {
 		}
 	}
 	if value, ok := schema["items"]; ok {
-		items, err := geminiSchema(value)
+		items, err := geminiSchemaCleaned(value)
 		if err != nil {
 			return nil, fmt.Errorf("schema.items: %w", err)
 		}
 		encoded["items"] = items
 	}
-	for _, name := range []string{"minItems", "maxItems", "minProperties", "maxProperties", "minLength", "maxLength"} {
+	for _, name := range schemaIntegerFields {
 		if value, ok := schema[name]; ok {
 			integer, err := schemaInteger(value, name)
 			if err != nil {
@@ -223,7 +258,7 @@ func geminiSchema(raw json.RawMessage) (map[string]any, error) {
 			if bytes.Equal(bytes.TrimSpace(properties[name]), []byte("false")) && !slices.Contains(required, name) {
 				continue
 			}
-			property, err := geminiSchema(properties[name])
+			property, err := geminiSchemaCleaned(properties[name])
 			if err != nil {
 				return nil, fmt.Errorf("schema.properties.%s: %w", name, err)
 			}
@@ -273,7 +308,7 @@ func geminiSchema(raw json.RawMessage) (map[string]any, error) {
 		}
 	}
 	if value, ok := schema["not"]; ok {
-		notSchema, err := geminiSchema(value)
+		notSchema, err := geminiSchemaCleaned(value)
 		if err != nil {
 			return nil, fmt.Errorf("schema.not: %w", err)
 		}
@@ -452,16 +487,18 @@ func cleanSchemaInput(raw json.RawMessage, preserveCombinations bool) (json.RawM
 	if json.Unmarshal(raw, &schema) != nil || schema == nil {
 		return nil, fmt.Errorf("schema 必须是 JSON object 或 boolean")
 	}
-	for _, name := range []string{"type", "format", "description", "nullable", "enum", "items", "properties", "required", "minItems", "maxItems", "minProperties", "maxProperties", "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "uniqueItems", "multipleOf", "minLength", "maxLength", "pattern", "oneOf", "anyOf", "allOf", "not", "propertyOrdering"} {
-		if bytes.Equal(bytes.TrimSpace(schema[name]), []byte("null")) {
+	for name, value := range schema {
+		if schemaNullStrippable[name] && bytes.Equal(bytes.TrimSpace(value), []byte("null")) {
 			delete(schema, name)
 		}
 	}
-	var typeName string
-	if json.Unmarshal(schema["type"], &typeName) == nil && strings.EqualFold(typeName, "TYPE_UNSPECIFIED") {
-		delete(schema, "type")
+	if rawType, ok := schema["type"]; ok {
+		var typeName string
+		if json.Unmarshal(rawType, &typeName) == nil && strings.EqualFold(typeName, "TYPE_UNSPECIFIED") {
+			delete(schema, "type")
+		}
 	}
-	for _, name := range []string{"minItems", "maxItems", "minProperties", "maxProperties", "minLength", "maxLength"} {
+	for _, name := range schemaIntegerFields {
 		if value, ok := schema[name]; ok {
 			schema[name] = canonicalSchemaInteger(value)
 		}
@@ -706,7 +743,7 @@ func encodeSchemaVariants(raw json.RawMessage, name string) ([]any, error) {
 	_ = json.Unmarshal(raw, &variants)
 	encoded := make([]any, 0, len(variants))
 	for index, variant := range variants {
-		schema, err := geminiSchema(variant)
+		schema, err := geminiSchemaCleaned(variant)
 		if err != nil {
 			return nil, fmt.Errorf("schema.%s[%d]: %w", name, index, err)
 		}
@@ -758,6 +795,9 @@ func normalizeFunctionParameters(raw json.RawMessage) (json.RawMessage, error) {
 // schemaWithPropertyOrdering 为 Schema 及子 Schema 中含 properties 且无 propertyOrdering 的对象补全该字段
 // 属性顺序按官网页面 JSON.parse 后的键顺序排列
 func schemaWithPropertyOrdering(raw json.RawMessage) json.RawMessage {
+	if !bytes.Contains(raw, schemaPropertiesToken) {
+		return raw
+	}
 	var schema map[string]json.RawMessage
 	if json.Unmarshal(raw, &schema) != nil || schema == nil {
 		return raw
@@ -862,6 +902,9 @@ const maxSchemaRefExpansions = 500
 // inlineSchemaRefs 把指向根 $defs 或 definitions 的本地 $ref 替换为目标定义
 // 循环引用与超过 maxSchemaRefExpansions 之后的引用保留原节点
 func inlineSchemaRefs(raw json.RawMessage) json.RawMessage {
+	if !bytes.Contains(raw, schemaDefsToken) && !bytes.Contains(raw, schemaDefinitionsToken) {
+		return raw
+	}
 	root, ok := decodeSchemaValue(raw).(map[string]any)
 	if !ok {
 		return raw
@@ -1011,6 +1054,9 @@ func encodeResponseSchema(raw json.RawMessage) (map[string]any, error) {
 
 // schemaHasEmptyEnum 判断 Schema 的 enum 含上游拒绝的空串，编码时去掉空串并在说明附完整 Schema
 func schemaHasEmptyEnum(raw json.RawMessage) bool {
+	if !bytes.Contains(raw, schemaEnumToken) {
+		return false
+	}
 	return slices.ContainsFunc(schemaEnums(decodeSchemaValue(raw)), func(values []any) bool { return slices.Contains(values, any("")) })
 }
 
@@ -1092,6 +1138,16 @@ func RequestBuildOnly(request GenerateRequest) bool {
 
 // jsonSchemaBeyondPlayground 查找 Playground Schema 没有对应字段的 JSON Schema 约束
 func jsonSchemaBeyondPlayground(raw json.RawMessage) bool {
+	found := false
+	for _, token := range schemaBeyondTokens {
+		if bytes.Contains(raw, token) {
+			found = true
+			break
+		}
+	}
+	if !found {
+		return false
+	}
 	var node any
 	_ = json.Unmarshal(raw, &node)
 	var walk func(any) bool

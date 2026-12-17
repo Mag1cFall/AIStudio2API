@@ -153,7 +153,7 @@ type goWAARuntime struct {
 	loggingExtension   atomic.Pointer[string]
 	loggingExtensionAt atomic.Int64
 	// startupDone 在启动请求全部返回后关闭；preferencesReady 在 GetUserPreferences 写入 preferences 后关闭
-	// tokenReady 在 GenerateAccessToken 写入 accessToken 与 tokenAt 后关闭；cookieBarDone 在 2a.json 结束后关闭
+	// tokenReady 在 GenerateAccessToken 写入 accessToken、tokenStatus 与 tokenAt 后关闭；cookieBarDone 在 2a.json 结束后关闭
 	startupDone      chan struct{}
 	preferencesReady chan struct{}
 	tokenReady       chan struct{}
@@ -161,7 +161,9 @@ type goWAARuntime struct {
 	cookieBarDone    chan struct{}
 	preferences      []byte
 	accessToken      string
-	tokenAt          time.Time
+	// tokenStatus 是 GenerateAccessToken 的 HTTP 状态码，请求没有得到响应时为 0
+	tokenStatus int
+	tokenAt     time.Time
 	// mediaAcknowledged 表示已确认首次上传素材提示；appFolderCalled 表示本页已按 shareReplay(1) 发过 GetAppFolder
 	// skippedInserts 累计因空闲不足跳过的插入附件步数，在下一次 RunProof 时计入跳过步数
 	mediaAcknowledged atomic.Bool
@@ -529,7 +531,6 @@ func (runtime *goWAARuntime) Reload(ctx context.Context) (workerRuntime, error) 
 }
 
 // open 按官网冷启动载入页面：请求文档与子资源、预热认证并发出页面启动 RPC，再初始化 WAA VM
-// 完整启动链路见 aistudio/waa/waa.md「运行链」
 func (runtime *goWAARuntime) open(ctx context.Context, fingerprint map[string]any) (err error) {
 	defer func() {
 		if err != nil {
@@ -862,7 +863,7 @@ func reportGoStartup(options camoufoxnative.Options, stage camoufoxnative.Startu
 	}
 }
 
-// profileFromFingerprint 将账户指纹映射为宿主现场值，见 aistudio/waa/waa.md「指纹与宿主现场值」
+// profileFromFingerprint 将账户指纹映射为宿主现场值
 func profileFromFingerprint(config map[string]any) (waa.Profile, string, string) {
 	profile := waa.Profile{Window: map[string]any{}, Navigator: map[string]any{}, Screen: map[string]any{}, Document: map[string]any{}}
 	for key, value := range config {
@@ -1263,7 +1264,6 @@ func (runtime *goWAARuntime) markMainShown() {
 }
 
 // loggingContextHeader 调用 GetLoggingContext、立即发布扩展头并写 ais_glcr
-// 见 aistudio/waa/waa.md「GetLoggingContext 与扩展头」
 func (runtime *goWAARuntime) loggingContextHeader(ctx context.Context, apiKey string, visitID string) (string, []byte, error) {
 	headers, err := runtime.rpcHeaders(apiKey)
 	if err != nil {
@@ -1307,23 +1307,32 @@ func (runtime *goWAARuntime) sendPageRPCs(ctx context.Context, apiKey string, vi
 	var group sync.WaitGroup
 	for index, rpc := range rpcs {
 		group.Go(func() {
-			headers, err := runtime.rpcHeaders(apiKey)
-			if err != nil {
-				return
-			}
-			headers.Set("X-AIStudio-Visit-Id", visitID)
-			if extension != "" {
-				headers.Set("X-Goog-Ext-519733851-Bin", extension)
-			}
-			body := runtime.drain(runtime.do(ctx, http.MethodPost, makerSuiteRPCURL+rpc.method, []byte(rpc.body), headers))
-			if rpc.method == "ListModels" {
-				body = internModelBytes(body)
-			}
-			bodies[index] = body
+			bodies[index], _ = runtime.sendPageRPC(ctx, apiKey, visitID, extension, rpc)
 		})
 	}
 	group.Wait()
 	return bodies
+}
+
+// sendPageRPC 发出一次页面 RPC，返回状态码为 200 时的响应正文与 HTTP 状态码，请求没有得到响应时状态码为 0
+func (runtime *goWAARuntime) sendPageRPC(ctx context.Context, apiKey string, visitID string, extension string, rpc pageRPC) ([]byte, int) {
+	headers, err := runtime.rpcHeaders(apiKey)
+	if err != nil {
+		return nil, 0
+	}
+	headers.Set("X-AIStudio-Visit-Id", visitID)
+	if extension != "" {
+		headers.Set("X-Goog-Ext-519733851-Bin", extension)
+	}
+	response, err := runtime.do(ctx, http.MethodPost, makerSuiteRPCURL+rpc.method, []byte(rpc.body), headers)
+	if err != nil {
+		return nil, 0
+	}
+	body := runtime.drain(response, nil)
+	if rpc.method == "ListModels" {
+		body = internModelBytes(body)
+	}
+	return body, response.StatusCode
 }
 
 // sendFollowupRPCs 并发发出页面启动后的跟进请求（ListRecentApplets 与 ListPrompts）
@@ -1372,7 +1381,7 @@ func (runtime *goWAARuntime) drain(response *http.Response, err error) []byte {
 }
 
 // encodeJSPBFields 将 JSPB 数组按 1-based 字段号编码为 protobuf 二进制
-// 跳过 null，字符串为 wire type 2，布尔与整数为 wire type 0 varint，见 aistudio/waa/waa.md「GetLoggingContext 与扩展头」
+// 跳过 null，字符串为 wire type 2，布尔与整数为 wire type 0 varint
 func encodeJSPBFields(raw []byte) ([]byte, error) {
 	var fields []json.RawMessage
 	if err := json.Unmarshal(raw, &fields); err != nil {
@@ -1418,7 +1427,6 @@ func appendVarint(output []byte, value uint64) []byte {
 }
 
 // createChallenge 调用 Waa/Create，刷新时附带解释器 hash 与上一 VM 的 snapshot
-// 字段布局见 aistudio/waa/waa.md「Waa/Create 请求」
 func (runtime *goWAARuntime) createChallenge(ctx context.Context, refresh []string) (waa.Challenge, error) {
 	requestBody := []string{waaRequestKey}
 	requestBody = append(requestBody, refresh...)
@@ -1643,10 +1651,10 @@ func (runtime *goWAARuntime) closeTelemetry() {
 	}
 	runtime.streamzMu.Unlock()
 	if service != nil {
-		service.close()
+		service.stop()
 	}
 	for _, reporter := range reporters {
-		reporter.close()
+		reporter.stop()
 	}
 }
 
@@ -1958,7 +1966,7 @@ func (runtime *goWAARuntime) PageModel() string {
 	return strings.TrimPrefix(runtime.pageModel, "models/")
 }
 
-// loadGallery 在主体渲染后每页至多一次请求 GetAppletGalleryConfig 并曝光示例应用，见 aistudio/waa/waa.md「与官网会话的差异」
+// loadGallery 在主体渲染后每页至多一次请求 GetAppletGalleryConfig 并曝光示例应用
 func (runtime *goWAARuntime) loadGallery(ctx context.Context, apiKey string, visitID string) {
 	runtime.galleryOnce.Do(func() {
 		runtime.startBackground(ctx, func(bg context.Context) {
@@ -2009,6 +2017,9 @@ func (runtime *goWAARuntime) SendProtected(ctx context.Context, rawURL string, h
 		runtime.vmMu.Lock()
 		running, runtime.running = runtime.running, nil
 		if running != nil {
+			if running.LastProofAsync() {
+				request.Del("Priority")
+			}
 			if meta != nil {
 				runtime.chat = meta.Contents
 			} else {

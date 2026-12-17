@@ -3,11 +3,12 @@ package aistudio
 import (
 	"bytes"
 	"context"
+	"net/http"
 	"sync"
 	"time"
 )
 
-// pageUploader 是在上传附件前后发出官网页面伴随请求的账户页面，见 aistudio/waa/waa.md「与官网会话的差异」
+// pageUploader 是在上传附件前后发出官网页面伴随请求的账户页面
 type pageUploader interface {
 	// driveDenied 判断页面载入时申请 Drive access token 是否被拒，被拒时附件改走内联且不再申请令牌与文件夹
 	driveDenied(ctx context.Context) bool
@@ -75,14 +76,23 @@ func (runtime *goWAARuntime) pageTokenEntry() (string, time.Time) {
 	}
 }
 
-// driveDeniedFast 非阻塞判断页面启动时的 GenerateAccessToken 是否明确拒绝了 Drive 授权，known 为 false 表示尚未返回
-func (runtime *goWAARuntime) driveDeniedFast() (denied bool, known bool) {
+// driveAccessFast 非阻塞返回页面启动时的 GenerateAccessToken 表明的 Drive 授权状态：取得令牌为已授权，401 为未授权，未返回或其他结果为空串
+func (runtime *goWAARuntime) driveAccessFast() DriveAccess {
+	if runtime.tokenReady == nil {
+		return ""
+	}
 	select {
 	case <-runtime.tokenReady:
-		return runtime.accessToken == "", true
 	default:
-		return false, false
+		return ""
 	}
+	switch {
+	case runtime.accessToken != "":
+		return DriveGranted
+	case runtime.tokenStatus == http.StatusUnauthorized:
+		return DriveDenied
+	}
+	return ""
 }
 
 // beforeUploadNonBlocking 非阻塞记录插入文件的界面操作，不等待启动请求返回

@@ -154,8 +154,11 @@ func encodeBuildLiveToolResponses(results []FunctionResult) ([]byte, int, string
 }
 
 func (s *BidiSession) webChannelURL() string {
-	if s.buildPath != "" {
+	switch {
+	case s.buildPath != "":
 		return buildBidiWebChannelURL
+	case s.interaction:
+		return interactionBidiWebChannelURL
 	}
 	return bidiWebChannelURL
 }
@@ -180,8 +183,11 @@ func (s *BidiSession) liveFrame(playground, build func() ([]byte, int, string, e
 }
 
 func (s *BidiSession) parsePayload(raw json.RawMessage) ([]BidiEvent, error) {
-	if s.buildPath != "" {
+	switch {
+	case s.buildPath != "":
 		return ParseBuildBidiServerPayload(raw)
+	case s.interaction:
+		return parseInteractionBidiPayload(raw, s.transcripts)
 	}
 	return ParseBidiServerPayload(raw)
 }

@@ -221,6 +221,9 @@ export const messages: Record<TranslationKey, string> = {
   'accounts.selectAll': 'すべて選択',
   'accounts.deselectAll': '選択をすべて解除',
   'accounts.reason': '原因',
+  'accounts.verifyCheckFailed': '確認できませんでした',
+  'accounts.verifyCheckNext':
+    '確認を終えてウィンドウを閉じると、もう一度確認します。タスクをキャンセルし、AI Studio のサイトで確認を済ませてから、アカウント ページでこのアカウントを更新することもできます',
   'accounts.refresh': '今すぐ更新',
   'accounts.refreshAll': 'すべて更新',
   'accounts.refreshed': '{name} を更新しました：プラン {tier}、モデル {models} 件',
@@ -607,11 +610,9 @@ export const messages: Record<TranslationKey, string> = {
     'この端末には画面表示の環境がありません（デスクトップのない Linux や Docker など）。オンにしてもヘッドレスで実行されます',
   'settings.camoufoxBrowserMode': 'ブラウザの起動方式',
   'settings.camoufoxBrowserModeHelp':
-    '「アカウントごとに起動」（既定）はアカウントごとに別々のブラウザを開きます。「1つのブラウザを共用」は複数のアカウントを同じブラウザ内で互いに分離して実行し、3 アカウント以上では起動が速く、メモリ使用量も抑えられますが、複数のリクエストを同時に処理すると「アカウントごとに起動」より応答が遅くなります。アカウントが 1〜2 個なら「アカウントごとに起動」のほうが軽く動作します',
+    '「アカウントごとに起動」（既定）はアカウントごとに別々のブラウザを開きます。「1つのブラウザを共用」は複数のアカウントを同じブラウザ内で互いに分離して実行し（ウィンドウ表示モードがオンのときは各アカウントに独立したウィンドウが開きます）、3 アカウント以上では起動が速く、メモリ使用量も抑えられます。アカウントが 1〜2 個なら「アカウントごとに起動」のほうが軽く動作します',
   'settings.camoufoxBrowserModeIsolated': 'アカウントごとに起動',
   'settings.camoufoxBrowserModeShared': '1つのブラウザを共用',
-  'settings.camoufoxBrowserModeHeadedNote':
-    'ヘッドありモードがオンの間は各アカウントが専用のブラウザを使うため、この設定は適用されません',
   'settings.helpFor': '{label}の説明',
   'settings.section.runtime': '実行とチャネル',
   'settings.section.models': 'モデルとプロトコル',
@@ -635,6 +636,15 @@ export const messages: Record<TranslationKey, string> = {
   'settings.maxQuotaSwitchesOff': '無制限',
   'settings.maxQuotaSwitchesCount': '切り替え回数',
   'settings.maxQuotaSwitchesUnit': '回',
+  'settings.fileSharing': '共有リンク',
+  'settings.fileSharingHelp':
+    'オンにすると、アップロードしたファイルと生成した動画を「リンクを知っている全員が閲覧可」にし、結果に Google ドライブのリンクを付けます。ログインしなくてもそのままプレビュー・再生できます。リクエストごとに share=true または share=false で指定できます。オフのときは共有せず、share=true のリクエストはエラーになります',
+  'settings.fileSharingUploads': 'アップロードしたファイル',
+  'settings.fileSharingVideos': '生成した動画',
+  'settings.maxHighDemandSwitches': '高負荷時の切り替え上限',
+  'settings.maxHighDemandSwitchesHelp':
+    'Google が 503（モデルの負荷が高い状態）を返したとき、1 つのリクエストがアカウントを切り替える最大回数。アカウント切り替え上限と同じにすると両方の失敗で回数を共有します。0 にすると切り替えずに 503 をクライアントに返します',
+  'settings.maxHighDemandSwitchesShared': 'アカウント切り替え上限と同じ',
   'settings.accountSwitchInterval': 'アカウント切り替えの最短間隔',
   'settings.accountSwitchIntervalHelp':
     'リクエストがアカウントを切り替えるとき、次のアカウントは少なくともこの時間待ってから Google にリクエストを送り、数秒ですべてのアカウントを使い切るのを防ぎます',
@@ -2222,7 +2232,7 @@ export const messages: Record<TranslationKey, string> = {
   'settings.accountSearch': 'アカウントを検索',
   'settings.accountNone': '一致するアカウントはありません',
   'settings.keyAccountsClear': 'すべてのアカウントを使う',
-  'settings.hedgeModelsNone': 'モデル未選択',
+  'settings.hedgeModelsNone': '自動続行に対応するモデル',
   'settings.hedgeModelsSome': '指定したモデル',
   'settings.modelSearch': 'モデルを検索',
   'settings.modelNone': '一致するモデルはありません',
@@ -2279,6 +2289,11 @@ export const messages: Record<TranslationKey, string> = {
     '結果を待つ間 10 秒ごとに改行を送り、リバースプロキシが接続を切らないようにする',
   'settings.fakeStreamHelp':
     'ストリーミング リクエストは完全な結果を取得してからストリームで返す。待機中はハートビートを送り、生成に失敗したら別のアカウントで再試行',
+  'settings.outputContinuationStep': '長い出力の 1 ラウンドあたりの上限',
+  'settings.outputContinuationStepHelp':
+    '超長出力に対応したモデルは 1 つの回答を複数ラウンドに分けて生成します。「AI Studio と同じ」では 1 ラウンド最大 32768 トークンで、AI Studio 公式サイトと同じリクエストを送ります。長い関数呼び出しを 1 ラウンドで書き切りたいときは「モデルの 1 ラウンド上限」を選びます',
+  'settings.outputContinuationStepOfficial': 'AI Studio と同じ',
+  'settings.outputContinuationStepModel': 'モデルの 1 ラウンド上限',
   'settings.youtubeLinksHelp': 'ユーザー メッセージ本文の YouTube リンクを動画としてモデルに送信',
   'settings.initTimeoutHelp': 'アカウントごとの WAA 初期化の最大時間。',
   'settings.requestTimeoutHelp':
@@ -2398,6 +2413,13 @@ export const messages: Record<TranslationKey, string> = {
   'usage.successRateHelp':
     '成功 ÷（リクエスト − クライアントによるキャンセル）。ツール呼び出し、出力上限への到達、上流での停止は成功として数えます',
   'usage.tokens': 'トークン',
+  'usage.upstreamCalls': '上流への呼び出し',
+  'usage.upstreamCallsHelp':
+    'AI Studio に送った生成の呼び出し回数。失敗後に別アカウントで再試行した分と予備リクエストもそれぞれ数え、各呼び出しで使ったアカウントに計上します',
+  'usage.upstreamRate': '上流の成功率',
+  'usage.upstreamRateHelp': '上流への呼び出しのうち成功した割合（キャンセルされた呼び出しを除く）',
+  'usage.searches': '検索',
+  'usage.searchesHelp': 'Google 検索を実行したリクエスト数（回答に検索ソースがあるもの）',
   'usage.throughput': '現在のスループット',
   'usage.throughputHelp': '直近 {minutes} 分間に 1 分あたり平均で完了したリクエスト数とトークン数',
   'usage.recentMinutes': '直近 {minutes} 分',

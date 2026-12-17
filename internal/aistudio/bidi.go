@@ -130,6 +130,9 @@ type BidiRequest struct {
 	capabilities             map[string]bool
 	variant                  bidiVariant
 	method                   string
+	// interaction 表示模型的 Live 会话走 createInteractionBidiStream，duplex 表示全双工模型（目录能力码 99）
+	interaction bool
+	duplex      bool
 }
 
 // bidiVariantFor 按模型能力选择 Live setup 形态
@@ -269,6 +272,8 @@ type BidiTranscription struct {
 	Finished     bool   `json:"finished,omitempty"`
 	DurationMS   int64  `json:"duration_ms,omitempty"`
 	LanguageCode string `json:"language_code,omitempty"`
+	// SegmentID 是 Interactions Live 转写的片段 ID，同一片段的转写增量 ID 相同
+	SegmentID string `json:"-"`
 }
 
 // BidiEvent 保存按上游顺序输出的实时事件

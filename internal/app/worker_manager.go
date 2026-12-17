@@ -18,7 +18,7 @@ import (
 	"github.com/Mag1cFall/AIStudio2API/internal/waa/prooftime"
 )
 
-// accountWorkerManager 管理各账户常驻 WAA Worker 的生命周期、热池容量与空闲回收，见 aistudio/waa/waa.md「1. 后端与职责边界」
+// accountWorkerManager 管理各账户常驻 WAA Worker 的生命周期、热池容量与空闲回收
 // 锁归属：mu 保护 accounts 与 closed；fillMu 串行化预热轮次；rebalanceMu 保护 openings 并串行化槽位核算与摘除；
 // 叶子锁 signalMu/victimMu/backgroundMu/headersMu 各自保护对应字段且不嵌套其他锁
 // 加锁顺序：fillMu -> account.startupMu -> rebalanceMu -> account.mu -> manager.mu
@@ -68,6 +68,23 @@ type accountWorkerManager struct {
 	startups sync.Map
 }
 
+// managedWorker 是账户常驻 WAA Worker 的运行期接口，由 *aistudio.NativeWorker 实现
+type managedWorker interface {
+	aistudio.ProtectedPreparer
+	aistudio.ProtocolHeaderProvider
+	BrowserStorageState(context.Context) (aistudio.StorageState, error)
+	MergeSetCookieHeaders(context.Context, []string, string) error
+	PageCatalog() camoufoxnative.PageCatalog
+	PageModel() string
+	PageLoadedAt() time.Time
+	IsSpiderMonkey() bool
+	RotateSessionCookies(context.Context) (aistudio.RotateCookiesResult, error)
+	Reload(context.Context) error
+	State() aistudio.WorkerState
+	Retire()
+	Close() error
+}
+
 // accountWorker 保存单个账户的 WAA Worker 运行态、跨进程 runtime 租约与占用退避状态
 // 锁归属与顺序：startupMu -> mu
 //   - startupMu：串行化冷启动、配置更新与停机；可经 pending preparer 或 accountWorkerUpdate 跨函数移交
@@ -79,10 +96,12 @@ type accountWorker struct {
 	startupMu         sync.Mutex
 	id                string
 	label             string
-	config            camoufoxnative.Options
-	worker            *aistudio.NativeWorker
-	runtimeLease      *aistudio.AccountRuntimeLease
-	cleanupWorker     *aistudio.NativeWorker
+	config              camoufoxnative.Options
+	worker              managedWorker
+	workerHeadless      bool
+	workerSharedBrowser bool
+	runtimeLease        *aistudio.AccountRuntimeLease
+	cleanupWorker     managedWorker
 	cleanupLease      *aistudio.AccountRuntimeLease
 	warm              atomic.Bool
 	readyAt           atomic.Int64
@@ -100,12 +119,13 @@ type accountWorker struct {
 // 必须由 activateAccountWorker、discardAccountWorker 或 closePendingWorker 释放该锁
 type accountWorkerPreparer struct {
 	account      *accountWorker
-	worker       *aistudio.NativeWorker
+	worker       managedWorker
 	pageModel    string
 	manager      *accountWorkerManager
 	runtimeLease *aistudio.AccountRuntimeLease
 	ownsLease    bool
 	startedAt    time.Time
+	options      camoufoxnative.Options
 	pending      bool
 }
 
@@ -250,25 +270,88 @@ func newAccountWorkerManager(
 	return manager
 }
 
-// SetCamoufoxOptions 设置后续及尚未启动的 Camoufox Worker 的有头与共享浏览器选项
-func (manager *accountWorkerManager) SetCamoufoxOptions(headed, sharedBrowser bool) {
+// camoufoxModeMismatchLocked 判断当前运行中的 Camoufox Worker 启动方式是否与目标配置不一致；调用方须持有 account.mu
+func (account *accountWorker) camoufoxModeMismatchLocked() bool {
+	return account.worker != nil &&
+		account.config.ExecutablePath != "" &&
+		(account.workerHeadless != account.config.Headless || account.workerSharedBrowser != account.config.SharedBrowser)
+}
+
+// SetCamoufoxOptions 设置 Camoufox Worker 的有头与共享浏览器选项，返回选项是否发生变化
+// 对已运行且方式不匹配的旧 Worker，在账户空闲后后台关闭，下一次请求直接按新方式启动，不中断进行中的请求
+func (manager *accountWorkerManager) SetCamoufoxOptions(headed, sharedBrowser bool) bool {
 	if manager == nil {
-		return
+		return false
 	}
-	manager.camoufoxHeaded.Store(headed)
-	manager.camoufoxSharedBrowser.Store(sharedBrowser)
+	prevHeaded := manager.camoufoxHeaded.Swap(headed)
+	prevShared := manager.camoufoxSharedBrowser.Swap(sharedBrowser)
 	manager.mu.RLock()
 	accounts := make([]*accountWorker, 0, len(manager.accounts))
 	for _, account := range manager.accounts {
 		accounts = append(accounts, account)
 	}
 	manager.mu.RUnlock()
+	var mismatched []string
 	for _, account := range accounts {
 		account.mu.Lock()
 		account.config.Headless = !headed
 		account.config.SharedBrowser = sharedBrowser
+		if account.camoufoxModeMismatchLocked() {
+			mismatched = append(mismatched, account.id)
+		}
 		account.mu.Unlock()
 	}
+	if len(mismatched) > 0 {
+		manager.scheduleMismatchedReset(mismatched...)
+	}
+	return prevHeaded != headed || prevShared != sharedBrowser
+}
+
+// scheduleMismatchedReset 为配置不匹配的账户立即登记独占等待者以阻挡新普通租约，并在后台等全部在途租约结束后关闭旧 Worker
+func (manager *accountWorkerManager) scheduleMismatchedReset(accountIDs ...string) {
+	if len(accountIDs) == 0 || manager.pool == nil {
+		return
+	}
+	ctx := manager.backgroundContext()
+	scheduled := false
+	for _, accountID := range accountIDs {
+		wait, err := manager.pool.BeginExclusiveAccount(accountID)
+		if err != nil {
+			continue
+		}
+		scheduled = true
+		go manager.resetMismatchedWhenIdle(ctx, accountID, wait)
+	}
+	if scheduled {
+		manager.notifyScheduling()
+	}
+}
+
+// resetMismatchedWhenIdle 等待账户当前在途租约全部结束后，仅在独占空闲状态下关闭与目标配置不匹配的旧 Worker
+func (manager *accountWorkerManager) resetMismatchedWhenIdle(
+	ctx context.Context,
+	accountID string,
+	wait func(context.Context) (*aistudio.AccountLease, error),
+) {
+	lease, err := wait(ctx)
+	if err != nil {
+		return
+	}
+	defer func() { _ = lease.Release() }()
+	manager.mu.RLock()
+	account := manager.accounts[accountID]
+	manager.mu.RUnlock()
+	if account == nil {
+		return
+	}
+	account.startupMu.Lock()
+	defer account.startupMu.Unlock()
+	account.mu.Lock()
+	defer account.mu.Unlock()
+	if !account.camoufoxModeMismatchLocked() {
+		return
+	}
+	_ = manager.stopAccountWorker(account, "config_change")
 }
 
 // SetGlobalProxy 替换后续新建或重建 Worker 使用的默认代理
@@ -1049,7 +1132,7 @@ func (manager *accountWorkerManager) ReadyWarmAccountIDs() []string {
 		}
 		account.mu.Lock()
 		worker := account.worker
-		matches := worker != nil
+		matches := worker != nil && !account.camoufoxModeMismatchLocked()
 		if matches {
 			phase := worker.State().Phase
 			matches = phase == aistudio.WorkerReady || phase == aistudio.WorkerBusy
@@ -1271,7 +1354,7 @@ func beginOpeningWait(ctx context.Context) func() {
 }
 
 // residentWorker 返回账户已就绪的常驻 Worker，没有时返回 nil
-func (manager *accountWorkerManager) residentWorker(accountID string) *aistudio.NativeWorker {
+func (manager *accountWorkerManager) residentWorker(accountID string) managedWorker {
 	manager.mu.RLock()
 	account := manager.accounts[accountID]
 	manager.mu.RUnlock()
@@ -1290,7 +1373,7 @@ func (manager *accountWorkerManager) residentWorker(accountID string) *aistudio.
 }
 
 // reloadWorker 占用一个启动名额在常驻 Worker 中按官网冷启动重新载入页面，新页面就绪后切换
-func (manager *accountWorkerManager) reloadWorker(ctx context.Context, accountID string, worker *aistudio.NativeWorker) error {
+func (manager *accountWorkerManager) reloadWorker(ctx context.Context, accountID string, worker managedWorker) error {
 	label := manager.accountLabel(accountID)
 	if err := manager.startup.acquire(ctx, ""); err != nil {
 		return err
@@ -1333,8 +1416,8 @@ func (manager *accountWorkerManager) loadTemporaryPage(ctx context.Context, acco
 	return catalog, nil
 }
 
-// rememberPageHeaders 记下账户最近一次页面载入的公共协议头
-func (manager *accountWorkerManager) rememberPageHeaders(accountID string, worker *aistudio.NativeWorker) error {
+// rememberPageHeaders 记下账户最近一次页面载入的公共协议头，并在后台记下页面得知的 Drive 授权状态
+func (manager *accountWorkerManager) rememberPageHeaders(accountID string, worker managedWorker) error {
 	headers, err := worker.ProtocolHeaders(context.Background(), accountID)
 	if err != nil {
 		return err
@@ -1342,6 +1425,9 @@ func (manager *accountWorkerManager) rememberPageHeaders(accountID string, worke
 	manager.headersMu.Lock()
 	manager.pageHeaders[accountID] = headers
 	manager.headersMu.Unlock()
+	if native, ok := worker.(*aistudio.NativeWorker); ok && manager.pool != nil {
+		manager.pool.ObservePageDriveAccess(accountID, native)
+	}
 	return nil
 }
 
@@ -1527,7 +1613,7 @@ func (manager *accountWorkerManager) startReservedWorker(
 	pageModel := worker.PageModel()
 	return &accountWorkerPreparer{
 		account: account, worker: worker, pageModel: pageModel, manager: manager,
-		runtimeLease: runtimeLease, ownsLease: ownsLease, startedAt: startedAt, pending: true,
+		runtimeLease: runtimeLease, ownsLease: ownsLease, startedAt: startedAt, options: options, pending: true,
 	}, nil
 }
 
@@ -1558,6 +1644,8 @@ func activateAccountWorker(preparer *accountWorkerPreparer, replacing bool) erro
 		}
 	}
 	preparer.account.worker = preparer.worker
+	preparer.account.workerHeadless = preparer.options.Headless
+	preparer.account.workerSharedBrowser = preparer.options.SharedBrowser
 	if preparer.ownsLease {
 		preparer.account.runtimeLease = preparer.runtimeLease
 	}
@@ -1566,6 +1654,7 @@ func activateAccountWorker(preparer *accountWorkerPreparer, replacing bool) erro
 	}
 	preparer.account.warm.Store(true)
 	preparer.account.readyAt.Store(time.Now().UnixNano())
+	mismatch := preparer.account.camoufoxModeMismatchLocked()
 	label := preparer.account.label
 	preparer.account.mu.Unlock()
 	preparer.manager.notifyScheduling()
@@ -1582,6 +1671,9 @@ func activateAccountWorker(preparer *accountWorkerPreparer, replacing bool) erro
 		append(attrs, "page_model", preparer.pageModel, "pid", preparer.worker.State().PID, "duration", time.Since(preparer.startedAt))...)
 	preparer.pending = false
 	preparer.account.startupMu.Unlock()
+	if mismatch {
+		preparer.manager.scheduleMismatchedReset(preparer.account.id)
+	}
 	return nil
 }
 
@@ -1623,7 +1715,7 @@ func closePendingWorker(preparer *accountWorkerPreparer) error {
 }
 
 // closeUnlocked 在持有账户启动锁与状态锁时关闭 worker，关闭期间释放状态锁，其他账户的调度与本账户的状态读取不等这次关闭
-func (account *accountWorker) closeUnlocked(worker *aistudio.NativeWorker) error {
+func (account *accountWorker) closeUnlocked(worker managedWorker) error {
 	account.closing = true
 	account.mu.Unlock()
 	err := worker.Close()

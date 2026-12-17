@@ -7,7 +7,6 @@ import (
 )
 
 // proofCosts 是官网 Firefox 页面 1828 上报中 BotGuard 取 proof 的毫秒耗时（向下取整值）
-// 采样与时钟节奏规则见 aistudio/waa/waa.md「3. 解释器、VM 与 Realm / 事件循环」
 var proofCosts = []float64{5, 4, 3, 5, 5, 3}
 
 // firefoxProofCost 是官网取 proof 耗时在向下取整前的均值
@@ -47,7 +46,7 @@ func recentSnapshotCosts() []float64 {
 
 // proofPace 返回取 proof 步骤中 VM 时钟相对线程 CPU 时间的倍率，尚未采样时返回 1
 // cost 单位为毫秒；倍率取 cost / (0.7 * 最近最短 CPU 耗时)，可大于 1 以确保走满 cost 后停住
-// 超出真实耗时的部分由调度层的 clockLead 预留或等待，见 aistudio/waa/waa.md「不变量」
+// 超出真实耗时的部分由调度层的 clockLead 预留或等待
 func proofPace(cost float64) float64 {
 	recent := recentSnapshotCosts()
 	if len(recent) == 0 || recent[0] <= 0 {

@@ -4,7 +4,6 @@ services:
     build: .
     container_name: aistudio2api
     restart: unless-stopped
-    init: true
     ports:
       - "2048:2048"
       - "2050:2050"

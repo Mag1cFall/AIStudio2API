@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 )
 
@@ -128,13 +129,24 @@ func (c *Client) CreateDecision(ctx context.Context, request DecisionRequest) (D
 
 // DoProtectedDecision 写入 CreateDecision fresh proof 后经账户的 WAA 运行时发送，binding 为输入各块以空格连接，页面输入框为空
 func (t *WorkerProtectedTransport) DoProtectedDecision(ctx context.Context, request DecisionRequest, rpc RPCRequest) (*RPCResponse, error) {
-	digest, err := bindingDigest([]Content{{Role: RoleUser, Parts: request.Input}})
+	digest, err := decisionBinding(request.Input)
 	if err != nil {
 		return nil, err
 	}
 	return t.doPreparedDigest(ctx, "", digest, "", "", AccountSelection{
 		ModelID: request.Model, Method: "createDecision", AccountID: request.AccountID,
 	}, rpc)
+}
+
+// decisionBinding 返回 CreateDecision 的 binding 摘要：输入各块的文本、Base64 数据或 URI（含 YouTube 链接）以空格连接
+func decisionBinding(input []Part) (string, error) {
+	parts := slices.Clone(input)
+	for index, part := range parts {
+		if part.ExternalMedia != nil {
+			parts[index] = Part{File: &FileRef{ID: part.ExternalMedia.URL}}
+		}
+	}
+	return bindingDigest([]Content{{Role: RoleUser, Parts: parts}})
 }
 
 // EncodeCreateDecisionRequest 按 docs/protocol.md「Decision」编码 CreateDecision 数组请求
@@ -184,21 +196,21 @@ func EncodeCreateDecisionRequest(request DecisionRequest) ([]byte, int, error) {
 
 // decisionContent 编码一个输入块：field 1 文本，field 2 至 5 依次为图片、音频、文档与视频的 MIME 枚举、Base64 数据或 URI 与分辨率
 func decisionContent(part Part) ([]any, error) {
-	if part.ExternalMedia != nil {
-		return nil, fmt.Errorf("Decisions API 不接受 YouTube 链接")
-	}
-	if part.InlineData == nil && part.File == nil {
-		return []any{[]any{part.Text}}, nil
-	}
 	mime, data, uri := "", "", ""
-	if part.InlineData != nil {
+	switch {
+	case part.ExternalMedia != nil:
+		// YouTube 链接写入视频 field 的 URI
+		mime, uri = interactionMediaMIME[4].unlisted, part.ExternalMedia.URL
+	case part.InlineData != nil:
 		if raw := part.InlineData.RawBase64(); raw != nil {
 			mime, data = part.InlineData.MIME, string(raw)
 		} else {
 			mime, data = part.InlineData.MIME, base64.StdEncoding.EncodeToString(part.InlineData.Bytes())
 		}
-	} else {
+	case part.File != nil:
 		mime, uri = part.File.MIME, part.File.ID
+	default:
+		return []any{[]any{part.Text}}, nil
 	}
 	field, code, ok := interactionMediaCode(mime)
 	if !ok {
@@ -218,8 +230,12 @@ func decisionContent(part Part) ([]any, error) {
 }
 
 // interactionMediaCode 返回 MIME 所属媒体在 Content 中的数组下标与 MIME 枚举
+// 枚举表没有 audio/webm，以 Opus 枚举发送，上游按内容识别 WebM 封装
 func interactionMediaCode(mime string) (int, int64, bool) {
 	base, _, _ := strings.Cut(strings.ToLower(strings.TrimSpace(mime)), ";")
+	if base == "audio/webm" {
+		base = "audio/opus"
+	}
 	for field, table := range interactionMediaMIME {
 		for code, value := range table.codes {
 			if value == base {

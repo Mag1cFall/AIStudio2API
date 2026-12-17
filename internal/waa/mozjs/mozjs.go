@@ -239,7 +239,6 @@ func (cx *Context) ReleaseValue(value Value) {
 }
 
 // SetLocale 同步更新当前线程的 Camoufox 区域覆盖与运行时默认区域（空串时复位）
-// 依据见 aistudio/waa/waa.md「4. Firefox 宿主与键顺序 / 时区与 Intl」
 func (cx *Context) SetLocale(locale string) {
 	cLocale := C.CString(locale)
 	defer C.free(unsafe.Pointer(cLocale))
@@ -247,7 +246,7 @@ func (cx *Context) SetLocale(locale string) {
 }
 
 // NewGlobal 新建 Window 全局对象并返回句柄；same 非 0 时共用其 compartment 与 Zone，否则新建
-// timezone 与 locale 非空时写入该 Realm 覆盖；依据见 aistudio/waa/waa.md「3. 解释器、VM 与 Realm / Realm」
+// timezone 与 locale 非空时写入该 Realm 覆盖
 func (cx *Context) NewGlobal(same Handle, timezone, locale string) (Handle, error) {
 	zone := C.CString(timezone)
 	defer C.free(unsafe.Pointer(zone))
@@ -546,7 +545,6 @@ func (cx *Context) FlushRejections(fn Handle) error {
 }
 
 // SetTrustedTypes 设置 TrustedScript 源码 WeakMap 句柄与字符串代码编译拦截开关，registry 为 0 时停用校验
-// 依据见 aistudio/waa/waa.md「4. Firefox 宿主与键顺序 / Realm 基础能力」
 func (cx *Context) SetTrustedTypes(registry Handle, block bool) {
 	C.mz_set_trusted_types(cx.c, C.uint32_t(registry), C.bool(block))
 }
@@ -576,7 +574,7 @@ func (cx *Context) InterruptVM(vmID uint64) {
 	}
 }
 
-// GC 执行一次完整 GC，保留 JIT 代码；依据见 aistudio/waa/waa.md「6. 生命周期、运行数据与失败处理 / VM 生命周期」
+// GC 执行一次完整 GC，保留 JIT 代码
 func (cx *Context) GC() { C.mz_gc(cx.c, false) }
 
 // ShrinkGC 执行一次收缩的完整 GC，归还空闲内存并丢弃 JIT 代码

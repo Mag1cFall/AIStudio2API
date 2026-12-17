@@ -1,5 +1,4 @@
 // Package rhythm 生成并描述一个账户在官网页面上点击与粘贴时各组可信事件之间的间隔
-// 采样区间与节奏规则见 aistudio/waa/waa.md「5. 提示词、事件与受保护请求 / 事件语义」
 package rhythm
 
 import (
@@ -32,7 +31,6 @@ type Rhythm struct {
 // official 保存官网新对话页现场采样的事件毫秒间隔与分布参数
 // press、hold、proof 为官网点击实测值（proof 取点击后 100 ms 内触发的 10 次样本）
 // controlDist、keyDist、relDist 结合官网 Ctrl+V 采样与人类打字键时分布（Dhakal et al., CHI 2018）设定
-// 采样依据见 aistudio/waa/waa.md「5. 提示词、事件与受保护请求 / 事件语义」
 var official = struct {
 	press, hold, proof              []float64
 	controlDist, keyDist, relDist   logNormalRange
@@ -84,7 +82,6 @@ func (value *Rhythm) FillMissing() bool {
 
 // Sample 围绕账户基线为单次操作按三角分布采样各毫秒间隔，并钳位在官网现场范围内
 // PasteLead、RerunHover 非正时分别回退为 10 ms 与 1000 ms
-// 依据见 aistudio/waa/waa.md「5. 提示词、事件与受保护请求 / 事件语义」
 func (value Rhythm) Sample() Rhythm {
 	pasteLead := value.PasteLead
 	if pasteLead <= 0 {

@@ -77,6 +77,8 @@ type UsageStats struct {
 	FirstEvent      UsageLatency `json:"first_event"`
 	QueueAvgMS      float64      `json:"queue_avg_ms"`
 	LastAt          *time.Time   `json:"last_at,omitempty"`
+	// Searches 是上游响应带有 Google 搜索依据的请求数
+	Searches int64 `json:"searches"`
 }
 
 // UsageBucket 保存一个时间分桶的汇总与按 API 单价估算的美元费用
@@ -89,6 +91,16 @@ type UsageBucket struct {
 type UsageGroup struct {
 	Key string `json:"key"`
 	UsageStats
+	// Upstream 是账户与模型维度中该行实际发往上游的生成调用，其余维度为空
+	Upstream *UsageUpstream `json:"upstream,omitempty"`
+}
+
+// UsageUpstream 汇总实际发往上游的生成调用，含换号前失败与对冲落败的每一次
+type UsageUpstream struct {
+	Calls     int64 `json:"calls"`
+	Succeeded int64 `json:"succeeded"`
+	Failed    int64 `json:"failed"`
+	Canceled  int64 `json:"canceled"`
 }
 
 type UsagePair struct {

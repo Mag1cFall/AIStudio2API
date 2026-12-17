@@ -23,6 +23,16 @@ var clientToolDeclarations = map[string]aistudio.FunctionDeclaration{
 		Description: "Runs shell commands in the user's environment and returns their output.",
 		Parameters:  json.RawMessage(`{"type":"object","properties":{"commands":{"type":"array","items":{"type":"string"},"description":"Shell commands to run in order"},"timeout_ms":{"type":"integer","description":"The timeout for the commands in milliseconds"},"max_output_length":{"type":"integer","description":"The maximum number of output characters to return"}},"required":["commands"]}`),
 	},
+	"video_metadata": {
+		Name:        "video_metadata",
+		Description: "Returns the duration in seconds, frame rate, size and audio presence of a video in the conversation, identified by its video_id.",
+		Parameters:  json.RawMessage(`{"type":"object","properties":{"video_id":{"type":"string","description":"The video_id of the video"}},"required":["video_id"]}`),
+	},
+	"video_read": {
+		Name:        "video_read",
+		Description: "Reads an interval of a video in the conversation, identified by its video_id, and returns timestamped frames and audio.",
+		Parameters:  json.RawMessage(`{"type":"object","properties":{"video_id":{"type":"string","description":"The video_id of the video"},"start_seconds":{"type":"number","description":"The start of the interval in seconds"},"end_seconds":{"type":"number","description":"The end of the interval in seconds"},"modalities":{"type":"array","items":{"type":"string","enum":["frames","audio"]},"description":"The media to read"},"frames":{"type":"object","properties":{"fps":{"type":"number","description":"Frames per second to sample"}},"description":"Frame sampling options"}},"required":["video_id","start_seconds","end_seconds","modalities"]}`),
+	},
 	"apply_patch": {
 		Name:        "apply_patch",
 		Description: "Creates, updates or deletes a file. diff uses the V4A format: for create_file every line of the new file starts with +; for update_file each hunk starts with @@ and every line starts with a space for context, - for a removed line or + for an added line.",
@@ -128,6 +138,10 @@ func responsesToolKind(tools []responsesTool, name string) string {
 		case "local_shell", "shell", "apply_patch":
 			if tool.Type == name {
 				return tool.Type
+			}
+		case "video_read":
+			if tool.Execution == "client" && (name == "video_read" || name == "video_metadata") {
+				return name
 			}
 		case "computer_use_preview", "computer":
 			if name == "computer" {

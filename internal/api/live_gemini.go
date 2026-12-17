@@ -214,7 +214,19 @@ func (s *server) handleGeminiLiveStandard(w http.ResponseWriter, r *http.Request
 	clientMessages := make(chan bidiClientMessage, 8)
 	readerDone := make(chan struct{})
 	go readGeminiLiveMessages(ctx, cancel, connection, clientMessages, readerDone)
-	session, err := service.OpenBidi(ctx, request)
+	// Interactions Live 模型的会话恢复 handle 是本服务保存的对话，以它重建会话
+	var session liveUpstream
+	resumed := s.liveInteractions.get(request.SessionToken)
+	var opened *aistudio.BidiSession
+	if resumed != nil && resumed.request.Model == request.Model {
+		request.SessionToken = ""
+		var relay *liveRelay
+		if relay, err = newLiveRelay(ctx, openLiveUpstream(service), request, resumed, output.sessionResumption); err == nil {
+			session = relay
+		}
+	} else {
+		opened, err = service.OpenBidi(ctx, request)
+	}
 	if err != nil {
 		if clientErr := bidiClientError(ctx); clientErr != nil {
 			err = clientErr
@@ -224,8 +236,19 @@ func (s *server) handleGeminiLiveStandard(w http.ResponseWriter, r *http.Request
 		finishBidiSession(r, cancel, connection, nil, waitClose, readerDone, nil)
 		return
 	}
-	if session.IsTranscription() {
-		output.inputTranscription = true
+	if opened != nil {
+		if opened.IsTranscription() {
+			output.inputTranscription = true
+		}
+		var newSaveTo func() *liveInteraction
+		if output.sessionResumption {
+			newSaveTo = func() *liveInteraction {
+				entry := &liveInteraction{id: newID("live"), request: request, created: time.Now()}
+				s.liveInteractions.add(entry)
+				return entry
+			}
+		}
+		session = wrapLiveRelay(service, request, opened, newSaveTo)
 	}
 	writerDone := make(chan bool, 1)
 	senderDone := make(chan struct{})
@@ -296,7 +319,7 @@ func geminiLiveBidiSetup(setup geminiLiveSetup) (bidiClientSetup, error) {
 		}
 		if voice := speech.VoiceConfig; voice != nil {
 			if rawJSONConfigured(voice.ReplicatedVoiceConfig) {
-				return bidiClientSetup{}, geminiLiveUnsupported("speechConfig.voiceConfig.replicatedVoiceConfig")
+				return bidiClientSetup{}, fmt.Errorf("%w: Live 不支持 %s（%s）", aistudio.ErrInvalidArgument, "speechConfig.voiceConfig.replicatedVoiceConfig", "只有预置音色")
 			}
 			name, custom := voice.voices()
 			converted.Voice = cmp.Or(name, custom)
@@ -389,10 +412,6 @@ func geminiLiveEnum(values map[string]string, name string) string {
 		return value
 	}
 	return strings.ToLower(name)
-}
-
-func geminiLiveUnsupported(name string) error {
-	return fmt.Errorf("%w: AI Studio 的 Live 不提供 %s", aistudio.ErrInvalidArgument, name)
 }
 
 // geminiLiveText 把指令 Content 中的文本 part 以换行连接，遇到非文本 part 返回参数错误

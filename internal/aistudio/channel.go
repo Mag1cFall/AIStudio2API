@@ -153,18 +153,29 @@ func (p *AccountPool) SetBuildChatAccounts(accountIDs []string) {
 }
 
 // routeFor 返回 route 在租约账户上的实际选路
-// 账户配置为改走 GenerateContent 时，将任务接口的模型目标切回 GenerateContent
 func (l *AccountLease) routeFor(route InteractionRouting) InteractionRouting {
-	if !route.IsModel() || !route.IsTask() {
-		return route
-	}
 	l.pool.mu.Lock()
-	generateContent := l.pool.generateContentAccounts[l.account.ID]
-	l.pool.mu.Unlock()
-	if generateContent {
+	defer l.pool.mu.Unlock()
+	return l.pool.routeForLocked(l.account.ID, route)
+}
+
+// routeForLocked 返回 route 在账户上的实际选路，账户配置为改走 GenerateContent 时将任务接口的模型目标切回 GenerateContent，调用方持有 p.mu
+func (p *AccountPool) routeForLocked(accountID string, route InteractionRouting) InteractionRouting {
+	if route.IsModel() && route.IsTask() && p.generateContentAccounts[accountID] {
 		return ResolveInteractionRouting(0, false)
 	}
 	return route
+}
+
+// interactionModelRouteLocked 判断账户按自己的目录与发送方式设置经 Interaction 的模型目标发送 modelID（图片保持内联），调用方持有 p.mu
+func (p *AccountPool) interactionModelRouteLocked(account *Account, modelID string) bool {
+	modelID = strings.TrimPrefix(strings.TrimSpace(modelID), "models/")
+	for _, model := range account.Models {
+		if modelMatchesID(model, modelID) {
+			return p.routeForLocked(account.ID, interactionRouting(model, GenerationDefaults{}, ChannelPlayground)).IsModel()
+		}
+	}
+	return false
 }
 
 // apiKeyAllowedLocked 返回请求 API key 准入快照与当前绑定交集后的账户范围，均未绑定时 bound 为 false，调用方持有 p.mu
@@ -632,22 +643,52 @@ func (p *AccountPool) BidiMethod(modelID string) string {
 	return "bidiGenerateContent"
 }
 
-// OutputContinuationRounds 返回请求按官网自动续写需要的轮数，不需要续写时为 1
-func (p *AccountPool) OutputContinuationRounds(modelID string, maxOutputTokens *int64) int {
-	if maxOutputTokens != nil && *maxOutputTokens <= continuationRoundTokens {
-		return 1
+// AccountListsModel 判断账户目录中有该模型 ID 的条目，别名不算
+func (p *AccountPool) AccountListsModel(accountID string, modelID string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	account := p.byID[strings.TrimSpace(accountID)]
+	return account != nil && slices.ContainsFunc(account.Models, func(model Model) bool { return model.ID == modelID })
+}
+
+// AccountsListingModel 返回目录中有该模型 ID 条目的账户 ID，别名不算
+func (p *AccountPool) AccountsListingModel(modelID string) []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	var accountIDs []string
+	for _, account := range p.accounts {
+		if slices.ContainsFunc(account.Models, func(model Model) bool { return model.ID == modelID }) {
+			accountIDs = append(accountIDs, account.ID)
+		}
 	}
+	return accountIDs
+}
+
+// ModelHasCapability 判断任一账户目录中的模型具备目录能力
+func (p *AccountPool) ModelHasCapability(modelID string, capability string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.hasModelCapabilityLocked(strings.TrimPrefix(strings.TrimSpace(modelID), "models/"), capability)
+}
+
+// OutputContinuationRounds 返回请求按自动续写需要的轮数，不需要续写时为 1
+// 每轮累加官网的 32768，modelStep 为真时累加模型目录的 output token limit
+func (p *AccountPool) OutputContinuationRounds(modelID string, maxOutputTokens *int64, modelStep bool) int {
 	modelID = strings.TrimPrefix(strings.TrimSpace(modelID), "models/")
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	for _, account := range p.accounts {
 		for _, model := range account.Models {
-			if modelMatchesID(model, modelID) && model.Capabilities["output_continuation"] {
-				total := max(model.InputTokenLimit, continuationRoundTokens)
+			if modelMatchesID(model, modelID) && model.Capabilities["output_continuation"] && model.OutputTokenLimit > 0 {
+				step := officialContinuationStep
+				if modelStep {
+					step = model.OutputTokenLimit
+				}
+				total := max(model.InputTokenLimit, model.OutputTokenLimit)
 				if maxOutputTokens != nil {
 					total = min(*maxOutputTokens, total)
 				}
-				return max(1, int((total+continuationRoundTokens-1)/continuationRoundTokens))
+				return max(1, int((total+step-1)/step))
 			}
 		}
 	}

@@ -101,6 +101,9 @@ var prices = map[string][]price{
 	"gemini-decision-1": {
 		{input: 0.10},
 	},
+	"gemini-decision-2": {
+		{input: 0.10},
+	},
 }
 
 // boundaries 是全部模型单价分段切换时刻的升序去重列表

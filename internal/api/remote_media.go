@@ -74,7 +74,7 @@ func inlineRemoteMedia(ctx context.Context, contents []aistudio.Content) error {
 	var parts []*aistudio.Part
 	// first 是每个 URL 第一次出现的片段，下载时取它声明的 MIME
 	var first []*aistudio.Part
-	index := make(map[string]int)
+	var index map[string]int
 	for contentIndex := range contents {
 		for partIndex := range contents[contentIndex].Parts {
 			part := &contents[contentIndex].Parts[partIndex]
@@ -82,11 +82,17 @@ func inlineRemoteMedia(ctx context.Context, contents []aistudio.Content) error {
 				continue
 			}
 			parts = append(parts, part)
+			if index == nil {
+				index = make(map[string]int)
+			}
 			if _, ok := index[part.File.ID]; !ok {
 				index[part.File.ID] = len(first)
 				first = append(first, part)
 			}
 		}
+	}
+	if len(first) == 0 {
+		return nil
 	}
 	blobs := make([]*aistudio.Blob, len(first))
 	group, groupCtx := errgroup.WithContext(ctx)

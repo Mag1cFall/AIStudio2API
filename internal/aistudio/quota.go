@@ -265,3 +265,9 @@ func nextQuotaDay(now time.Time) time.Time {
 	local := now.In(location)
 	return time.Date(local.Year(), local.Month(), local.Day()+1, 0, 0, 0, 0, location)
 }
+
+// UpstreamHighDemand 判断错误是上游返回的 HTTP 503（模型负载过高或服务暂时不可用）
+func UpstreamHighDemand(err error) bool {
+	var rpcError *RPCError
+	return errors.As(err, &rpcError) && rpcError.StatusCode == http.StatusServiceUnavailable
+}

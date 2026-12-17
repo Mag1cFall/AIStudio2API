@@ -57,6 +57,8 @@ type VideoRequest struct {
 	StartImage      *VideoImage
 	LastImage       *VideoImage
 	ReferenceImages []*VideoImage
+	// Share 覆盖设置里是否分享结果视频，为空时按设置
+	Share *bool
 	// TaskContext 返回后台视频任务的上下文：生成服务停止时取消，期限从任务开始计算
 	TaskContext func() (context.Context, context.CancelFunc, error)
 }
@@ -80,6 +82,8 @@ type VideoOperation struct {
 	Missing string
 	// Failure 为视频生成失败的错误
 	Failure error
+	// Shared 表示结果视频要设为知道链接的任何人可查看；有结果文件时该文件已分享
+	Shared bool
 }
 
 // IsVideoModel 表示模型经 generateContent 输出视频（如 Omni），能完成视频长任务
@@ -238,6 +242,7 @@ func applyVideoOperationBinding(operation *VideoOperation, binding ResourceBindi
 	operation.CreatedAt = binding.CreatedAt
 	operation.Prompt = binding.Video.Prompt
 	operation.CompletedAt = binding.Video.CompletedAt
+	operation.Shared = binding.Video.Shared
 	if binding.Video.File != "" {
 		operation.ExpiresAt = binding.expiresAt().Unix()
 	}

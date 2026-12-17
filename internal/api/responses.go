@@ -56,6 +56,8 @@ type responsesRequest struct {
 	effectiveTools []responsesTool
 	// hasHistory 表示该请求经 previous_response_id 续接已有对话轮次，输入中的 system 与 developer 消息按对话中途提醒处理
 	hasHistory bool
+	// media 是图片以外的生成媒体写入 output_text 时的引用方式
+	media mediaOutput
 }
 
 // inputItems 返回 Input 的切分结果，prepareResponses 已切分同一输入时直接沿用
@@ -114,7 +116,7 @@ type responsesTool struct {
 	AllowedTools      json.RawMessage   `json:"allowed_tools,omitempty"`
 	RequireApproval   json.RawMessage   `json:"require_approval,omitempty"`
 	ServerDescription string            `json:"server_description,omitempty"`
-	// Execution 是 tool_search 工具的执行方，client 时由客户端检索并在 tool_search_output 中给出找到的工具
+	// Execution 是 tool_search 与 video_read 工具的执行方，client 时由客户端执行
 	Execution string `json:"execution,omitempty"`
 }
 
@@ -656,12 +658,14 @@ func (head responsesItemHead) reference() bool {
 	return !head.invalid && (head.Type == "item_reference" || head.Type == "" && head.Role == "" && head.ID != "")
 }
 
-// splitInput 是切分一次的 Responses 输入：array 表示原文是数组，items 与 heads 按位置对应
+// splitInput 是切分一次的 Responses 输入：array 表示原文是数组，items、heads、parsed 与 parsedOK 按位置对应
 type splitInput struct {
-	raw   json.RawMessage
-	array bool
-	items []json.RawMessage
-	heads []responsesItemHead
+	raw      json.RawMessage
+	array    bool
+	items    []json.RawMessage
+	heads    []responsesItemHead
+	parsed   []responsesInputItem
+	parsedOK []bool
 }
 
 // splitResponsesInput 零拷贝按字节偏移把 Responses 输入数组切分为各输入项原文与类型、角色和 ID
@@ -697,16 +701,23 @@ func splitResponsesInput(raw json.RawMessage) splitInput {
 	}
 	input.array = true
 	input.items = items
-	input.heads = responsesItemHeads(items)
+	input.heads, input.parsed, input.parsedOK = parseResponsesInputItems(items)
 	return input
 }
 
-func responsesItemHeads(items []json.RawMessage) []responsesItemHead {
+func parseResponsesInputItems(items []json.RawMessage) ([]responsesItemHead, []responsesInputItem, []bool) {
 	heads := make([]responsesItemHead, len(items))
+	parsed := make([]responsesInputItem, len(items))
+	parsedOK := make([]bool, len(items))
 	for index, item := range items {
+		if json.Unmarshal(item, &parsed[index]) == nil {
+			heads[index] = responsesItemHead{Type: parsed[index].Type, Role: parsed[index].Role, ID: parsed[index].ID}
+			parsedOK[index] = true
+			continue
+		}
 		heads[index].invalid = json.Unmarshal(item, &heads[index]) != nil
 	}
-	return heads
+	return heads, parsed, parsedOK
 }
 
 func (input splitInput) hasType(kinds ...string) bool {
@@ -731,6 +742,7 @@ func (s *server) handleResponses(w http.ResponseWriter, r *http.Request) {
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", "model is required")
 		return
 	}
+	request.media = s.mediaOutputFor(r)
 	if rawJSONConfigured(request.Conversation) || rawJSONConfigured(request.Prompt) {
 		writeOpenAIError(w, http.StatusNotFound, "not_found", "conversation and prompt objects are not stored by this service; send the full input or previous_response_id")
 		return
@@ -1044,7 +1056,8 @@ func (s *server) storeResponse(id string, request responsesRequest, prepared res
 // responsesInputItems 把请求输入整理为带 ID 的输入项：字符串输入与字符串内容转为内容数组，缺少 ID 的项按位置编号
 func responsesInputItems(input splitInput, responseID string) []storedItem {
 	items := input.items
-	if !input.array {
+	fromArray := input.array
+	if !fromArray {
 		var text string
 		if json.Unmarshal(input.raw, &text) != nil {
 			return nil
@@ -1054,40 +1067,84 @@ func responsesInputItems(input splitInput, responseID string) []storedItem {
 	}
 	stored := make([]storedItem, 0, len(items))
 	for index, rawItem := range items {
-		var item map[string]json.RawMessage
-		var head struct {
-			Type    string          `json:"type"`
-			ID      string          `json:"id"`
-			Role    string          `json:"role"`
-			Content json.RawMessage `json:"content"`
+		var itemType, itemID, itemRole, itemStatus string
+		var itemContent json.RawMessage
+		var haveParsed bool
+		if fromArray && input.parsedOK[index] {
+			p := input.parsed[index]
+			itemType, itemID, itemRole, itemStatus, itemContent = p.Type, p.ID, p.Role, p.Status, json.RawMessage(p.Content)
+			haveParsed = true
 		}
-		if json.Unmarshal(rawItem, &item) != nil || json.Unmarshal(rawItem, &head) != nil {
+		if haveParsed && itemID != "" && itemType != "" {
+			if itemType != "message" {
+				stored = append(stored, storedItem{ID: itemID, Raw: rawItem})
+				continue
+			}
+			trimmedContent := bytes.TrimSpace(itemContent)
+			if itemStatus != "" && (len(trimmedContent) == 0 || trimmedContent[0] != '"') {
+				stored = append(stored, storedItem{ID: itemID, Raw: rawItem})
+				continue
+			}
+		}
+		var item map[string]json.RawMessage
+		if json.Unmarshal(rawItem, &item) != nil {
 			continue
 		}
-		if head.Type == "" || head.Type == "message" {
+		if !haveParsed {
+			var head struct {
+				Type    string          `json:"type"`
+				ID      string          `json:"id"`
+				Role    string          `json:"role"`
+				Content json.RawMessage `json:"content"`
+			}
+			if json.Unmarshal(rawItem, &head) != nil {
+				continue
+			}
+			itemType, itemID, itemRole, itemContent = head.Type, head.ID, head.Role, head.Content
+		}
+		if itemType == "" || itemType == "message" {
 			item["type"] = json.RawMessage(`"message"`)
-			var content string
-			if json.Unmarshal(head.Content, &content) == nil {
-				part := map[string]any{"type": "input_text", "text": content}
-				if head.Role == "assistant" {
-					part = map[string]any{"type": "output_text", "text": content, "annotations": []any{}, "logprobs": []any{}}
+			trimmedContent := bytes.TrimSpace(itemContent)
+			if len(trimmedContent) >= 2 && trimmedContent[0] == '"' {
+				if !bytes.ContainsAny(trimmedContent, "<>&") {
+					var buf []byte
+					if itemRole == "assistant" {
+						buf = make([]byte, 0, len(trimmedContent)+68)
+						buf = append(buf, `[{"annotations":[],"logprobs":[],"text":`...)
+						buf = append(buf, trimmedContent...)
+						buf = append(buf, `,"type":"output_text"}]`...)
+					} else {
+						buf = make([]byte, 0, len(trimmedContent)+32)
+						buf = append(buf, `[{"text":`...)
+						buf = append(buf, trimmedContent...)
+						buf = append(buf, `,"type":"input_text"}]`...)
+					}
+					item["content"] = buf
+				} else {
+					var content string
+					if json.Unmarshal(trimmedContent, &content) == nil {
+						part := map[string]any{"type": "input_text", "text": content}
+						if itemRole == "assistant" {
+							part = map[string]any{"type": "output_text", "text": content, "annotations": []any{}, "logprobs": []any{}}
+						}
+						item["content"], _ = json.Marshal([]any{part})
+					}
 				}
-				item["content"], _ = json.Marshal([]any{part})
 			}
 			if _, exists := item["status"]; !exists {
 				item["status"] = json.RawMessage(`"completed"`)
 			}
 		}
-		if head.ID == "" {
+		if itemID == "" {
 			prefix := "item"
-			if head.Type == "" || head.Type == "message" {
+			if itemType == "" || itemType == "message" {
 				prefix = "msg"
 			}
-			head.ID = fmt.Sprintf("%s_%s_%d", prefix, responseID, index)
-			item["id"], _ = json.Marshal(head.ID)
+			itemID = prefix + "_" + responseID + "_" + strconv.Itoa(index)
+			item["id"] = strconv.AppendQuote(nil, itemID)
 		}
 		encoded, _ := json.Marshal(item)
-		stored = append(stored, storedItem{ID: head.ID, Raw: encoded})
+		stored = append(stored, storedItem{ID: itemID, Raw: encoded})
 	}
 	return stored
 }
@@ -1222,14 +1279,14 @@ func responsesContentsWithHistory(input splitInput, hasHistory bool) ([]aistudio
 		}
 		return []aistudio.Content{{Role: aistudio.RoleUser, Parts: []aistudio.Part{{Text: text}}}}, nil, nil
 	}
-	items, heads := input.items, input.heads
+	items, heads, parsed, parsedOK := input.items, input.heads, input.parsed, input.parsedOK
 	if input.hasType("compaction") {
 		window, err := splitCompaction(items)
 		if err != nil {
 			return nil, nil, err
 		}
 		items = window.items()
-		heads = responsesItemHeads(items)
+		heads, parsed, parsedOK = parseResponsesInputItems(items)
 	}
 	contents := make([]aistudio.Content, 0, len(items))
 	var instructions []string
@@ -1294,7 +1351,17 @@ func responsesContentsWithHistory(input splitInput, hasHistory bool) ([]aistudio
 			}}}}, reminders)
 			continue
 		case "web_search_call", "code_interpreter_call", "image_generation_call", "file_search_call",
-			"mcp_call", "mcp_list_tools", "mcp_approval_request", "mcp_approval_response", "program", "program_output":
+			"mcp_call", "mcp_list_tools", "mcp_approval_request", "mcp_approval_response", "program", "program_output",
+			"clock_call", "clock_call_output", "reasoning_deadline", "current_time_reminder",
+			"video_metadata_call", "video_metadata_call_output", "video_read_call", "video_read_call_output":
+			if content, ok, err := clientVideoItem(kind, rawItem, pendingSignature); ok {
+				if err != nil {
+					return nil, nil, fmt.Errorf("%s: %w", kind, err)
+				}
+				contents, reminders = appendWithReminders(contents, content, reminders)
+				pendingSignature = ""
+				continue
+			}
 			pendingSignature = ""
 			content, err := responsesHostedItem(kind, rawItem)
 			if err != nil {
@@ -1303,7 +1370,9 @@ func responsesContentsWithHistory(input splitInput, hasHistory bool) ([]aistudio
 			contents, reminders = appendWithReminders(contents, content, reminders)
 			continue
 		default:
-			if err := json.Unmarshal(rawItem, &item); err != nil {
+			if parsedOK[index] {
+				item = parsed[index]
+			} else if err := json.Unmarshal(rawItem, &item); err != nil {
 				return nil, nil, fmt.Errorf("input item: %w", err)
 			}
 		}
@@ -1535,6 +1604,32 @@ func responsesHostedItem(kind string, raw json.RawMessage) (aistudio.Content, er
 			media = append(media, aistudio.Part{InlineData: aistudio.NewBlob(mimeType, data)})
 			delete(item, "result")
 		}
+	case "video_read_call_output":
+		var output struct {
+			Frames []struct {
+				ImageURL string `json:"image_url"`
+			} `json:"frames"`
+			Audio *struct {
+				AudioURL string `json:"audio_url"`
+			} `json:"audio"`
+		}
+		if json.Unmarshal(item["output"], &output) == nil {
+			urls := make([]string, 0, len(output.Frames)+1)
+			for _, frame := range output.Frames {
+				urls = append(urls, frame.ImageURL)
+			}
+			if output.Audio != nil {
+				urls = append(urls, output.Audio.AudioURL)
+			}
+			for _, url := range urls {
+				part, err := fileOrInlineBytes([]byte(url), "")
+				if err != nil {
+					return aistudio.Content{}, fmt.Errorf("output: %w", err)
+				}
+				media = append(media, part)
+			}
+			delete(item, "output")
+		}
 	case "mcp_approval_response":
 		content.Role = aistudio.RoleUser
 	}
@@ -1544,6 +1639,52 @@ func responsesHostedItem(kind string, raw json.RawMessage) (aistudio.Content, er
 	summary, _ := json.Marshal(item)
 	content.Parts = append([]aistudio.Part{{Text: kind + " " + string(summary)}}, media...)
 	return content, nil
+}
+
+// clientVideoItem 把 execution 为 client 的视频元数据与读取条目转成函数调用或函数结果，读取结果的帧与音频作为媒体；其余条目 ok 为 false
+func clientVideoItem(kind string, raw json.RawMessage, signature string) (content aistudio.Content, ok bool, err error) {
+	var item map[string]json.RawMessage
+	_ = json.Unmarshal(raw, &item)
+	var execution, callID string
+	_ = json.Unmarshal(item["execution"], &execution)
+	_ = json.Unmarshal(item["call_id"], &callID)
+	if execution != "client" {
+		return aistudio.Content{}, false, nil
+	}
+	name := strings.TrimSuffix(strings.TrimSuffix(kind, "_output"), "_call")
+	if !strings.HasSuffix(kind, "_output") {
+		for _, field := range []string{"id", "type", "status", "execution", "call_id"} {
+			delete(item, field)
+		}
+		arguments, _ := json.Marshal(item)
+		return aistudio.Content{Role: aistudio.RoleAssistant, Parts: []aistudio.Part{{FunctionCall: &aistudio.FunctionCall{
+			ID: callID, Name: name, Arguments: arguments, ThoughtSignature: signature,
+		}}}}, true, nil
+	}
+	output := item["output"]
+	var media []aistudio.Part
+	if kind == "video_read_call_output" {
+		hosted, err := responsesHostedItem(kind, raw)
+		if err != nil {
+			return aistudio.Content{}, true, err
+		}
+		media = hosted.Parts[1:]
+		var read map[string]json.RawMessage
+		if json.Unmarshal(output, &read) == nil {
+			var frames []map[string]any
+			_ = json.Unmarshal(read["frames"], &frames)
+			for _, frame := range frames {
+				delete(frame, "image_url")
+			}
+			output, _ = json.Marshal(map[string]any{"frames": frames, "audio": read["audio"] != nil})
+		}
+	}
+	if !json.Valid(output) || len(output) == 0 || output[0] != '{' {
+		output, _ = json.Marshal(map[string]any{"output": rawJSONValue(output, "")})
+	}
+	return aistudio.Content{Role: aistudio.RoleTool, Parts: append([]aistudio.Part{{FunctionResult: &aistudio.FunctionResult{
+		ID: callID, Name: name, Content: output,
+	}}}, media...)}, true, nil
 }
 
 // mcpOutputText 把上游 MCP 工具结果中的文本内容拼成 mcp_call 的 output，无法解析时返回结果原文
@@ -1605,8 +1746,53 @@ func (tool responsesTool) strict() bool {
 	if tool.Strict != nil {
 		return *tool.Strict
 	}
+	if len(tool.Parameters) == 0 {
+		return false
+	}
+	if !bytes.Contains(tool.Parameters, []byte(`"additionalProperties"`)) && !hasJSONLowerASCIIEscape(tool.Parameters) && rawJSONTopObjectSchema(tool.Parameters) {
+		return false
+	}
 	var schema any
 	return json.Unmarshal(tool.Parameters, &schema) == nil && strictCompatible(schema)
+}
+
+// rawJSONTopObjectSchema 仅扫描顶层对象成员名，判断 Schema 顶层是否声明了 properties 或 type 为 object
+func rawJSONTopObjectSchema(raw []byte) bool {
+	decoder := jsontext.NewDecoder(bytes.NewReader(raw))
+	tok, err := decoder.ReadToken()
+	if err != nil || tok.Kind() != '{' {
+		return false
+	}
+	for decoder.PeekKind() != '}' {
+		key, err := decoder.ReadToken()
+		if err != nil || key.Kind() != '"' {
+			return false
+		}
+		switch key.String() {
+		case "properties":
+			val, err := decoder.ReadValue()
+			if err != nil {
+				return false
+			}
+			trimmed := bytes.TrimSpace(val)
+			if len(trimmed) > 0 && trimmed[0] == '{' {
+				return true
+			}
+		case "type":
+			val, err := decoder.ReadValue()
+			if err != nil {
+				return false
+			}
+			if bytes.Equal(bytes.TrimSpace(val), []byte(`"object"`)) {
+				return true
+			}
+		default:
+			if err := decoder.SkipValue(); err != nil {
+				return false
+			}
+		}
+	}
+	return false
 }
 
 // strictCompatible 判断 Schema 是否满足 strict 要求
@@ -1616,7 +1802,7 @@ func strictCompatible(schema any) bool {
 	if !ok {
 		return false
 	}
-	for _, keyword := range []string{"allOf", "oneOf", "not", "if", "then", "else", "patternProperties", "dependentRequired", "dependentSchemas"} {
+	for _, keyword := range [...]string{"allOf", "oneOf", "not", "if", "then", "else", "patternProperties", "dependentRequired", "dependentSchemas"} {
 		if _, ok := value[keyword]; ok {
 			return false
 		}
@@ -1633,19 +1819,31 @@ func strictCompatible(schema any) bool {
 			}
 		}
 	}
-	children := slices.Collect(maps.Values(properties))
-	for _, key := range []string{"$defs", "definitions"} {
+	for _, child := range properties {
+		if !strictCompatible(child) {
+			return false
+		}
+	}
+	for _, key := range [...]string{"$defs", "definitions"} {
 		if definitions, ok := value[key].(map[string]any); ok {
-			children = slices.AppendSeq(children, maps.Values(definitions))
+			for _, child := range definitions {
+				if !strictCompatible(child) {
+					return false
+				}
+			}
 		}
 	}
 	if anyOf, ok := value["anyOf"].([]any); ok {
-		children = append(children, anyOf...)
+		for _, child := range anyOf {
+			if !strictCompatible(child) {
+				return false
+			}
+		}
 	}
-	if items, ok := value["items"]; ok {
-		children = append(children, items)
+	if items, ok := value["items"]; ok && !strictCompatible(items) {
+		return false
 	}
-	return !slices.ContainsFunc(children, func(child any) bool { return !strictCompatible(child) })
+	return true
 }
 
 func mapResponsesTools(tools []responsesTool, choice json.RawMessage) (aistudio.Tools, error) {
@@ -1752,7 +1950,15 @@ func mapResponsesTools(tools []responsesTool, choice json.RawMessage) (aistudio.
 				return aistudio.Tools{}, err
 			}
 			clientSearch = true
-		case "image_generation", "file_search", "programmatic_tool_calling":
+		case "image_generation", "file_search", "programmatic_tool_calling", "clock":
+		case "video_read":
+			if tool.Execution == "client" {
+				for _, name := range []string{"video_metadata", "video_read"} {
+					if err := addDeclaration(clientToolDeclarations[name]); err != nil {
+						return aistudio.Tools{}, err
+					}
+				}
+			}
 		default:
 			return aistudio.Tools{}, fmt.Errorf("unsupported tool type %q", tool.Type)
 		}
@@ -1775,6 +1981,10 @@ func mapResponsesTools(tools []responsesTool, choice json.RawMessage) (aistudio.
 	}
 	if allowed != nil {
 		mapped = restrictAllowedTools(mapped, allowed)
+		mcp := slices.ContainsFunc(tools, func(tool responsesTool) bool { return tool.Type == "mcp" })
+		if config.Mode == "required" && len(mapped.Functions) == 0 && len(mapped.Google) == 0 && !mcp {
+			config.Mode = "auto"
+		}
 	}
 	mapped.ToolConfig = config
 	mapped.ToolConfig.ServerSideInvocations = len(mapped.MCPServers) > 0 || slices.Contains(mapped.Google, "google_search") || slices.Contains(mapped.Google, "image_search")
@@ -1919,6 +2129,12 @@ func responseFunctionCall(call aistudio.FunctionCall, tools []responsesTool) map
 	case "apply_patch":
 		item["type"], item["operation"] = "apply_patch_call", rawJSONValue(call.Arguments, map[string]any{})
 		return item
+	case "video_metadata", "video_read":
+		arguments := map[string]any{}
+		_ = json.Unmarshal(call.Arguments, &arguments)
+		maps.Copy(item, arguments)
+		item["type"], item["execution"] = call.Name+"_call", "client"
+		return item
 	case "computer_use_preview":
 		item["type"], item["action"], item["pending_safety_checks"] = "computer_call", rawJSONValue(call.Arguments, map[string]any{}), []any{}
 		return item
@@ -2033,7 +2249,22 @@ func (o *responsesOutput) itemID(prefix string) string {
 
 // add 处理一个事件并返回本次新增的输出项：reasoning 与正文紧接同类项时并入，否则开新项
 // 搜索调用或搜索结果中出现新查询，或读取到新网址时，新增 web_search_call 项
+// textMedia 把音频等没有 Responses 输出项的生成媒体按 Chat 的方式写入媒体目录并换成 output_text 中的媒体链接
+func (o *responsesOutput) textMedia(event aistudio.Event) (aistudio.Event, error) {
+	if event.Kind != aistudio.EventMedia || event.InlineData == nil || strings.HasPrefix(event.InlineData.MIME, "image/") {
+		return event, nil
+	}
+	if err := o.request.media.save(*event.InlineData); err != nil {
+		return event, err
+	}
+	return aistudio.Event{Kind: aistudio.EventText, Text: o.request.media.markdown(event.Part)}, nil
+}
+
 func (o *responsesOutput) add(event aistudio.Event) ([]map[string]any, error) {
+	event, err := o.textMedia(event)
+	if err != nil {
+		return nil, err
+	}
 	var added []map[string]any
 	push := func(item map[string]any) {
 		o.items = append(o.items, item)
@@ -2484,6 +2715,10 @@ func (writer *responsesStreamWriter) items() []any {
 
 // live 写出一个事件，新输出项开始前先完成仍打开的项，reasoning 与 message 项保持打开到下一个输出项或结束
 func (writer *responsesStreamWriter) live(event aistudio.Event) error {
+	event, err := writer.output.textMedia(event)
+	if err != nil {
+		return err
+	}
 	added, err := writer.output.add(event)
 	if err != nil {
 		return err
@@ -2777,7 +3012,18 @@ func (writer *responsesStreamWriter) response(result generationResult) map[strin
 		response["incomplete_details"] = map[string]any{"reason": incompleteReason}
 	}
 	response["output"] = writer.items()
-	response["output_text"] = result.text.String()
+	var outputText strings.Builder
+	for _, item := range writer.output.items {
+		if item["type"] != "message" {
+			continue
+		}
+		for _, part := range item["content"].([]any) {
+			if part, ok := part.(map[string]any); ok && part["type"] == "output_text" {
+				outputText.WriteString(part["text"].(string))
+			}
+		}
+	}
+	response["output_text"] = outputText.String()
 	if result.providerModel != "" {
 		response["provider_model"] = result.providerModel
 	}

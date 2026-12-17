@@ -149,48 +149,68 @@ func streamzBody(records []streamzRecord, locale string, offset int, seq int, no
 
 // streamzReporter 是官网 BotGuard 包装层 logger 的 1828 上报通道
 // 记录积攒到上报时合并发出，序号从 1 递增，并按 streamzInterval 定时上报
-// 并发与锁序：flushMu 串行化上报并保护 closed（持有期间执行 take/send）；mu 保护 pending 与 seq；必须先 flushMu 后 mu
+// 并发与锁序：flushMu 串行化上报并保护 closed（持有期间执行 take/send）；mu 保护 pending、seq、stopping 与 timer；必须先 flushMu 后 mu
 type streamzReporter struct {
-	mu      sync.Mutex
-	flushMu sync.Mutex
-	pending []streamzRecord
-	seq     int
-	closed  bool
+	mu       sync.Mutex
+	flushMu  sync.Mutex
+	pending  []streamzRecord
+	seq      int
+	stopping bool
+	closed   bool
 	// take 从 VM 取出宿主记录的 BotGuard 指标，WAA 服务的 logger 没有 VM 时为 nil
-	take   func(context.Context) ([]waa.BotGuardMetric, error)
-	send   func([]byte)
-	locale string
-	zone   *time.Location
-	stop   chan struct{}
-	done   chan struct{}
-	cancel context.CancelFunc
-	once   sync.Once
+	take     func(context.Context) ([]waa.BotGuardMetric, error)
+	send     func([]byte)
+	locale   string
+	zone     *time.Location
+	interval time.Duration
+	timer    *time.Timer
+	inFlight sync.WaitGroup
+	ctx      context.Context
+	cancel   context.CancelFunc
+	once     sync.Once
 }
 
-// newStreamzReporter 创建上报通道并启动后台定时协程，调用方结束时须调用 close 停止并刷出余量
+// newStreamzReporter 创建上报通道，不占用常驻协程：无 take 时按需在写入记录后挂单次定时器，有 take 时按 streamzInterval 周期调度
 func newStreamzReporter(locale string, zone *time.Location, send func([]byte), take func(context.Context) ([]waa.BotGuardMetric, error)) *streamzReporter {
 	ctx, cancel := context.WithCancel(context.Background())
-	reporter := &streamzReporter{take: take, send: send, locale: locale, zone: zone, stop: make(chan struct{}), done: make(chan struct{}), cancel: cancel}
-	go func() {
-		defer close(reporter.done)
-		ticker := time.NewTicker(streamzInterval)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ticker.C:
-				reporter.flush(ctx)
-			case <-reporter.stop:
-				return
-			}
-		}
-	}()
+	interval := streamzInterval
+	reporter := &streamzReporter{take: take, send: send, locale: locale, zone: zone, interval: interval, ctx: ctx, cancel: cancel}
+	if take != nil {
+		reporter.mu.Lock()
+		reporter.timer = time.AfterFunc(interval, reporter.onTimer)
+		reporter.mu.Unlock()
+	}
 	return reporter
 }
 
-// record 并发安全地追加待上报记录
+// onTimer 在定时到期后执行一次上报；take 非空且未停止时安排下一次定时
+func (reporter *streamzReporter) onTimer() {
+	reporter.mu.Lock()
+	if reporter.stopping {
+		reporter.mu.Unlock()
+		return
+	}
+	reporter.timer = nil
+	reporter.inFlight.Add(1)
+	reporter.mu.Unlock()
+
+	defer reporter.inFlight.Done()
+	reporter.flush(reporter.ctx)
+
+	reporter.mu.Lock()
+	if !reporter.stopping && reporter.timer == nil && (reporter.take != nil || len(reporter.pending) > 0) {
+		reporter.timer = time.AfterFunc(reporter.interval, reporter.onTimer)
+	}
+	reporter.mu.Unlock()
+}
+
+// record 并发安全地追加待上报记录，无定时器时安排一次延迟上报
 func (reporter *streamzReporter) record(records ...streamzRecord) {
 	reporter.mu.Lock()
 	reporter.pending = append(reporter.pending, records...)
+	if !reporter.stopping && reporter.timer == nil && len(reporter.pending) > 0 {
+		reporter.timer = time.AfterFunc(reporter.interval, reporter.onTimer)
+	}
 	reporter.mu.Unlock()
 }
 
@@ -211,7 +231,9 @@ func (reporter *streamzReporter) flushLocked(ctx context.Context) {
 			for index, metric := range metrics {
 				batch[index] = streamzRecordOf(metric)
 			}
-			reporter.record(batch...)
+			reporter.mu.Lock()
+			reporter.pending = append(reporter.pending, batch...)
+			reporter.mu.Unlock()
 		}
 	}
 	reporter.mu.Lock()
@@ -229,12 +251,36 @@ func (reporter *streamzReporter) flushLocked(ctx context.Context) {
 	reporter.send(streamzBody(records, reporter.locale, offset, seq, now))
 }
 
-// close 停止定时上报、等待后台协程退出并把尚未发出的记录作为最后一批发出
+// stop 停止定时上报并等待进行中的上报结束，丢弃尚未发出的记录
+func (reporter *streamzReporter) stop() {
+	reporter.once.Do(func() {
+		reporter.mu.Lock()
+		reporter.stopping = true
+		if reporter.timer != nil {
+			reporter.timer.Stop()
+			reporter.timer = nil
+		}
+		reporter.mu.Unlock()
+		reporter.cancel()
+		reporter.inFlight.Wait()
+		reporter.flushMu.Lock()
+		reporter.closed = true
+		reporter.flushMu.Unlock()
+	})
+}
+
+// close 停止定时上报、等待进行中的定时回调结束并把尚未发出的记录作为最后一批发出
 func (reporter *streamzReporter) close() {
 	reporter.once.Do(func() {
-		close(reporter.stop)
+		reporter.mu.Lock()
+		reporter.stopping = true
+		if reporter.timer != nil {
+			reporter.timer.Stop()
+			reporter.timer = nil
+		}
+		reporter.mu.Unlock()
 		reporter.cancel()
-		<-reporter.done
+		reporter.inFlight.Wait()
 		reporter.flushMu.Lock()
 		defer reporter.flushMu.Unlock()
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second)

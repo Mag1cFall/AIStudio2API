@@ -150,6 +150,8 @@ export interface AccountTaskItem {
   error?: string
   // step 是处理中的账户当前的步骤：等待登录、读取浏览器里的登录状态、检查 AI Studio 访问、保存账户、核对验证状态、等待扫码验证
   step?: 'login' | 'reading' | 'checking' | 'saving' | 'verifying' | 'verify'
+  // note 是进行中的账户最近一次核对验证状态没有成功的原因
+  note?: string
 }
 
 // AccountTask 是在服务端运行的添加、重新登录、验证或刷新账户任务，view 为显示登录或验证画面的窗口 ID；刷新任务中账户的 label 为账户 ID
@@ -457,7 +459,12 @@ export interface ServiceConfig {
   build_native_nonstream: boolean
   nonstream_keepalive: boolean
   fake_stream: boolean
+  output_continuation_step: 'official' | 'model'
   youtube_links: boolean
+  // file_sharing 允许把上传的文件与生成的视频设为知道链接的任何人可查看，file_sharing_uploads 与 file_sharing_videos 让没有指定 share 的上传与视频任务也分享
+  file_sharing: boolean
+  file_sharing_uploads: boolean
+  file_sharing_videos: boolean
   search_model_aliases: boolean
   discover_hidden_models: boolean
   google_search: boolean
@@ -494,6 +501,8 @@ export interface ServiceConfig {
   account_switch_interval: string
   // max_quota_switches 是同一请求因额度用尽换号的次数上限，off 为不限
   max_quota_switches: string
+  // max_high_demand_switches 是上游返回 503 后的换号次数上限，shared 为与 max_account_switches 共用
+  max_high_demand_switches: string
   routing_strategy: 'round-robin' | 'fill-first'
   account_order: string
   upstream_channels: UpstreamChannel[]
@@ -554,6 +563,16 @@ export interface UsageStats {
   first_event: UsageLatency
   queue_avg_ms: number
   last_at?: string
+  // searches 是上游响应带有 Google 搜索依据的请求数
+  searches: number
+}
+
+// UsageUpstream 汇总实际发往上游的生成调用，含换号前失败与对冲落败的每一次
+export interface UsageUpstream {
+  calls: number
+  succeeded: number
+  failed: number
+  canceled: number
 }
 
 interface UsageBucket extends UsageStats {
@@ -563,6 +582,8 @@ interface UsageBucket extends UsageStats {
 
 interface UsageGroup extends UsageStats {
   key: string
+  // upstream 只在账户与模型维度给出
+  upstream?: UsageUpstream
 }
 
 export interface UsagePair extends UsageStats {

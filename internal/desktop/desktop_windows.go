@@ -1244,6 +1244,10 @@ func (w *winWindow) wndProc(hwnd w32.HWND, msg uint32, wParam, lParam uintptr) u
 			w32.PostQuitMessage(0)
 		}
 		return 0
+	case w32.WM_SYSCOMMAND:
+		if wParam&0xfff0 == w32.SC_KEYMENU && !w32.IsWindowVisible(hwnd) {
+			return 0
+		}
 	case w32.WM_CLOSE:
 		w.handleClose()
 		return 0

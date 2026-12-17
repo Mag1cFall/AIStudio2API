@@ -10,10 +10,22 @@ import UiPager from '../UiPager.vue'
 import UsageAgo from './UsageAgo.vue'
 import { useUsageFormat } from './format'
 import { readPreference, writePreference } from '@/preference'
-import { rateTone, successRate } from './model'
+import { rateTone, successRate, upstreamRate } from './model'
 
 type Tab = UsageDimension | 'status'
-type SortKey = 'key' | 'requests' | 'rate' | 'tokens' | 'p50' | 'p95' | 'first' | 'last'
+type SortKey =
+  | 'key'
+  | 'requests'
+  | 'rate'
+  | 'upstream'
+  | 'upstreamRate'
+  | 'searches'
+  | 'tokens'
+  | 'p50'
+  | 'p95'
+  | 'first'
+  | 'last'
+type Row = UsageReport['groups'][Tab][number]
 
 type Breakdown = 'account' | 'model'
 type Pairs = UsagePair[]
@@ -52,10 +64,28 @@ watch(tab, () => {
   shown.value = new Set()
 })
 
-const columns: { key: SortKey; label: () => string; numeric: boolean }[] = [
+const allColumns: { key: SortKey; label: () => string; numeric: boolean; help?: () => string }[] = [
   { key: 'key', label: () => t(`usage.dimension.${tab.value}`), numeric: false },
   { key: 'requests', label: () => t('usage.requests'), numeric: true },
   { key: 'rate', label: () => t('usage.successRate'), numeric: true },
+  {
+    key: 'upstream',
+    label: () => t('usage.upstreamCalls'),
+    numeric: true,
+    help: () => t('usage.upstreamCallsHelp'),
+  },
+  {
+    key: 'upstreamRate',
+    label: () => t('usage.upstreamRate'),
+    numeric: true,
+    help: () => t('usage.upstreamRateHelp'),
+  },
+  {
+    key: 'searches',
+    label: () => t('usage.searches'),
+    numeric: true,
+    help: () => t('usage.searchesHelp'),
+  },
   { key: 'tokens', label: () => t('usage.tokens'), numeric: true },
   { key: 'p50', label: () => `${t('usage.duration')} P50`, numeric: true },
   { key: 'p95', label: () => `${t('usage.duration')} P95`, numeric: true },
@@ -63,32 +93,38 @@ const columns: { key: SortKey; label: () => string; numeric: boolean }[] = [
   { key: 'last', label: () => t('usage.lastRequest'), numeric: true },
 ]
 
-function sortValue(key: string, stats: UsageStats, column: SortKey): number | string {
+function sortValue(row: Row, column: SortKey): number | string {
   switch (column) {
     case 'key':
-      return dimensionLabel(tab.value, key).toLowerCase()
+      return dimensionLabel(tab.value, row.key).toLowerCase()
     case 'requests':
-      return stats.requests
+      return row.requests
     case 'rate':
-      return successRate(stats) ?? -1
+      return successRate(row) ?? -1
+    case 'upstream':
+      return row.upstream?.calls ?? 0
+    case 'upstreamRate':
+      return upstreamRate(row.upstream) ?? -1
+    case 'searches':
+      return row.searches
     case 'tokens':
-      return stats.total_tokens
+      return row.total_tokens
     case 'p50':
-      return stats.duration.p50_ms
+      return row.duration.p50_ms
     case 'p95':
-      return stats.duration.p95_ms
+      return row.duration.p95_ms
     case 'first':
-      return stats.first_event.p95_ms
+      return row.first_event.p95_ms
     case 'last':
-      return stats.last_at ? new Date(stats.last_at).getTime() : 0
+      return row.last_at ? new Date(row.last_at).getTime() : 0
   }
 }
 
 const rows = computed(() => {
   const { key, descending } = sort.value
   return [...props.report.groups[tab.value]].sort((a, b) => {
-    const left = sortValue(a.key, a, key)
-    const right = sortValue(b.key, b, key)
+    const left = sortValue(a, key)
+    const right = sortValue(b, key)
     const order = left < right ? -1 : left > right ? 1 : 0
     return descending ? -order : order
   })
@@ -100,6 +136,17 @@ watch([tab, sort], () => (page.value = 1))
 const breakdown = computed<Breakdown | null>(() =>
   tab.value === 'account' || tab.value === 'model' ? tab.value : null,
 )
+// columns 是当前标签页的列，上游调用两列只在账户与模型标签页显示
+const columns = computed(() =>
+  allColumns.filter(
+    (column) =>
+      breakdown.value !== null || (column.key !== 'upstream' && column.key !== 'upstreamRate'),
+  ),
+)
+watch(columns, (value) => {
+  if (!value.some((column) => column.key === sort.value.key))
+    sort.value = { key: 'requests', descending: true }
+})
 // pairs 保存已展开行按需读取的组合明细或读取失败的原因，键为维度与行取值
 const pairs = shallowRef(new Map<string, Pairs | string>())
 
@@ -187,6 +234,9 @@ function childCells(stats: UsageStats): { key: string; text: string; tone?: stri
   return [
     { key: 'requests', text: integer(stats.requests) },
     { key: 'rate', text: percent(successRate(stats)), tone: rateTone(successRate(stats)) },
+    { key: 'upstream', text: '—' },
+    { key: 'upstreamRate', text: '—' },
+    { key: 'searches', text: integer(stats.searches) },
     { key: 'tokens', text: compact(stats.total_tokens) },
     { key: 'p50', text: duration(stats.duration.p50_ms) },
     { key: 'p95', text: duration(stats.duration.p95_ms) },
@@ -231,7 +281,10 @@ function childCells(stats: UsageStats): { key: string; text: string; tone?: stri
       :aria-labelledby="`${id}-tab-${tab}`"
       class="relative overflow-x-auto"
     >
-      <table class="w-full min-w-[56rem] text-left text-xs whitespace-nowrap">
+      <table
+        class="w-full text-left text-xs whitespace-nowrap"
+        :class="breakdown !== null ? 'min-w-[68rem]' : 'min-w-[60rem]'"
+      >
         <thead class="text-gray-500">
           <tr>
             <th
@@ -245,6 +298,7 @@ function childCells(stats: UsageStats): { key: string; text: string; tone?: stri
               "
             >
               <button
+                v-tooltip="column.help?.()"
                 type="button"
                 class="inline-flex items-center gap-1 hover:text-gray-200"
                 :class="sort.key === column.key ? 'text-gray-200' : ''"
@@ -310,6 +364,18 @@ function childCells(stats: UsageStats): { key: string; text: string; tone?: stri
               <td class="px-2 py-2 text-right tabular-nums" :class="rateTone(successRate(row))">
                 {{ percent(successRate(row)) }}
               </td>
+              <template v-if="breakdown !== null">
+                <td class="px-2 py-2 text-right tabular-nums">
+                  {{ integer(row.upstream?.calls ?? 0) }}
+                </td>
+                <td
+                  class="px-2 py-2 text-right tabular-nums"
+                  :class="rateTone(upstreamRate(row.upstream))"
+                >
+                  {{ percent(upstreamRate(row.upstream)) }}
+                </td>
+              </template>
+              <td class="px-2 py-2 text-right tabular-nums">{{ integer(row.searches) }}</td>
               <td class="px-2 py-2 text-right tabular-nums">{{ compact(row.total_tokens) }}</td>
               <td class="px-2 py-2 text-right tabular-nums">{{ duration(row.duration.p50_ms) }}</td>
               <td class="px-2 py-2 text-right tabular-nums">{{ duration(row.duration.p95_ms) }}</td>
@@ -333,7 +399,7 @@ function childCells(stats: UsageStats): { key: string; text: string; tone?: stri
             </tr>
             <template v-if="details.has(row.key)">
               <tr v-if="details.get(row.key)!.note !== null" class="bg-canvas/60 text-gray-500">
-                <td colspan="9" class="p-0">
+                <td :colspan="columns.length + 1" class="p-0">
                   <UiCollapse :open="expanded.has(row.key)" @closed="hideRow(row.key)">
                     <div class="py-1.5 pr-4 pl-11">{{ details.get(row.key)!.note }}</div>
                   </UiCollapse>

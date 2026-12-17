@@ -148,7 +148,6 @@ static bool WindowEnumerate(JSContext* cx, JS::HandleObject object, JS::MutableH
 static void WindowFinalize(JS::GCContext* gcx, JSObject* object);
 
 // LazyKeyFilter 是 4096 位布隆过滤器（3 组 12 位 FNV-1a 探针），用于快速排除未登记的全局名或原型成员名
-// 依据见 aistudio/waa/waa.md「4. Firefox 宿主与键顺序」
 struct LazyKeyFilter {
   uint64_t bits[64] = {};
 
@@ -211,7 +210,7 @@ static const JSClassOps WindowClassOps = {
 // - +0：惰性解析回调；+1：枚举回调；+2：堆分配的 LazyKeyFilter*（所有权归 Window 对象）
 // - +3：本 Realm 缓存的 performance 单例；+4：本 Realm 缓存的 document 单例；+5：Realm 起点 VM 时钟（ms）
 // - +6：快路径状态位掩码（WindowFastFlags，Int32Value）
-// JSCLASS_FOREGROUND_FINALIZE 确保槽 +2 在主线程析构；依据见 aistudio/waa/waa.md「4. Firefox 宿主与键顺序 / 惰性全局名称」
+// JSCLASS_FOREGROUND_FINALIZE 确保槽 +2 在主线程析构
 static const JSClass WindowClass = {"Window", JSCLASS_GLOBAL_FLAGS_WITH_SLOTS(7) | JSCLASS_FOREGROUND_FINALIZE, &WindowClassOps};
 
 // ClearWindowCacheSlots 仅清空 Window 单例、起点时钟与快路径状态缓存槽，保留惰性解析回调与名称过滤器随窗口对象由 GC 回收
@@ -353,7 +352,6 @@ static bool FromJS(mz_context* mz, JSContext* cx, JS::HandleValue value, mz_valu
 
 // WindowResolve 将首次访问的全局名称交给所属 Realm 的宿主解析，未挂钩子时回退标准类解析
 // 经 mz->resolving 防止重入，并先以槽 +2 的布隆过滤器排除未登记名称
-// 依据见 aistudio/waa/waa.md「4. Firefox 宿主与键顺序 / 惰性全局名称」
 static bool WindowResolve(JSContext* cx, JS::HandleObject object, JS::HandleId id, bool* resolved) {
   auto* mz = static_cast<mz_context*>(JS_GetContextPrivate(cx));
   *resolved = false;
@@ -390,7 +388,6 @@ static bool WindowResolve(JSContext* cx, JS::HandleObject object, JS::HandleId i
 }
 
 // WindowEnumerate 按宿主枚举回调列出尚未解析的名称，再由引擎追加已定义属性
-// 依据见 aistudio/waa/waa.md「4. Firefox 宿主与键顺序 / 全局枚举顺序」
 static bool WindowEnumerate(JSContext* cx, JS::HandleObject object, JS::MutableHandleIdVector properties, bool enumerableOnly) {
   JS::RootedValue callback(cx, JS::GetReservedSlot(object, JSCLASS_GLOBAL_SLOT_COUNT + 1));
   if (callback.isUndefined()) {
@@ -418,7 +415,6 @@ static bool WindowEnumerate(JSContext* cx, JS::HandleObject object, JS::MutableH
 
 // HostLazyGlobals 挂起目标全局对象的惰性属性并安装 Window 钩子
 // 参数：(resolveCb, enumCb, deleteNames, lazyNames[, targetGlobal])，省略 targetGlobal 时取当前全局对象
-// 依据见 aistudio/waa/waa.md「4. Firefox 宿主与键顺序 / 惰性全局名称」
 static bool HostLazyGlobals(JSContext* cx, unsigned argc, JS::Value* vp) {
   JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
   JSObject* rawTarget = (args.length() >= 5 && args[4].isObject()) ? js::CheckedUnwrapStatic(&args[4].toObject())
@@ -1401,7 +1397,6 @@ static const JSClassOps LazyProtoClassOps = {
 // 4 个保留槽约定（JSCLASS_FOREGROUND_FINALIZE 确保槽 0 在主线程释放）：
 // - 槽 0：LazyProtoData*；槽 1：派发数组 [get, set, method, staticGet, staticMethod, ctor, decode]
 // - 槽 2：接口构造器（解析 constructor 时使用，可由 HostSetLazyProtoCtor 回填）；槽 3：缓存的 entries 方法对象
-// 依据见 aistudio/waa/waa.md「4. Firefox 宿主与键顺序」
 static const JSClass LazyProtoClass = {"Object", JSCLASS_HAS_RESERVED_SLOTS(4) | JSCLASS_FOREGROUND_FINALIZE,
                                        &LazyProtoClassOps};
 
@@ -2087,7 +2082,6 @@ static bool HostMakeWebIDLCtor(JSContext* cx, unsigned argc, JS::Value* vp) {
       return false;
     }
     // 先解析 length 与 name，使 OwnPropertyNames 保持 [length, name, prototype, ...statics] 顺序
-    // 依据见 aistudio/waa/waa.md「4. Firefox 宿主与键顺序 / 内建对象成员与键顺序」
     JS::RootedValue tmp(cx);
     if (!JS_GetProperty(cx, ctor, "length", &tmp) || !JS_GetProperty(cx, ctor, "name", &tmp)) {
       return false;
@@ -2204,7 +2198,6 @@ static bool HostWebIDLSource(JSContext* cx, unsigned argc, JS::Value* vp) {
 }
 
 // FrameLocation 读取 SavedFrame 栈中首个非 self-hosted 帧的来源、行号与 1 起始列号
-// 依据见 aistudio/waa/waa.md「7. 上游变化定位与引擎对照 / SpiderMonkey 构建与补丁」
 static void FrameLocation(JSContext* cx, JS::HandleObject stack, std::string* file, uint32_t* line, uint32_t* column) {
   if (!stack) {
     return;
@@ -2460,7 +2453,6 @@ static bool CodeForEvalGets(JSContext* cx, JS::HandleObject code, JS::MutableHan
 }
 
 // ContentSecurityPolicyAllows 校验 eval/Function 参数，在开启 Trusted Types 时仅放行 TrustedScript 与无参 Function
-// 依据见 aistudio/waa/waa.md「4. Firefox 宿主与键顺序 / Realm 基础能力」
 static bool ContentSecurityPolicyAllows(JSContext* cx, JS::RuntimeCode kind, JS::Handle<JSString*> codeString,
                                         JS::CompilationType compilationType,
                                         JS::Handle<JS::StackGCVector<JSString*>> parameterStrings,
@@ -2500,7 +2492,6 @@ static const JSSecurityCallbacks SecurityCallbacks = {ContentSecurityPolicyAllow
 static bool StencilBuildId(JS::BuildIdCharVector* buildId) { return buildId->append("aistudio2api", 12); }
 
 // kStencilCacheLimit 是进程内 XDR 编译缓存的 LRU 上限
-// 依据见 aistudio/waa/waa.md「7. 上游变化定位与引擎对照 / SpiderMonkey 构建与补丁」
 static constexpr size_t kStencilCacheLimit = 32;
 // kHelperThreadCount 是 SpiderMonkey 后台编译与 GC 辅助线程池的上限
 static constexpr size_t kHelperThreadCount = 4;
@@ -2740,7 +2731,6 @@ extern "C" mz_context* mz_context_new(uintptr_t id, uint32_t heap_bytes, size_t 
   JS::SetWarningReporter(cx, IgnoreWarning);
   JS_SetSecurityCallbacks(cx, &SecurityCallbacks);
   JS::ContextOptionsRef(cx).setAsyncStackCaptureDebuggeeOnly(true);
-  // nursery 与空 chunk 参数依据见 aistudio/waa/waa.md「6. 生命周期、运行数据与失败处理 / VM 生命周期」
   JS_SetGCParameter(cx, JSGC_MIN_NURSERY_BYTES, 64 * 1024);
   JS_SetGCParameter(cx, JSGC_MAX_NURSERY_BYTES, 4 * 1024 * 1024);
   JS_SetGCParameter(cx, JSGC_MIN_EMPTY_CHUNK_COUNT, 0);
@@ -3509,7 +3499,6 @@ static bool HostMicrotaskCheckpoint(JSContext* cx, unsigned argc, JS::Value* vp)
 }
 
 // HostIncumbent 返回调用栈上最近一帧非 self-hosted 脚本所属 Realm 的全局对象
-// 依据见 aistudio/waa/waa.md「7. 上游变化定位与引擎对照 / SpiderMonkey 构建与补丁」
 static bool HostIncumbent(JSContext* cx, unsigned argc, JS::Value* vp) {
   JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
   JS::RootedObject global(cx, JS::GetScriptedCallerGlobal(cx));

@@ -4,8 +4,10 @@ package sqlitedb
 import (
 	"context"
 	"database/sql"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -70,9 +72,42 @@ func useIncrementalVacuum(db *sql.DB) error {
 	return nil
 }
 
+// schemaFingerprint 返回 schema、derived 与 SQLite schema_version 的 31 位正整数 FNV-1a 指纹，存入 PRAGMA user_version
+func schemaFingerprint(schema string, derived []string, schemaVersion uint32) uint32 {
+	hasher := fnv.New32a()
+	_, _ = hasher.Write([]byte(schema))
+	if len(derived) > 0 {
+		sorted := slices.Clone(derived)
+		slices.Sort(sorted)
+		for _, name := range sorted {
+			_, _ = hasher.Write([]byte{0})
+			_, _ = hasher.Write([]byte(name))
+		}
+	}
+	var versionBytes [4]byte
+	binary.LittleEndian.PutUint32(versionBytes[:], schemaVersion)
+	_, _ = hasher.Write(versionBytes[:])
+	version := hasher.Sum32() & 0x7fffffff
+	if version == 0 {
+		return 1
+	}
+	return version
+}
+
 // applySchema 比对内存中的目标 schema 与现有库结构：重建定义变更的索引与 derived 表、
 // 为其余表补齐缺失列并删除 schema 外的对象，返回重建为空表的 derived 表名
+// 库内 PRAGMA user_version 与含当前 PRAGMA schema_version 的目标指纹一致且存在用户对象时跳过 :memory: 结构比对
 func applySchema(db *sql.DB, schema string, derived []string) ([]string, error) {
+	var schemaVersion, userVersion uint32
+	if err := db.QueryRow(`PRAGMA schema_version`).Scan(&schemaVersion); err == nil && schemaVersion > 0 {
+		wantVersion := schemaFingerprint(schema, derived, schemaVersion)
+		if err := db.QueryRow(`PRAGMA user_version`).Scan(&userVersion); err == nil && userVersion == wantVersion {
+			var objectCount int
+			if err := db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type IN ('table', 'index') AND name NOT LIKE 'sqlite_%'`).Scan(&objectCount); err == nil && objectCount > 0 {
+				return nil, nil
+			}
+		}
+	}
 	defined, err := sql.Open(driverName, ":memory:")
 	if err != nil {
 		return nil, err
@@ -125,6 +160,13 @@ func applySchema(db *sql.DB, schema string, derived []string) ([]string, error) 
 				return nil, err
 			}
 		}
+	}
+	var finalSchemaVersion uint32
+	if err := db.QueryRow(`PRAGMA schema_version`).Scan(&finalSchemaVersion); err != nil {
+		return nil, err
+	}
+	if _, err := db.Exec(fmt.Sprintf(`PRAGMA user_version = %d`, schemaFingerprint(schema, derived, finalSchemaVersion))); err != nil {
+		return nil, err
 	}
 	slices.Sort(recreated)
 	return recreated, nil

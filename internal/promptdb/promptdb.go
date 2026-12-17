@@ -62,7 +62,7 @@ func Open(path string) (*Store, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
 	}
-	db, _, err := sqlitedb.Open(path, schema, 0)
+	db, _, err := sqlitedb.Open(path, schema, 16)
 	if err != nil {
 		return nil, fmt.Errorf("初始化对话库: %w", err)
 	}
@@ -239,8 +239,14 @@ func (s *Store) Prompts(ctx context.Context, pageSize int, pageToken string) ([]
 	if pageSize > 0 {
 		limit = pageSize + 1
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT `+summaryColumns+` FROM prompts
-WHERE updated < ? OR (updated = ? AND id < ?) ORDER BY updated DESC, id DESC LIMIT ?`, after, after, id, limit)
+	var rows *sql.Rows
+	var err error
+	if pageToken == "" {
+		rows, err = s.db.QueryContext(ctx, `SELECT `+summaryColumns+` FROM prompts ORDER BY updated DESC, id DESC LIMIT ?`, limit)
+	} else {
+		rows, err = s.db.QueryContext(ctx, `SELECT `+summaryColumns+` FROM prompts
+WHERE (updated, id) < (?, ?) ORDER BY updated DESC, id DESC LIMIT ?`, after, id, limit)
+	}
 	if err != nil {
 		return nil, "", err
 	}

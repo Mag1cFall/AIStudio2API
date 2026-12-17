@@ -11,8 +11,8 @@ require (
 	github.com/godbus/dbus/v5 v5.2.4
 	github.com/gofrs/flock v0.13.2
 	github.com/gorilla/websocket v1.5.3
-	github.com/klauspost/compress v1.20.5
-	github.com/mattn/go-sqlite3 v1.14.53
+	github.com/klauspost/compress v1.21.0
+	github.com/mattn/go-sqlite3 v1.14.55
 	github.com/mrjoshuak/go-jpeg2000 v1.5.12
 	github.com/nationallibraryofnorway/whatwg-url v0.9.1
 	github.com/santhosh-tekuri/jsonschema/v6 v6.0.3
@@ -20,7 +20,7 @@ require (
 	github.com/tphakala/go-aac v0.7.2
 	github.com/tphakala/go-mp3 v0.5.0
 	github.com/wailsapp/wails/v3 v3.1.0
-	golang.org/x/crypto/x509roots/fallback v0.0.0-20261209163907-f33c338f61b1
+	golang.org/x/crypto/x509roots/fallback v0.0.0-20261216131220-24b868333c62
 	golang.org/x/image v0.49.0
 	golang.org/x/mod v0.44.0
 	golang.org/x/net v0.65.0

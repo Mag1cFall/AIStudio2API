@@ -443,7 +443,7 @@ const chromeStreamBridgeFunction = `(emit, filterUcid) => {
   const activeByStream = new Map();
   const pendingChannels = new Map();
   const readyBodies = new Map();
-  const directAllowed = new Map();
+  const lastTailByContext = new Map();
   const countRewriteByContext = new Map();
   const loadWatch = new Map();
   const loadRespChannels = new Map();
@@ -636,13 +636,121 @@ const chromeStreamBridgeFunction = `(emit, filterUcid) => {
     }
     return raw;
   };
-  const rewriteCountModel = (bin, targetModel) => {
-    if (!bin || !targetModel) return null;
+  const parseUploadFields = bin => {
+    if (!bin) return null;
     const bytes = new Uint8Array(bin.length);
     for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-    let fields;
-    try { fields = JSON.parse(new TextDecoder().decode(bytes)); } catch (_) { return null; }
-    if (!Array.isArray(fields) || fields.length === 0 || typeof fields[0] !== "string" || !fields[0].startsWith("models/")) {
+    try {
+      const fields = JSON.parse(new TextDecoder().decode(bytes));
+      return Array.isArray(fields) ? fields : null;
+    } catch (_) {
+      return null;
+    }
+  };
+  const b64urlAlphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+  const makeResponseId = () => {
+    const rnd = new Uint8Array(46);
+    crypto.getRandomValues(rnd);
+    let a = "", b = "";
+    for (let i = 0; i < 23; i++) a += b64urlAlphabet[rnd[i] & 63];
+    for (let i = 23; i < 46; i++) b += b64urlAlphabet[rnd[i] & 63];
+    return "v1_" + btoa("\x0a\x17" + a + "\x12\x17" + b).replace(/=+$/, "");
+  };
+  const extractBalancedArray = (text, endIdx) => {
+    if (endIdx < 0 || text[endIdx] !== "]") return null;
+    let depth = 0, inStr = false, esc = false;
+    for (let i = endIdx; i >= 0; i--) {
+      const ch = text[i];
+      if (inStr) {
+        if (ch === '"' && !esc) {
+          let slashes = 0;
+          for (let j = i - 1; j >= 0 && text[j] === "\\"; j--) slashes++;
+          if ((slashes & 1) === 0) inStr = false;
+        }
+        continue;
+      }
+      if (ch === '"') { inStr = true; continue; }
+      if (ch === "]") depth++;
+      else if (ch === "[") {
+        depth--;
+        if (depth === 0) {
+          try {
+            const parsed = JSON.parse(text.slice(i, endIdx + 1));
+            return Array.isArray(parsed) ? parsed : null;
+          } catch (_) {
+            return null;
+          }
+        }
+      }
+    }
+    return null;
+  };
+  const extractResponseTailMeta = text => {
+    let timing = null;
+    const timingMarker = text.lastIndexOf(",[null,null,null,[");
+    if (timingMarker >= 0) {
+      let depth = 0, inStr = false;
+      for (let i = timingMarker + 1; i < text.length; i++) {
+        const ch = text[i];
+        if (inStr) {
+          if (ch === "\\") { i++; continue; }
+          if (ch === '"') inStr = false;
+          continue;
+        }
+        if (ch === '"') { inStr = true; continue; }
+        if (ch === "[") depth++;
+        else if (ch === "]") {
+          depth--;
+          if (depth === 0) {
+            try {
+              const parsed = JSON.parse(text.slice(timingMarker + 1, i + 1));
+              if (Array.isArray(parsed) && parsed.length === 4 && Array.isArray(parsed[3]) && parsed[3].length >= 3) {
+                timing = parsed[3];
+              }
+            } catch (_) {}
+            break;
+          }
+        }
+      }
+    }
+    let usage = null;
+    const idMarker = text.lastIndexOf(',null,null,null,null,"v1_');
+    if (idMarker > 0) {
+      usage = extractBalancedArray(text, idMarker - 1);
+    }
+    return usage || timing ? {usage, timing} : null;
+  };
+  const buildContinuationEndBody = ctxId => {
+    const meta = lastTailByContext.get(ctxId);
+    let promptTokens = 0;
+    if (meta && Array.isArray(meta.usage)) {
+      if (typeof meta.usage[2] === "number" && meta.usage[2] > 0) promptTokens = meta.usage[2];
+      else if (typeof meta.usage[0] === "number" && meta.usage[0] > 0) promptTokens = meta.usage[0];
+    }
+    const usage = [promptTokens, null, promptTokens, null, [[1, promptTokens]]];
+    const chunks = [
+      [[[[[[null, ""]], "model"], 1]], null, usage, null, null, null, null, makeResponseId()],
+    ];
+    if (meta && Array.isArray(meta.timing) && meta.timing.length >= 3) {
+      chunks.push([null, null, null, [String(Date.now() * 1000), meta.timing[1], meta.timing[2]]]);
+    }
+    return JSON.stringify([chunks]);
+  };
+  const replyContinuationEnd = (ctxId, httpChannel) => {
+    const replaced = Cc["@mozilla.org/network/replaced-http-response;1"].createInstance(Ci.nsIReplacedHttpResponse);
+    replaced.responseStatus = 200;
+    replaced.responseStatusText = "OK";
+    replaced.responseBody = buildContinuationEndBody(ctxId);
+    replaced.setResponseHeader("Content-Type", "application/json+protobuf; charset=UTF-8", false);
+    replaced.setResponseHeader("Access-Control-Allow-Origin", "https://aistudio.google.com", false);
+    replaced.setResponseHeader("Access-Control-Allow-Credentials", "true", false);
+    replaced.setResponseHeader("Cache-Control", "private", false);
+    httpChannel.QueryInterface(Ci.nsIHttpChannelInternal).setResponseOverride(replaced);
+  };
+  const rewriteCountModel = (bin, targetModel) => {
+    if (!bin || !targetModel) return null;
+    const fields = parseUploadFields(bin);
+    if (!fields || fields.length === 0 || typeof fields[0] !== "string" || !fields[0].startsWith("models/")) {
       return null;
     }
     let changed = false;
@@ -722,12 +830,18 @@ const chromeStreamBridgeFunction = `(emit, filterUcid) => {
         }
         if (httpChannel.requestMethod !== "POST") return;
         if (filePath.endsWith("` + generateContentPath + `")) {
+          let contentType = "";
+          try { contentType = httpChannel.getRequestHeader("Content-Type"); } catch (_) {}
+          const directAt = contentType.indexOf("` + directGenerateMark + `");
+          if (directAt >= 0) {
+            httpChannel.setRequestHeader("Content-Type", contentType.slice(0, directAt), false);
+            return;
+          }
           const ctxId = matchContextId(httpChannel);
           if (!ctxId) return;
           const streamId = armedByContext.get(ctxId);
           if (!streamId) {
-            if ((directAllowed.get(ctxId) || 0) > 0) return;
-            try { httpChannel.cancel(Cr.NS_BINDING_ABORTED); } catch (_) {}
+            replyContinuationEnd(ctxId, httpChannel);
             return;
           }
           armedByContext.delete(ctxId);
@@ -748,10 +862,10 @@ const chromeStreamBridgeFunction = `(emit, filterUcid) => {
               emit(streamId + "|" + JSON.stringify({error: "替换请求正文失败: " + String(err)}));
               return;
             }
-            boundByChannelId.set(key, {streamId, channel: httpChannel});
+            boundByChannelId.set(key, {streamId, ctxId, channel: httpChannel});
             emit(streamId + "|" + JSON.stringify({sent: true}));
           } else {
-            boundByChannelId.set(key, {streamId, channel: httpChannel});
+            boundByChannelId.set(key, {streamId, ctxId, channel: httpChannel});
             httpChannel.suspend();
             pendingChannels.set(streamId, {channel: httpChannel, key});
           }
@@ -862,12 +976,29 @@ const chromeStreamBridgeFunction = `(emit, filterUcid) => {
       let status = 0;
       try { status = httpChannel.responseStatus; } catch (_) {}
       send(JSON.stringify({status, headers}));
+      const tailChunks = [];
+      let tailBytes = 0;
       const handle = teeResponse(
         httpChannel,
         encodingHeader,
-        bytes => send(bytesToBase64(bytes)),
+        bytes => {
+          tailChunks.push(bytes);
+          tailBytes += bytes.length;
+          while (tailBytes > 4096 && tailChunks.length > 1) {
+            tailBytes -= tailChunks.shift().length;
+          }
+          send(bytesToBase64(bytes));
+        },
         () => {
           activeByStream.delete(streamId);
+          if (tailBytes > 0 && bound.ctxId) {
+            const merged = new Uint8Array(tailBytes);
+            let pos = 0;
+            for (const c of tailChunks) { merged.set(c, pos); pos += c.length; }
+            const tailSlice = merged.length > 4096 ? merged.subarray(merged.length - 4096) : merged;
+            const meta = extractResponseTailMeta(new TextDecoder("utf-8", {fatal: false}).decode(tailSlice));
+            if (meta) lastTailByContext.set(bound.ctxId, meta);
+          }
           send(JSON.stringify({done: true}));
         },
         msg => {
@@ -893,6 +1024,7 @@ const chromeStreamBridgeFunction = `(emit, filterUcid) => {
     for (const t of bridgeTopics) {
       try { Services.obs.removeObserver(observer, t); } catch (_) {}
     }
+    lastTailByContext.clear();
     delete window.__aistudioBridge;
   };
   window.addEventListener("unload", destroy, { once: true });
@@ -967,27 +1099,15 @@ const chromeStreamBridgeFunction = `(emit, filterUcid) => {
         st.cancel();
       }
     },
-    allowDirect(contextId) {
-      const ctx = String(contextId);
-      directAllowed.set(ctx, (directAllowed.get(ctx) || 0) + 1);
-    },
-    revokeDirect(contextId) {
-      const ctx = String(contextId);
-      const next = (directAllowed.get(ctx) || 0) - 1;
-      if (next <= 0) directAllowed.delete(ctx);
-      else directAllowed.set(ctx, next);
-    },
   };
 }`
 
 const (
-	chromeBridgeStartLoadFunction    = `contextId => window.__aistudioBridge?.startLoad(contextId)`
-	chromeBridgeEndLoadFunction      = `contextId => window.__aistudioBridge?.endLoad(contextId)`
-	chromeBridgeArmFunction          = `(contextId, streamId, countModel, countTtlMs) => window.__aistudioBridge?.armContext(contextId, streamId, countModel, countTtlMs)`
-	chromeBridgeDeliverBodyFunction  = `(streamId, b64) => window.__aistudioBridge ? window.__aistudioBridge.deliverBody(streamId, b64) : "missing"`
-	chromeBridgeUnarmFunction        = `(contextId, streamId) => window.__aistudioBridge?.unarm(contextId, streamId)`
-	chromeBridgeAllowDirectFunction  = `contextId => window.__aistudioBridge?.allowDirect(contextId)`
-	chromeBridgeRevokeDirectFunction = `contextId => window.__aistudioBridge?.revokeDirect(contextId)`
+	chromeBridgeStartLoadFunction   = `contextId => window.__aistudioBridge?.startLoad(contextId)`
+	chromeBridgeEndLoadFunction     = `contextId => window.__aistudioBridge?.endLoad(contextId)`
+	chromeBridgeArmFunction         = `(contextId, streamId, countModel, countTtlMs) => window.__aistudioBridge?.armContext(contextId, streamId, countModel, countTtlMs)`
+	chromeBridgeDeliverBodyFunction = `(streamId, b64) => window.__aistudioBridge ? window.__aistudioBridge.deliverBody(streamId, b64) : "missing"`
+	chromeBridgeUnarmFunction       = `(contextId, streamId) => window.__aistudioBridge?.unarm(contextId, streamId)`
 )
 
 // bridgeStream 聚合主窗口流式桥为单次 Generate 转发的响应通道与发出确认通道
@@ -1031,23 +1151,10 @@ func (worker *Worker) ensureChromeStreamBridge(ctx context.Context) error {
 	}
 	worker.bridgeCancel = cancel
 	worker.bridgeMu.Unlock()
-	worker.bridgeDirectMu.Lock()
-	worker.genRouteMu.Lock()
-	var activeDirect []string
-	for cid, count := range worker.directGen {
-		for range count {
-			activeDirect = append(activeDirect, cid)
-		}
-	}
-	worker.genRouteMu.Unlock()
-	for _, cid := range activeDirect {
-		_, _ = worker.chromeCallFunction(ctx, chromeBridgeAllowDirectFunction, cid)
-	}
 	worker.mu.Lock()
 	worker.chromeBridgeReady = true
 	worker.chromeBridgeChID = bridgeChID
 	worker.mu.Unlock()
-	worker.bridgeDirectMu.Unlock()
 	go func() {
 		for {
 			raw, err := bridgeCh.next(bridgeCtx)
@@ -1190,8 +1297,7 @@ func (worker *Worker) releaseArmedGenerate(contextID string) {
 	worker.genRouteMu.Unlock()
 }
 
-// enterDirectGenerate 等待标签页上在途的界面 Generate 发出后登记 SendProtected(GenerateContent)
-// 与主窗口桥的 directAllowed 同步增减计数，返回幂等释放函数
+// enterDirectGenerate 等待标签页上在途的界面 Generate 发出后登记 SendProtected(GenerateContent)，返回幂等释放函数
 func (worker *Worker) enterDirectGenerate(ctx context.Context, contextID string) (func(), error) {
 	for {
 		worker.genRouteMu.Lock()
@@ -1214,40 +1320,9 @@ func (worker *Worker) enterDirectGenerate(ctx context.Context, contextID string)
 			return nil, ctx.Err()
 		}
 	}
-	worker.bridgeDirectMu.Lock()
-	worker.mu.Lock()
-	ready := worker.chromeBridgeReady
-	worker.mu.Unlock()
-	if ready {
-		allowCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-		_, err := worker.chromeCallFunction(allowCtx, chromeBridgeAllowDirectFunction, contextID)
-		cancel()
-		if err != nil {
-			worker.bridgeDirectMu.Unlock()
-			worker.genRouteMu.Lock()
-			if worker.directGen[contextID] <= 1 {
-				delete(worker.directGen, contextID)
-			} else {
-				worker.directGen[contextID]--
-			}
-			worker.notifyGenRoute()
-			worker.genRouteMu.Unlock()
-			return nil, err
-		}
-	}
-	worker.bridgeDirectMu.Unlock()
 	var once sync.Once
 	return func() {
 		once.Do(func() {
-			worker.bridgeDirectMu.Lock()
-			worker.mu.Lock()
-			ready := worker.chromeBridgeReady
-			worker.mu.Unlock()
-			if ready {
-				revokeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-				_, _ = worker.chromeCallFunction(revokeCtx, chromeBridgeRevokeDirectFunction, contextID)
-				cancel()
-			}
 			worker.genRouteMu.Lock()
 			if worker.directGen[contextID] <= 1 {
 				delete(worker.directGen, contextID)
@@ -1256,7 +1331,6 @@ func (worker *Worker) enterDirectGenerate(ctx context.Context, contextID string)
 			}
 			worker.notifyGenRoute()
 			worker.genRouteMu.Unlock()
-			worker.bridgeDirectMu.Unlock()
 		})
 	}, nil
 }
@@ -1681,12 +1755,30 @@ func (worker *Worker) startTurn(ctx, input context.Context, tab *chatTab, turn G
 	if err := worker.selectChat(input, tab); err != nil {
 		return err
 	}
-	if err := client.waitFor(ctx, tab.contextID, `!`+generationRunningExpression, 15*time.Second); err != nil {
-		return fmt.Errorf("等待上一轮生成结束: %w", err)
-	}
-	dismissed, err := dismissKnownOverlays(input, client, tab.contextID)
+	preflight, err := readTurnPreflight(ctx, client, tab.contextID)
 	if err != nil {
 		return err
+	}
+	var dismissed int
+	var promptFocusedKnown bool
+	var promptFocused bool
+	if preflight.Running {
+		if err := client.waitFor(ctx, tab.contextID, `!`+generationRunningExpression, 15*time.Second); err != nil {
+			return fmt.Errorf("等待上一轮生成结束: %w", err)
+		}
+		dismissed, err = dismissKnownOverlays(input, client, tab.contextID)
+		if err != nil {
+			return err
+		}
+	} else {
+		dismissed, err = dismissOverlaySelectors(input, client, tab.contextID, preflight.Overlays)
+		if err != nil {
+			return err
+		}
+		if dismissed == 0 {
+			promptFocusedKnown = true
+			promptFocused = preflight.Focused
+		}
 	}
 	worker.mu.Lock()
 	previous := tab.contents
@@ -1709,6 +1801,7 @@ func (worker *Worker) startTurn(ctx, input context.Context, tab *chatTab, turn G
 	}
 	if action == chatNew {
 		hovered = false
+		promptFocusedKnown = false
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -1727,11 +1820,14 @@ func (worker *Worker) startTurn(ctx, input context.Context, tab *chatTab, turn G
 			return err
 		}
 		step(StepPastePrompt)
-		focused, err := client.evaluate(input, tab.contextID, promptFocusedExpression)
-		if err != nil {
-			return fmt.Errorf("检查官网输入框焦点: %w", err)
+		if !promptFocusedKnown {
+			focused, err := client.evaluate(input, tab.contextID, promptFocusedExpression)
+			if err != nil {
+				return fmt.Errorf("检查官网输入框焦点: %w", err)
+			}
+			promptFocused = focused["value"] == true
 		}
-		if focused["value"] != true {
+		if !promptFocused {
 			hovered = false
 			if err := worker.click(input, tab.contextID, promptBoxSelector, "", "官网输入框", pointerMoveDuration); err != nil {
 				return err

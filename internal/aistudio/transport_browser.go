@@ -55,7 +55,7 @@ const (
 // firefoxDirectDialer 是直连拨号器，按 Firefox network.http.connection-timeout 设置 90 秒上限
 var firefoxDirectDialer = &net.Dialer{Timeout: firefoxConnectionTimeout}
 
-// firefoxHTTP2Settings 是 Firefox 159 在每条 HTTP/2 连接开头发送的 SETTINGS，见 aistudio/waa/waa.md「网络形状」
+// firefoxHTTP2Settings 是 Firefox 159 在每条 HTTP/2 连接开头发送的 SETTINGS
 var firefoxHTTP2Settings = map[http2.SettingID]uint32{
 	http2.SettingHeaderTableSize:   65536,
 	http2.SettingEnablePush:        0,
@@ -331,7 +331,7 @@ type browserResponseBody struct {
 	trailer stdhttp.Header
 }
 
-// newBrowserRoundTripper 创建 Firefox 159 网络形状的 HTTP/2 传输，见 aistudio/waa/waa.md「网络形状」
+// newBrowserRoundTripper 创建 Firefox 159 网络形状的 HTTP/2 传输
 func newBrowserRoundTripper(proxyURL string) (stdhttp.RoundTripper, error) {
 	proxyURL = strings.TrimSpace(proxyURL)
 	var proxyDialer proxydial.ContextDialer = firefoxDirectDialer
@@ -785,7 +785,7 @@ func (sessions handshakeSessions) Put(_ string, session *tls.ClientSessionState)
 }
 
 // dialBrowserTLS 以 Firefox 159 ClientHello 建立 TLS 连接并要求协商 HTTP/2，握手另设 30 s 超时
-// 按 Firefox 时机在建 socket 时取票据；经 HTTP CONNECT 隧道时重置后再取下一张，见 aistudio/waa/waa.md「网络形状」
+// 按 Firefox 时机在建 socket 时取票据；经 HTTP CONNECT 隧道时重置后再取下一张
 func dialBrowserTLS(ctx context.Context, dialer proxydial.ContextDialer, sessions *firefoxSessionCache, address string, anonymous bool) (net.Conn, error) {
 	host, _, _ := net.SplitHostPort(address)
 	peer := firefoxSessionPeer{host: host, anonymous: anonymous}
@@ -1160,7 +1160,7 @@ func orderedHeaderNames(headers fhttp.Header, host string) []string {
 	return append(slices.Clone(order), remaining...)
 }
 
-// firefox159ClientHello 返回 Firefox 159 的 TLS ClientHello，见 aistudio/waa/waa.md「网络形状」
+// firefox159ClientHello 返回 Firefox 159 的 TLS ClientHello
 // psk 为 pre_shared_key 扩展字节长度，非 0 时省略 session_ticket 并在末尾附加 pre_shared_key
 func firefox159ClientHello(psk int) tls.ClientHelloID {
 	return tls.ClientHelloID{

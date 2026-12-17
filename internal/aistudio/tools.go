@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -239,6 +240,58 @@ func restoreFunctionNames(functions []FunctionDeclaration, emit func(Event) erro
 	}
 }
 
+// toolSchemaCacheLimit 是两代工具参数缓存每代的条目上限，toolSchemaCacheMaxBytes 限制单条缓存键字节数
+const (
+	toolSchemaCacheLimit    = 1024
+	toolSchemaCacheMaxBytes = 65536
+)
+
+// encodedToolParameters 保存单个参数 Schema 的只读 Playground 编码结果与附加规则
+type encodedToolParameters struct {
+	parameters       []any
+	raw              string
+	alwaysAppendSpec bool
+}
+
+// toolParameterCache 按参数原文缓存函数声明的 Playground 编码结果，current 满时转为 previous
+// 内嵌 Mutex 保护 current 与 previous，编码与投影在锁外执行；缓存中的 parameters 只读共享
+var toolParameterCache = struct {
+	sync.Mutex
+	current, previous map[string]encodedToolParameters
+}{current: map[string]encodedToolParameters{}}
+
+func lookupEncodedToolParameters(raw json.RawMessage) (encodedToolParameters, bool) {
+	if len(raw) > toolSchemaCacheMaxBytes {
+		return encodedToolParameters{}, false
+	}
+	toolParameterCache.Lock()
+	defer toolParameterCache.Unlock()
+	if entry, ok := toolParameterCache.current[string(raw)]; ok {
+		return entry, true
+	}
+	if entry, ok := toolParameterCache.previous[string(raw)]; ok {
+		rememberEncodedToolParametersLocked(string(raw), entry)
+		return entry, true
+	}
+	return encodedToolParameters{}, false
+}
+
+func rememberEncodedToolParametersLocked(key string, entry encodedToolParameters) {
+	if len(toolParameterCache.current) >= toolSchemaCacheLimit {
+		toolParameterCache.previous, toolParameterCache.current = toolParameterCache.current, make(map[string]encodedToolParameters, toolSchemaCacheLimit)
+	}
+	toolParameterCache.current[strings.Clone(key)] = entry
+}
+
+func storeEncodedToolParameters(raw json.RawMessage, entry encodedToolParameters) {
+	if len(raw) > toolSchemaCacheMaxBytes {
+		return
+	}
+	toolParameterCache.Lock()
+	rememberEncodedToolParametersLocked(string(raw), entry)
+	toolParameterCache.Unlock()
+}
+
 // encodeFunctionDeclaration 编码函数声明数组 [name, description, parameters, nil, behavior?]
 // 含 Playground 不支持的 Schema 约束或 strict 模式时，将完整 JSON Schema 附入 description
 func encodeFunctionDeclaration(declaration FunctionDeclaration) ([]any, error) {
@@ -249,34 +302,48 @@ func encodeFunctionDeclaration(declaration FunctionDeclaration) ([]any, error) {
 	if err != nil {
 		return nil, err
 	}
-	raw, err := normalizeFunctionParameters(declaration.Parameters)
-	if err != nil {
-		return nil, fmt.Errorf("parameters: %w", err)
-	}
-	ordered, err := normalizeFunctionParameters(schemaWithPropertyOrdering(declaration.Parameters))
-	if err != nil {
-		return nil, fmt.Errorf("parameters: %w", err)
-	}
-	inlined := inlineSchemaRefs(ordered)
-	parameters, encodingError := encodeJSONSchema(inlined)
-	description := declaration.Description
-	if encodingError != nil {
-		var schema any
-		_ = json.Unmarshal(inlined, &schema)
-		shape, _ := json.Marshal(toolSchemaShape(schema))
-		parameters, err = encodeJSONSchema(shape)
+	entry, cached := lookupEncodedToolParameters(declaration.Parameters)
+	if !cached {
+		raw, err := normalizeFunctionParameters(declaration.Parameters)
 		if err != nil {
 			return nil, fmt.Errorf("parameters: %w", err)
 		}
+		ordered := raw
+		if bytes.Contains(declaration.Parameters, schemaPropertiesToken) {
+			ordered, err = normalizeFunctionParameters(schemaWithPropertyOrdering(declaration.Parameters))
+			if err != nil {
+				return nil, fmt.Errorf("parameters: %w", err)
+			}
+		}
+		inlined := inlineSchemaRefs(ordered)
+		parameters, encodingError := encodeJSONSchema(inlined)
+		if encodingError != nil {
+			var schema any
+			_ = json.Unmarshal(inlined, &schema)
+			shape, _ := json.Marshal(toolSchemaShape(schema))
+			parameters, err = encodeJSONSchema(shape)
+			if err != nil {
+				return nil, fmt.Errorf("parameters: %w", err)
+			}
+		}
+		rawString := string(raw)
+		alwaysAppend := encodingError != nil || schemaWireNeedsBuild(parameters) || jsonSchemaBeyondPlayground(inlined) || strings.Contains(rawString, `"additionalProperties"`) || strings.Contains(rawString, `"$ref"`) || schemaHasEmptyEnum(raw)
+		projectToolSchema(parameters)
+		entry = encodedToolParameters{
+			parameters:       parameters,
+			raw:              rawString,
+			alwaysAppendSpec: alwaysAppend,
+		}
+		storeEncodedToolParameters(declaration.Parameters, entry)
 	}
-	if encodingError != nil || schemaWireNeedsBuild(parameters) || declaration.Strict || jsonSchemaBeyondPlayground(inlined) || strings.Contains(string(raw), `"additionalProperties"`) || strings.Contains(string(raw), `"$ref"`) || schemaHasEmptyEnum(raw) {
-		description += "\nArguments must follow this JSON Schema: " + string(raw)
+	description := declaration.Description
+	if entry.alwaysAppendSpec || declaration.Strict {
+		description += "\nArguments must follow this JSON Schema: " + entry.raw
 	}
-	projectToolSchema(parameters)
 	if behavior != "" {
-		return []any{declaration.Name, description, parameters, nil, behaviorValue}, nil
+		return []any{declaration.Name, description, entry.parameters, nil, behaviorValue}, nil
 	}
-	return []any{declaration.Name, description, parameters}, nil
+	return []any{declaration.Name, description, entry.parameters}, nil
 }
 
 // toolSchemaShape 提取工具参数的层级与类型供 Playground 编码

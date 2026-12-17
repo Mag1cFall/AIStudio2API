@@ -21,11 +21,11 @@ const { t, errorText } = useI18n()
 // status 为生成服务状态，null 表示管理接口不可达
 const status = ref<ServiceStatus | null>(null)
 const logs = shallowRef<AdminLog[]>([])
-const accounts = ref<Account[]>([])
+const accounts = shallowRef<Account[]>([])
 // accountTasks 是服务端运行中与已结束、尚未关闭的添加或重新登录账户任务
 const accountTasks = ref<AccountTask[]>([])
-const catalogModels = ref<Model[]>([])
-const cooldowns = ref<Cooldown[]>([])
+const catalogModels = shallowRef<Model[]>([])
+const cooldowns = shallowRef<Cooldown[]>([])
 // requests 是页面打开以来的请求，最近开始的在前，每次变化替换整个数组
 const requests = shallowRef<RequestSummary[]>([])
 const config = ref<ServiceConfig | null>(null)
@@ -352,11 +352,11 @@ function resetLogs(): void {
 function flushRequests(): void {
   requestFlushTimer = undefined
   if (pendingRequests.length === 0 && !replacingRequests) return
-  let next = replacingRequests ? [] : requests.value
+  const base = replacingRequests ? [] : requests.value
   replacingRequests = false
-  for (const incoming of pendingRequests) next = upsertRequest(next, incoming)
+  const batch = pendingRequests
   pendingRequests = []
-  requests.value = next
+  requests.value = mergeRequests(base, batch)
 }
 
 function resetRequests(): void {
@@ -379,25 +379,48 @@ async function clearLogs(): Promise<void> {
 // requestHistoryLimit 是请求列表保留的请求数，超出时去掉最早结束的请求
 const requestHistoryLimit = 512
 
-// upsertRequest 返回替换同一请求或在开头加入新请求后的列表
-function upsertRequest(items: RequestSummary[], incoming: RequestSummary): RequestSummary[] {
-  const index = items.findIndex((item) => item.id === incoming.id)
-  if (index !== -1) {
-    const next = items.slice()
-    next[index] = incoming
-    return next
+// mergeRequests 单次合批更新已有请求或在开头插入新请求，并裁剪超出上限的最早结束请求
+function mergeRequests(items: RequestSummary[], batch: RequestSummary[]): RequestSummary[] {
+  if (batch.length === 0) return items
+  const next = items.slice()
+  const existingIndex = new Map<string, number>()
+  for (let i = 0; i < next.length; i++) existingIndex.set(next[i]!.id, i)
+  const inserted: RequestSummary[] = []
+  const insertedIndex = new Map<string, number>()
+  for (const incoming of batch) {
+    const idx = existingIndex.get(incoming.id)
+    if (idx !== undefined) {
+      next[idx] = incoming
+      continue
+    }
+    const insIdx = insertedIndex.get(incoming.id)
+    if (insIdx !== undefined) {
+      inserted[insIdx] = incoming
+      continue
+    }
+    insertedIndex.set(incoming.id, inserted.length)
+    inserted.push(incoming)
   }
-  const next = [incoming, ...items]
-  for (let oldest = next.length - 1; next.length > requestHistoryLimit && oldest >= 0; oldest--) {
-    if (next[oldest]!.state !== 'queued' && next[oldest]!.state !== 'running')
-      next.splice(oldest, 1)
+  const merged = inserted.length > 0 ? [...inserted.reverse(), ...next] : next
+  if (merged.length <= requestHistoryLimit) return merged
+  let excess = merged.length - requestHistoryLimit
+  const drop = new Set<number>()
+  for (let oldest = merged.length - 1; excess > 0 && oldest >= 0; oldest--) {
+    const state = merged[oldest]!.state
+    if (state !== 'queued' && state !== 'running') {
+      drop.add(oldest)
+      excess--
+    }
   }
-  return next
+  return drop.size > 0 ? merged.filter((_, i) => !drop.has(i)) : merged
 }
 
 function updateAccount(account: Account): void {
   const index = accounts.value.findIndex((item) => item.id === account.id)
-  if (index !== -1) accounts.value[index] = account
+  if (index === -1) return
+  const next = accounts.value.slice()
+  next[index] = account
+  accounts.value = next
 }
 
 // restartTimeout 是在线更新后等新版本接管的毫秒数，超过后提示新版本没有启动

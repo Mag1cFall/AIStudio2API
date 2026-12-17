@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
@@ -31,6 +32,45 @@ func pairingTokenDigest(token string) string {
 	return hex.EncodeToString(digest[:])
 }
 
+// pairingRenewalCacheEntry 缓存账户目录中配对续签文件的解析结果
+type pairingRenewalCacheEntry struct {
+	hasToken  bool
+	renewedAt time.Time
+}
+
+// pairingRenewalCache 按规范化账户目录路径缓存配对续签摘要，由 write/remove/clear 同步维护
+var pairingRenewalCache = struct {
+	sync.RWMutex
+	entries map[string]pairingRenewalCacheEntry
+}{entries: map[string]pairingRenewalCacheEntry{}}
+
+func pairingRenewalCacheKey(directory string) string {
+	if directory == "" {
+		return ""
+	}
+	return filepath.Clean(directory)
+}
+
+func updatePairingRenewalCache(directory string, entry pairingRenewalCacheEntry) {
+	key := pairingRenewalCacheKey(directory)
+	if key == "" {
+		return
+	}
+	pairingRenewalCache.Lock()
+	pairingRenewalCache.entries[key] = entry
+	pairingRenewalCache.Unlock()
+}
+
+func clearPairingRenewalCache(directory string) {
+	key := pairingRenewalCacheKey(directory)
+	if key == "" {
+		return
+	}
+	pairingRenewalCache.Lock()
+	delete(pairingRenewalCache.entries, key)
+	pairingRenewalCache.Unlock()
+}
+
 func readPairingRenewal(directory string) (pairingRenewal, error) {
 	var renewal pairingRenewal
 	data, err := os.ReadFile(filepath.Join(directory, pairingRenewalName))
@@ -40,13 +80,53 @@ func readPairingRenewal(directory string) (pairingRenewal, error) {
 	return renewal, json.Unmarshal(data, &renewal)
 }
 
+// pairingRenewalState 返回账户最近一次配对续签时间与是否存在续签凭据，优先命中进程内缓存
+// 缓存未命中时持缓存写锁读盘回填，读出记录或文件不存在时回填，其他读取错误不回填
+func pairingRenewalState(directory string) (*time.Time, bool) {
+	key := pairingRenewalCacheKey(directory)
+	if key == "" {
+		return nil, false
+	}
+	pairingRenewalCache.RLock()
+	entry, ok := pairingRenewalCache.entries[key]
+	pairingRenewalCache.RUnlock()
+	if !ok {
+		pairingRenewalCache.Lock()
+		if entry, ok = pairingRenewalCache.entries[key]; !ok {
+			renewal, err := readPairingRenewal(directory)
+			if err == nil {
+				entry = pairingRenewalCacheEntry{
+					hasToken:  renewal.TokenSHA256 != "",
+					renewedAt: renewal.RenewedAt,
+				}
+			}
+			if err == nil || errors.Is(err, os.ErrNotExist) {
+				pairingRenewalCache.entries[key] = entry
+			}
+		}
+		pairingRenewalCache.Unlock()
+	}
+	if entry.renewedAt.IsZero() {
+		return nil, entry.hasToken
+	}
+	renewed := entry.renewedAt
+	return &renewed, entry.hasToken
+}
+
 // writePairingRenewal 以 0o600 权限写入账户目录中的配对续签记录
 func writePairingRenewal(directory string, renewal pairingRenewal) error {
 	data, err := json.Marshal(renewal)
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(filepath.Join(directory, pairingRenewalName), data, 0o600)
+	if err := os.WriteFile(filepath.Join(directory, pairingRenewalName), data, 0o600); err != nil {
+		return err
+	}
+	updatePairingRenewalCache(directory, pairingRenewalCacheEntry{
+		hasToken:  renewal.TokenSHA256 != "",
+		renewedAt: renewal.RenewedAt,
+	})
+	return nil
 }
 
 // removePairingRenewal 删除账户目录中的配对续签记录，非配对重新导入或浏览器登录后不再保留旧配对标记
@@ -54,21 +134,8 @@ func removePairingRenewal(directory string) error {
 	if err := os.Remove(filepath.Join(directory, pairingRenewalName)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
+	updatePairingRenewalCache(directory, pairingRenewalCacheEntry{})
 	return nil
-}
-
-func hasPairingRenewal(directory string) bool {
-	renewal, err := readPairingRenewal(directory)
-	return err == nil && renewal.TokenSHA256 != ""
-}
-
-// pairingRenewedAt 返回账户最近一次配对续签时间，未续签或无记录时返回 nil
-func pairingRenewedAt(directory string) *time.Time {
-	renewal, err := readPairingRenewal(directory)
-	if err != nil || renewal.RenewedAt.IsZero() {
-		return nil
-	}
-	return &renewal.RenewedAt
 }
 
 func (admin *runtimeAdmin) savePairingRenewal(accountID string, token string) error {

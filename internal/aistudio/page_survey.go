@@ -41,7 +41,7 @@ type pageSurvey struct {
 	model bool
 }
 
-// chatSurveys 是 /prompts 页面回答结束时参与抽取的 HaTS 问卷，见 aistudio/waa/waa.md「与官网会话的差异」
+// chatSurveys 是 /prompts 页面回答结束时参与抽取的 HaTS 问卷
 // 前两项不限路径，第三项限 /prompts 且仅在对话单模型时参与
 var chatSurveys = []pageSurvey{
 	{id: "aDN5do7X05EkxwRzbsZ80SRWcZYV", weight: 50},

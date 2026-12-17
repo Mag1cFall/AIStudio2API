@@ -34,7 +34,7 @@ type pageVitalsState struct {
 // pageRouteTimes 是官网会话现场中点 New chat 后路由切换的耗时（毫秒）
 var pageRouteTimes = []int{10, 19, 36, 210}
 
-// pageVitals 是一次页面载入的官网 web vitals 上报（1957/2584），规则见 aistudio/waa/waa.md「与官网会话的差异」
+// pageVitals 是一次页面载入的官网 web vitals 上报（1957/2584）
 // mu 保护 timer、closed、loaded、routes、seq、counter、window、logged 与 payload 变更
 // 锁序：mu -> session.mu / bgMu
 type pageVitals struct {
@@ -47,9 +47,10 @@ type pageVitals struct {
 	// payload 是载入记录的 1957 载荷字段，按 0-based JSPB 下标存放
 	payload []any
 
-	mu     sync.Mutex
-	timer  *time.Timer
-	closed bool
+	mu       sync.Mutex
+	timer    *time.Timer
+	lastTick time.Time
+	closed   bool
 	// loaded 表示载入记录还没有发出
 	loaded bool
 	// routes 是积攒的路由切换记录
@@ -136,24 +137,40 @@ func (vitals *pageVitals) setCookieBar(visible bool) {
 	vitals.payload[13].([]any)[3].([]any)[1] = selector
 }
 
-// tick 发出积攒的记录并安排下一次，周期由上一次发出后起算
+// tick 发出积攒的记录；仍有待发记录时按原周期续排，否则停表待新路由切换按原相位补排
 func (vitals *pageVitals) tick() {
 	vitals.mu.Lock()
 	defer vitals.mu.Unlock()
 	if vitals.closed {
 		return
 	}
-	vitals.flush(time.Now())
-	vitals.timer = time.AfterFunc(pageVitalsInterval+time.Duration(rand.IntN(7))*time.Millisecond, vitals.tick)
+	now := time.Now()
+	vitals.flush(now)
+	vitals.lastTick = now
+	if vitals.loaded || len(vitals.routes) > 0 {
+		vitals.timer = time.AfterFunc(pageVitalsInterval+time.Duration(rand.IntN(7))*time.Millisecond, vitals.tick)
+		return
+	}
+	vitals.timer = nil
 }
 
-// route 记录页面内路由切换到新对话页：官网点 New chat 后 Angular 路由从开始到结束的耗时，下一次周期发出
+// route 记录页面内路由切换到新对话页：官网点 New chat 后 Angular 路由从开始到结束的耗时，按原 30s 周期相位发出
 func (vitals *pageVitals) route() {
 	vitals.mu.Lock()
 	defer vitals.mu.Unlock()
-	if !vitals.closed {
-		took := pageRouteTimes[rand.IntN(len(pageRouteTimes))]
-		vitals.routes = append(vitals.routes, []any{pageRoute, pageRoute, took + rand.IntN(took/5+1)})
+	if vitals.closed {
+		return
+	}
+	took := pageRouteTimes[rand.IntN(len(pageRouteTimes))]
+	vitals.routes = append(vitals.routes, []any{pageRoute, pageRoute, took + rand.IntN(took/5+1)})
+	if vitals.timer == nil {
+		delay := pageVitalsInterval
+		if !vitals.lastTick.IsZero() {
+			if elapsed := time.Since(vitals.lastTick); elapsed >= 0 {
+				delay = pageVitalsInterval - elapsed%pageVitalsInterval
+			}
+		}
+		vitals.timer = time.AfterFunc(delay+time.Duration(rand.IntN(7))*time.Millisecond, vitals.tick)
 	}
 }
 
@@ -236,7 +253,10 @@ func (vitals *pageVitals) close() {
 		return
 	}
 	vitals.closed = true
-	vitals.timer.Stop()
+	if vitals.timer != nil {
+		vitals.timer.Stop()
+		vitals.timer = nil
+	}
 	now := time.Now()
 	if !vitals.loaded {
 		vitals.flush(now)

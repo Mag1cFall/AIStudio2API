@@ -13,7 +13,6 @@ import (
 //   - heapIdx、heapReadyAt、heapSeq、tasks 与 closed 由 shard.mu 保护
 //   - activate、afterTask 与 cleanup 仅在分片线程调用
 //
-// 依据见 aistudio/waa/waa.md「3. 解释器、VM 与 Realm / 事件循环」与「不变量」
 type eventLoop struct {
 	shard       *waaShard
 	vmID        uint64
@@ -21,10 +20,11 @@ type eventLoop struct {
 	heapReadyAt float64
 	heapSeq     uint64
 
-	tasks  taskQueue
-	done   chan struct{}
-	exited chan struct{}
-	closed bool
+	tasks   taskQueue
+	done    chan struct{}
+	exited  chan struct{}
+	closed  bool
+	running bool
 	// last 是上一个任务结束时的 VM 时钟毫秒数，仅在分片线程写入并由 shard.mu 同步读取
 	last      float64
 	activate  func()
@@ -95,6 +95,17 @@ func (loop *eventLoop) post(job func()) bool {
 	return loop.push(&task{at: mozjs.Now(), job: job})
 }
 
+// idle 返回事件循环是否仍在运行且当前无待执行、执行中任务或后台异步回调
+// closed 为 true 表示事件循环或所属分片已关闭
+func (loop *eventLoop) idle() (isIdle, closed bool) {
+	shard := loop.shard
+	shard.mu.Lock()
+	closed = loop.closed || shard.closed
+	isIdle = !closed && !loop.running && len(loop.tasks) == 0 && !shard.hasDispatchable.Load()
+	shard.mu.Unlock()
+	return isIdle, closed
+}
+
 // postHost 把宿主维护任务排在当前真实时刻执行，可跨 goroutine 调用，循环已关闭时返回 false
 // 宿主维护任务不推进 VM 时钟、不占用空闲区间，其内调用宿主 JS 不得产生页面可见副作用
 func (loop *eventLoop) postHost(job func()) bool {
@@ -152,7 +163,6 @@ type timedJob struct {
 // arrange 把 build 返回的非空界面操作序列排入此前的空闲区间，可跨 goroutine 调用，循环已关闭时返回 false
 // build 在事件循环线程中调用，参数 idle 为距上一个任务结束的 VM 空闲毫秒数
 // 序列按各步 need 之和反推起点使最后一步落在当前时刻且不早于上一个任务结束，空闲不足时真实等待差额
-// 空闲区间调度见 aistudio/waa/waa.md「3. 解释器、VM 与 Realm / 事件循环」
 func (loop *eventLoop) arrange(build func(idle float64) []timedJob) bool {
 	return loop.push(&task{at: mozjs.Now(), host: true, job: func() {
 		now := mozjs.Now()

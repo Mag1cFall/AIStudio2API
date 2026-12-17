@@ -211,6 +211,16 @@ func (s *server) restoreMediaLinks(contents []aistudio.Content) error {
 		if contents[index].Role != aistudio.RoleAssistant {
 			continue
 		}
+		hasCandidate := false
+		for _, part := range contents[index].Parts {
+			if !part.Thought && strings.Contains(part.Text, "/media/") {
+				hasCandidate = true
+				break
+			}
+		}
+		if !hasCandidate {
+			continue
+		}
 		parts := make([]aistudio.Part, 0, len(contents[index].Parts))
 		for _, part := range contents[index].Parts {
 			restored, err := s.mediaLinkParts(part)
@@ -226,7 +236,7 @@ func (s *server) restoreMediaLinks(contents []aistudio.Content) error {
 
 // mediaLinkParts 将非思考文本中的本地已存媒体链接拆为文本与内联图片，已回收的链接保持原文本
 func (s *server) mediaLinkParts(part aistudio.Part) ([]aistudio.Part, error) {
-	if part.Text == "" || part.Thought {
+	if part.Text == "" || part.Thought || !strings.Contains(part.Text, "/media/") {
 		return []aistudio.Part{part}, nil
 	}
 	text := part.Text

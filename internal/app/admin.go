@@ -257,6 +257,7 @@ func (admin *runtimeAdmin) CreateAccount(ctx context.Context, input api.AccountC
 		}
 		return target, account, nil
 	}
+	window := &windowCheck{}
 	result, err := admin.login.Login(ctx, aistudio.IsolatedLoginRequest{
 		Directory: directory,
 		Proxy:     admin.effectiveProxy(accountConfig.Proxy),
@@ -277,9 +278,11 @@ func (admin *runtimeAdmin) CreateAccount(ctx context.Context, input api.AccountC
 			if savedID == "" {
 				return false, nil
 			}
-			return admin.checkAccountVerification(checkCtx, api.LogStage{Name: "账户添加", Step: 3, Steps: 3}, savedLabel, savedID, updated)
+			return window.check(func() (bool, error) {
+				return admin.checkAccountVerification(checkCtx, api.LogStage{Name: "账户添加", Step: 3, Steps: 3}, savedLabel, savedID, updated)
+			})
 		},
-		OnVerifyStep: func(step string) { reportAccountVerifyStep(ctx, step) },
+		OnVerifyStep: func(step string) { window.step(ctx, step) },
 	})
 	if err != nil {
 		return api.AdminAccount{}, err
@@ -1108,7 +1111,11 @@ func (admin *runtimeAdmin) DeleteAccount(ctx context.Context, accountID string) 
 			if workerErr := admin.workers.Reset(account.ID); workerErr != nil {
 				return workerErr
 			}
-			return admin.store.Delete(account)
+			if deleteErr := admin.store.Delete(account); deleteErr != nil {
+				return deleteErr
+			}
+			clearPairingRenewalCache(account.Directory)
+			return nil
 		})
 		return removeErr
 	})
@@ -1176,10 +1183,13 @@ func (admin *runtimeAdmin) LoginAccount(ctx context.Context, accountID string, v
 		target.publishRuntimeSnapshot(target.lifecycle)
 		return nil
 	}
+	window := &windowCheck{}
 	request.CheckVerification = func(checkCtx context.Context, updated aistudio.StorageState) (bool, error) {
-		return admin.checkAccountVerification(checkCtx, api.LogStage{Name: "账户登录", Step: 3, Steps: 3}, label, accountID, updated)
+		return window.check(func() (bool, error) {
+			return admin.checkAccountVerification(checkCtx, api.LogStage{Name: "账户登录", Step: 3, Steps: 3}, label, accountID, updated)
+		})
 	}
-	request.OnVerifyStep = func(step string) { reportAccountVerifyStep(ctx, step) }
+	request.OnVerifyStep = func(step string) { window.step(ctx, step) }
 	result, err := admin.login.Login(ctx, request)
 	if err != nil {
 		return api.AdminAccount{}, err
@@ -1246,6 +1256,7 @@ func (admin *runtimeAdmin) VerifyAccount(ctx context.Context, accountID string, 
 	}()
 	admin.requests.logStage(label, "INFO", api.LogStage{Name: "账户验证", Step: 1, Steps: 2}, "等待完成账户验证")
 	api.ReportTaskStep(ctx, api.TaskStepVerify)
+	window := &windowCheck{}
 	pending, err := verifier.Verify(ctx, aistudio.AccountVerifyRequest{
 		Directory:    directory,
 		StorageState: state,
@@ -1255,9 +1266,11 @@ func (admin *runtimeAdmin) VerifyAccount(ctx context.Context, accountID string, 
 		Timezone:     account.Config.Timezone,
 		View:         view,
 		CheckVerification: func(checkCtx context.Context, updated aistudio.StorageState) (bool, error) {
-			return admin.checkAccountVerification(checkCtx, api.LogStage{Name: "账户验证", Step: 2, Steps: 2}, label, accountID, updated)
+			return window.check(func() (bool, error) {
+				return admin.checkAccountVerification(checkCtx, api.LogStage{Name: "账户验证", Step: 2, Steps: 2}, label, accountID, updated)
+			})
 		},
-		OnVerifyStep: func(step string) { reportAccountVerifyStep(ctx, step) },
+		OnVerifyStep: func(step string) { window.step(ctx, step) },
 	})
 	if err != nil {
 		return api.AdminAccount{}, err
@@ -1291,6 +1304,33 @@ func reportAccountVerifyStep(ctx context.Context, step string) {
 	}
 }
 
+// windowCheck 是验证窗口开着时的自动核对：一次核对超时后，同一窗口不再自动核对，直接返回那次的原因
+// 约束：只在窗口的核对循环中顺序调用；关闭窗口后的核对由调用方直接发起
+type windowCheck struct {
+	timedOut error
+}
+
+// check 执行一次自动核对，已有核对超时时跳过
+func (window *windowCheck) check(run func() (bool, error)) (bool, error) {
+	if window.timedOut != nil {
+		return true, window.timedOut
+	}
+	needVerify, err := run()
+	var timeout *aistudio.AccountVerificationTimeoutError
+	if errors.As(err, &timeout) {
+		window.timedOut = err
+	}
+	return needVerify, err
+}
+
+// step 报告窗口的核对步骤，自动核对停止后不再进入核对步骤
+func (window *windowCheck) step(ctx context.Context, step string) {
+	if window.timedOut != nil && step == "verifying" {
+		return
+	}
+	reportAccountVerifyStep(ctx, step)
+}
+
 // checkAccountVerification 执行一次账户验证状态核对，核对本身失败时写入 WARN 日志
 func (admin *runtimeAdmin) checkAccountVerification(checkCtx context.Context, stage api.LogStage, label string, accountID string, updated aistudio.StorageState) (bool, error) {
 	admin.requests.logStage(label, "INFO", stage, "核对账户验证状态")
@@ -1299,6 +1339,9 @@ func (admin *runtimeAdmin) checkAccountVerification(checkCtx context.Context, st
 	needVerify, err := target.verifyAccountNow(checkCtx, accountID, updated)
 	if err != nil && checkCtx.Err() == nil {
 		admin.requests.logStage(label, "WARN", stage, "账户验证核对失败", "error", err)
+		api.ReportTaskNote(checkCtx, err.Error())
+	} else if err == nil {
+		api.ReportTaskNote(checkCtx, "")
 	}
 	return needVerify, err
 }
@@ -1718,16 +1761,17 @@ func (admin *runtimeAdmin) loginRequest(account *aistudio.Account, directory str
 }
 
 func adminAccountDTO(status aistudio.AccountStatus) api.AdminAccount {
+	renewedAt, hasRenewal := pairingRenewalState(status.Directory)
 	account := api.AdminAccount{
 		ID: status.ID, Label: status.Label, Note: status.Note, Enabled: status.Enabled, State: string(status.State),
 		Proxy: status.Proxy, Egress: status.Egress, Locale: status.Locale, Timezone: status.Timezone,
 		Models: append([]string{}, status.Models...), BenefitTier: status.BenefitTier, Message: status.Message,
 		AddedAt:          status.AddedAt,
-		PairingRenewedAt: pairingRenewedAt(status.Directory),
+		PairingRenewedAt: renewedAt,
 		Transition:       string(status.Transition), ActiveRequests: status.ActiveRequests, CatalogError: status.CatalogError,
 		TransitionStep: string(status.TransitionStep), TransitionIndex: status.TransitionIndex, TransitionTotal: status.TransitionTotal,
 		VerificationRequired: status.VerificationRequired,
-		DeviceBoundSession:   status.DeviceBoundSession && !hasPairingRenewal(status.Directory),
+		DeviceBoundSession:   status.DeviceBoundSession && !hasRenewal,
 		MigratedModels:       status.MigratedModels,
 		CallableModels:       append([]string{}, status.CallableModels...),
 	}
@@ -1817,7 +1861,7 @@ func (admin *runtimeAdmin) UpdateRuntimeConfig(_ context.Context, value api.Runt
 		BuildNativeNonstream: value.BuildNativeNonstream,
 		NonstreamKeepalive:   value.NonstreamKeepalive, FakeStream: value.FakeStream, YouTubeLinks: value.YouTubeLinks,
 		SearchModelAliases: value.SearchModelAliases, DiscoverHiddenModels: value.DiscoverHiddenModels, GoogleSearch: value.GoogleSearch, StripThoughtSignatures: value.StripThoughtSignatures,
-		ContinuationRewrite: value.ContinuationRewrite, ContinuationPrompt: strings.TrimSpace(value.ContinuationPrompt),
+		ContinuationRewrite: value.ContinuationRewrite, ContinuationPrompt: strings.TrimSpace(value.ContinuationPrompt), OutputContinuationStep: strings.ToLower(strings.TrimSpace(value.OutputContinuationStep)),
 		ReplyTool: value.ReplyTool, UserMessageRewrite: strings.ToLower(strings.TrimSpace(value.UserMessageRewrite)), ThinkingGuard: value.ThinkingGuard,
 		FirstEventHedge: strings.ToLower(strings.TrimSpace(value.FirstEventHedge)), FirstEventHedgeModels: strings.TrimSpace(value.FirstEventHedgeModels), FirstEventTimeout: strings.ToLower(strings.TrimSpace(value.FirstEventTimeout)), AuthStates: value.AuthStates, ListenAddr: value.ListenAddr, PreviewListenAddr: value.PreviewListenAddr,
 		ProxyAPIKey: value.APIKey, Proxy: value.Proxy, InitTimeout: initTimeout, RequestTimeout: requestTimeout,
@@ -1829,6 +1873,10 @@ func (admin *runtimeAdmin) UpdateRuntimeConfig(_ context.Context, value api.Runt
 		MaxAccountSwitches:     value.MaxAccountSwitches,
 		AccountSwitchInterval:  strings.ToLower(strings.TrimSpace(value.AccountSwitchInterval)),
 		MaxQuotaSwitches:       strings.ToLower(strings.TrimSpace(value.MaxQuotaSwitches)),
+		MaxHighDemandSwitches:  strings.ToLower(strings.TrimSpace(value.MaxHighDemandSwitches)),
+		FileSharing:            value.FileSharing,
+		FileSharingUploads:     value.FileSharingUploads,
+		FileSharingVideos:      value.FileSharingVideos,
 		UpstreamChannels:       value.UpstreamChannels,
 		ModelMapping:           strings.TrimSpace(value.ModelMapping),
 		ModelChannels:          strings.TrimSpace(value.ModelChannels),
@@ -2029,15 +2077,20 @@ func openAdminEvents(
 			switch event.Type {
 			case "status", "models", "accounts", "cooldowns":
 				data := event.Data
+				isStatus := false
 				if status, ok := data.(api.AdminStatus); ok {
 					status.Time = time.Time{}
 					data = status
+					isStatus = true
 				}
 				encoded, err := json.Marshal(data)
 				if err == nil && bytes.Equal(encoded, sent[event.Type]) {
 					return true
 				}
 				sent[event.Type] = encoded
+				if err == nil && !isStatus {
+					event.Data = json.RawMessage(encoded)
+				}
 			}
 			select {
 			case events <- event:
@@ -2079,14 +2132,17 @@ func openAdminEvents(
 			}
 			scheduleRefresh()
 		}
-		for {
+		syncChanged := func() {
 			if current := source.AccountsChanged(); current != changed {
 				changed = current
 				refreshAccounts = true
 				scheduleRefresh()
 			}
+		}
+		for {
 			select {
 			case <-changed:
+				syncChanged()
 			case event, ok := <-live:
 				if !ok {
 					return
@@ -2094,8 +2150,11 @@ func openAdminEvents(
 				if !send(event) {
 					return
 				}
-				if event.Type == "request" {
+				switch event.Type {
+				case "request":
 					scheduleRequestRefresh(event)
+				case "status", "accounts", "models":
+					syncChanged()
 				}
 			case <-refresh:
 				refresh = nil
@@ -2178,7 +2237,7 @@ func runtimeConfigDTO(cfg config.Config) api.RuntimeConfig {
 		BuildNativeNonstream: cfg.BuildNativeNonstream,
 		NonstreamKeepalive:   cfg.NonstreamKeepalive, FakeStream: cfg.FakeStream, YouTubeLinks: cfg.YouTubeLinks,
 		SearchModelAliases: cfg.SearchModelAliases, DiscoverHiddenModels: cfg.DiscoverHiddenModels, GoogleSearch: cfg.GoogleSearch, StripThoughtSignatures: cfg.StripThoughtSignatures,
-		ContinuationRewrite: cfg.ContinuationRewrite, ContinuationPrompt: cfg.ContinuationPrompt,
+		ContinuationRewrite: cfg.ContinuationRewrite, ContinuationPrompt: cfg.ContinuationPrompt, OutputContinuationStep: cfg.OutputContinuationStep,
 		ReplyTool: cfg.ReplyTool, UserMessageRewrite: cfg.UserMessageRewrite, ThinkingGuard: cfg.ThinkingGuard,
 		FirstEventHedge: cfg.FirstEventHedge, FirstEventHedgeModels: cfg.FirstEventHedgeModels, FirstEventTimeout: cfg.FirstEventTimeout, AuthStates: cfg.AuthStates, ListenAddr: cfg.ListenAddr, APIKey: cfg.ProxyAPIKey,
 		ActiveListenAddr:  cfg.ListenAddr,
@@ -2192,6 +2251,10 @@ func runtimeConfigDTO(cfg config.Config) api.RuntimeConfig {
 		MaxAccountSwitches:     cfg.MaxAccountSwitches,
 		AccountSwitchInterval:  cfg.AccountSwitchInterval,
 		MaxQuotaSwitches:       cfg.MaxQuotaSwitches,
+		MaxHighDemandSwitches:  cfg.MaxHighDemandSwitches,
+		FileSharing:            cfg.FileSharing,
+		FileSharingUploads:     cfg.FileSharingUploads,
+		FileSharingVideos:      cfg.FileSharingVideos,
 		UpstreamChannels:       cfg.UpstreamChannels,
 		ModelMapping:           cfg.ModelMapping,
 		ModelChannels:          cfg.ModelChannels,

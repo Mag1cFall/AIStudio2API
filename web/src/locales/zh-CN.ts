@@ -205,6 +205,9 @@ export const messages = {
   'accounts.selectAll': '全选',
   'accounts.deselectAll': '取消全选',
   'accounts.reason': '原因',
+  'accounts.verifyCheckFailed': '核对没成功',
+  'accounts.verifyCheckNext':
+    '完成验证后关闭窗口，会再核对一次；也可以取消任务，在 AI Studio 官网完成验证后到账户页刷新这个账户',
   'accounts.refresh': '立即刷新',
   'accounts.refreshAll': '刷新全部',
   'accounts.refreshed': '{name} 已刷新：权益 {tier}，模型 {models} 个',
@@ -579,11 +582,9 @@ export const messages = {
     '这台设备没有图形界面（如无桌面的 Linux 或 Docker），开启后仍以无头方式运行',
   'settings.camoufoxBrowserMode': '浏览器实例方式',
   'settings.camoufoxBrowserModeHelp':
-    '“每个账户一个浏览器”（默认）为每个账户单独打开一个浏览器；“多个账户共用一个浏览器”让各账户在同一个浏览器里彼此隔离运行，3 个以上账户时启动更快、内存占用更低。多个请求同时进行时，响应比每个账户一个浏览器更慢；只有 1 到 2 个账户时，每个账户一个浏览器更省',
+    '“每个账户一个浏览器”（默认）为每个账户单独打开一个浏览器；“多个账户共用一个浏览器”让各账户在同一个浏览器里彼此隔离运行，开启有头模式时每个账户仍打开各自独立的可见窗口，3 个以上账户时启动更快、内存占用更低；只有 1 到 2 个账户时，每个账户一个浏览器更省',
   'settings.camoufoxBrowserModeIsolated': '每个账户一个浏览器',
   'settings.camoufoxBrowserModeShared': '多个账户共用一个浏览器',
-  'settings.camoufoxBrowserModeHeadedNote':
-    '有头模式开启时，每个账户都使用自己的浏览器，此项暂不生效',
   'settings.helpFor': '{label}的说明',
   'settings.section.runtime': '运行与通道',
   'settings.section.models': '模型与协议',
@@ -607,6 +608,15 @@ export const messages = {
   'settings.maxQuotaSwitchesOff': '不限',
   'settings.maxQuotaSwitchesCount': '换号次数',
   'settings.maxQuotaSwitchesUnit': '次',
+  'settings.fileSharing': '文件分享链接',
+  'settings.fileSharingHelp':
+    '打开后，上传的文件与生成的视频设为“知道链接的任何人可查看”，结果里带 Google Drive 链接，不登录也能直接预览或播放。单次请求可用 share=true 或 share=false 单独指定；关闭时不分享，请求带 share=true 会报错',
+  'settings.fileSharingUploads': '上传的文件',
+  'settings.fileSharingVideos': '生成的视频',
+  'settings.maxHighDemandSwitches': '高负载换号上限',
+  'settings.maxHighDemandSwitchesHelp':
+    '上游返回 503（模型当前负载过高）时，一个请求最多换几次账户；与换号次数上限相同时两类失败共用次数，0 表示不换号，直接把 503 交给客户端',
+  'settings.maxHighDemandSwitchesShared': '与换号次数上限相同',
   'settings.accountSwitchInterval': '换号最短间隔',
   'settings.accountSwitchIntervalHelp':
     '一个请求换号时，下一个账户至少等这么久再向 Google 发请求，避免几秒内连续换遍账户',
@@ -2111,7 +2121,7 @@ export const messages = {
   'settings.accountSearch': '搜索账户',
   'settings.accountNone': '没有匹配的账户',
   'settings.keyAccountsClear': '改为可用全部账户',
-  'settings.hedgeModelsNone': '未选择模型',
+  'settings.hedgeModelsNone': '可自动续写的模型',
   'settings.hedgeModelsSome': '指定模型',
   'settings.modelSearch': '搜索模型',
   'settings.modelNone': '没有匹配的模型',
@@ -2166,6 +2176,11 @@ export const messages = {
     '等待结果时每 10 秒写出一个换行，避免反向代理因长时间无数据断开连接',
   'settings.fakeStreamHelp':
     '流式请求先取得完整结果再按流式输出，等待期间发送心跳，生成失败时换账户重试',
+  'settings.outputContinuationStep': '长输出每轮上限',
+  'settings.outputContinuationStepHelp':
+    '支持超长输出的模型分多轮生成一个回答。与官网相同时每轮最多 32768 个 token，请求与 AI Studio 网页一致；想让长函数调用一轮写完时选模型单轮上限',
+  'settings.outputContinuationStepOfficial': '与官网相同',
+  'settings.outputContinuationStepModel': '模型单轮上限',
   'settings.youtubeLinksHelp': '把用户消息文本中的 YouTube 链接作为视频发送给模型',
   'settings.initTimeoutHelp': '单个账户 WAA 初始化的最长时间。',
   'settings.requestTimeoutHelp':
@@ -2277,6 +2292,13 @@ export const messages = {
   'usage.successRateHelp':
     '成功 ÷（请求 − 客户端取消）。工具调用、达到输出上限与上游终止都计为成功',
   'usage.tokens': 'Token',
+  'usage.upstreamCalls': '上游调用',
+  'usage.upstreamCallsHelp':
+    '发往 AI Studio 的生成调用次数，含失败后换号重试与备用请求的每一次，按每次调用所用的账户计',
+  'usage.upstreamRate': '上游成功率',
+  'usage.upstreamRateHelp': '上游调用中成功的比例，不计被取消的调用',
+  'usage.searches': '搜索',
+  'usage.searchesHelp': '执行了 Google 搜索的请求数（回复带有搜索来源）',
   'usage.throughput': '当前吞吐',
   'usage.throughputHelp': '最近 {minutes} 分钟内平均每分钟完成的请求数与 token 数',
   'usage.recentMinutes': '近 {minutes} 分钟',

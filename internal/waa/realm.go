@@ -155,7 +155,6 @@ func fromHex(b byte) (byte, bool) {
 // decodeImageBytes 解码位图（PNG/GIF/JPEG/WebP/BMP）与 SVG，返回有效性及固有像素宽高
 // 不超过 256 KiB 的位图完整解码以识别损坏数据，超出时仅解头以控制内存开销
 // allowSniff 为真时允许空 MIME 按内容嗅探位图与 SVG
-// 依据见 aistudio/waa/waa.md「5. 提示词、事件与受保护请求 / /generate_204 与页面图片」
 func decodeImageBytes(data []byte, mimeType string, allowSniff bool) decodedImage {
 	if len(data) == 0 {
 		return decodedImage{}

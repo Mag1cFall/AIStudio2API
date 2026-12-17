@@ -217,7 +217,7 @@ export const elementsBySymbol = new Map<ElementSymbol, Element>(
 
 const codenameSymbols = new Map(elements.map((element) => [element.codename, element.symbol]))
 
-// elementModelID 匹配 Gemini 4 的元素代号模型 ID，如 gemini-4-carbon 与 gemini-4-argon-build
+// elementModelID 匹配 Gemini 4 的元素代号模型 ID，如 gemini-4-carbon 与 gemini-4-neon-build
 const elementModelID = /^gemini-4-([a-z]+)(-|$)/
 
 export function elementOfID(id: string): ElementSymbol | undefined {

@@ -102,13 +102,14 @@ func resolveGeminiFileNames(ctx context.Context, service aistudio.Service, conte
 }
 
 // geminiUploadSession 保存单次可续传上传的元数据、选号上下文与临时分块文件
-// alias、name、mime、scope 与 apiKey 创建后只读，其余状态字段均由 mu 保护
+// alias、name、mime、share、scope 与 apiKey 创建后只读，其余状态字段均由 mu 保护
 // 与 geminiUploads.mu 同时获取时须先锁 session.mu 再锁 uploads.mu
 type geminiUploadSession struct {
 	mu       sync.Mutex
 	alias    string
 	name     string
 	mime     string
+	share    *bool
 	scope    context.Context
 	apiKey   string
 	received int64
@@ -218,6 +219,8 @@ type geminiFileResource struct {
 	State          string                   `json:"state"`
 	VideoMetadata  *geminiVideoFileMetadata `json:"videoMetadata,omitempty"`
 	Source         string                   `json:"source"`
+	// DriveLink 是分享后的 Google Drive 预览链接，标准没有这个字段
+	DriveLink string `json:"driveLink,omitempty"`
 }
 
 type geminiVideoFileMetadata struct {
@@ -238,6 +241,9 @@ func geminiFileObject(metadata aistudio.FileMetadata) geminiFileResource {
 	if metadata.VideoDuration > 0 {
 		file.VideoMetadata = &geminiVideoFileMetadata{VideoDuration: strconv.FormatFloat(metadata.VideoDuration.Seconds(), 'f', -1, 64) + "s"}
 	}
+	if metadata.Shared {
+		file.DriveLink = aistudio.DriveFileLink(metadata.ID)
+	}
 	return file
 }
 
@@ -256,7 +262,7 @@ func (s *server) handleGeminiFileUpload(w http.ResponseWriter, r *http.Request) 
 	case "resumable":
 		s.startGeminiUpload(w, r)
 	case "multipart":
-		uploadGeminiMultipart(w, r, service)
+		s.uploadGeminiMultipart(w, r, service)
 	default:
 		writeGeminiError(w, http.StatusBadRequest, "INVALID_ARGUMENT", "X-Goog-Upload-Protocol must be resumable or multipart")
 	}
@@ -277,8 +283,16 @@ func (s *server) startGeminiUpload(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	share, err := uploadShare(r.URL.Query().Get("share"))
+	if err == nil {
+		err = s.checkShare(share)
+	}
+	if err != nil {
+		writeGeminiError(w, http.StatusBadRequest, "INVALID_ARGUMENT", publicReason(err))
+		return
+	}
 	session := &geminiUploadSession{
-		alias: alias, name: geminiUploadName(metadata, "", r),
+		alias: alias, name: geminiUploadName(metadata, "", r), share: share,
 		mime:   firstMediaType(r.Header.Get("X-Goog-Upload-Header-Content-Type"), metadata.File.MIMEType),
 		scope:  aistudio.ContextWithSelectionScope(context.Background(), r.Context()),
 		apiKey: accessLogAPIKey(r.Context()),
@@ -369,7 +383,7 @@ func (s *server) handleGeminiUploadChunk(w http.ResponseWriter, r *http.Request)
 		}
 		content = session.buffer
 	}
-	metadata, err := uploadGeminiFile(aistudio.ContextWithSelectionScope(r.Context(), session.scope), s.service.(aistudio.FileService), session.alias, session.name, session.mime, content)
+	metadata, err := uploadGeminiFile(aistudio.ContextWithSelectionScope(r.Context(), session.scope), s.service.(aistudio.FileService), session.alias, session.name, session.mime, content, session.share)
 	s.uploads.discard(id, session)
 	if err != nil {
 		if shouldWriteRequestError(r, err) {
@@ -402,7 +416,7 @@ func bufferGeminiUpload(session *geminiUploadSession, content io.Reader) error {
 }
 
 // uploadGeminiMultipart 处理元数据与文件内容位于同一 multipart 请求体的上传
-func uploadGeminiMultipart(w http.ResponseWriter, r *http.Request, service aistudio.FileService) {
+func (s *server) uploadGeminiMultipart(w http.ResponseWriter, r *http.Request, service aistudio.FileService) {
 	mediaType, parameters, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	if err != nil || !strings.HasPrefix(mediaType, "multipart/") || parameters["boundary"] == "" {
 		writeGeminiError(w, http.StatusBadRequest, "INVALID_ARGUMENT", "multipart upload requires a multipart Content-Type with boundary")
@@ -436,8 +450,16 @@ func uploadGeminiMultipart(w http.ResponseWriter, r *http.Request, service aistu
 		if !ok {
 			return
 		}
+		share, err := uploadShare(r.URL.Query().Get("share"))
+		if err == nil {
+			err = s.checkShare(share)
+		}
+		if err != nil {
+			writeGeminiError(w, http.StatusBadRequest, "INVALID_ARGUMENT", publicReason(err))
+			return
+		}
 		file, err := uploadGeminiFile(r.Context(), service, alias, geminiUploadName(metadata, part.FileName(), r),
-			firstMediaType(part.Header.Get("Content-Type"), r.Header.Get("X-Goog-Upload-Header-Content-Type"), metadata.File.MIMEType), part)
+			firstMediaType(part.Header.Get("Content-Type"), r.Header.Get("X-Goog-Upload-Header-Content-Type"), metadata.File.MIMEType), part, share)
 		_ = part.Close()
 		if err != nil {
 			if shouldWriteRequestError(r, err) {
@@ -461,8 +483,8 @@ func checkGeminiFileAlias(w http.ResponseWriter, metadata geminiFileMetadata) (s
 	return alias, true
 }
 
-// uploadGeminiFile 上传文件内容并返回文件元数据，未声明具体类型时按内容识别，alias 为客户端指定的文件 ID
-func uploadGeminiFile(ctx context.Context, service aistudio.FileService, alias string, name string, mimeType string, content io.Reader) (aistudio.FileMetadata, error) {
+// uploadGeminiFile 上传文件内容并返回文件元数据，未声明具体类型时按内容识别，alias 为客户端指定的文件 ID，share 为 nil 时按设置分享
+func uploadGeminiFile(ctx context.Context, service aistudio.FileService, alias string, name string, mimeType string, content io.Reader, share *bool) (aistudio.FileMetadata, error) {
 	mediaType, stream, err := multipartStreamMIME(content, mimeType, name)
 	if err != nil {
 		var maxBytes *http.MaxBytesError
@@ -473,7 +495,7 @@ func uploadGeminiFile(ctx context.Context, service aistudio.FileService, alias s
 	}
 	ref, err := service.UploadFile(ctx, aistudio.UploadRequest{
 		Alias: alias, Name: name, MIME: mediaType, Purpose: defaultFilePurpose, Size: -1, MaxSize: openAIFileMaxBytes, Reader: stream,
-		ExpiresAfter: geminiFileRetention,
+		ExpiresAfter: geminiFileRetention, Share: share,
 	})
 	if err != nil {
 		return aistudio.FileMetadata{}, err

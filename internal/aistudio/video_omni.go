@@ -32,10 +32,16 @@ func (p *AccountPool) generatedVideoModel(modelID string) (Model, bool) {
 }
 
 // generateOmniVideo 以 Omni 的 generateContent 视频输出完成长任务，绑定任务后立即返回，后台生成的 MP4 上传为账户 Drive 中的视频并绑定为结果
+// 任务只选 Drive 可用的账户
 func (s *PooledService) generateOmniVideo(ctx context.Context, request VideoRequest, model Model) (VideoOperation, error) {
 	generate, err := omniVideoGenerateRequest(request, model)
 	if err != nil {
 		return VideoOperation{}, fmt.Errorf("%w: %v", ErrInvalidArgument, err)
+	}
+	options := s.requestOptions()
+	share, err := shareFile(options, request.Share, options.FileSharingVideos)
+	if err != nil {
+		return VideoOperation{}, err
 	}
 	taskCtx, cancelTask, err := request.TaskContext()
 	if err != nil {
@@ -44,7 +50,7 @@ func (s *PooledService) generateOmniVideo(ctx context.Context, request VideoRequ
 	taskCtx = ContextWithSelectionScope(taskCtx, ctx)
 	selection := AccountSelection{
 		ModelID: model.ID, Method: "generateContent", AccountID: cmp.Or(strings.TrimSpace(request.AccountID), contextAccount(ctx)),
-		ResourceID: videoImageResourceID(request),
+		ResourceID: videoImageResourceID(request), RequireDrive: true,
 	}
 	lease, owned, err := resolveAccountLease(ctx, s.pool, selection)
 	var ownerCooling *AllCoolingError
@@ -63,6 +69,7 @@ func (s *PooledService) generateOmniVideo(ctx context.Context, request VideoRequ
 		Seconds: strconv.FormatInt(video.DurationSeconds, 10),
 		Size:    videoOutputSize(VideoRequest{AspectRatio: video.AspectRatio, Resolution: video.Resolution}),
 		Prompt:  request.Prompt,
+		Shared:  share,
 	})
 	generate.AccountID = lease.Account().ID
 	if owned {
@@ -75,7 +82,7 @@ func (s *PooledService) generateOmniVideo(ctx context.Context, request VideoRequ
 	s.omniVideos.Store(operationID, nil)
 	go func() {
 		defer cancelTask()
-		s.runOmniVideo(taskCtx, operationID, generate, selection.AccountID != "")
+		s.runOmniVideo(taskCtx, operationID, generate, selection.AccountID != "", share)
 	}()
 	operation := VideoOperation{ID: operationID}
 	applyVideoOperationBinding(&operation, binding)
@@ -128,9 +135,9 @@ func omniVideoGenerateRequest(request VideoRequest, model Model) (GenerateReques
 	}, nil
 }
 
-// runOmniVideo 在后台生成 Omni 视频并保存结果，失败时记录错误供轮询返回；pinned 表示请求指定了账户
-func (s *PooledService) runOmniVideo(ctx context.Context, operationID string, generate GenerateRequest, pinned bool) {
-	if err := s.saveOmniVideo(ctx, operationID, generate, pinned); err != nil {
+// runOmniVideo 在后台生成 Omni 视频并保存结果，失败时记录错误供轮询返回；pinned 表示请求指定了账户，share 表示结果视频设为知道链接的任何人可查看
+func (s *PooledService) runOmniVideo(ctx context.Context, operationID string, generate GenerateRequest, pinned bool, share bool) {
+	if err := s.saveOmniVideo(ctx, operationID, generate, pinned, share); err != nil {
 		slog.Warn("Omni 视频任务失败", "operation", operationID, "error", err)
 		s.omniVideos.Store(operationID, err)
 		return
@@ -138,8 +145,8 @@ func (s *PooledService) runOmniVideo(ctx context.Context, operationID string, ge
 	s.omniVideos.Delete(operationID)
 }
 
-// saveOmniVideo 生成 Omni 视频并把 MP4 上传到任务所在账户的 Drive，绑定为任务结果；请求没有指定账户时，生成账户在冷却或上游返回可换号的错误时换另一个可用账户重新生成
-func (s *PooledService) saveOmniVideo(ctx context.Context, operationID string, generate GenerateRequest, pinned bool) error {
+// saveOmniVideo 生成 Omni 视频并把 MP4 上传到任务所在账户的 Drive，share 时设为知道链接的任何人可查看，绑定为任务结果；请求没有指定账户时，生成账户在冷却或上游返回可换号的错误时换另一个可用账户重新生成
+func (s *PooledService) saveOmniVideo(ctx context.Context, operationID string, generate GenerateRequest, pinned bool, share bool) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	parts := generate.Contents[0].Parts
@@ -151,7 +158,7 @@ func (s *PooledService) saveOmniVideo(ctx context.Context, operationID string, g
 		if err == nil || pinned || !retryableAccountError(err) || attempt >= accountAttemptLimit(s.pool, false) {
 			break
 		}
-		selection := AccountSelection{ModelID: generate.Model, Method: "generateContent"}
+		selection := AccountSelection{ModelID: generate.Model, Method: "generateContent", RequireDrive: true}
 		if groups, classifyErr := s.pool.ClassifyCandidates(ctx, selection, nil); classifyErr != nil || len(groups.StandbyReady)+len(groups.StandbyBusy) == 0 {
 			break
 		}
@@ -176,10 +183,17 @@ func (s *PooledService) saveOmniVideo(ctx context.Context, operationID string, g
 	name, err := videoResultName(lease.Account(), time.Now())
 	if err == nil {
 		var file FileRef
-		file, _, err = s.client.uploadFile(ContextWithAccountLease(ctx, lease), UploadRequest{
+		var token string
+		leaseCtx := ContextWithAccountLease(ctx, lease)
+		file, token, err = s.client.uploadFile(leaseCtx, UploadRequest{
 			AccountID: lease.Account().ID, Name: name, MIME: "video/mp4",
 			Size: int64(len(video.Data)), Reader: bytes.NewReader(video.Data),
 		})
+		if err == nil && share {
+			if err = s.client.shareDriveFile(leaseCtx, lease.Account().ID, token, file.ID); err != nil {
+				err = errors.Join(err, s.client.deleteDriveFile(context.WithoutCancel(leaseCtx), lease.Account().ID, token, file.ID))
+			}
+		}
 		if err == nil {
 			err = lease.BindVideoResult(ctx, operationID, file.ID)
 		}
@@ -206,9 +220,11 @@ func (s *PooledService) renderOmniVideo(ctx context.Context, operationID string,
 		default:
 			continue
 		}
+		share := false
 		file, err := s.UploadFile(ctx, UploadRequest{
 			AccountID: generate.AccountID, Purpose: "assistants", Name: fmt.Sprintf("%s-image-%d", operationID, index),
 			MIME: image.MIME, Size: int64(len(image.Data)), Reader: bytes.NewReader(image.Data), ExpiresAfter: temporaryFileRetention,
+			Share: &share,
 		})
 		if err != nil {
 			return nil, err

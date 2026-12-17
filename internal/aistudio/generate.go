@@ -16,9 +16,6 @@ import (
 
 var errStopSequenceMatched = errors.New("stop sequence matched")
 
-// continuationRoundTokens 是自动续写每轮累加的输出 token 上限，依据见 docs/protocol.md「5. 增量流、思考、usage、来源与错误」
-const continuationRoundTokens = 32768
-
 // regenerations 是上游以函数调用格式错误、意外的工具调用或响应格式异常结束、流中断或流尾 5xx 错误且客户端没有收到内容时重新生成的次数上限
 const regenerations = 3
 
@@ -84,7 +81,7 @@ func buildGenerateContentWire(request GenerateRequest, defaults GenerationDefaul
 		request.System = append(slices.Clone(request.System), describedSchema("", request.Config.responseSchema()))
 	}
 	if defaults.ContinuedOutputTokens > 0 {
-		config = continueGenerationConfig(config, request.continuationRound)
+		config = continueGenerationConfig(config, request.continuationRound, continuationStep(request, defaults))
 	}
 	serverSideTools := explicitTools && playgroundServerSteps(request.Tools, defaults.ImageRoute)
 	if !explicitTools && defaults.OutputResolution {
@@ -173,14 +170,25 @@ func encodeRetrievalConfig(config *RetrievalConfig, timezone string) []any {
 	return wire
 }
 
-// continueGenerationConfig 为自动续写模型写入 field 46 续写标志，并将 field 4 换算为第 round 轮累计上限
-func continueGenerationConfig(config []any, round int) []any {
+// officialContinuationStep 是官网前端自动续写每轮累加的输出 token 数，依据见 docs/protocol.md「自动续写」
+const officialContinuationStep int64 = 32768
+
+// continuationStep 返回自动续写每轮累加的输出 token 数：设置为用满模型单轮上限时取模型目录的 output token limit，否则按官网
+func continuationStep(request GenerateRequest, defaults GenerationDefaults) int64 {
+	if request.continuationModelStep && defaults.MaxOutputTokens > 0 {
+		return defaults.MaxOutputTokens
+	}
+	return officialContinuationStep
+}
+
+// continueGenerationConfig 为自动续写模型写入 field 46 续写标志，并将 field 4 换算为第 round 轮累计上限，step 为每轮累加的输出 token 数
+func continueGenerationConfig(config []any, round int, step int64) []any {
 	for len(config) < 46 {
 		config = append(config, nil)
 	}
 	config[45] = int64(1)
 	if total, ok := config[3].(int64); ok {
-		config[3] = min(total, int64(round+1)*continuationRoundTokens)
+		config[3] = min(total, int64(round+1)*step)
 	}
 	return config
 }
@@ -1479,18 +1487,20 @@ func (c *Client) decodePlaygroundRounds(ctx context.Context, request GenerateReq
 		if len(request.System) > 0 {
 			decoder.systemRoleTokens = 1
 		}
-		decoder.continueAtMaxTokens = int64(request.continuationRound+1)*continuationRoundTokens < total
+		decoder.continueAtMaxTokens = int64(request.continuationRound+1)*continuationStep(request, defaults) < total
+		stepLimited := request.continuationRound > 0 && continuationStep(request, defaults) < defaults.MaxOutputTokens
 		forward := emit
-		if previous != nil {
+		if previous != nil || stepLimited {
 			forward = func(event Event) error {
-				if event.Kind == EventUsage {
+				if previous != nil && event.Kind == EventUsage {
 					merged := mergeContinuedUsage(*previous, *event.Usage)
 					event.Usage = &merged
 				}
-				if event.FrameUsage != nil {
+				if previous != nil && event.FrameUsage != nil {
 					merged := mergeContinuedUsage(*previous, *event.FrameUsage)
 					event.FrameUsage = &merged
 				}
+				event.OutputStepLimited = stepLimited && event.Kind == EventFinish && event.FinishReason == "max_tokens"
 				return emit(event)
 			}
 		}

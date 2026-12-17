@@ -69,7 +69,7 @@ var symbolsFontPattern = regexp.MustCompile(`font-family:'Google Symbols';[^}]*?
 var iconSizePattern = regexp.MustCompile(`(?i)^([1-9][0-9]*)x[1-9][0-9]*$`)
 
 // parsePageDocument 按 Firefox 规则提取文档 HTML 中的样式表、预载脚本、同步脚本与图标
-// 地址按文档首个 <base href> 解析，见 aistudio/waa/waa.md「文档子资源、网站图标与认证预热」
+// 地址按文档首个 <base href> 解析
 func parsePageDocument(body []byte, pageURL string) pageDocument {
 	base, _ := url.Parse(pageURL)
 	resolve := func(raw string) string {
@@ -674,7 +674,6 @@ func (runtime *goWAARuntime) loadFrame(address string) bool {
 }
 
 // authWarmup 以隐藏 iframe 载入 Cloud Console auth_warmup 并跟随跳转至 authcheck
-// 请求头与重定向规则见 aistudio/waa/waa.md「文档子资源、网站图标与认证预热」
 func (runtime *goWAARuntime) authWarmup(ctx context.Context) {
 	target := "https://console.cloud.google.com/onboarding/auth_warmup?origin=" + url.QueryEscape(aiStudioOrigin)
 	if runtime.options.AuthUser > 0 {
@@ -687,7 +686,7 @@ func (runtime *goWAARuntime) authWarmup(ctx context.Context) {
 const pageCacheFile = "spidermonkey-cache.json"
 
 // pageCache 按 Firefox HTTP 缓存新鲜度规则记录账户页面子资源的响应时刻与校验值
-// mu 保护 entries，落盘文件为 spidermonkey-cache.json，见 aistudio/waa/waa.md「文档子资源、网站图标与认证预热」
+// mu 保护 entries，落盘文件为 spidermonkey-cache.json
 type pageCache struct {
 	mu      sync.Mutex
 	path    string

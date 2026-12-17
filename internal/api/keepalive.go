@@ -109,18 +109,19 @@ const (
 // mu 保护 frame、timer、opened 与 stopped，并串行化心跳协程与调用方对底层 ResponseWriter 的写与刷新
 type streamKeepalive struct {
 	http.ResponseWriter
-	frame   func() string
-	mu      sync.Mutex
-	timer   *time.Timer
-	opened  bool
-	stopped bool
+	frame     func() string
+	mu        sync.Mutex
+	timer     *time.Timer
+	lastWrite time.Time
+	opened    bool
+	stopped   bool
 }
 
 // keepStreamAlive 返回静默满心跳间隔时写出 frame 的流式 ResponseWriter，首个事件可能晚于心跳间隔的流式响应用它在等待期间写出响应头与心跳
 func keepStreamAlive(w http.ResponseWriter, frame string) *streamKeepalive {
-	writer := &streamKeepalive{ResponseWriter: w, frame: func() string { return frame }}
+	writer := &streamKeepalive{ResponseWriter: w, frame: func() string { return frame }, lastWrite: time.Now()}
 	writer.mu.Lock()
-	writer.timer = time.AfterFunc(streamHeartbeatInterval, writer.beat)
+	writer.timer = time.AfterFunc(streamHeartbeatInterval, writer.onTimer)
 	writer.mu.Unlock()
 	return writer
 }
@@ -156,10 +157,21 @@ func (writer *streamKeepalive) openLocked() error {
 	return streamHeaders(writer.ResponseWriter)
 }
 
-func (writer *streamKeepalive) beat() {
+func (writer *streamKeepalive) onTimer() {
 	writer.mu.Lock()
 	defer writer.mu.Unlock()
-	if writer.stopped || writer.openLocked() != nil {
+	if writer.stopped {
+		return
+	}
+	if elapsed := time.Since(writer.lastWrite); elapsed < streamHeartbeatInterval {
+		writer.timer.Reset(streamHeartbeatInterval - elapsed)
+		return
+	}
+	writer.beatLocked()
+}
+
+func (writer *streamKeepalive) beatLocked() {
+	if writer.openLocked() != nil {
 		return
 	}
 	if _, err := io.WriteString(writer.ResponseWriter, writer.frame()); err != nil {
@@ -168,6 +180,7 @@ func (writer *streamKeepalive) beat() {
 	if flushResponse(writer.ResponseWriter) != nil {
 		return
 	}
+	writer.lastWrite = time.Now()
 	writer.timer.Reset(streamHeartbeatInterval)
 }
 
@@ -185,7 +198,7 @@ func (writer *streamKeepalive) Write(data []byte) (int, error) {
 	writer.mu.Lock()
 	defer writer.mu.Unlock()
 	if !writer.stopped {
-		writer.timer.Reset(streamHeartbeatInterval)
+		writer.lastWrite = time.Now()
 	}
 	return writer.ResponseWriter.Write(data)
 }
@@ -199,7 +212,7 @@ func (writer *streamKeepalive) writeFrame(build func() ([]byte, error)) error {
 		return err
 	}
 	if !writer.stopped {
-		writer.timer.Reset(streamHeartbeatInterval)
+		writer.lastWrite = time.Now()
 	}
 	if _, err := writer.ResponseWriter.Write(frame); err != nil {
 		return err
@@ -212,7 +225,7 @@ func (writer *streamKeepalive) writeAndFlush(frame []byte) error {
 	writer.mu.Lock()
 	defer writer.mu.Unlock()
 	if !writer.stopped {
-		writer.timer.Reset(streamHeartbeatInterval)
+		writer.lastWrite = time.Now()
 	}
 	if _, err := writer.ResponseWriter.Write(frame); err != nil {
 		return err
