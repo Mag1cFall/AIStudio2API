@@ -89,23 +89,27 @@ func newTaskCatalog(t *testing.T, modelID string) modelCatalog {
 
 func withFastInteractionTaskRetry(t *testing.T) {
 	t.Helper()
-	origStreamBase, origStreamCap, origStreamJitter, origStreamMax, origForbiddenMax := interactionStreamRetryBase, interactionStreamRetryCap, interactionStreamRetryJitter, interactionStreamMaxRetries, interactionStreamMaxForbiddenRetries
+	origStreamBase, origStreamCap, origStreamJitter, origStreamMax := interactionStreamRetryBase, interactionStreamRetryCap, interactionStreamRetryJitter, interactionStreamMaxRetries
+	origDeadlineAuthMax, origForbiddenMax, origUnauthenticatedAfter := interactionStreamMaxDeadlineAuthRetries, interactionStreamMaxForbiddenRetries, interactionStreamUnauthenticatedRetryAfter
 	origCancelWin, origCancelBase, origCancelCap := interactionCancelRetryWindow, interactionCancelRetryBase, interactionCancelRetryCap
 	interactionStreamRetryBase = time.Millisecond
 	interactionStreamRetryCap = 4 * time.Millisecond
 	interactionStreamRetryJitter = func() float64 { return 1.0 }
 	interactionStreamMaxRetries = 5
+	interactionStreamMaxDeadlineAuthRetries = 3
 	interactionStreamMaxForbiddenRetries = 3
+	interactionStreamUnauthenticatedRetryAfter = time.Minute
 	interactionCancelRetryWindow = 100 * time.Millisecond
 	interactionCancelRetryBase = 10 * time.Millisecond
 	interactionCancelRetryCap = 20 * time.Millisecond
 	t.Cleanup(func() {
-		interactionStreamRetryBase, interactionStreamRetryCap, interactionStreamRetryJitter, interactionStreamMaxRetries, interactionStreamMaxForbiddenRetries = origStreamBase, origStreamCap, origStreamJitter, origStreamMax, origForbiddenMax
+		interactionStreamRetryBase, interactionStreamRetryCap, interactionStreamRetryJitter, interactionStreamMaxRetries = origStreamBase, origStreamCap, origStreamJitter, origStreamMax
+		interactionStreamMaxDeadlineAuthRetries, interactionStreamMaxForbiddenRetries, interactionStreamUnauthenticatedRetryAfter = origDeadlineAuthMax, origForbiddenMax, origUnauthenticatedAfter
 		interactionCancelRetryWindow, interactionCancelRetryBase, interactionCancelRetryCap = origCancelWin, origCancelBase, origCancelCap
 	})
 }
 
-func TestDecodeCreateInteractionResponseHostedFlag(t *testing.T) {
+func TestInteractionCreateResponseHostedFlag(t *testing.T) {
 	t.Run("missing field 30 defaults false", func(t *testing.T) {
 		id, hosted, err := decodeCreateInteractionResponse([]byte(`["int-1"]`))
 		if err != nil || id != "int-1" || hosted {
@@ -155,7 +159,7 @@ func TestDecodeCreateInteractionResponseHostedFlag(t *testing.T) {
 	})
 }
 
-func TestEncodeGetInteractionStreamAndCancelPayloads(t *testing.T) {
+func TestInteractionStreamAndCancelPayloads(t *testing.T) {
 	body, proofAt, err := EncodeGetInteractionStreamRequest("int-1", "deep-research-preview-04-2026")
 	if err != nil || proofAt <= 0 {
 		t.Fatalf("EncodeGetInteractionStreamRequest failed: proofAt=%d err=%v", proofAt, err)
@@ -231,7 +235,7 @@ func TestInteractionTaskStreamRetriesAndHostedFlag(t *testing.T) {
 	createdArr[29] = 1
 	createdJSON, _ := json.Marshal(createdArr)
 
-	// 建连 403 -> 建连 503 -> 流内首包前 gRPC 14 -> 流内首包前 gRPC 4 -> 成功
+	// 建连 503/码 14 -> 建连 504/码 4 -> 流内首包前码 14 -> 流内首包前码 4 -> 成功
 	var createCount, streamAttempts, cancelCount atomic.Int32
 	var mu sync.Mutex
 	var streamBodies []string
@@ -248,9 +252,9 @@ func TestInteractionTaskStreamRetriesAndHostedFlag(t *testing.T) {
 				mu.Unlock()
 				switch n {
 				case 1:
-					return taskJSONProtoResponse(http.StatusForbidden, `[7,"PERMISSION_DENIED"]`), nil
-				case 2:
 					return taskJSONProtoResponse(http.StatusServiceUnavailable, `[14,"UNAVAILABLE"]`), nil
+				case 2:
+					return taskJSONProtoResponse(http.StatusGatewayTimeout, `[4,"DEADLINE_EXCEEDED"]`), nil
 				case 3:
 					return taskJSONProtoResponse(http.StatusOK, `[[],[14,"transient backend unavailable"]]`), nil
 				case 4:
@@ -422,7 +426,7 @@ func TestInteractionTaskStreamDoesNotRetryTerminalOrNonTransientErrors(t *testin
 		}
 	})
 
-	t.Run("unmapped trailer gRPC code and deterministic 403 accessDenial do not retry", func(t *testing.T) {
+	t.Run("deterministic 403, early 401 and other RPC codes do not retry", func(t *testing.T) {
 		for _, tc := range []struct {
 			name   string
 			status int
@@ -430,6 +434,7 @@ func TestInteractionTaskStreamDoesNotRetryTerminalOrNonTransientErrors(t *testin
 		}{
 			{"unmapped trailer code 10 ABORTED", http.StatusOK, `[[],[10,"aborted"]]`},
 			{"deterministic 403 Region not supported", http.StatusForbidden, `[7,"Region not supported."]`},
+			{"500 internal", http.StatusInternalServerError, `[13,"INTERNAL"]`},
 			{"429 quota", http.StatusTooManyRequests, `[8,"RESOURCE_EXHAUSTED"]`},
 			{"401 unauthenticated", http.StatusUnauthorized, `[16,"UNAUTHENTICATED"]`},
 		} {
@@ -483,6 +488,48 @@ func TestInteractionTaskStreamRetryCapsAndContextCancel(t *testing.T) {
 	createdArr[29] = 1
 	createdJSON, _ := json.Marshal(createdArr)
 
+	t.Run("RPC code 4 caps at 3 retries (4 total attempts)", func(t *testing.T) {
+		var attempts atomic.Int32
+		cancelCh := make(chan string, 2)
+		stub := &stubTaskInteractionRPC{
+			doFunc: func(_ context.Context, req RPCRequest) (*RPCResponse, error) {
+				switch req.Method {
+				case "CreateInteraction":
+					return taskJSONProtoResponse(http.StatusOK, string(createdJSON)), nil
+				case "GetInteractionStream":
+					attempts.Add(1)
+					return taskJSONProtoResponse(http.StatusGatewayTimeout, `[4,"DEADLINE_EXCEEDED"]`), nil
+				case "CancelInteraction":
+					cancelCh <- string(req.Body)
+					return taskJSONProtoResponse(http.StatusOK, `[]`), nil
+				default:
+					return nil, errors.New("unexpected RPC")
+				}
+			},
+		}
+		client := NewClient(ClientOptions{Transport: stub, Protected: stub})
+		client.catalogs["acc1"] = catalog
+		if _, err := client.Generate(context.Background(), GenerateRequest{
+			AccountID: "acc1",
+			Model:     "gemini-nano-banana-3",
+			Contents:  []Content{{Role: RoleUser, Parts: []Part{{Text: "draw"}}}},
+		}); err == nil {
+			t.Fatalf("expected DEADLINE_EXCEEDED error after retry cap")
+		}
+		if attempts.Load() != 4 {
+			t.Fatalf("code 4 attempts = %d, want 4 (1 initial + 3 retries)", attempts.Load())
+		}
+		select {
+		case gotCancel := <-cancelCh:
+			want := `["interactions/int-cap",1,"models/gemini-nano-banana-3"]`
+			if gotCancel != want {
+				t.Fatalf("cancel body = %s, want %s", gotCancel, want)
+			}
+		case <-time.After(time.Second):
+			t.Fatalf("timed out waiting for CancelInteraction")
+		}
+	})
+
 	t.Run("403 short race caps at 3 retries (4 total attempts)", func(t *testing.T) {
 		var attempts atomic.Int32
 		cancelCh := make(chan string, 2)
@@ -525,7 +572,50 @@ func TestInteractionTaskStreamRetryCapsAndContextCancel(t *testing.T) {
 		}
 	})
 
-	t.Run("5xx caps at 5 retries (6 total attempts)", func(t *testing.T) {
+	t.Run("RPC code 16 after a minute-long attempt shares the code 4 cap", func(t *testing.T) {
+		origAfter := interactionStreamUnauthenticatedRetryAfter
+		interactionStreamUnauthenticatedRetryAfter = 0
+		t.Cleanup(func() { interactionStreamUnauthenticatedRetryAfter = origAfter })
+		var attempts atomic.Int32
+		cancelCh := make(chan struct{}, 2)
+		stub := &stubTaskInteractionRPC{
+			doFunc: func(_ context.Context, req RPCRequest) (*RPCResponse, error) {
+				switch req.Method {
+				case "CreateInteraction":
+					return taskJSONProtoResponse(http.StatusOK, string(createdJSON)), nil
+				case "GetInteractionStream":
+					if attempts.Add(1)%2 == 1 {
+						return taskJSONProtoResponse(http.StatusUnauthorized, `[16,"UNAUTHENTICATED"]`), nil
+					}
+					return taskJSONProtoResponse(http.StatusGatewayTimeout, `[4,"DEADLINE_EXCEEDED"]`), nil
+				case "CancelInteraction":
+					cancelCh <- struct{}{}
+					return taskJSONProtoResponse(http.StatusOK, `[]`), nil
+				default:
+					return nil, errors.New("unexpected RPC")
+				}
+			},
+		}
+		client := NewClient(ClientOptions{Transport: stub, Protected: stub})
+		client.catalogs["acc1"] = catalog
+		if _, err := client.Generate(context.Background(), GenerateRequest{
+			AccountID: "acc1",
+			Model:     "gemini-nano-banana-3",
+			Contents:  []Content{{Role: RoleUser, Parts: []Part{{Text: "draw"}}}},
+		}); err == nil {
+			t.Fatalf("expected error after the code 4 and 16 retry cap")
+		}
+		if attempts.Load() != 4 {
+			t.Fatalf("code 16/4 attempts = %d, want 4 (16, 4, 16 retried; the fourth failure exceeds the shared cap)", attempts.Load())
+		}
+		select {
+		case <-cancelCh:
+		case <-time.After(time.Second):
+			t.Fatalf("timed out waiting for CancelInteraction")
+		}
+	})
+
+	t.Run("RPC code 14 caps at 5 retries (6 total attempts)", func(t *testing.T) {
 		var attempts atomic.Int32
 		cancelCh := make(chan struct{}, 2)
 		stub := &stubTaskInteractionRPC{
@@ -554,7 +644,7 @@ func TestInteractionTaskStreamRetryCapsAndContextCancel(t *testing.T) {
 			t.Fatalf("expected 503 error after max retries")
 		}
 		if attempts.Load() != 6 {
-			t.Fatalf("5xx attempts = %d, want 6 (1 initial + 5 retries)", attempts.Load())
+			t.Fatalf("code 14 attempts = %d, want 6 (1 initial + 5 retries)", attempts.Load())
 		}
 		select {
 		case <-cancelCh:
@@ -727,7 +817,7 @@ func TestInteractionTaskMidStreamCancelAndPendingCancelLock(t *testing.T) {
 	}
 }
 
-func TestCancelInteractionRetryAndIdempotency(t *testing.T) {
+func TestInteractionCancelRetryAndIdempotency(t *testing.T) {
 	t.Run("404 retries within window and stops on 200", func(t *testing.T) {
 		var attempts atomic.Int32
 		stub := &stubTaskInteractionRPC{
@@ -746,26 +836,6 @@ func TestCancelInteractionRetryAndIdempotency(t *testing.T) {
 		})
 		if attempts.Load() != 2 {
 			t.Fatalf("cancel attempts = %d, want 2 (404 -> 200)", attempts.Load())
-		}
-	})
-
-	t.Run("404 stops strictly before exceeding retry window", func(t *testing.T) {
-		var attempts atomic.Int32
-		stub := &stubTaskInteractionRPC{
-			doFunc: func(_ context.Context, req RPCRequest) (*RPCResponse, error) {
-				attempts.Add(1)
-				return taskJSONProtoResponse(http.StatusNotFound, `[5,"NOT_FOUND"]`), nil
-			},
-		}
-		client := NewClient(ClientOptions{Transport: stub, Protected: stub})
-		// t=0 与 t≈40ms 各尝试 1 次，下一次 delay=80ms (40+80=120>100) 超出窗口不再发出
-		client.cancelInteraction(context.Background(), "acc1", "int-1", "gemini-nano-banana-3", true, interactionCancelParams{
-			window: 100 * time.Millisecond,
-			base:   40 * time.Millisecond,
-			cap:    80 * time.Millisecond,
-		})
-		if attempts.Load() != 2 {
-			t.Fatalf("cancel attempts = %d, want 2 within strict window", attempts.Load())
 		}
 	})
 
@@ -810,8 +880,85 @@ func TestCancelInteractionRetryAndIdempotency(t *testing.T) {
 		case <-time.After(time.Second):
 			t.Fatalf("timed out waiting for idempotent cancel")
 		}
+		select {
+		case <-done:
+			t.Fatalf("second CancelInteraction sent, want exactly one")
+		case <-time.After(100 * time.Millisecond):
+		}
 		if attempts.Load() != 1 {
 			t.Fatalf("cancel attempts = %d, want 1", attempts.Load())
 		}
 	})
+}
+
+// TestInteractionTaskStopSequenceCancelsTask 检查后台任务未到终态时本地命中 stop sequence：调用方以 stop_sequence 结束，云端任务收到一次取消
+func TestInteractionTaskStopSequenceCancelsTask(t *testing.T) {
+	withFastInteractionTaskRetry(t)
+	catalog := newTaskCatalog(t, "gemini-nano-banana-3")
+
+	pipeR, pipeW := io.Pipe()
+	t.Cleanup(func() {
+		_ = pipeW.Close()
+		_ = pipeR.Close()
+	})
+	cancelCh := make(chan string, 2)
+	stub := &stubTaskInteractionRPC{
+		doFunc: func(_ context.Context, req RPCRequest) (*RPCResponse, error) {
+			switch req.Method {
+			case "CreateInteraction":
+				return taskJSONProtoResponse(http.StatusOK, `["int-stop"]`), nil
+			case "GetInteractionStream":
+				return &RPCResponse{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{JSONProtobufContentType}},
+					Body:       pipeR,
+				}, nil
+			case "CancelInteraction":
+				cancelCh <- string(req.Body)
+				return taskJSONProtoResponse(http.StatusOK, `[]`), nil
+			default:
+				return nil, errors.New("unexpected RPC: " + req.Method)
+			}
+		},
+	}
+	go func() {
+		_, _ = pipeW.Write([]byte(`[[[null,null,null,null,null,null,null,null,null,null,[0,[["before STOP after"]]]]`))
+	}()
+	client := NewClient(ClientOptions{Transport: stub, Protected: stub})
+	client.catalogs["acc1"] = catalog
+	events, err := client.Generate(context.Background(), GenerateRequest{
+		AccountID: "acc1",
+		Model:     "gemini-nano-banana-3",
+		Contents:  []Content{{Role: RoleUser, Parts: []Part{{Text: "draw"}}}},
+		Config:    GenerationConfig{StopSequences: []string{"STOP"}},
+	})
+	if err != nil {
+		t.Fatalf("Generate failed: %v", err)
+	}
+	var text strings.Builder
+	var finish Event
+	for event := range events {
+		switch event.Kind {
+		case EventText:
+			text.WriteString(event.Text)
+		case EventFinish:
+			finish = event
+		}
+	}
+	if text.String() != "before " || finish.FinishReason != "stop_sequence" || finish.StopSequence != "STOP" {
+		t.Fatalf("text = %q, finish = %+v, want text before the stop sequence and finish stop_sequence", text.String(), finish)
+	}
+	select {
+	case got := <-cancelCh:
+		if want := `["interactions/int-stop",null,"models/gemini-nano-banana-3"]`; got != want {
+			t.Fatalf("cancel body = %s, want %s", got, want)
+		}
+	case <-time.After(time.Second):
+		t.Fatalf("timed out waiting for CancelInteraction after the local stop sequence")
+	}
+	select {
+	case got := <-cancelCh:
+		t.Fatalf("second CancelInteraction %s, want exactly one", got)
+	case <-time.After(100 * time.Millisecond):
+	}
 }

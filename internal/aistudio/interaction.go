@@ -28,20 +28,23 @@ var interactionThinkingLevels = map[int64]int64{4: 1, 1: 2, 2: 3, 3: 4, 5: 5}
 const interactionCancelTimeout = time.Minute
 
 // 对齐官网 GetInteractionStream 退避重连参数：
-// 1s -> 2s -> 4s -> 8s -> 16s -> 30s 上限，75%–100% 抖动；403 短竞态单独限制次数避免确定性权限错误长时间空等
+// 1s -> 2s -> 4s -> 8s -> 16s -> 30s 上限，75%–100% 抖动；RPC 码 4 与 16 的重连合计最多 3 次，码 16 只在该次取流持续满 1 分钟后失败时重连；
+// 建流 403 短竞态单独限制次数避免确定性权限错误长时间空等
 var (
-	interactionStreamMaxRetries          = 5
-	interactionStreamMaxForbiddenRetries = 3
-	interactionStreamRetryBase           = time.Second
-	interactionStreamRetryCap            = 30 * time.Second
-	interactionStreamRetryJitter         = func() float64 { return 0.75 + 0.25*rand.Float64() }
+	interactionStreamMaxRetries                = 5
+	interactionStreamMaxDeadlineAuthRetries    = 3
+	interactionStreamUnauthenticatedRetryAfter = time.Minute
+	interactionStreamMaxForbiddenRetries       = 3
+	interactionStreamRetryBase                 = time.Second
+	interactionStreamRetryCap                  = 30 * time.Second
+	interactionStreamRetryJitter               = func() float64 { return 0.75 + 0.25*rand.Float64() }
 )
 
-// 对齐官网 CancelInteraction 遇 404（gRPC NOT_FOUND）的 2 秒竞态重试窗口与退避参数
+// 对齐官网 CancelInteraction 遇 RPC 码 5（NOT_FOUND）时自首次发送起 2 秒内的重试窗口与退避参数
 var (
 	interactionCancelRetryWindow = 2 * time.Second
-	interactionCancelRetryBase   = 500 * time.Millisecond
-	interactionCancelRetryCap    = 2 * time.Second
+	interactionCancelRetryBase   = time.Second
+	interactionCancelRetryCap    = 8 * time.Second
 )
 
 // interactionTerminalError 标记云端 Interaction 已进入终态（failed / cancelled），
@@ -1022,12 +1025,12 @@ func (c *Client) interactionEvents(ctx context.Context, request GenerateRequest,
 			_ = response.Body.Close()
 		})
 		defer stopClose()
-		committed := false
+		delivered := false
 		var held []Event
 		var turn modelTurn
 		writeEvent := func(event Event) error {
-			if !committed {
-				committed = true
+			if !delivered {
+				delivered = true
 				ready <- nil
 			}
 			event.ProviderModel = entry.model.ID
@@ -1067,7 +1070,7 @@ func (c *Client) interactionEvents(ctx context.Context, request GenerateRequest,
 				}
 				event.Kind, event.Text = EventThoughtSignature, ""
 			}
-			if !committed && event.Kind == EventThoughtSignature {
+			if !delivered && event.Kind == EventThoughtSignature {
 				held = append(held, event)
 				return nil
 			}
@@ -1121,6 +1124,9 @@ func (c *Client) interactionEvents(ctx context.Context, request GenerateRequest,
 		response.finish(err)
 		if errors.Is(err, errStopSequenceMatched) {
 			_ = response.Body.Close()
+			if !finished && task != nil {
+				task.cancel()
+			}
 			if len(held) > 0 {
 				_ = releaseHeld()
 			}
@@ -1133,12 +1139,12 @@ func (c *Client) interactionEvents(ctx context.Context, request GenerateRequest,
 			c.turns.store(apiKey, request.turnChain.tip, turn)
 		}
 		if err == nil || ctx.Err() != nil {
-			if !committed {
+			if !delivered {
 				ready <- ctx.Err()
 			}
 			return
 		}
-		if !committed {
+		if !delivered {
 			ready <- err
 			return
 		}
@@ -2278,56 +2284,49 @@ func interactionStreamBackoff(attempt int) time.Duration {
 	return max(time.Duration(float64(base)*jitter), 0)
 }
 
-// isRetryableInteractionConnectError 判断 GetInteractionStream 建连阶段（非 200 HTTP 响应）是否应复用同一 interaction ID 退避重连
-// 覆盖刚创建任务后的 403 短竞态（排除确定性 accessDenial 拒绝）、5xx 以及 gRPC 14 UNAVAILABLE / 4 DEADLINE_EXCEEDED
-func isRetryableInteractionConnectError(err error) bool {
-	var rpcErr *RPCError
-	if !errors.As(err, &rpcErr) {
-		return false
-	}
-	if rpcErr.StatusCode == http.StatusForbidden {
-		return rpcErr.accessDenial() == nil
-	}
-	return rpcErr.StatusCode >= http.StatusInternalServerError ||
-		rpcErr.Code == 14 ||
-		rpcErr.Code == 4
+// interactionStreamRetries 累计同一后台任务取流的分类重连次数
+type interactionStreamRetries struct {
+	// deadlineAuth 为 RPC 码 4 与 16 的重连次数
+	deadlineAuth int
+	// forbidden 为建流阶段 403 短竞态的重连次数
+	forbidden int
 }
 
-// isRetryableInteractionStreamBodyError 判断 GetInteractionStream 在 HTTP 200 流内首包前遇到的错误是否应同任务重连
-// 仅匹配明确的瞬态流尾 gRPC 码（14 UNAVAILABLE / 4 DEADLINE_EXCEEDED），避免误把终态 failed/cancelled 或未映射 502 兜底错误拖入重连
-func isRetryableInteractionStreamBodyError(err error) bool {
-	if _, terminal := unwrapInteractionTerminalError(err); terminal {
-		return false
-	}
-	var rpcErr *RPCError
-	if !errors.As(err, &rpcErr) {
-		return false
-	}
-	return rpcErr.Code == 14 || rpcErr.Code == 4
-}
-
+// isInteractionStreamForbidden 判断建流阶段的 403 是否为任务刚创建尚未可见的短竞态，写明拒绝原因的确定性 accessDenial 除外
 func isInteractionStreamForbidden(err error) bool {
 	var rpcErr *RPCError
 	return errors.As(err, &rpcErr) && rpcErr.StatusCode == http.StatusForbidden && rpcErr.accessDenial() == nil
 }
 
-func shouldRetryInteractionStream(ctx context.Context, err error, attempt int, forbiddenRetries *int, connectPhase bool) bool {
+// shouldRetryInteractionStream 判断 GetInteractionStream 在收到任务数据前的第 attempt 次失败是否以同一 interaction ID 重连
+// 与官网前端相同重连 RPC 码 14（UNAVAILABLE）与 4（DEADLINE_EXCEEDED），码 16（UNAUTHENTICATED）只在该次取流已持续 elapsed 满 interactionStreamUnauthenticatedRetryAfter 时重连，码 4 与 16 合计受次数上限约束；
+// 建流阶段（connectPhase）非 accessDenial 的 403 按任务刚创建尚未可见的短竞态重连，单独受次数上限约束
+func shouldRetryInteractionStream(ctx context.Context, err error, attempt int, elapsed time.Duration, connectPhase bool, retries *interactionStreamRetries) bool {
 	if ctx.Err() != nil || attempt >= interactionStreamMaxRetries {
 		return false
 	}
-	if connectPhase {
-		if !isRetryableInteractionConnectError(err) {
+	if connectPhase && isInteractionStreamForbidden(err) {
+		if retries.forbidden >= interactionStreamMaxForbiddenRetries {
 			return false
 		}
-		if isInteractionStreamForbidden(err) {
-			if *forbiddenRetries >= interactionStreamMaxForbiddenRetries {
-				return false
-			}
-			*forbiddenRetries++
-		}
+		retries.forbidden++
 		return true
 	}
-	return isRetryableInteractionStreamBodyError(err)
+	var rpcErr *RPCError
+	if !errors.As(err, &rpcErr) {
+		return false
+	}
+	switch {
+	case rpcErr.Code == 14:
+		return true
+	case rpcErr.Code == 4, rpcErr.Code == 16 && elapsed >= interactionStreamUnauthenticatedRetryAfter:
+		if retries.deadlineAuth >= interactionStreamMaxDeadlineAuthRetries {
+			return false
+		}
+		retries.deadlineAuth++
+		return true
+	}
+	return false
 }
 
 // encodeCancelInteractionPayload 按官网 3 字段格式编码 CancelInteraction：
@@ -2360,10 +2359,12 @@ func currentInteractionCancelParams() interactionCancelParams {
 	}
 }
 
+// cancelInteraction 发送 CancelInteraction，RPC 码 5 的失败发生在首次发送后 params.window 内时按 base、2·base…（上限 cap）退避重试，与官网前端相同
 func (c *Client) cancelInteraction(ctx context.Context, accountID, id, model string, usedHostedProject bool, params interactionCancelParams) {
 	body := encodeCancelInteractionPayload(id, model, usedHostedProject)
-	deadline := time.Now().Add(params.window)
-	for attempt := 0; ; attempt++ {
+	startedAt := time.Now()
+	delay := params.base
+	for {
 		response, err := c.do(ctx, "CancelInteraction", accountID, "", body, false)
 		if err == nil {
 			err = response.Body.Close()
@@ -2372,28 +2373,17 @@ func (c *Client) cancelInteraction(ctx context.Context, accountID, id, model str
 			return
 		}
 		var rpcErr *RPCError
-		isNotFound := errors.As(err, &rpcErr) && (rpcErr.StatusCode == http.StatusNotFound || rpcErr.Code == 5)
-		if isNotFound {
-			delay := params.base
-			for range attempt {
-				if delay >= params.cap/2 {
-					delay = params.cap
-					break
-				}
-				delay *= 2
+		if errors.As(err, &rpcErr) && rpcErr.Code == 5 && time.Since(startedAt) < params.window {
+			timer := time.NewTimer(delay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				slog.Warn("Deep Research 任务取消失败", "account", accountID, "interaction", id, "model", model, "error", ctx.Err())
+				return
+			case <-timer.C:
 			}
-			delay = min(delay, params.cap)
-			if delay > 0 && !time.Now().Add(delay).After(deadline) {
-				timer := time.NewTimer(delay)
-				select {
-				case <-ctx.Done():
-					timer.Stop()
-					slog.Warn("Deep Research 任务取消失败", "account", accountID, "interaction", id, "model", model, "error", ctx.Err())
-					return
-				case <-timer.C:
-				}
-				continue
-			}
+			delay = min(delay*2, params.cap)
+			continue
 		}
 		slog.Warn("Deep Research 任务取消失败", "account", accountID, "interaction", id, "model", model, "error", err)
 		return
@@ -2401,7 +2391,7 @@ func (c *Client) cancelInteraction(ctx context.Context, accountID, id, model str
 }
 
 // newInteractionCancel 返回幂等的后台任务取消回调（sync.Once 保护，最多执行一次）
-// 透传 used_hosted_project 与模型名，遇刚创建尚未可见的 404 / gRPC NOT_FOUND 在严格 2 秒窗口内退避重试
+// 透传 used_hosted_project 与模型名，任务刚创建尚未可见返回 RPC 码 5 时按 cancelInteraction 的窗口重试
 func (c *Client) newInteractionCancel(accountID, id, model string, usedHostedProject bool) func() {
 	params := currentInteractionCancelParams()
 	var once sync.Once
@@ -2436,7 +2426,7 @@ func (c *Client) runInteractionTaskStream(
 		return nil, err
 	}
 
-	forbiddenRetries := 0
+	var retries interactionStreamRetries
 	var lastErr error
 	for attempt := 0; attempt <= interactionStreamMaxRetries; attempt++ {
 		if err := ctx.Err(); err != nil {
@@ -2466,10 +2456,11 @@ func (c *Client) runInteractionTaskStream(
 		streamRequest.continuationProof = ""
 		streamRequest.Contents = []Content{{Role: RoleUser, Parts: []Part{{Text: id}}}}
 
+		startedAt := time.Now()
 		response, sendErr := c.protected.DoProtected(ctx, streamRequest, stream)
 		if sendErr != nil {
 			lastErr = fmt.Errorf("发送 AI Studio GetInteractionStream: %w", sendErr)
-			if !shouldRetryInteractionStream(ctx, sendErr, attempt, &forbiddenRetries, true) {
+			if !shouldRetryInteractionStream(ctx, sendErr, attempt, time.Since(startedAt), true, &retries) {
 				cancel()
 				return nil, lastErr
 			}
@@ -2478,17 +2469,17 @@ func (c *Client) runInteractionTaskStream(
 		response, valErr := validateRPCResponse("GetInteractionStream", response)
 		if valErr != nil {
 			lastErr = valErr
-			if !shouldRetryInteractionStream(ctx, valErr, attempt, &forbiddenRetries, true) {
+			if !shouldRetryInteractionStream(ctx, valErr, attempt, time.Since(startedAt), true, &retries) {
 				cancel()
 				return nil, lastErr
 			}
 			continue
 		}
 
-		// 双状态取消锁：仅当 interactionEvents 向调用方提交首包（committed=true）后才允许其内部 defer 触发 cancel
-		// 首包前失败先交回本循环决定同任务重连还是最终 cancel，避免重试途中误取消仍在执行的云端任务
+		// 双状态取消锁：interactionEvents 向调用方交付首个事件、本循环接管本次尝试（accepted=true）后才允许其内部触发 cancel
+		// 交付首个事件前失败先交回本循环决定同任务重连还是最终 cancel，避免重试途中误取消仍在执行的云端任务
 		var mu sync.Mutex
-		committed := false
+		accepted := false
 		cancelPending := false
 		attemptTask := &interactionTask{
 			id:      id,
@@ -2496,7 +2487,7 @@ func (c *Client) runInteractionTaskStream(
 			agent:   route.IsAgent(),
 			cancel: func() {
 				mu.Lock()
-				if committed {
+				if accepted {
 					mu.Unlock()
 					cancel()
 					return
@@ -2508,7 +2499,7 @@ func (c *Client) runInteractionTaskStream(
 		events, streamErr := c.interactionEvents(ctx, request, entry, "GetInteractionStream", response, attemptTask, apiKey, restoring)
 		if streamErr == nil {
 			mu.Lock()
-			committed = true
+			accepted = true
 			needCancel := cancelPending
 			mu.Unlock()
 			if needCancel {
@@ -2520,7 +2511,7 @@ func (c *Client) runInteractionTaskStream(
 			return nil, unwrapped
 		}
 		lastErr = streamErr
-		if !shouldRetryInteractionStream(ctx, streamErr, attempt, &forbiddenRetries, false) {
+		if !shouldRetryInteractionStream(ctx, streamErr, attempt, time.Since(startedAt), false, &retries) {
 			cancel()
 			return nil, lastErr
 		}

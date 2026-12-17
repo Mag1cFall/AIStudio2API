@@ -1528,8 +1528,8 @@ agent 目标的 step 列表只包含用户内容：历史中的模型轮、服�
 | 最终 interaction 状态 `6` | `incomplete`（输出长度截断） | 输出用量（若有）与 `max_tokens` 终态 |
 | 最终 interaction 状态 `4` / `5` | `failed`（读取 field 28 错误列表）/ `cancelled` | 502 `RPCError` |
 
-- `GetInteractionStream` 在建连阶段遇 `403` 短竞态（排除确定性拒绝文案，最多重试 3 次）、`5xx` 或 gRPC `14 UNAVAILABLE` / `4 DEADLINE_EXCEEDED`，以及在 HTTP 200 流内首包前遇流尾 gRPC `14 UNAVAILABLE` / `4 DEADLINE_EXCEEDED` 时，按指数退避（默认基准 `1s`、单次上限 `30s`、75%–100% 抖动，最多重试 5 次即 `1s → 2s → 4s → 8s → 16s`）以同一 interaction ID 重签 WAA proof 重连，不重复触发 `CreateInteraction`；云端明确进入终态 `failed` / `cancelled` 时直接结束，不重连也不发送取消
-- 调用方在终态前断开、建流/首包前遇到不可重试非终态错误或重连耗尽时，服务以 `["interactions/<INTERACTION_ID>", <1|null>, "models/<MODEL_OR_AGENT>"]`（按 JSPB 规则省略末尾空项）幂等发送 `CancelInteraction` 停止上游任务；取消在后台以同一账户发送，调用方释放账户租约后取得请求槽位，期限 1 分钟，遇刚创建尚未可见的 `404` / gRPC `5 NOT_FOUND` 在 2 秒窗口内退避重试（`500ms` 起步，上限 `2s`）
+- `GetInteractionStream` 在向调用方交付首个事件前以 RPC 码 `14 UNAVAILABLE` 或 `4 DEADLINE_EXCEEDED` 失败（建流时的错误响应或流尾状态），或以码 `16 UNAUTHENTICATED` 在该次取流持续满 1 分钟后失败时，与官网前端一样按指数退避（基准 `1s`、单次上限 `30s`、75%–100% 抖动）以同一 interaction ID 重签 WAA proof 重连，最多 5 次，其中码 `4` 与 `16` 合计最多 3 次，不重复触发 `CreateInteraction`；建流返回 HTTP `403` 且不是写明拒绝原因的确定性拒绝时，按任务刚创建尚未可见同样退避重连，最多 3 次；其余错误码不重连；云端明确进入终态 `failed` / `cancelled` 时直接结束，不重连也不发送取消
+- 生成请求的 context 在终态前取消（同步请求的客户端断开连接；公开后台模式下客户端断开不取消，经公开接口取消或删除该后台响应、取消该后台交互时取消）、本地命中 stop sequence 而任务未到终态、向调用方交付首个事件前遇到不可重试非终态错误或重连耗尽时，服务以 `["interactions/<INTERACTION_ID>", <1|null>, "models/<MODEL_OR_AGENT>"]`（按 JSPB 规则省略末尾空项）幂等发送 `CancelInteraction` 停止上游任务；取消在后台以同一账户发送，调用方释放账户租约后取得请求槽位，期限 1 分钟；返回 RPC 码 `5 NOT_FOUND`（任务刚创建尚未可见）且距首次发送不到 2 秒时，与官网前端一样按 `1s`、`2s` 退避重试（上限 `8s`）
 
 ### Build 代理
 
