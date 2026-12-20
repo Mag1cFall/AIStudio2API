@@ -405,7 +405,7 @@ func (d *AssistantStreamDecoder) decodeStep(raw json.RawMessage, path string, ev
 
 // decodeAssistantFailure 按 docs/build.md「写代码助手错误处理」解码错误步骤 field 6
 // field 1 为错误文字，field 2 详情依次为消息/调试/内部详情/通用额度/每用户额度/原因码/键值元数据
-// 验证门控映射为 HTTP 403(code 7)，额度错误为 429(code 8)，其余为 502；第二返回值表示是否含详情
+// 验证门控映射为 HTTP 403(code 7)，额度错误为 429(code 8)，内容策略拦截为 400(code 3)，其余为 502；第二返回值表示是否含详情
 func decodeAssistantFailure(method string, raw json.RawMessage, path string, evidence json.RawMessage) (*RPCError, bool, error) {
 	values, err := rawArray(raw, path, evidence)
 	if err != nil {
@@ -421,6 +421,8 @@ func decodeAssistantFailure(method string, raw json.RawMessage, path string, evi
 		failure.StatusCode, failure.Code, failure.Message = http.StatusForbidden, 7, message
 	} else if assistantQuotaMessage(message) {
 		failure.StatusCode, failure.Code = http.StatusTooManyRequests, 8
+	} else if assistantContentPolicyMessage(message) {
+		failure.StatusCode, failure.Code = http.StatusBadRequest, 3
 	}
 	detailRaw := rawAt(values, 1)
 	if isJSONNull(detailRaw) {
@@ -469,7 +471,12 @@ func decodeAssistantFailure(method string, raw json.RawMessage, path string, evi
 			} else {
 				failure.Message = "Your account must be verified before it can continue using the Gemini API."
 			}
+		} else if failure.StatusCode == http.StatusBadGateway && assistantContentPolicyReason(reason) {
+			failure.StatusCode, failure.Code = http.StatusBadRequest, 3
 		}
+	}
+	if failure.StatusCode == http.StatusBadGateway && assistantContentPolicyMessage(failure.Message) {
+		failure.StatusCode, failure.Code = http.StatusBadRequest, 3
 	}
 	if metaRaw := rawAt(detail, 6); !isJSONNull(metaRaw) {
 		if entries, err := rawArray(metaRaw, path+"[1][6]", evidence); err == nil {
@@ -498,6 +505,29 @@ func assistantQuotaMessage(message string) bool {
 	return strings.Contains(lower, "quota exceeded") ||
 		strings.Contains(lower, "generate_content_tokens_per_model_per_user") ||
 		strings.Contains(lower, "https://one.google.com/ai")
+}
+
+// assistantContentPolicyMessage 判断写代码助手步骤失败消息是否属于内容策略 / 敏感词拦截
+func assistantContentPolicyMessage(message string) bool {
+	lower := strings.ToLower(message)
+	return strings.Contains(lower, "prompt contains sensitive words") ||
+		strings.Contains(lower, "the prompt could not be submitted") ||
+		strings.Contains(lower, "the model output could not be generated") ||
+		strings.Contains(lower, "prohibited_content") ||
+		strings.Contains(lower, "prohibited content") ||
+		strings.Contains(lower, "blocked by safety") ||
+		strings.Contains(lower, "safety filters") ||
+		strings.Contains(lower, "violates our content policy")
+}
+
+// assistantContentPolicyReason 判断写代码助手步骤失败原因码是否属于内容策略拦截
+func assistantContentPolicyReason(reason string) bool {
+	switch strings.ToUpper(strings.TrimSpace(reason)) {
+	case "PROHIBITED_CONTENT", "SAFETY", "BLOCKLIST", "IMAGE_SAFETY", "IMAGE_PROHIBITED_CONTENT", "RECITATION", "SPII":
+		return true
+	default:
+		return false
+	}
 }
 
 // decodePart 返回模型 part 文本相对上一次快照新增的部分
