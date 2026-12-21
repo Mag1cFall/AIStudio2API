@@ -227,6 +227,8 @@ type trackedService struct {
 	quotaSwitchLimit atomic.Int64
 	// highDemandSwitchLimit 编码上游 503 后的换号上限：0 表示与其他失败共用 maxAccountSwitches，k > 0 表示单独计数、最多换 k-1 次号
 	highDemandSwitchLimit atomic.Int64
+	// modelGroups 是 MODEL_GROUPS 解析出的模型组，保存设置后立即替换
+	modelGroups atomic.Pointer[[]config.ModelGroup]
 	// modelMapping 是 MODEL_MAPPING 解析出的模型别名，保存设置后立即替换
 	modelMapping atomic.Pointer[[]config.ModelAlias]
 	// disconnects 记录各模型与通道最近的请求终态，判断成片断连
@@ -353,6 +355,71 @@ func (service *trackedService) SetRequestPolicy(mapping []config.ModelAlias, max
 	service.maxAccountSwitches.Store(int64(maxAccountSwitches))
 }
 
+// SetModelGroups 替换之后的请求使用的模型组
+func (service *trackedService) SetModelGroups(groups []config.ModelGroup) {
+	service.modelGroups.Store(&groups)
+}
+
+func (service *trackedService) groups() []config.ModelGroup {
+	if groups := service.modelGroups.Load(); groups != nil {
+		return *groups
+	}
+	return nil
+}
+
+// resolveModelAlias 解析 MODEL_MAPPING（去除 models/、末尾 [1m] 与思考后缀），命中时返回映射目标与 true
+// 别名带思考后缀时该后缀替换目标自带的后缀
+func (service *trackedService) resolveModelAlias(name string) (string, bool) {
+	trimmed := strings.TrimPrefix(strings.TrimSpace(name), "models/")
+	for _, alias := range service.aliases() {
+		if alias.Alias == trimmed {
+			return alias.Model, true
+		}
+	}
+	if strings.HasSuffix(strings.ToLower(trimmed), oneMillionContextSuffix) {
+		return service.resolveModelAlias(trimmed[:len(trimmed)-len(oneMillionContextSuffix)])
+	}
+	open := strings.LastIndex(trimmed, "(")
+	if open > 0 && strings.HasSuffix(trimmed, ")") {
+		base := strings.TrimSpace(trimmed[:open])
+		for _, alias := range service.aliases() {
+			if alias.Alias == base {
+				target, _, _ := aistudio.ApplyModelSuffix(alias.Model, aistudio.GenerationConfig{})
+				return target + trimmed[open:], true
+			}
+		}
+	}
+	return "", false
+}
+
+// modelGroupModels 返回模型组对应的组名、有序模型列表与思考后缀；非模型组或与 MODEL_MAPPING 重名时返回 ok=false
+// 优先级与目录一致：MODEL_MAPPING 优先于 MODEL_GROUPS
+func (service *trackedService) modelGroupModels(name string) (groupName string, models []string, suffix string, ok bool) {
+	if _, aliased := service.resolveModelAlias(name); aliased {
+		return "", nil, "", false
+	}
+	name = strings.TrimSpace(name)
+	trimmed := strings.TrimPrefix(name, "models/")
+	for _, group := range service.groups() {
+		if group.Name == trimmed {
+			return group.Name, slices.Clone(group.Models), "", true
+		}
+	}
+	if strings.HasSuffix(strings.ToLower(trimmed), oneMillionContextSuffix) {
+		return service.modelGroupModels(trimmed[:len(trimmed)-len(oneMillionContextSuffix)])
+	}
+	open := strings.LastIndex(trimmed, "(")
+	if open > 0 && strings.HasSuffix(trimmed, ")") {
+		base := strings.TrimSpace(trimmed[:open])
+		for _, group := range service.groups() {
+			if group.Name == base {
+				return group.Name, slices.Clone(group.Models), trimmed[open:], true
+			}
+		}
+	}
+	return "", nil, "", false
+}
+
 // SetSwitchPolicy 替换之后的请求使用的最短换号间隔与额度失败换号上限
 func (service *trackedService) SetSwitchPolicy(interval time.Duration, maxQuotaSwitches int, quotaLimited bool) {
 	service.accountSwitchInterval.Store(int64(max(interval, 0)))
@@ -391,6 +458,9 @@ func (service *trackedService) ApplyHotConfig(cfg config.Config) {
 	}
 	service.buildNativeNonstream.Store(cfg.BuildNativeNonstream)
 	service.continuationStep.Store(int64(cfg.OutputContinuationStep))
+	if groups, err := config.ParseModelGroups(cfg.ModelGroups); err == nil {
+		service.SetModelGroups(groups)
+	}
 	if cfg.RequestTimeout > 0 {
 		service.timeout.Store(int64(cfg.RequestTimeout))
 	}
@@ -1083,6 +1153,52 @@ func (service *trackedService) withAliases(models []aistudio.Model) []aistudio.M
 		index[alias.Alias] = len(models)
 		models = append(models, model)
 	}
+	for _, group := range service.groups() {
+		if done[group.Name] {
+			continue
+		}
+		var template aistudio.Model
+		found := false
+		hasGenerate, hasCount := false, false
+		for _, member := range group.Models {
+			if service.modelUnavailable(member) != nil {
+				continue
+			}
+			model, ok := api.LookupPublicModel(targets, member)
+			if !ok {
+				continue
+			}
+			if !found {
+				template = model
+				found = true
+			}
+			if slices.Contains(model.Methods, "generateContent") {
+				hasGenerate = true
+			}
+			if slices.Contains(model.Methods, "countTokens") {
+				hasCount = true
+			}
+		}
+		if !found || (!hasGenerate && !hasCount) {
+			continue
+		}
+		var methods []string
+		if hasGenerate {
+			methods = append(methods, "generateContent")
+		}
+		if hasCount {
+			methods = append(methods, "countTokens")
+		}
+		template.Methods = methods
+		done[group.Name] = true
+		template.ID = group.Name
+		if i, ok := index[group.Name]; ok {
+			models[i] = template
+			continue
+		}
+		index[group.Name] = len(models)
+		models = append(models, template)
+	}
 	return models
 }
 
@@ -1091,28 +1207,10 @@ const oneMillionContextSuffix = "[1m]"
 
 // mappedModel 返回 MODEL_MAPPING 中别名映射到的模型名，别名带思考后缀时该后缀替换目标自带的后缀，不是别名时原样返回；完整名称不是别名时去掉末尾的 [1m] 再映射
 func (service *trackedService) mappedModel(name string) string {
-	name = strings.TrimSpace(name)
-	trimmed := strings.TrimPrefix(name, "models/")
-	for _, alias := range service.aliases() {
-		if alias.Alias == trimmed {
-			return alias.Model
-		}
+	if target, ok := service.resolveModelAlias(name); ok {
+		return target
 	}
-	if strings.HasSuffix(strings.ToLower(trimmed), oneMillionContextSuffix) {
-		return service.mappedModel(name[:len(name)-len(oneMillionContextSuffix)])
-	}
-	open := strings.LastIndex(trimmed, "(")
-	if open <= 0 || !strings.HasSuffix(trimmed, ")") {
-		return name
-	}
-	base := strings.TrimSpace(trimmed[:open])
-	for _, alias := range service.aliases() {
-		if alias.Alias == base {
-			target, _, _ := aistudio.ApplyModelSuffix(alias.Model, aistudio.GenerationConfig{})
-			return target + trimmed[open:]
-		}
-	}
-	return name
+	return strings.TrimSpace(name)
 }
 
 // catalogModels 返回管理页使用的完整目录与各模型可用通道
@@ -1823,8 +1921,53 @@ func (service *trackedService) observedDataRequestContext(
 	return observed, cancel, nil
 }
 
-// CountTokens 返回上游权威输入 token 数
+// CountTokens 返回上游权威输入 token 数；模型组按成员顺序结合当前账户范围与支持情况选号，不在请求路径上逐个等待缺失成员探测
 func (service *trackedService) CountTokens(ctx context.Context, request aistudio.TokenCountRequest) (aistudio.TokenCount, error) {
+	if groupName, members, suffix, ok := service.modelGroupModels(request.Model); ok {
+		api.SetAccessLogModelGroup(ctx, groupName)
+		targets := service.visibleModels(service.modelSnapshot())
+		var countOpts, visibleOpts []aistudio.AccountSelection
+		for _, raw := range members {
+			canonical := service.pool.CanonicalModelID(raw)
+			if service.modelUnavailable(canonical) != nil {
+				continue
+			}
+			model, exists := api.LookupPublicModel(targets, canonical)
+			if !exists {
+				continue
+			}
+			opt := aistudio.AccountSelection{ModelID: model.ID}
+			visibleOpts = append(visibleOpts, opt)
+			if slices.Contains(model.Methods, "countTokens") {
+				countOpts = append(countOpts, opt)
+			}
+		}
+		opts := countOpts
+		if len(opts) == 0 {
+			opts = visibleOpts
+		}
+		if len(opts) == 0 {
+			return aistudio.TokenCount{}, fmt.Errorf("%w: %s", aistudio.ErrModelNotFound, groupName)
+		}
+		scoped := service.pool.ScopedSelection(ctx, aistudio.AccountSelection{Models: opts, Method: "countTokens"})
+		lease, err := service.pool.AcquireFor(ctx, scoped)
+		if err != nil {
+			return aistudio.TokenCount{}, err
+		}
+		defer func() { _ = lease.Release() }()
+		picked := lease.ModelID()
+		if picked == "" {
+			picked = opts[0].ModelID
+		}
+		model, _, err := aistudio.ApplyModelSuffix(picked+suffix, aistudio.GenerationConfig{})
+		if err != nil {
+			return aistudio.TokenCount{}, err
+		}
+		request.Model = service.pool.CanonicalModelID(model)
+		return observedRequest(service, ctx, request.Model, func(reqCtx context.Context) (aistudio.TokenCount, error) {
+			return service.service.CountTokens(aistudio.ContextWithAccountLease(reqCtx, lease), request)
+		})
+	}
 	model, _, err := aistudio.ApplyModelSuffix(service.mappedModel(request.Model), aistudio.GenerationConfig{})
 	if err != nil {
 		return aistudio.TokenCount{}, err
@@ -2467,55 +2610,128 @@ func requestInputBytes(request aistudio.GenerateRequest) int64 {
 	return size
 }
 
-// Generate 获取唯一账户并转发规范事件流
-func (service *trackedService) Generate(ctx context.Context, request aistudio.GenerateRequest) (<-chan aistudio.Event, error) {
-	generationStartedAt := time.Now()
-	model, config, suffixErr := aistudio.ApplyModelSuffix(service.mappedModel(request.Model), request.Config)
-	request.Model, request.Config = model, config
-	api.SetAccessLogTarget(ctx, request.Model, "")
-	api.SetAccessLogGenerationConfig(ctx, request.Config)
-	api.SetAccessLogGenerationInput(ctx, request)
-	api.StartAccessLog(ctx)
-	request.Contents = aistudio.DropUnsupportedAssistantMedia(request.Contents)
-	request.Model = service.catalogModelID(ctx, request.Model)
-	requestCtx, cancel, err := service.dataRequestContext(ctx)
-	if err == nil && suffixErr != nil {
-		err = suffixErr
-		cancel()
+// preparedMember 保存单个模型（或模型组成员）按直接调用同样规则适配与校验后的请求与调度属性
+type preparedMember struct {
+	request            aistudio.GenerateRequest
+	modelID            string
+	googleSearch       bool
+	continuationRounds int
+	assistant          bool
+	keepImages         bool
+	buildOnly          bool
+	hedgeable          bool
+}
+
+func (service *trackedService) prepareMember(ctx context.Context, base aistudio.GenerateRequest, rawTarget string, isGroup bool) (preparedMember, error) {
+	model, config, suffixErr := aistudio.ApplyModelSuffix(rawTarget, base.Config)
+	if suffixErr != nil {
+		return preparedMember{}, suffixErr
 	}
-	if err == nil {
-		if err = service.modelUnavailable(request.Model); err != nil {
-			cancel()
-		}
+	req := base
+	req.Model, req.Config = model, config
+	if isGroup {
+		req.Model = service.pool.CanonicalModelID(req.Model)
+	} else {
+		req.Model = service.catalogModelID(ctx, req.Model)
 	}
-	if err == nil && aistudio.RequestBuildOnly(request) && !service.pool.BuildEnabled() {
-		err = fmt.Errorf("%w: File Search 只能经 Build 通道发送，UPSTREAM_CHANNELS 没有启用 build", aistudio.ErrInvalidArgument)
-		cancel()
+	if err := service.modelUnavailable(req.Model); err != nil {
+		return preparedMember{}, err
+	}
+	buildOnly := aistudio.RequestBuildOnly(req)
+	if buildOnly && !service.pool.BuildEnabled() {
+		return preparedMember{}, fmt.Errorf("%w: File Search 只能经 Build 通道发送，UPSTREAM_CHANNELS 没有启用 build", aistudio.ErrInvalidArgument)
 	}
 	if validator, ok := service.service.(interface {
 		ValidateGenerateRequest(aistudio.GenerateRequest) error
-	}); ok && err == nil {
-		if err = validator.ValidateGenerateRequest(request); err != nil {
-			cancel()
+	}); ok {
+		if err := validator.ValidateGenerateRequest(req); err != nil {
+			return preparedMember{}, err
 		}
 	}
+	modelID := strings.TrimPrefix(strings.TrimSpace(req.Model), "models/")
+	assistant := service.pool.AssistantModel(modelID)
+	return preparedMember{
+		request:            req,
+		modelID:            modelID,
+		googleSearch:       requestUsesGoogleSearch(req),
+		continuationRounds: service.pool.OutputContinuationRounds(modelID, req.Config.MaxOutputTokens, service.continuationStep.Load()),
+		assistant:          assistant,
+		keepImages:         service.pool.InteractionModel(modelID),
+		buildOnly:          buildOnly,
+		hedgeable:          service.canHedge(req, assistant, modelID),
+	}, nil
+}
+
+// findMember 返回租约模型对应的成员与下标
+// 约束：生成租约的模型取自 members 构造的账户选择，必定在 members 中
+func findMember(members []preparedMember, modelID string) (preparedMember, int) {
+	index := slices.IndexFunc(members, func(member preparedMember) bool { return member.modelID == modelID })
+	return members[index], index
+}
+
+// Generate 获取唯一账户并转发规范事件流
+func (service *trackedService) Generate(ctx context.Context, request aistudio.GenerateRequest) (<-chan aistudio.Event, error) {
+	generationStartedAt := time.Now()
+	groupName, groupModels, groupSuffix, isGroup := service.modelGroupModels(request.Model)
+	request.Contents = aistudio.DropUnsupportedAssistantMedia(request.Contents)
+	requestCtx, cancel, err := service.dataRequestContext(ctx)
+	var members []preparedMember
+	if err == nil {
+		if isGroup {
+			api.SetAccessLogModelGroup(ctx, groupName)
+			var firstErr error
+			for _, raw := range groupModels {
+				member, prepErr := service.prepareMember(ctx, request, raw+groupSuffix, true)
+				if prepErr != nil {
+					if firstErr == nil {
+						firstErr = prepErr
+					}
+					continue
+				}
+				members = append(members, member)
+			}
+			if len(members) == 0 {
+				if firstErr == nil {
+					firstErr = fmt.Errorf("%w: %s", aistudio.ErrModelNotFound, groupName)
+				}
+				err = firstErr
+				cancel()
+			}
+		} else {
+			member, prepErr := service.prepareMember(ctx, request, service.mappedModel(request.Model), false)
+			if prepErr != nil {
+				err = prepErr
+				cancel()
+			} else {
+				members = []preparedMember{member}
+			}
+		}
+	}
+	logReq := request
+	if len(members) > 0 {
+		logReq = members[0].request
+	}
+	api.SetAccessLogTarget(ctx, logReq.Model, "")
+	api.SetAccessLogGenerationConfig(ctx, logReq.Config)
+	api.SetAccessLogGenerationInput(ctx, logReq)
+	api.StartAccessLog(ctx)
 	if err != nil {
 		api.SetAccessLogError(ctx, err)
-		service.requests.start(request, func() {})
-		service.requests.finish(request.ID, "failed")
+		service.requests.start(logReq, func() {})
+		service.requests.finish(logReq.ID, "failed")
 		return nil, err
 	}
-	service.requests.start(request, cancel)
-	resourceID, err := service.pool.ResourceIDForContents(requestCtx, request.Contents)
+	service.requests.start(logReq, cancel)
+	resourceID, err := service.pool.ResourceIDForContents(requestCtx, logReq.Contents)
 	if err != nil {
 		err = endedRequestError(requestCtx, err)
 		api.SetAccessLogError(requestCtx, err)
 		cancel()
-		service.requests.finish(request.ID, finalRequestState(err))
+		service.requests.finish(logReq.ID, finalRequestState(err))
 		return nil, err
 	}
 	events := make(chan aistudio.Event, 8)
-	go service.generateWithRetry(ctx, requestCtx, cancel, generationStartedAt, request, resourceID, events)
+	go service.generatePrepared(ctx, requestCtx, cancel, generationStartedAt, members, isGroup, resourceID, events)
 	return events, nil
 }
 
@@ -2559,7 +2775,10 @@ type generateRetry struct {
 	attempted         map[string]struct{}
 	recoveredWorker   map[string]struct{}
 	recoveryAccountID string
-	buildRejection    *rejectedBuildAttempt
+	// sameAccountID 固定模型组在当前账户遇到模型级额度 429 后继续尝试该账户其余成员（不跳过 MODEL_ACCOUNTS 限制）
+	sameAccountID       string
+	sameAccountQuotaErr error
+	buildRejection      *rejectedBuildAttempt
 	// buildOnly 表示请求只能经 Build 通道发送，Build 拒绝参数时不改用 Playground
 	buildOnly bool
 	// continuesInteraction 表示请求续接上游 interaction，上游 404 指 interaction 不存在而非模型下架
@@ -2603,39 +2822,101 @@ type attemptOutcome struct {
 	accountLabel  string
 }
 
-// generateWithRetry 执行跨账户重试、首事件备用请求（hedge）与终态事件转发
-// 通道选路与 Build 回退规则见 docs/build.md「目录与调度」
-// 状态机边界：
-//   - 换号上限：受 MAX_ACCOUNT_SWITCHES、MAX_QUOTA_SWITCHES、最短换号间隔与成片断连熔断（2 账户连续断连）约束
-//   - 同账户恢复：Worker 损坏、Build 参数拒绝、缺失内联附件或最后无号可换时的首次 403/Code 7 允许同账户重试
-func (service *trackedService) generateWithRetry(
+func (service *trackedService) buildMemberSelection(
+	requestCtx context.Context,
+	member preparedMember,
+	resourceID string,
+	selectionResourceID string,
+	selectionAccountID string,
+	allowedAccountIDs []string,
+	buildRejected bool,
+	buildNativeNonstream bool,
+	copyFiles bool,
+) (aistudio.AccountSelection, string, *aistudio.InlineMediaDriveRequiredError) {
+	selection := aistudio.AccountSelection{
+		ModelID: member.modelID, GoogleSearch: member.googleSearch, Method: "generateContent",
+		AccountID: selectionAccountID, ResourceID: selectionResourceID,
+		AllowedAccountIDs: allowedAccountIDs,
+		RequestSize:       requestInputBytes(member.request),
+	}
+	if member.assistant {
+		selection.PreferredAccountID = service.service.(aistudio.AssistantService).AssistantAccount(requestCtx, member.request)
+	}
+	if resourceID != "" || member.request.Config.SpeechConfig != nil && member.request.Config.SpeechConfig.Mode != "" {
+		selection.PlaygroundOnly = true
+	}
+	if member.continuationRounds > 1 && (member.request.Config.MaxOutputTokens != nil || !aistudio.RequestNeedsBuild(member.request)) {
+		selection.PlaygroundOnly = true
+	}
+	if !member.assistant && !selection.PlaygroundOnly && service.pool.BuildEnabled() && aistudio.RequestNeedsBuild(member.request) {
+		selection.Channel = aistudio.ChannelBuild
+	}
+	fallbackReason := ""
+	if member.request.Unary {
+		switch {
+		case member.assistant:
+		case selection.PlaygroundOnly:
+			fallbackReason = "请求包含 Playground 专用能力或文件引用"
+		case selection.Channel != "":
+		case !service.pool.BuildEnabled():
+		case !buildNativeNonstream:
+			fallbackReason = "Build 非流式优先选项已关闭"
+		default:
+			selection.PreferredChannel = aistudio.ChannelBuild
+		}
+	}
+	if buildRejected {
+		selection.PlaygroundOnly = true
+		selection.PreferredChannel = ""
+		fallbackReason = "Build 拒绝请求参数"
+	}
+	if !member.assistant && selection.Channel != aistudio.ChannelBuild &&
+		service.pool.RoutingStrategy() != "round-robin" &&
+		aistudio.RequestNeedsSyncDriveUpload(member.request.Contents, member.keepImages) {
+		if preferred := service.pool.InlineMediaAccounts(member.request.Contents, selection.AllowedAccountIDs); len(preferred) > 0 {
+			selection.PreferredAccountIDs = preferred
+			selection.PreferIdlePage = true
+		}
+	}
+	var driveRequired *aistudio.InlineMediaDriveRequiredError
+	if !member.assistant && selection.Channel != aistudio.ChannelBuild && selectionAccountID == "" && resourceID == "" {
+		selection.PreferDrive = aistudio.RequestPrefersDrive(member.request.Contents, member.keepImages)
+		driveRequired = aistudio.RequestDriveRequirement(member.request.Contents, false)
+		selection.RequireDrive = driveRequired != nil
+		if member.keepImages && driveRequired == nil {
+			driveRequired = aistudio.RequestDriveRequirement(member.request.Contents, true)
+			selection.RequireInteractionDrive = driveRequired != nil
+		}
+	}
+	// 引用的 Drive 文件要复制到新账户时，只选 Drive 可用的账户
+	selection.RequireDrive = selection.RequireDrive || copyFiles
+	return selection, fallbackReason, driveRequired
+}
+
+func (service *trackedService) generatePrepared(
 	clientCtx context.Context,
 	requestCtx context.Context,
 	cancel context.CancelFunc,
 	generationStartedAt time.Time,
-	request aistudio.GenerateRequest,
+	members []preparedMember,
+	isGroup bool,
 	resourceID string,
 	destination chan<- aistudio.Event,
 ) {
+	base := members[0]
+	request := base.request
 	requestedAccountID := strings.TrimSpace(request.AccountID)
-	modelID := strings.TrimPrefix(strings.TrimSpace(request.Model), "models/")
-	continuationRounds := service.pool.OutputContinuationRounds(modelID, request.Config.MaxOutputTokens, service.continuationStep.Load())
+	modelID := base.modelID
 	unbound := requestedAccountID == "" && resourceID == ""
 	fileBound := requestedAccountID == "" && resourceID != ""
-	retry := &generateRetry{maxAttempts: 1, recoveredWorker: make(map[string]struct{}), buildOnly: aistudio.RequestBuildOnly(request), continuesInteraction: request.PreviousInteractionID != ""}
+	retry := &generateRetry{maxAttempts: 1, recoveredWorker: make(map[string]struct{}), buildOnly: base.buildOnly, continuesInteraction: request.PreviousInteractionID != ""}
 	if unbound || fileBound {
 		retry.maxAttempts = max(len(service.pool.EnabledAccounts()), 1)
 	}
 	retry.attempted = make(map[string]struct{}, retry.maxAttempts)
 	requestSize := requestInputBytes(request)
-	assistant := service.pool.AssistantModel(modelID)
-	preferredAccountID := ""
-	if assistant {
-		preferredAccountID = service.service.(aistudio.AssistantService).AssistantAccount(requestCtx, request)
-	}
 	fePolicy := service.currentFirstEventPolicy()
 	buildNativeNonstream := service.buildNativeNonstream.Load()
-	hedgeable := service.canHedge(request, assistant, modelID)
 	hedged := false
 	var winner *generateAttempt
 	var activity *upstreamActivity
@@ -2647,77 +2928,59 @@ func (service *trackedService) generateWithRetry(
 	settled, broken := make(map[string]struct{}), make(map[string]struct{})
 	for attempt := 0; attempt < retry.maxAttempts; attempt++ {
 		selectionAccountID := requestedAccountID
-		recoveringAccount := retry.recoveryAccountID != ""
-		if retry.recoveryAccountID != "" {
-			selectionAccountID = retry.recoveryAccountID
-			retry.recoveryAccountID = ""
-		}
+		recoveryID := retry.recoveryAccountID
+		recoveringAccount := recoveryID != ""
+		retry.recoveryAccountID = ""
+		sameAccountID := retry.sameAccountID
+		sameAccountQuotaErr := retry.sameAccountQuotaErr
+		retry.sameAccountID = ""
+		retry.sameAccountQuotaErr = nil
 		selectionResourceID := resourceID
 		if copyFiles {
 			selectionResourceID = ""
 		}
-		selection := aistudio.AccountSelection{
-			ModelID: modelID, Method: "generateContent",
-			AccountID: selectionAccountID, ResourceID: selectionResourceID, PreferredAccountID: preferredAccountID,
-			RequestSize: requestSize,
-		}
-		if resourceID != "" || request.Config.SpeechConfig != nil && request.Config.SpeechConfig.Mode != "" {
-			selection.PlaygroundOnly = true
-		}
-		if continuationRounds > 1 && (request.Config.MaxOutputTokens != nil || !aistudio.RequestNeedsBuild(request)) {
-			selection.PlaygroundOnly = true
-		}
-		if !assistant && !selection.PlaygroundOnly && service.pool.BuildEnabled() && aistudio.RequestNeedsBuild(request) {
-			selection.Channel = aistudio.ChannelBuild
-		}
-		fallbackReason := ""
-		if request.Unary {
-			switch {
-			case assistant:
-			case selection.PlaygroundOnly:
-				fallbackReason = "请求包含 Playground 专用能力或文件引用"
-			case selection.Channel != "":
-			case !service.pool.BuildEnabled():
-			case !buildNativeNonstream:
-				fallbackReason = "Build 非流式优先选项已关闭"
-			default:
-				selection.PreferredChannel = aistudio.ChannelBuild
-			}
-		}
-		if retry.buildRejection != nil {
-			selection.PlaygroundOnly = true
-			selection.PreferredChannel = ""
-			fallbackReason = "Build 拒绝请求参数"
-		}
-		if (unbound || fileBound) && len(retry.attempted) > 0 {
-			selection.AllowedAccountIDs = []string{}
+		var allowedAccountIDs []string
+		if sameAccountID != "" {
+			allowedAccountIDs = []string{sameAccountID}
+		} else if recoveringAccount && requestedAccountID == "" {
+			// 内部 Worker 恢复用 AllowedAccountIDs 固定账户，避免写入 AccountID 跳过 MODEL_ACCOUNTS 限定
+			allowedAccountIDs = []string{recoveryID}
+		} else if (unbound || fileBound) && len(retry.attempted) > 0 {
+			allowedAccountIDs = []string{}
 			for _, accountID := range service.pool.EnabledAccounts() {
 				if _, exists := retry.attempted[accountID]; !exists {
-					selection.AllowedAccountIDs = append(selection.AllowedAccountIDs, accountID)
+					allowedAccountIDs = append(allowedAccountIDs, accountID)
 				}
 			}
 		}
-		keepImages := service.pool.InteractionModel(modelID)
-		if !assistant && selection.Channel != aistudio.ChannelBuild &&
-			service.pool.RoutingStrategy() != "round-robin" &&
-			aistudio.RequestNeedsSyncDriveUpload(request.Contents, keepImages) {
-			if preferred := service.pool.InlineMediaAccounts(request.Contents, selection.AllowedAccountIDs); len(preferred) > 0 {
-				selection.PreferredAccountIDs = preferred
-				selection.PreferIdlePage = true
-			}
-		}
+		var selection aistudio.AccountSelection
+		fallbackReason := ""
 		var driveRequired *aistudio.InlineMediaDriveRequiredError
-		if !assistant && selection.Channel != aistudio.ChannelBuild && unbound {
-			selection.PreferDrive = aistudio.RequestPrefersDrive(request.Contents, keepImages)
-			driveRequired = aistudio.RequestDriveRequirement(request.Contents, false)
-			selection.RequireDrive = driveRequired != nil
-			if keepImages && driveRequired == nil {
-				driveRequired = aistudio.RequestDriveRequirement(request.Contents, true)
-				selection.RequireInteractionDrive = driveRequired != nil
+		var memberFallbacks []string
+		if isGroup {
+			memberOpts := make([]aistudio.AccountSelection, len(members))
+			memberFallbacks = make([]string, len(members))
+			for i, member := range members {
+				opt, fb, dr := service.buildMemberSelection(requestCtx, member, resourceID, selectionResourceID, selectionAccountID, allowedAccountIDs, retry.buildRejection != nil, buildNativeNonstream, copyFiles)
+				memberOpts[i] = opt
+				memberFallbacks[i] = fb
+				if driveRequired == nil && dr != nil {
+					driveRequired = dr
+				}
 			}
+			selection = aistudio.AccountSelection{
+				Models:            memberOpts,
+				Method:            "generateContent",
+				AccountID:         selectionAccountID,
+				ResourceID:        selectionResourceID,
+				AllowedAccountIDs: allowedAccountIDs,
+				RequestSize:       requestSize,
+				RequireDrive:      copyFiles,
+				PlaygroundOnly:    retry.buildRejection != nil,
+			}
+		} else {
+			selection, fallbackReason, driveRequired = service.buildMemberSelection(requestCtx, base, resourceID, selectionResourceID, selectionAccountID, allowedAccountIDs, retry.buildRejection != nil, buildNativeNonstream, copyFiles)
 		}
-		// 引用的 Drive 文件要复制到新账户时，只选 Drive 可用的账户
-		selection.RequireDrive = selection.RequireDrive || copyFiles
 		if len(retry.attempted) > 0 {
 			service.requests.markQueued(request.ID, request.AccountID)
 		}
@@ -2750,7 +3013,7 @@ func (service *trackedService) generateWithRetry(
 		}
 		lease, acquireErr := service.acquireWarmLease(leaseCtx, selection, quotaFallback, &retry.failures, &retry.cooled)
 		var buildCooling *aistudio.AllCoolingError
-		if acquireErr != nil && selection.Channel == aistudio.ChannelBuild && requestCtx.Err() == nil && !aistudio.RequestBuildOnly(request) &&
+		if acquireErr != nil && selection.Channel == aistudio.ChannelBuild && requestCtx.Err() == nil && !base.buildOnly &&
 			(errors.Is(acquireErr, aistudio.ErrNoEligibleAccount) || errors.As(acquireErr, &buildCooling)) {
 			// 没有账户能经 Build 服务时改用 Playground，Playground 无法表达的设置按其最接近的形式发送
 			selection.Channel = ""
@@ -2762,6 +3025,14 @@ func (service *trackedService) generateWithRetry(
 			fallbackReason = "账户 Build 通道冷却或不支持此模型"
 		}
 		if acquireErr != nil {
+			if sameAccountID != "" && unbound && requestCtx.Err() == nil {
+				retry.attempted[sameAccountID] = struct{}{}
+				if !service.countSwitchFailure(&retry.failures, &retry.quotaFailures, &retry.highDemandFailures, sameAccountQuotaErr) {
+					err = sameAccountQuotaErr
+					break
+				}
+				continue
+			}
 			if errors.Is(acquireErr, aistudio.ErrNoEligibleAccount) && service.awaitCatalogSync(requestCtx) {
 				retry.maxAttempts++
 				continue
@@ -2790,7 +3061,7 @@ func (service *trackedService) generateWithRetry(
 				err = acquireErr
 			}
 			if recoveringAccount && unbound && requestCtx.Err() == nil {
-				retry.attempted[selectionAccountID] = struct{}{}
+				retry.attempted[recoveryID] = struct{}{}
 				continue
 			}
 			if requestCtx.Err() == nil && service.retryRejectedAccount(request.ID, modelID, retry, err) {
@@ -2799,31 +3070,48 @@ func (service *trackedService) generateWithRetry(
 			break
 		}
 		err = nil
+		pm, pmIndex := findMember(members, lease.ModelID())
+		if isGroup {
+			fallbackReason = memberFallbacks[pmIndex]
+		}
+		attemptModel := pm.modelID
+		attemptRequest := pm.request
+		attemptSelection := selection
+		attemptSelection.GoogleSearch = pm.googleSearch
 		accountLabel := lease.Account().Config.Label
 		retry.attempted[lease.Account().ID] = struct{}{}
-		service.markAttemptAccount(requestCtx, request.ID, modelID, lease)
+		service.markAttemptAccount(requestCtx, request.ID, attemptModel, lease)
 		api.MarkAccessLogScheduled(requestCtx)
 		if queueDelayed {
 			service.requests.logRequestProgress(request.ID, accountLabel, "INFO", "排队结束", "waited", time.Since(queueStartedAt))
 		}
 		service.requests.logRequestProgress(request.ID, accountLabel, "INFO", "等待上游响应")
-		primary := service.startAttempt(requestCtx, request, resourceID, modelID, fallbackReason, lease, selection, false, retry.failures, retry.quotaFailures, retry.highDemandFailures, fePolicy.firstEventTimeout)
+		primary := service.startAttempt(requestCtx, attemptRequest, resourceID, attemptModel, fallbackReason, lease, attemptSelection, false, retry.failures, retry.quotaFailures, retry.highDemandFailures, fePolicy.firstEventTimeout)
 		var plan *hedgePlan
-		if hedgeable && !primary.interaction.IsAgent() && !primary.replyTool && !hedged {
-			if delay, ok := service.hedgeDelay(modelID, string(lease.Channel())); ok {
+		if pm.hedgeable && !primary.interaction.IsAgent() && !primary.replyTool && !hedged {
+			if delay, ok := service.hedgeDelay(attemptModel, string(lease.Channel())); ok {
 				fixed := resourceID != "" || requestedAccountID != ""
 				plan = &hedgePlan{delay: delay, selections: service.hedgeSelections(selection, lease.Account().ID, fixed, retry.attempted)}
 				plan.start = func(hedgeLease *aistudio.AccountLease, hedgeSelection aistudio.AccountSelection) *generateAttempt {
 					hedged = true
 					retry.attempted[hedgeLease.Account().ID] = struct{}{}
-					return service.startAttempt(requestCtx, request, resourceID, modelID, fallbackReason, hedgeLease, hedgeSelection, true, retry.failures, retry.quotaFailures, retry.highDemandFailures, fePolicy.firstEventTimeout)
+					hm, hmIdx := findMember(members, hedgeLease.ModelID())
+					if isGroup {
+						fallbackReason = memberFallbacks[hmIdx]
+					}
+					hedgeSelection.GoogleSearch = hm.googleSearch
+					return service.startAttempt(requestCtx, hm.request, resourceID, hm.modelID, fallbackReason, hedgeLease, hedgeSelection, true, retry.failures, retry.quotaFailures, retry.highDemandFailures, fePolicy.firstEventTimeout)
 				}
 			}
 		}
 		var last attemptOutcome
-		winner = service.awaitFirstEvent(requestCtx, request, modelID, primary, plan, func(failed *generateAttempt, sameAccountPending bool) {
+		winner = service.awaitFirstEvent(requestCtx, request, attemptModel, primary, plan, func(failed *generateAttempt, sameAccountPending bool) {
 			activity = failed.activity
-			last = service.settleAttempt(requestCtx, request.ID, modelID, failed, retry, !sameAccountPending)
+			failedModel := attemptModel
+			if chosen := failed.serving.Load().ModelID(); chosen != "" {
+				failedModel = chosen
+			}
+			last = service.settleAttempt(requestCtx, request.ID, failedModel, failed, retry, !sameAccountPending)
 			lastChannel = failed.serving.Load().Channel()
 			if _, seen := settled[last.accountID]; !failed.hedge && !seen {
 				settled[last.accountID] = struct{}{}
@@ -2834,9 +3122,13 @@ func (service *trackedService) generateWithRetry(
 		})
 		var speed *streamSpeedTracker
 		if winner != nil {
+			winnerModel := attemptModel
+			if chosen := winner.serving.Load().ModelID(); chosen != "" {
+				winnerModel = chosen
+			}
 			activity = winner.activity
 			if winner.hedge {
-				service.markAttemptAccount(requestCtx, request.ID, modelID, winner.serving.Load())
+				service.markAttemptAccount(requestCtx, request.ID, winnerModel, winner.serving.Load())
 			}
 			var firstOutput int64
 			if usage := winner.first.FrameUsage; usage != nil {
@@ -2845,7 +3137,7 @@ func (service *trackedService) generateWithRetry(
 			api.SetAccessLogFirstEvent(requestCtx, winner.firstAt.Sub(generationStartedAt), firstOutput)
 			speed = &streamSpeedTracker{startedAt: generationStartedAt}
 			speed.observe(winner.first, winner.firstAt)
-			api.SetAccessLogTarget(requestCtx, winner.first.ProviderModel, winner.serving.Load().Account().Config.Label)
+			api.SetAccessLogTarget(requestCtx, cmp.Or(winner.first.ProviderModel, winnerModel), winner.serving.Load().Account().Config.Label)
 			if request.Unary {
 				service.requests.markData(request.ID, winner.firstAt)
 				collected, collectErr := collectGenerateEventsTracked(requestCtx, winner.source, speed, func(at time.Time) {
@@ -2861,11 +3153,11 @@ func (service *trackedService) generateWithRetry(
 						}
 					}
 					service.requests.logRequestProgress(request.ID, winner.accountLabel, "INFO", "收集完整响应",
-						append([]any{"waited", waited, "reasoning_events", reasoning, "text_events", content, "model", modelID}, winner.activity.logFields(time.Now())...)...)
+						append([]any{"waited", waited, "reasoning_events", reasoning, "text_events", content, "model", winnerModel}, winner.activity.logFields(time.Now())...)...)
 				})
 				if collectErr != nil {
 					winner.err = collectErr
-					last = service.settleAttempt(requestCtx, request.ID, modelID, winner, retry, true)
+					last = service.settleAttempt(requestCtx, request.ID, winnerModel, winner, retry, true)
 					winner = nil
 					speed = nil
 				} else {
@@ -2876,10 +3168,14 @@ func (service *trackedService) generateWithRetry(
 		}
 		if winner != nil {
 			winner.speed = speed
+			winnerModel := attemptModel
+			if chosen := winner.serving.Load().ModelID(); chosen != "" {
+				winnerModel = chosen
+			}
 			service.proxies.ReportSuccess(winner.proxy)
-			service.disconnects.record(modelID, winner.serving.Load().Channel(), false, time.Now())
+			service.disconnects.record(winnerModel, winner.serving.Load().Channel(), false, time.Now())
 			if retry.buildRejection != nil {
-				service.coolRejectedBuild(request.ID, retry.buildRejection, modelID, winner.accountLabel)
+				service.coolRejectedBuild(request.ID, retry.buildRejection, winnerModel, winner.accountLabel)
 			}
 			break
 		}
@@ -2933,9 +3229,16 @@ func (service *trackedService) generateWithRetry(
 		close(destination)
 		return
 	}
+	winnerModel := modelID
+	if chosen := winner.serving.Load().ModelID(); chosen != "" {
+		winnerModel = chosen
+	}
+	if isGroup && winner.first.ProviderModel == "" {
+		winner.first.ProviderModel = winnerModel
+	}
 	service.forwardEvents(
 		clientCtx, requestCtx, func() { winner.cancel(); cancel() }, request.ID,
-		winner.first, winner.source, destination, &winner.serving, winner.copies, winner.activity, modelID, winner.speed,
+		winner.first, winner.source, destination, &winner.serving, winner.copies, winner.activity, winnerModel, winner.speed,
 	)
 }
 
@@ -3179,7 +3482,7 @@ func (service *trackedService) upstreamModeObserver(requestID string, lease *ais
 func (service *trackedService) continuationAccount(ctx context.Context, requestID string, modelID string, attempt *generateAttempt, failed map[string]struct{}, err error) (context.Context, error) {
 	current := attempt.serving.Load()
 	label := current.Account().Config.Label
-	api.AddAccessLogAttempt(ctx, api.RequestAttempt{Account: label, Channel: string(current.Channel()), Error: err.Error()})
+	api.AddAccessLogAttempt(ctx, api.RequestAttempt{Account: label, Model: modelID, Channel: string(current.Channel()), Error: err.Error()})
 	failed[current.Account().ID] = struct{}{}
 	if denial := aistudio.RestrictionDenial(err); denial != nil {
 		if stateErr := service.pool.MarkRestricted(current.Account().ID, denial); stateErr != nil {
@@ -3208,7 +3511,7 @@ func (service *trackedService) continuationAccount(ctx context.Context, requestI
 	if waitErr := service.waitSwitchInterval(ctx, requestID, time.Now()); waitErr != nil {
 		return nil, waitErr
 	}
-	selection := aistudio.AccountSelection{ModelID: modelID, Method: "generateContent", PlaygroundOnly: true, AllowedAccountIDs: []string{}}
+	selection := aistudio.AccountSelection{ModelID: modelID, GoogleSearch: attempt.selection.GoogleSearch || attempt.lease.GoogleSearch(), Method: "generateContent", PlaygroundOnly: true, AllowedAccountIDs: []string{}}
 	for _, accountID := range service.pool.EnabledAccounts() {
 		if _, exists := failed[accountID]; !exists {
 			selection.AllowedAccountIDs = append(selection.AllowedAccountIDs, accountID)
@@ -3228,11 +3531,13 @@ func (service *trackedService) continuationAccount(ctx context.Context, requestI
 	return aistudio.ContextWithUpstreamModeObserver(next, service.upstreamModeObserver(requestID, lease, "")), nil
 }
 
-// markQuotaCooldown 以收到失败的时刻按额度失败冷却租约账户在该模型或全局范围上的调度，冷却改变时记入请求日志，返回该范围生效的恢复时刻
+// markQuotaCooldown 以收到失败的时刻按额度失败冷却租约账户在该模型、搜索或全局范围上的调度，冷却改变时记入请求日志，返回该范围生效的恢复时刻
 func (service *trackedService) markQuotaCooldown(requestID, modelID string, lease *aistudio.AccountLease, cooldown aistudio.QuotaCooldown) (time.Time, error) {
 	scope := lease.CooldownScope(modelID)
 	scopeLabel := scope
-	if cooldown.Global {
+	if cooldown.SearchOnly {
+		scope, scopeLabel = aistudio.SearchCooldownScope, "搜索"
+	} else if cooldown.Global {
 		scope, scopeLabel = "", "全局"
 	}
 	until, changed, err := service.pool.MarkQuotaCooldownIfGeneration(lease.Account().ID, scope, lease.ModelAccessGeneration(), time.Now(), cooldown)
@@ -3347,7 +3652,7 @@ func (service *trackedService) settleAttempt(
 		}
 	}
 	api.AddAccessLogAttempt(requestCtx, api.RequestAttempt{
-		Account: accountLabel, Channel: string(lease.Channel()), Error: err.Error(),
+		Account: accountLabel, Model: modelID, Channel: string(lease.Channel()), Error: err.Error(),
 		DurationMS: time.Since(attempt.startedAt).Milliseconds(), Hedge: attempt.hedge,
 	})
 	var policy *aistudio.ContentPolicyError
@@ -3395,8 +3700,12 @@ func (service *trackedService) settleAttempt(
 				}
 				err = &quotaCooldownError{err: err, until: retry.quotaUntil}
 			}
-			if !cooldown.Global && service.pool.AccountChannelAvailable(accountID, attempt.selection) {
+			if !cooldown.Global && !cooldown.SearchOnly && service.pool.AccountChannelAvailable(accountID, attempt.selection) {
 				sameAccountChannel = true
+				if len(attempt.selection.Models) > 0 && attempt.selection.AccountID == "" {
+					retry.sameAccountID = accountID
+					retry.sameAccountQuotaErr = err
+				}
 				delete(retry.attempted, accountID)
 				retry.maxAttempts++
 			}
@@ -3908,6 +4217,7 @@ func (service *trackedService) forwardEvents(
 	contentEvents := 0
 	var usage *aistudio.Usage
 	toolCalls := 0
+	var mediaCounter outputMediaCounter
 	stalled := false
 	stallTimer := time.NewTimer(streamStallThreshold)
 	stallTimer.Stop()
@@ -3929,6 +4239,7 @@ func (service *trackedService) forwardEvents(
 		speed.apply(requestCtx)
 		api.SetAccessLogUpstreamBytes(requestCtx, activity.bytes.Load())
 		api.SetAccessLogGenerationResult(requestCtx, usage, toolCalls)
+		api.AddAccessLogOutputMedia(requestCtx, mediaCounter.images, mediaCounter.songs)
 		if temporaryCopies != nil {
 			release, label := serving.Load().Retain(), accountLabel()
 			// cleanup 删除临时 Drive 副本后归还保留的租约，有副本时在后台运行，下游事件通道不等删除
@@ -4029,6 +4340,10 @@ func (service *trackedService) forwardEvents(
 		case aistudio.EventToolCall:
 			toolCalls++
 		}
+		mediaCounter.observe(event)
+		if event.ProviderModel == "" && requestedModelID != "" {
+			event.ProviderModel = requestedModelID
+		}
 		api.MarkAccessLogSearch(requestCtx, event.Grounding)
 		api.SetAccessLogTarget(requestCtx, event.ProviderModel, accountLabel())
 		if terminal {
@@ -4120,6 +4435,58 @@ func finalRequestState(err error) string {
 		return "failed"
 	}
 	return "completed"
+}
+
+// outputMediaCounter 统计单次生成输出的图片张数与歌曲首数，按 Interactions 步骤或相邻同格式音频片段去重
+type outputMediaCounter struct {
+	images        int
+	songs         int
+	audioSteps    map[int64]bool
+	lastAudioMIME string
+}
+
+func (counter *outputMediaCounter) observe(event aistudio.Event) {
+	if event.Kind != aistudio.EventMedia {
+		if event.HasContent() && event.Kind != aistudio.EventThoughtSignature {
+			counter.lastAudioMIME = ""
+		}
+		return
+	}
+	if event.Part.InlineData == nil {
+		return
+	}
+	rawMIME := strings.ToLower(strings.TrimSpace(event.Part.InlineData.MIME))
+	baseMIME, _, _ := strings.Cut(rawMIME, ";")
+	baseMIME = strings.TrimSpace(baseMIME)
+	switch {
+	case strings.HasPrefix(baseMIME, "image/") && baseMIME != "image/svg+xml":
+		counter.images++
+		counter.lastAudioMIME = ""
+	case strings.HasPrefix(baseMIME, "audio/") && !strings.HasPrefix(baseMIME, "audio/pcm") && baseMIME != "audio/l16":
+		if event.MediaStep > 0 {
+			if !counter.audioSteps[event.MediaStep] {
+				if counter.audioSteps == nil {
+					counter.audioSteps = make(map[int64]bool)
+				}
+				counter.audioSteps[event.MediaStep] = true
+				counter.songs++
+			}
+			counter.lastAudioMIME = ""
+			return
+		}
+		if counter.lastAudioMIME != baseMIME {
+			counter.songs++
+			counter.lastAudioMIME = baseMIME
+		}
+	default:
+		counter.lastAudioMIME = ""
+	}
+}
+
+func requestUsesGoogleSearch(request aistudio.GenerateRequest) bool {
+	return request.Tools.GoogleSearch != nil ||
+		slices.Contains(request.Tools.Google, "google_search") ||
+		slices.Contains(request.Tools.Google, "image_search")
 }
 
 var _ aistudio.Service = (*trackedService)(nil)

@@ -290,6 +290,9 @@ func (host *browserHost) allocateStableUserContextID(accountCacheDir string) (ui
 // acquireSharedBrowser 复用同配置同模式的存活共享浏览器宿主或启动新宿主
 // 返回宿主、是否为本次新建宿主与错误；宿主所有账户（含首个账户）均各自进入独立持久化容器与窗口
 func acquireSharedBrowser(ctx context.Context, worker *Worker, options Options, fingerprint map[string]any) (*browserHost, bool, error) {
+	if err := checkSharedBrowserSupported(options.ExecutablePath); err != nil {
+		return nil, false, err
+	}
 	key := sharedHostKey{
 		executablePath: options.ExecutablePath,
 		accountsRoot:   sharedAccountsRoot(options.StorageStatePath),

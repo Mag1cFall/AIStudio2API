@@ -96,6 +96,8 @@ type BidiSession struct {
 	offset                 int64
 	sendMu                 sync.Mutex
 	latestResumptionToken  string
+	functionNamesToWire    map[string]string
+	functionNamesToOrig    map[string]string
 	qualificationPending   int
 	qualificationCheckedAt time.Time
 	qualificationLastAt    time.Time
@@ -432,15 +434,18 @@ func (s *BidiSession) SendActivityEnd(ctx context.Context) error {
 
 // SendToolResponses 发送官网函数响应帧
 func (s *BidiSession) SendToolResponses(ctx context.Context, results []FunctionResult) error {
+	s.stateMu.Lock()
+	toWire := s.functionNamesToWire
+	s.stateMu.Unlock()
 	if s.interaction {
-		messages, err := encodeInteractionBidiToolResponses(results)
+		messages, err := encodeInteractionBidiToolResponsesWithNames(results, toWire)
 		if err != nil {
 			return err
 		}
 		return s.enqueueMessages(ctx, messages, false)
 	}
 	body, proofAt, binding, err := s.liveFrame(
-		func() ([]byte, int, string, error) { return EncodeBidiToolResponseRequest(results) },
+		func() ([]byte, int, string, error) { return encodeBidiToolResponseRequestWithNames(results, toWire) },
 		func() ([]byte, int, string, error) { return encodeBuildLiveToolResponses(results) },
 	)
 	if err != nil {
@@ -510,7 +515,14 @@ func (s *BidiSession) SendContextUpdate(ctx context.Context, update BidiContextU
 	if err != nil {
 		return err
 	}
-	return s.sendProtected(ctx, body, proofAt, binding, "", false, true)
+	err = s.sendProtected(ctx, body, proofAt, binding, "", false, true)
+	if err == nil && update.UpdateTools {
+		toWire, toOrig := buildFunctionNameMap(update.Tools)
+		s.stateMu.Lock()
+		s.functionNamesToWire, s.functionNamesToOrig = toWire, toOrig
+		s.stateMu.Unlock()
+	}
+	return err
 }
 
 // Close 取消网络读取并等待账户租约释放
@@ -597,6 +609,7 @@ func (t *WorkerProtectedTransport) OpenBidiProtected(
 	requestCtx, cancel := context.WithCancel(ctx)
 	setupCtx, cancelSetup := context.WithTimeout(ctx, time.Duration(t.setupTimeout.Load()))
 	defer cancelSetup()
+	toWire, toOrig := buildFunctionNameMap(request.Tools)
 	session := &BidiSession{
 		ctx: requestCtx, cancel: cancel, lease: lease, release: release, worker: worker, client: client,
 		headers: webChannelHeaders(protocolHeaders), model: strings.TrimPrefix(strings.TrimSpace(request.Model), "models/"),
@@ -606,6 +619,7 @@ func (t *WorkerProtectedTransport) OpenBidiProtected(
 		holdAudio:           request.interaction && request.ActivityHandling == 2,
 		modelAccessObserver: request.ObserveModelAccessChange,
 		accountID:           lease.Account().ID, rid: newWebChannelRID(), latestResumptionToken: strings.TrimSpace(request.SessionToken),
+		functionNamesToWire: toWire, functionNamesToOrig: toOrig,
 		events: make(chan BidiEvent, 32), wireEvents: make(chan BidiEvent, 32),
 		forwarding: make(chan bool, 1), forwardDone: make(chan struct{}), done: make(chan struct{}),
 	}
@@ -622,7 +636,7 @@ func (t *WorkerProtectedTransport) OpenBidiProtected(
 	}
 	var settle func(string, bool)
 	if err == nil {
-		settle = beginUpstreamCall(ctx, lease.Account().Config.Label, string(lease.Channel()))
+		settle = beginUpstreamCall(ctx, lease.Account().Config.Label, session.model, string(lease.Channel()))
 		err = session.postBatch(setupCtx, []bidiOutgoing{{payload: prepared.Payload()}})
 	}
 	if err == nil {
@@ -690,6 +704,16 @@ func (s *BidiSession) disableEventForwarding() {
 }
 
 func (s *BidiSession) forwardEvent(event BidiEvent) bool {
+	if event.ToolCall != nil {
+		s.stateMu.Lock()
+		orig, ok := s.functionNamesToOrig[event.ToolCall.Name]
+		s.stateMu.Unlock()
+		if ok {
+			call := *event.ToolCall
+			call.Name = orig
+			event.ToolCall = &call
+		}
+	}
 	select {
 	case s.events <- event:
 		return true
@@ -1140,7 +1164,7 @@ func (s *BidiSession) consumeBackchannelFrame(raw json.RawMessage) (int, error) 
 			if !s.emit(event) {
 				return parsed, s.ctx.Err()
 			}
-			if event.Kind == BidiEventClosed || event.Kind == BidiEventError {
+			if event.Kind == BidiEventClosed || event.Kind == BidiEventError || event.Kind == BidiEventGoAway && event.TimeLeft == "0s" {
 				return parsed, errBidiWebChannelClosed
 			}
 		}

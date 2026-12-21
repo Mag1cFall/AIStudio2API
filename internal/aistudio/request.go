@@ -23,11 +23,12 @@ func (e *UnverifiedProtocolError) Error() string {
 // 纯文本对话编码为 [model, contents]；含系统指令、工具、分辨率或非纯文本 Part 时
 // 改用内嵌 GenerateContent 形态 [model, null, [model, contents, nil, config, nil, system, tools]]
 func EncodeCountTokensRequest(request TokenCountRequest) ([]byte, error) {
-	tools, explicitTools, err := encodeRequestedTools(request.Tools)
+	functionNames, _ := buildFunctionNameMap(request.Tools.Functions, request.Contents)
+	tools, explicitTools, err := encodeRequestedToolsWithNames(request.Tools, functionNames)
 	if err != nil {
 		return nil, err
 	}
-	contents, err := encodeContents(request.Contents)
+	contents, err := encodeContentsWithNames(request.Contents, functionNames)
 	if err != nil {
 		return nil, err
 	}
@@ -89,7 +90,7 @@ func ParseTokenCount(source io.Reader) (TokenCount, error) {
 	if err != nil {
 		return TokenCount{}, withMethod(err, "CountTokens")
 	}
-	details, err := decodeModalityTokenCounts(rawAt(root, 5), "$[5]", raw)
+	details, err := decodeModalityTokenCounts(rawAt(root, 5), "$[5]", raw, modalityNames)
 	if err != nil {
 		return TokenCount{}, withMethod(err, "CountTokens")
 	}
@@ -196,6 +197,10 @@ func (c *Client) CountTokensForAccount(ctx context.Context, accountID string, re
 }
 
 func encodeContents(contents []Content) ([]any, error) {
+	return encodeContentsWithNames(contents, nil)
+}
+
+func encodeContentsWithNames(contents []Content, names map[string]string) ([]any, error) {
 	linked, err := linkedContents(contents)
 	if err != nil {
 		return nil, err
@@ -206,7 +211,7 @@ func encodeContents(contents []Content) ([]any, error) {
 		if len(content.Parts) == 0 {
 			continue
 		}
-		encoded, err := encodeContent(content, &mediaIndex)
+		encoded, err := encodeContentWithNames(content, &mediaIndex, names)
 		if err != nil {
 			return nil, fmt.Errorf("编码 content %d: %w", index, err)
 		}
@@ -280,8 +285,8 @@ func linkFunctionResults(content Content, pendingCalls *[]FunctionCall) (Content
 	return content, nil
 }
 
-// encodeContent 编码一条对话轮，mediaIndex 是请求内各轮内联附件的累计序号
-func encodeContent(content Content, mediaIndex *int) ([]any, error) {
+// encodeContentWithNames 编码一条对话轮，mediaIndex 是请求内各轮内联附件的累计序号，函数名按 names 换成 Playground 函数名
+func encodeContentWithNames(content Content, mediaIndex *int, names map[string]string) ([]any, error) {
 	role := ""
 	switch content.Role {
 	case RoleUser:
@@ -301,7 +306,7 @@ func encodeContent(content Content, mediaIndex *int) ([]any, error) {
 				part.DisplayName = fmt.Sprintf("inline-media-%d", *mediaIndex)
 			}
 		}
-		encoded, err := encodePart(part)
+		encoded, err := encodePartWithNames(part, names)
 		if err != nil {
 			return nil, fmt.Errorf("编码 part %d: %w", index, err)
 		}
@@ -310,11 +315,11 @@ func encodeContent(content Content, mediaIndex *int) ([]any, error) {
 	return []any{parts, role}, nil
 }
 
-// encodePart 按 JSON+protobuf 数组编码单个 Part，见 docs/protocol.md「Content、Part 与 system」
+// encodePartWithNames 按 JSON+protobuf 数组编码单个 Part，函数名按 names 换成 Playground 函数名，见 docs/protocol.md「Content、Part 与 system」
 // 主要槽位（索引 = field-1）：1 text、2 inlineData、6 externalMedia、7 executableCode、
 // 8 codeExecutionResult、10 functionCall、11 functionResponse、12 thought、14 thoughtSignature、
 // 17 upload、25/26 serverToolCall/Response、40 speechMetadata
-func encodePart(part Part) ([]any, error) {
+func encodePartWithNames(part Part, names map[string]string) ([]any, error) {
 	variants := 0
 	if part.Text != "" {
 		variants++
@@ -415,7 +420,7 @@ func encodePart(part Part) ([]any, error) {
 		if err != nil {
 			return nil, fmt.Errorf("function call arguments: %w", err)
 		}
-		call := []any{wireFunctionName(part.FunctionCall.Name), arguments}
+		call := []any{mapWireFunctionName(names, part.FunctionCall.Name), arguments}
 		if part.FunctionCall.ID != "" {
 			call = append(call, part.FunctionCall.ID)
 		}
@@ -436,7 +441,7 @@ func encodePart(part Part) ([]any, error) {
 		if err != nil {
 			return nil, fmt.Errorf("function result content: %w", err)
 		}
-		result := []any{wireFunctionName(part.FunctionResult.Name), response}
+		result := []any{mapWireFunctionName(names, part.FunctionResult.Name), response}
 		if part.FunctionResult.ID != "" {
 			result = append(result, part.FunctionResult.ID)
 		}

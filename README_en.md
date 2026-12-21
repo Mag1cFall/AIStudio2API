@@ -163,7 +163,7 @@ With `WAA_BACKEND=camoufox`, the program downloads Camoufox for the current plat
 
 - The download goes through the first proxy in `PROXY`, or the system proxy when it is unset
 - When the download is interrupted or receives no data for 30 seconds, the console shows the reason and offers a retry, which resumes from the downloaded part
-- `CAMOUFOX_PATH` selects an existing executable of the same version; for a different version the console names the required version. On Linux and macOS, the Windows fingerprint font pack (`runtime/camoufox-win-fonts/`) is downloaded or reused on the first Camoufox sign-in, verification, or `WAA_BACKEND=camoufox` startup
+- `CAMOUFOX_PATH` (executable file or installation directory) and `CAMOUFOX_VERSION` (a browser release tag from `Mag1cFall/camoufox`) override the managed Camoufox build; when both are set, `CAMOUFOX_PATH` takes precedence. Account fingerprints always follow the built-in version, so other versions show a mismatch warning in the console and logs and are not recommended, and features requiring missing custom patches fail with a clear error when used. On Linux and macOS, the Windows fingerprint font pack (`runtime/camoufox-win-fonts/`) is downloaded or reused on the first Camoufox sign-in, verification, or `WAA_BACKEND=camoufox` startup
 
 ### Method 2: macOS and Linux Desktop App
 
@@ -742,6 +742,8 @@ Process environment variables override the same keys in `.env`, and those settin
 | `WAA_BACKEND` | `spidermonkey` | Where WAA runs: `spidermonkey` or `camoufox` |
 | `CAMOUFOX_HEADED` | `false` | Camoufox backend only: `true` opens real visible browser windows for workers to inspect pages live and troubleshoot; falls back to headless with a log notice when no graphical display is available (headless Linux or Docker) |
 | `CAMOUFOX_BROWSER_MODE` | `isolated` | Camoufox backend only: `isolated` runs one browser per account (default); `shared` runs multiple accounts isolated in one shared browser (faster startup and lower memory with 3+ accounts, slower responses when multiple requests run at the same time); both modes work with `CAMOUFOX_HEADED=true` |
+| `CAMOUFOX_PATH` | empty | Custom Camoufox executable file or installation directory (empty uses the managed directory); takes precedence over `CAMOUFOX_VERSION`, takes effect after stopping and starting the generation service |
+| `CAMOUFOX_VERSION` | empty | Browser release tag from `Mag1cFall/camoufox` to download into `runtime/camoufox-versions/<version>/` (empty uses the built-in version); takes effect after stopping and starting the generation service |
 | `MEDIA_OUTPUT` | `inline` | How Chat Completions and Messages include generated images and audio: `inline` or `url` |
 | `MEDIA_BASE_URL` | empty | Service address used in media URLs, such as `https://ai.example.com`; empty uses the address of each request and follows `X-Forwarded-Proto` behind a reverse proxy |
 

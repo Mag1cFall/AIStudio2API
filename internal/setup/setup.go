@@ -71,6 +71,7 @@ type accountTarget interface {
 // Run 执行本机 Chrome 导入、文件导入或隔离登录，结果写入本机账户目录或远程实例
 // 上传到远程实例的账户若含 Chrome OAuth 材料，则留在前台持续续签
 func Run(ctx context.Context, cfg config.Config, args []string) error {
+	camoufoxnative.ConfigureSource(cfg.CamoufoxPath, cfg.CamoufoxVersion)
 	options, err := parseSetupFlags(args, cfg)
 	if err != nil {
 		return err
@@ -379,45 +380,65 @@ func importChromeAccounts(ctx context.Context, cfg config.Config, target account
 			return err
 		}
 	}
+	session, err := chromeauth.OpenSession(root)
+	if err != nil {
+		return err
+	}
 	var accountIDs []string
 	if len(options.profiles) == 0 && len(options.emails) == 0 {
-		accounts, err := chromeauth.Discover(root)
-		if err != nil {
-			return err
-		}
-		accountIDs, err = promptChromeAccounts(accounts, input, output)
+		accountIDs, err = promptChromeAccounts(session.Accounts(), input, output)
 		if err != nil {
 			return err
 		}
 	}
-	results, err := chromeauth.Import(ctx, chromeauth.ImportOptions{
+	selected, err := session.SelectAccounts(chromeauth.ImportOptions{
 		ChromeRoot: root, Proxy: options.egress, Profiles: options.profiles, Emails: options.emails, AccountIDs: accountIDs,
 	})
 	if err != nil {
 		return err
 	}
+	getVerifier := chromeauth.NewLazyVerifier(ctx, options.egress)
 	var saving sync.Mutex
 	var group sync.WaitGroup
-	failures := make([]error, len(results))
-	for index := range results {
+	failures := make([]error, len(selected))
+	jobs := make(chan int, len(selected))
+	for index := range selected {
+		jobs <- index
+	}
+	close(jobs)
+	for range min(chromeauth.MaxImportConcurrency, len(selected)) {
 		group.Go(func() {
-			failures[index] = importChromeResult(ctx, cfg, target, options, &results[index], &saving, output)
+			for index := range jobs {
+				if ctx.Err() != nil {
+					failures[index] = ctx.Err()
+					return
+				}
+				failures[index] = importChromeAccount(ctx, cfg, target, options, session, selected[index], getVerifier, &saving, output)
+			}
 		})
 	}
 	group.Wait()
 	return errors.Join(failures...)
 }
 
-// importChromeResult 验证一个 Chrome 账号，通过后保存并输出，saving 串行化各账号的保存与输出
-func importChromeResult(ctx context.Context, cfg config.Config, target accountTarget, options setupOptions, result *chromeauth.ImportResult, saving *sync.Mutex, output io.Writer) error {
-	verifyContext, cancel := context.WithTimeout(ctx, cfg.RequestTimeout)
-	verification, err := chromeauth.VerifyAuthUser(verifyContext, &result.State, options.egress, 0)
-	cancel()
+// importChromeAccount 复用会话与公共头验证器导入、校验并保存单个 Chrome 账号，saving 串行化保存与输出
+func importChromeAccount(ctx context.Context, cfg config.Config, target accountTarget, options setupOptions, session *chromeauth.Session, account chromeauth.Account, getVerifier func() (*chromeauth.Verifier, error), saving *sync.Mutex, output io.Writer) error {
+	result, err := session.ImportAccount(ctx, options.egress, account)
+	if err != nil {
+		return fmt.Errorf("导入 %s: %w", account.Profile, err)
+	}
+	verifier, err := getVerifier()
 	if err != nil {
 		return fmt.Errorf("验证 %s: %w", result.Email, err)
 	}
-	if err := checkAccess(ctx, result.Email, &result.State, options.egress, 0); err != nil {
-		return err
+	verifyContext, cancel := context.WithTimeout(ctx, cfg.RequestTimeout)
+	verification, err := verifier.VerifyAndCheckAccess(verifyContext, &result.State, 0)
+	cancel()
+	if err != nil {
+		if denial := aistudio.RestrictionDenial(err); denial != nil {
+			return fmt.Errorf("%s 服务受限，未导入：%v", result.Email, denial)
+		}
+		return fmt.Errorf("验证 %s: %w", result.Email, err)
 	}
 	saving.Lock()
 	defer saving.Unlock()

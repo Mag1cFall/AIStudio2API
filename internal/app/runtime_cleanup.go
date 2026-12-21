@@ -15,7 +15,7 @@ import (
 )
 
 // legacyRuntimeDirectories 是启动清理时从 runtime/ 删除的遗留目录名
-var legacyRuntimeDirectories = []string{"cloakbrowser", "webview", "geoip"}
+var legacyRuntimeDirectories = []string{"webview"}
 
 // waaInterpreterKeepCount 是每个账户根目录的 .waa-interpreters 中至少保留的最新解释器文件数
 const waaInterpreterKeepCount = 4

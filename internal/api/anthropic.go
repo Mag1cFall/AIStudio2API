@@ -174,8 +174,26 @@ func (s *server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 		if err != nil {
 			return
 		}
+		if !stream.hasFirst && AccessLogModelGroup(r.Context()) != "" {
+			var waitErr error
+			stream, waitErr = waitFirstModelEvent(r.Context(), stream)
+			if waitErr != nil {
+				if shouldWriteRequestError(r, waitErr) {
+					writer := &anthropicStreamWriter{send: sseSender(out), sseOut: out, id: messageID, model: request.Model}
+					_ = writer.error(waitErr)
+				}
+				return
+			}
+			if startUsage == nil {
+				startUsage = stream.first.FrameUsage
+			}
+		}
+		streamModel := request.Model
+		if stream.hasFirst {
+			streamModel = responseModel(r.Context(), request.Model, stream.first.ProviderModel)
+		}
 		writer := &anthropicStreamWriter{
-			send: sseSender(out), sseOut: out, id: messageID, model: request.Model,
+			send: sseSender(out), sseOut: out, id: messageID, model: streamModel,
 			inputTokens: <-estimate, startUsage: startUsage,
 			searchKey: s.config.APIKeys(), omitted: request.thinkingOmitted(),
 			media: media, context: contextResult, search: declaredSearch,
@@ -197,7 +215,7 @@ func (s *server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 		writeAnthropicRequestError(w, err)
 		return
 	}
-	response := buildAnthropicResponse(messageID, request.Model, result, s.config.APIKeys(), request.thinkingOmitted(), media)
+	response := buildAnthropicResponse(messageID, responseModel(r.Context(), request.Model, result.providerModel), result, s.config.APIKeys(), request.thinkingOmitted(), media)
 	contextResult.response(response, result.usage)
 	writeJSON(w, http.StatusOK, officialOrder("anthropic", response))
 }

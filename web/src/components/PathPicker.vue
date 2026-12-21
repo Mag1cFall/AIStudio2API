@@ -6,7 +6,8 @@ import type { PathListing } from '@/types'
 import DetailDialog from './DetailDialog.vue'
 import UiIcon from './UiIcon.vue'
 
-const props = defineProps<{ open: boolean; start: string }>()
+// kind 为 camoufox 时目录中同时列出 Camoufox 可执行文件，点选文件即选中它
+const props = defineProps<{ open: boolean; start: string; kind?: string }>()
 const emit = defineEmits<{ close: []; choose: [path: string] }>()
 
 const { t, errorText } = useI18n()
@@ -23,7 +24,7 @@ async function load(path: string): Promise<void> {
   loading.value = true
   failure.value = ''
   try {
-    listing.value = await api.paths(path)
+    listing.value = await api.paths(path, props.kind ?? '')
     typed.value = listing.value.path
     await nextTick()
     if (field.value) field.value.scrollLeft = field.value.scrollWidth

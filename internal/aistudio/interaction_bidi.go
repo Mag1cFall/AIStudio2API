@@ -248,7 +248,8 @@ func EncodeInteractionBidiSetupRequest(request BidiRequest) ([]byte, int, string
 		setup[2] = voice
 		binding = append(binding, voice)
 	}
-	tools, err := encodeInteractionBidiTools(request.Tools, request.GoogleSearch)
+	toWire, _ := buildFunctionNameMap(request.Tools)
+	tools, err := encodeInteractionBidiTools(request.Tools, request.GoogleSearch, toWire)
 	if err != nil {
 		return nil, 0, "", err
 	}
@@ -273,13 +274,13 @@ func EncodeInteractionBidiSetupRequest(request BidiRequest) ([]byte, int, string
 }
 
 // encodeInteractionBidiTools 编码 Interactions 工具列表：函数声明写 Tool field 1（名称、说明、以 Value 表示的参数），Google 搜索写 Tool field 6
-func encodeInteractionBidiTools(declarations []FunctionDeclaration, googleSearch bool) ([]any, error) {
+func encodeInteractionBidiTools(declarations []FunctionDeclaration, googleSearch bool, names map[string]string) ([]any, error) {
 	var tools []any
 	for _, declaration := range declarations {
 		if strings.TrimSpace(declaration.Name) == "" {
 			return nil, fmt.Errorf("%w: function declaration 缺少名称", ErrInvalidArgument)
 		}
-		entry := []any{declaration.Name, nil, nil}
+		entry := []any{mapWireFunctionName(names, declaration.Name), nil, nil}
 		if declaration.Description != "" {
 			entry[1] = declaration.Description
 		}
@@ -318,8 +319,8 @@ func encodeInteractionBidiMedia(mimeType string, data []byte) ([]byte, error) {
 	return json.Marshal([]any{nil, []any{mimeType, base64.StdEncoding.EncodeToString(data)}})
 }
 
-// encodeInteractionBidiToolResponses 按官网逐条编码函数响应（field 5 为 FunctionResponse：1 名称、2 响应 Struct、3 调用 ID）
-func encodeInteractionBidiToolResponses(results []FunctionResult) ([][]byte, error) {
+// encodeInteractionBidiToolResponsesWithNames 按官网逐条编码函数响应，函数名按 names 换成上游函数名（field 5 为 FunctionResponse：1 名称、2 响应 Struct、3 调用 ID）
+func encodeInteractionBidiToolResponsesWithNames(results []FunctionResult, names map[string]string) ([][]byte, error) {
 	if err := validateBidiToolResponses(results); err != nil {
 		return nil, err
 	}
@@ -329,7 +330,7 @@ func encodeInteractionBidiToolResponses(results []FunctionResult) ([][]byte, err
 		if err != nil {
 			return nil, fmt.Errorf("%w: bidi function response content %v", ErrInvalidArgument, err)
 		}
-		body, err := json.Marshal([]any{nil, nil, nil, nil, []any{result.Name, response, result.ID}})
+		body, err := json.Marshal([]any{nil, nil, nil, nil, []any{mapWireFunctionName(names, result.Name), response, result.ID}})
 		if err != nil {
 			return nil, err
 		}

@@ -51,7 +51,19 @@ type entry struct {
 	firstEvent       counts
 	lastTime         int64
 	// searches 是上游响应带有 Google 搜索依据的请求数
-	searches int64
+	searches          int64
+	breakdown         int
+	inputAudioTokens  int64
+	inputMediaTokens  int64
+	cachedAudioTokens int64
+	cachedMediaTokens int64
+	outputImageTokens int64
+	outputVideoTokens int64
+	outputAudioTokens int64
+	outputImageCount  int64
+	outputSongCount   int64
+	audioSeconds      int64
+	audioVideoSeconds int64
 }
 
 // markLong 在单条请求的输入超过长上下文阈值时把它的全部 token 记入长上下文分档，否则清零
@@ -73,6 +85,14 @@ func rowEntry(row *Row) *entry {
 	if row.Searched {
 		value.searches = 1
 	}
+	if row.HasBreakdown {
+		value.breakdown = 1
+	}
+	value.inputAudioTokens, value.inputMediaTokens = row.InputAudioTokens, row.InputMediaTokens
+	value.cachedAudioTokens, value.cachedMediaTokens = row.CachedAudioTokens, row.CachedMediaTokens
+	value.outputImageTokens, value.outputVideoTokens, value.outputAudioTokens = row.OutputImageTokens, row.OutputVideoTokens, row.OutputAudioTokens
+	value.outputImageCount, value.outputSongCount = row.OutputImageCount, row.OutputSongCount
+	value.audioSeconds, value.audioVideoSeconds = row.AudioSeconds, row.AudioVideoSeconds
 	if first := row.FirstEvent.Milliseconds(); first > 0 {
 		value.firstEventMS, value.firstEvents, value.firstEvent = first, 1, single(first)
 	}
@@ -104,6 +124,17 @@ func (value *entry) combine(other *entry) {
 	value.firstEvent = mergeCounts(value.firstEvent, other.firstEvent)
 	value.lastTime = max(value.lastTime, other.lastTime)
 	value.searches += other.searches
+	value.inputAudioTokens += other.inputAudioTokens
+	value.inputMediaTokens += other.inputMediaTokens
+	value.cachedAudioTokens += other.cachedAudioTokens
+	value.cachedMediaTokens += other.cachedMediaTokens
+	value.outputImageTokens += other.outputImageTokens
+	value.outputVideoTokens += other.outputVideoTokens
+	value.outputAudioTokens += other.outputAudioTokens
+	value.outputImageCount += other.outputImageCount
+	value.outputSongCount += other.outputSongCount
+	value.audioSeconds += other.audioSeconds
+	value.audioVideoSeconds += other.audioVideoSeconds
 }
 
 func statusText(code int) string {
@@ -375,7 +406,10 @@ func (store *Store) scan(ctx context.Context, part segment, filters api.UsageFil
 		rows, err := store.db.QueryContext(ctx, `SELECT start, model, account, channel, protocol, api_key, state, status, requests,
  input_tokens, cached_tokens, reasoning_tokens, reply_tokens, total_tokens,
  long_input_tokens, long_cached_tokens, long_output_tokens, duration_ms, first_event_ms, first_events, queue_ms,
- duration_hist, first_event_hist, last_time, searches FROM `+table+` WHERE `+column+` >= ? AND `+column+` < ?`+clause, args...)
+ duration_hist, first_event_hist, last_time, searches, breakdown,
+ input_audio_tokens, input_media_tokens, cached_audio_tokens, cached_media_tokens,
+ output_image_tokens, output_video_tokens, output_audio_tokens, output_image_count, output_song_count,
+ audio_seconds, audio_video_seconds FROM `+table+` WHERE `+column+` >= ? AND `+column+` < ?`+clause, args...)
 		if err != nil {
 			return err
 		}
@@ -386,7 +420,10 @@ func (store *Store) scan(ctx context.Context, part segment, filters api.UsageFil
 				&value.status, &value.requests, &value.inputTokens, &value.cachedTokens, &value.reasoningTokens, &value.replyTokens,
 				&value.totalTokens, &value.longInputTokens, &value.longCachedTokens, &value.longOutputTokens,
 				&value.durationMS, &value.firstEventMS, &value.firstEvents, &value.queueMS, &durations, &firstEvents,
-				&value.lastTime, &value.searches); err != nil {
+				&value.lastTime, &value.searches, &value.breakdown,
+				&value.inputAudioTokens, &value.inputMediaTokens, &value.cachedAudioTokens, &value.cachedMediaTokens,
+				&value.outputImageTokens, &value.outputVideoTokens, &value.outputAudioTokens, &value.outputImageCount, &value.outputSongCount,
+				&value.audioSeconds, &value.audioVideoSeconds); err != nil {
 				return errors.Join(err, rows.Close())
 			}
 			if durBuf, err = decodeCountsInto(durations, durBuf); err != nil {
@@ -401,7 +438,10 @@ func (store *Store) scan(ctx context.Context, part segment, filters api.UsageFil
 		return errors.Join(rows.Err(), rows.Close())
 	}
 	rows, err := store.db.QueryContext(ctx, `SELECT time, model, account, channel, protocol, api_key, state, status,
- duration_ms, first_event_ms, queue_ms, input_tokens, reasoning_tokens, reply_tokens, total_tokens, cached_tokens, search
+ duration_ms, first_event_ms, queue_ms, input_tokens, reasoning_tokens, reply_tokens, total_tokens, cached_tokens, search, breakdown,
+ input_audio_tokens, input_media_tokens, cached_audio_tokens, cached_media_tokens,
+ output_image_tokens, output_video_tokens, output_audio_tokens, output_image_count, output_song_count,
+ audio_seconds, audio_video_seconds
  FROM requests WHERE time >= ? AND time < ?`+clause, args...)
 	if err != nil {
 		return err
@@ -411,7 +451,10 @@ func (store *Store) scan(ctx context.Context, part segment, filters api.UsageFil
 	for rows.Next() {
 		if err := rows.Scan(&value.time, &value.model, &value.account, &value.channel, &value.protocol, &value.apiKey, &value.state,
 			&value.status, &value.durationMS, &value.firstEventMS, &value.queueMS, &value.inputTokens, &value.reasoningTokens, &value.replyTokens,
-			&value.totalTokens, &value.cachedTokens, &value.searches); err != nil {
+			&value.totalTokens, &value.cachedTokens, &value.searches, &value.breakdown,
+			&value.inputAudioTokens, &value.inputMediaTokens, &value.cachedAudioTokens, &value.cachedMediaTokens,
+			&value.outputImageTokens, &value.outputVideoTokens, &value.outputAudioTokens, &value.outputImageCount, &value.outputSongCount,
+			&value.audioSeconds, &value.audioVideoSeconds); err != nil {
 			return errors.Join(err, rows.Close())
 		}
 		value.markLong()
@@ -433,31 +476,49 @@ type cost struct {
 	buckets  []float64
 	keys     map[string]float64
 	unpriced map[string]bool
-	priced   map[string]bool
+	longCtx  map[string]bool
 }
 
-// add 按条目的长上下文分档累加估算费用，bucket 不小于 0 时同时累加到该分桶；汇总条目由 plan 保证不跨分桶与单价切换，与逐条请求计价相同
+// add 按条目的长上下文分档与模态或计数明细累加估算费用，bucket 不小于 0 时同时累加到该分桶；汇总条目由 plan 保证不跨分桶与单价切换，与逐条请求计价相同
 func (target *cost) add(value *entry, bucket int) {
 	output := value.reasoningTokens + value.replyTokens
-	isPriced, known := target.priced[value.model]
+	hasLong, known := target.longCtx[value.model]
 	if !known {
-		isPriced = pricing.Priced(value.model)
-		if target.priced == nil {
-			target.priced = map[string]bool{}
+		hasLong = pricing.HasLongContext(value.model)
+		if target.longCtx == nil {
+			target.longCtx = map[string]bool{}
 		}
-		target.priced[value.model] = isPriced
+		target.longCtx[value.model] = hasLong
 	}
+	at := time.UnixMilli(value.time)
 	var amount float64
-	if !isPriced {
-		if value.inputTokens+output > 0 {
-			target.unpriced[value.model] = true
+	var isUnpriced bool
+	if hasLong {
+		amount, isUnpriced = pricing.UsageCost(value.model, at, false, pricing.Usage{
+			Input: value.inputTokens - value.longInputTokens, Cached: value.cachedTokens - value.longCachedTokens,
+			Output: output - value.longOutputTokens, Breakdown: value.breakdown != 0,
+		})
+		if value.longInputTokens != 0 || value.longCachedTokens != 0 || value.longOutputTokens != 0 {
+			longAmount, longUnpriced := pricing.UsageCost(value.model, at, true, pricing.Usage{
+				Input: value.longInputTokens, Cached: value.longCachedTokens,
+				Output: value.longOutputTokens, Breakdown: value.breakdown != 0,
+			})
+			amount += longAmount
+			isUnpriced = isUnpriced || longUnpriced
 		}
 	} else {
-		at := time.UnixMilli(value.time)
-		amount = pricing.TierCost(value.model, at, false, value.inputTokens-value.longInputTokens, value.cachedTokens-value.longCachedTokens, output-value.longOutputTokens)
-		if value.longInputTokens != 0 || value.longCachedTokens != 0 || value.longOutputTokens != 0 {
-			amount += pricing.TierCost(value.model, at, true, value.longInputTokens, value.longCachedTokens, value.longOutputTokens)
-		}
+		amount, isUnpriced = pricing.UsageCost(value.model, at, false, pricing.Usage{
+			Input: value.inputTokens, Cached: value.cachedTokens,
+			InputAudio: value.inputAudioTokens, CachedAudio: value.cachedAudioTokens,
+			InputMedia: value.inputMediaTokens, CachedMedia: value.cachedMediaTokens,
+			Output: output, OutputImage: value.outputImageTokens, OutputVideo: value.outputVideoTokens, OutputAudio: value.outputAudioTokens,
+			OutputImageCount: value.outputImageCount, OutputSongCount: value.outputSongCount,
+			AudioSeconds: value.audioSeconds, AudioVideoSeconds: value.audioVideoSeconds,
+			Breakdown: value.breakdown != 0,
+		})
+	}
+	if isUnpriced {
+		target.unpriced[value.model] = true
 	}
 	target.total += amount
 	if target.keys != nil {
@@ -498,7 +559,7 @@ func (store *Store) Usage(ctx context.Context, query api.UsageQuery) (api.UsageR
 	byAPIKey := groups["api_key"]
 	byState := groups["state"]
 	byStatus := groups["status"]
-	current := cost{buckets: make([]float64, len(starts)), keys: map[string]float64{}, unpriced: map[string]bool{}, priced: map[string]bool{}}
+	current := cost{buckets: make([]float64, len(starts)), keys: map[string]float64{}, unpriced: map[string]bool{}, longCtx: map[string]bool{}}
 	lastBucketTime := int64(-1)
 	lastBucketIdx := -1
 	visit := func(value *entry) {
@@ -666,6 +727,14 @@ func finalAttemptRecorded(account, state, rowErr string, firstEventMS int64, att
 	return last.Account == account && !last.Superseded && last.Error == rowErr
 }
 
+// upstreamCallModel 返回上游调用记录自身的成员模型，旧行没有该字段时回退为请求行模型
+func upstreamCallModel(call api.UpstreamCall, rowModel string) string {
+	if model := strings.TrimSpace(call.Model); model != "" {
+		return model
+	}
+	return rowModel
+}
+
 // deriveUpstreamCalls 在 upstream_calls 为空时由 attempts（排除冷却跳过项）与最终归属账户推导实际发往上游的生成调用
 func deriveUpstreamCalls(account, channel, state, rowErr string, status int, firstEventMS int64, attempts []api.RequestAttempt) []api.UpstreamCall {
 	calls := make([]api.UpstreamCall, 0, len(attempts)+1)
@@ -673,7 +742,7 @@ func deriveUpstreamCalls(account, channel, state, rowErr string, status int, fir
 		if attempt.Account == "" || strings.Contains(attempt.Error, "账户已进入冷却") {
 			continue
 		}
-		call := api.UpstreamCall{Account: attempt.Account, Channel: attempt.Channel}
+		call := api.UpstreamCall{Account: attempt.Account, Model: attempt.Model, Channel: attempt.Channel}
 		if attempt.Superseded {
 			call.State = "cancelled"
 		} else {
@@ -820,10 +889,11 @@ func (store *Store) usagePairAttempts(ctx context.Context, query api.UsageQuery)
 				if call.Account == "" || !match(accountFilter, call.Account) || !match(channelFilter, call.Channel) {
 					continue
 				}
-				if call.Account == account && call.Channel == channel {
+				callModel := upstreamCallModel(call, model)
+				if call.Account == account && call.Channel == channel && callModel == model {
 					hasFinalAccount = true
 				}
-				total := pairFor(call.Account, model)
+				total := pairFor(call.Account, callModel)
 				total.requests++
 				switch call.State {
 				case "failed":

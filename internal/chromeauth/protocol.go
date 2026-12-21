@@ -117,15 +117,27 @@ type chromeIdentity struct {
 	acceptLanguage string
 }
 
-// readChromeIdentity 读取 Last Version 主版本与 profile 语言，构造对应 Chrome 的 UA 与 Accept-Language
-func readChromeIdentity(chromeRoot string, profile string) (chromeIdentity, error) {
+func readChromeMajor(chromeRoot string) (string, error) {
 	version, err := os.ReadFile(filepath.Join(chromeRoot, "Last Version"))
 	if err != nil {
-		return chromeIdentity{}, fmt.Errorf("读取 Chrome 版本: %w", err)
+		return "", fmt.Errorf("读取 Chrome 版本: %w", err)
 	}
 	major, _, _ := strings.Cut(strings.TrimSpace(string(version)), ".")
+	return major, nil
+}
+
+func chromeUserAgent(major string) string {
+	return "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/" + major + ".0.0.0 Safari/537.36"
+}
+
+// readChromeIdentity 读取 Last Version 主版本与 profile 语言，构造对应 Chrome 的 UA 与 Accept-Language
+func readChromeIdentity(chromeRoot string, profile string) (chromeIdentity, error) {
+	major, err := readChromeMajor(chromeRoot)
+	if err != nil {
+		return chromeIdentity{}, err
+	}
 	return chromeIdentity{
-		userAgent:      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/" + major + ".0.0.0 Safari/537.36",
+		userAgent:      chromeUserAgent(major),
 		acceptLanguage: acceptLanguageHeader(profileLanguages(chromeRoot, profile)),
 	}, nil
 }

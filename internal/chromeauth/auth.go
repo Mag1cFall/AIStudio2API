@@ -16,14 +16,81 @@ import (
 
 const maxCookieAge = 400 * 24 * time.Hour
 
+// MaxImportConcurrency 是同一出口上并发导入 Chrome 账号与校验的请求数上限
+const MaxImportConcurrency = 8
+
+type tokenRecord struct {
+	encryptedToken []byte
+	bindingKey     []byte
+}
+
 // Account 描述本机 Chrome 中可发现的 Google 账号
 type Account struct {
-	ID          string `json:"id"`
-	GaiaID      string `json:"-"`
-	Profile     string `json:"profile"`
-	DisplayName string `json:"display_name"`
-	Email       string `json:"email"`
-	Importable  bool   `json:"importable"`
+	ID             string `json:"id"`
+	GaiaID         string `json:"-"`
+	Profile        string `json:"profile"`
+	DisplayName    string `json:"display_name"`
+	Email          string `json:"email"`
+	Importable     bool   `json:"importable"`
+	token          tokenRecord
+	hasToken       bool
+	acceptLanguage string
+}
+
+// Session 在单次批量 Chrome 导入内复用账号发现结果、Chrome 主版本与 App-Bound 主密钥
+type Session struct {
+	root        string
+	accounts    []Account
+	chromeMajor func() (string, error)
+	masterKey   func() ([]byte, error)
+}
+
+// OpenSession 发现 chromeRoot 中的账号并返回可并发复用的导入会话
+func OpenSession(chromeRoot string) (*Session, error) {
+	if err := ensurePlatformImport(); err != nil {
+		return nil, err
+	}
+	root, err := ChromeRoot(chromeRoot)
+	if err != nil {
+		return nil, err
+	}
+	accounts, err := Discover(root)
+	if err != nil {
+		return nil, err
+	}
+	return &Session{
+		root:        root,
+		accounts:    accounts,
+		chromeMajor: sync.OnceValues(func() (string, error) { return readChromeMajor(root) }),
+		masterKey:   sync.OnceValues(func() ([]byte, error) { return retrieveV20Key(root) }),
+	}, nil
+}
+
+// Accounts 返回发现的本机 Chrome 账号列表
+func (s *Session) Accounts() []Account {
+	return s.accounts
+}
+
+// SelectAccounts 按 Profiles、Emails 与 AccountIDs 的并集选出待导入账号并按邮箱去重
+func (s *Session) SelectAccounts(options ImportOptions) ([]Account, error) {
+	return selectAccounts(s.accounts, options.Profiles, options.Emails, options.AccountIDs)
+}
+
+// ImportAccount 复用会话缓存的主密钥、Chrome 主版本与已发现的 token_service 记录导入单个账号
+func (s *Session) ImportAccount(ctx context.Context, proxy string, account Account) (ImportResult, error) {
+	proxyURL := strings.TrimSpace(proxy)
+	if err := config.ValidateProxy(proxyURL); err != nil {
+		return ImportResult{}, err
+	}
+	major, err := s.chromeMajor()
+	if err != nil {
+		return ImportResult{}, err
+	}
+	masterKey, err := s.masterKey()
+	if err != nil {
+		return ImportResult{}, err
+	}
+	return importAccount(ctx, s.root, proxyURL, account, masterKey, major)
 }
 
 // ImportOptions 保存 Chrome 批量导入参数，ChromeRoot 为空时使用稳定版默认目录
@@ -53,7 +120,7 @@ type ProfileTierResult struct {
 	Error       string
 }
 
-// CheckProfileTiers 复用一次主密钥读取与官网公共头，并发（最多 4 路）检测所选 Chrome 账号的 AI Studio 权益
+// CheckProfileTiers 复用一次主密钥读取与官网公共头，并发（最多 MaxImportConcurrency 路）检测所选 Chrome 账号的 AI Studio 权益
 // onResult 由内部互斥锁串行回调，ctx 取消后不再触发回调
 func CheckProfileTiers(ctx context.Context, options ImportOptions, onResult func(ProfileTierResult)) error {
 	if err := ensurePlatformImport(); err != nil {
@@ -63,15 +130,19 @@ func CheckProfileTiers(ctx context.Context, options ImportOptions, onResult func
 	if err := config.ValidateProxy(proxyURL); err != nil {
 		return err
 	}
-	accounts, err := Discover(options.ChromeRoot)
+	session, err := OpenSession(options.ChromeRoot)
 	if err != nil {
 		return err
 	}
-	selected, err := selectAccounts(accounts, options.Profiles, options.Emails, options.AccountIDs)
+	selected, err := session.SelectAccounts(options)
 	if err != nil {
 		return err
 	}
-	masterKey, err := retrieveV20Key(options.ChromeRoot)
+	masterKey, err := session.masterKey()
+	if err != nil {
+		return err
+	}
+	major, err := session.chromeMajor()
 	if err != nil {
 		return err
 	}
@@ -84,8 +155,7 @@ func CheckProfileTiers(ctx context.Context, options ImportOptions, onResult func
 	if err != nil {
 		return err
 	}
-	const maxConcurrency = 4
-	sem := make(chan struct{}, maxConcurrency)
+	sem := make(chan struct{}, MaxImportConcurrency)
 	var emitMu sync.Mutex
 	var group sync.WaitGroup
 	for _, account := range selected {
@@ -101,7 +171,7 @@ func CheckProfileTiers(ctx context.Context, options ImportOptions, onResult func
 				return
 			}
 			item := ProfileTierResult{ID: account.ID}
-			imported, err := importAccount(ctx, options.ChromeRoot, proxyURL, account, masterKey)
+			imported, err := importAccount(ctx, session.root, proxyURL, account, masterKey, major)
 			if err != nil {
 				if ctx.Err() != nil {
 					return
@@ -128,38 +198,6 @@ func CheckProfileTiers(ctx context.Context, options ImportOptions, onResult func
 	}
 	group.Wait()
 	return ctx.Err()
-}
-
-// Import 用本机 Chrome 的 OAuth 续签材料生成 Playwright storage state
-func Import(ctx context.Context, options ImportOptions) ([]ImportResult, error) {
-	if err := ensurePlatformImport(); err != nil {
-		return nil, err
-	}
-	proxyURL := strings.TrimSpace(options.Proxy)
-	if err := config.ValidateProxy(proxyURL); err != nil {
-		return nil, err
-	}
-	accounts, err := Discover(options.ChromeRoot)
-	if err != nil {
-		return nil, err
-	}
-	selected, err := selectAccounts(accounts, options.Profiles, options.Emails, options.AccountIDs)
-	if err != nil {
-		return nil, err
-	}
-	masterKey, err := retrieveV20Key(options.ChromeRoot)
-	if err != nil {
-		return nil, err
-	}
-	results := make([]ImportResult, 0, len(selected))
-	for _, account := range selected {
-		result, err := importAccount(ctx, options.ChromeRoot, proxyURL, account, masterKey)
-		if err != nil {
-			return nil, fmt.Errorf("导入 %s: %w", account.Profile, err)
-		}
-		results = append(results, result)
-	}
-	return results, nil
 }
 
 // Refresh 以来源 Chrome profile 身份用保存的 OAuth 续签材料重新签发 Google Cookie，并返回 google.com 的 DBSC 会话登记
@@ -200,18 +238,43 @@ func sourceIdentity(source aistudio.AuthSource, proxy string) (chromeIdentity, s
 	return identity, proxyURL, err
 }
 
-func importAccount(ctx context.Context, chromeRoot string, proxy string, account Account, masterKey []byte) (ImportResult, error) {
-	gaiaID, encryptedToken, wrappedKey, err := readTokenService(chromeRoot, account.Profile, account.GaiaID)
-	if err != nil {
-		return ImportResult{}, err
+func importAccount(ctx context.Context, chromeRoot string, proxy string, account Account, masterKey []byte, chromeMajor string) (ImportResult, error) {
+	var (
+		gaiaID         string
+		encryptedToken []byte
+		wrappedKey     []byte
+		err            error
+	)
+	if account.hasToken {
+		if len(account.token.encryptedToken) == 0 {
+			return ImportResult{}, fmt.Errorf("%s 的 token_service 缺少认证材料", account.Profile)
+		}
+		gaiaID, encryptedToken, wrappedKey = account.GaiaID, account.token.encryptedToken, account.token.bindingKey
+	} else {
+		gaiaID, encryptedToken, wrappedKey, err = readTokenService(chromeRoot, account.Profile, account.GaiaID)
+		if err != nil {
+			return ImportResult{}, err
+		}
 	}
 	token, err := decryptV20Token(masterKey, encryptedToken)
 	if err != nil {
 		return ImportResult{}, err
 	}
-	identity, err := readChromeIdentity(chromeRoot, account.Profile)
-	if err != nil {
-		return ImportResult{}, err
+	var identity chromeIdentity
+	if chromeMajor != "" {
+		acceptLanguage := account.acceptLanguage
+		if acceptLanguage == "" {
+			acceptLanguage = acceptLanguageHeader(profileLanguages(chromeRoot, account.Profile))
+		}
+		identity = chromeIdentity{
+			userAgent:      chromeUserAgent(chromeMajor),
+			acceptLanguage: acceptLanguage,
+		}
+	} else {
+		identity, err = readChromeIdentity(chromeRoot, account.Profile)
+		if err != nil {
+			return ImportResult{}, err
+		}
 	}
 	cookies, bound, err := fetchGoogleCookies(ctx, identity, gaiaID, token, wrappedKey, proxy)
 	if err != nil {

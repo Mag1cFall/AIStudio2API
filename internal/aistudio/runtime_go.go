@@ -32,15 +32,14 @@ import (
 	"github.com/Mag1cFall/AIStudio2API/internal/waa/rhythm"
 )
 
-// WAA 与页面 RPC 常量；waaLifetime 为单次 VM 生命周期，firefoxInnerHeightDiff 为 Firefox 159 窗口边框高度差（CSS 像素）
+// WAA 与页面 RPC 常量；waaLifetime 为单次 VM 生命周期
 const (
-	waaCreateURL           = "https://waa-pa.clients6.google.com/$rpc/google.internal.waa.v1.Waa/Create"
-	waaRequestKey          = "lmnUSbltwc5ULv48iKLX"
-	waaAPIKey              = "AIzaSyBGb5fGAyC-pRcRU6MUHb__b_vKha71HRE"
-	waaLifetime            = 12 * time.Hour
-	makerSuiteRPCURL       = "https://alkalimakersuite-pa.clients6.google.com/$rpc/google.internal.alkali.applications.makersuite.v1.MakerSuiteService/"
-	loggingContextURL      = makerSuiteRPCURL + "GetLoggingContext"
-	firefoxInnerHeightDiff = 85
+	waaCreateURL      = "https://waa-pa.clients6.google.com/$rpc/google.internal.waa.v1.Waa/Create"
+	waaRequestKey     = "lmnUSbltwc5ULv48iKLX"
+	waaAPIKey         = "AIzaSyBGb5fGAyC-pRcRU6MUHb__b_vKha71HRE"
+	waaLifetime       = 12 * time.Hour
+	makerSuiteRPCURL  = "https://alkalimakersuite-pa.clients6.google.com/$rpc/google.internal.alkali.applications.makersuite.v1.MakerSuiteService/"
+	loggingContextURL = makerSuiteRPCURL + "GetLoggingContext"
 )
 
 // workerRuntime 是 Camoufox 页面与 SpiderMonkey VM 两种 WAA 后端共同提供的 Worker 能力
@@ -895,16 +894,6 @@ func profileFromFingerprint(config map[string]any) (waa.Profile, string, string)
 	if _, ok := profile.Navigator["languages"]; !ok {
 		if language, _ := config["navigator.language"].(string); language != "" {
 			profile.Navigator["languages"] = camoufoxnative.LocaleLanguages(language)
-		}
-	}
-	if _, ok := profile.Window["innerWidth"]; !ok {
-		if width, ok := numberValue(profile.Window["outerWidth"]); ok {
-			profile.Window["innerWidth"] = width
-		}
-	}
-	if _, ok := profile.Window["innerHeight"]; !ok {
-		if height, ok := numberValue(profile.Window["outerHeight"]); ok {
-			profile.Window["innerHeight"] = height - firefoxInnerHeightDiff
 		}
 	}
 	// 由窗口位置与内外窗差值推导内容区原点 mozInnerScreenX/Y，保证浮动窗与带书签栏窗口的几何及 PointerEvent 屏幕坐标自洽

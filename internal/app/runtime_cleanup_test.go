@@ -16,8 +16,8 @@ func TestCleanupLegacyRuntimeArtifacts(t *testing.T) {
 	runtimeDir := filepath.Join(root, "runtime")
 	authRoot := filepath.Join(root, "auth")
 
-	// 旧版遗留目录（cloakbrowser、webview、geoip）应删除，活跃目录（camoufox）应保留
-	for _, legacy := range []string{"cloakbrowser", "webview", "geoip"} {
+	// 旧版遗留目录（webview）应删除，活跃目录（camoufox）应保留
+	for _, legacy := range []string{"webview"} {
 		dir := filepath.Join(runtimeDir, legacy)
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			t.Fatal(err)
@@ -33,8 +33,15 @@ func TestCleanupLegacyRuntimeArtifacts(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(keepDir, "marker"), []byte("ok"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	// 跨版本复用的完整 Windows 字体目录 fonts-win-v1 必须在启动清理中保留，供升级后的用户直接沿用
+	// 跨版本复用的完整 Windows 字体目录 fonts-win-v1 与自定义版本目录 camoufox-versions 必须在启动清理中保留
 	keepFontsDir := filepath.Join(runtimeDir, "camoufox-win-fonts", "fonts-win-v1")
+	keepCustomVerDir := filepath.Join(runtimeDir, "camoufox-versions", "159.0-beta.44-stealth.1")
+	if err := os.MkdirAll(keepCustomVerDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(keepCustomVerDir, "marker"), []byte("ok"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.MkdirAll(keepFontsDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -98,13 +105,13 @@ func TestCleanupLegacyRuntimeArtifacts(t *testing.T) {
 	if err != nil {
 		t.Fatalf("cleanupLegacyRuntimeArtifacts failed: %v", err)
 	}
-	if result.LegacyDirs != 3 || result.Interpreters != 1 || result.Leases != 2 {
-		t.Fatalf("unexpected cleanup result: %+v, want LegacyDirs=3 Interpreters=1 Leases=2", result)
+	if result.LegacyDirs != 1 || result.Interpreters != 1 || result.Leases != 2 {
+		t.Fatalf("unexpected cleanup result: %+v, want LegacyDirs=1 Interpreters=1 Leases=2", result)
 	}
-	if result.FreedBytes < 3*1024+512 {
-		t.Fatalf("unexpected FreedBytes=%d, want >= %d", result.FreedBytes, 3*1024+512)
+	if result.FreedBytes < 1024+512 {
+		t.Fatalf("unexpected FreedBytes=%d, want >= %d", result.FreedBytes, 1024+512)
 	}
-	for _, legacy := range []string{"cloakbrowser", "webview", "geoip"} {
+	for _, legacy := range []string{"webview"} {
 		if _, err := os.Stat(filepath.Join(runtimeDir, legacy)); !os.IsNotExist(err) {
 			t.Fatalf("expected legacy dir %s removed", legacy)
 		}
@@ -117,6 +124,9 @@ func TestCleanupLegacyRuntimeArtifacts(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(keepDir, "marker")); err != nil {
 		t.Fatalf("expected active runtime/camoufox preserved: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(keepCustomVerDir, "marker")); err != nil {
+		t.Fatalf("expected active runtime/camoufox-versions preserved: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(interpDir, "interp-4.js")); err != nil {
 		t.Fatalf("expected recent interpreter within 24h preserved: %v", err)

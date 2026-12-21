@@ -636,7 +636,7 @@ HTTP 非 200 响应解码为协议错误，保留 HTTP 状态、google.rpc code�
 - 上游 RPC 指应用与云项目 RPC、`StreamRunAgentTask`、`CodeAssistantOffline` 与任务流。非 200 响应与流尾状态按“错误正文与状态码”解码与换算，冷却 scope 为 `-build` 模型 ID；首个语义事件之后的错误以流内 error 结束
 - `StreamRunAgentTask` 或 `CodeAssistantOffline` 返回 404 时，先按“对话与应用”重新打开或新建应用
 - 伴随请求失败只记录日志，本轮回复照常返回
-- 步骤失败指步骤 field 6 非空、状态不是 `3` 且本轮还没有输出函数调用：默认返回 HTTP 502，消息为 “生成步骤失败: <上游消息>”，按 5xx 处理；`agency` 流中出现先发通用失败帧、后续帧（`step[11]=null`）带 `detail[5]=="ACCOUNT_VERIFICATION_REQUIRED"` 与验证链接时，合并两帧并映射为 HTTP 403 / google.rpc code 7（`Metadata["link"]` 保留验证页地址），按账户需要验证处理而不报 502
+- 步骤失败指步骤 field 6 非空、状态不是 `3` 且本轮还没有输出函数调用：输入被策略拦截（消息以 `The prompt could not be submitted` 开头）时与 Playground 一致返回输入拒绝（`PromptFeedbackError`，原因 `prohibited_content`），不换号重试，Gemini 入口返回 200 与 `promptFeedback`，其余协议返回 400 `invalid_prompt`；其余默认返回 HTTP 502，消息为 “生成步骤失败: <上游消息>”，按 5xx 处理；`agency` 流中出现先发通用失败帧、后续帧（`step[11]=null`）带 `detail[5]=="ACCOUNT_VERIFICATION_REQUIRED"` 与验证链接时，合并两帧并映射为 HTTP 403 / google.rpc code 7（`Metadata["link"]` 保留验证页地址），按账户需要验证处理而不报 502
 - 步骤失败带额度标记或额度提示文案时为 HTTP 429：通用额度与无每用户标记的额度提示按短期限额冷却，每用户额度或套餐上限提示按无恢复时间的套餐限额递增冷却
 
 ## 8. 实现位置

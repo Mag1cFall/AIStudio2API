@@ -437,6 +437,20 @@ func (s *server) streamInteractionEvents(w http.ResponseWriter, r *http.Request,
 		}
 		return writeSSE(w, kind, officialOrder("interactions", value))
 	}
+	if !events.hasFirst && AccessLogModelGroup(r.Context()) != "" {
+		var waitErr error
+		events, waitErr = waitFirstModelEvent(r.Context(), events)
+		if waitErr != nil {
+			SetAccessLogError(r.Context(), waitErr)
+			if shouldWriteRequestError(r, waitErr) {
+				_ = send("error", interactionErrorEvent(waitErr, ""))
+			}
+			return waitErr
+		}
+	}
+	if events.hasFirst {
+		generate.Model = responseModel(r.Context(), generate.Model, events.first.ProviderModel)
+	}
 	if err := send("interaction.created", map[string]any{"interaction": interactionObject(generate, request.PreviousID, created, "in_progress", nil)}); err != nil {
 		return nil
 	}
@@ -598,6 +612,7 @@ func (s *server) streamInteractionEvents(w http.ResponseWriter, r *http.Request,
 		return nil
 	}
 	result.usage = request.cache.usage(result.usage)
+	generate.Model = responseModel(r.Context(), generate.Model, result.providerModel)
 	completed := interactionObject(generate, request.PreviousID, created, interactionStatus(result), &result)
 	if request.Store == nil || *request.Store {
 		s.storeInteraction(request, previous, current, result, completed)

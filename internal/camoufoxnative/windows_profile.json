@@ -90,24 +90,6 @@
     "Yu Gothic UI Semibold",
     "Yu Gothic UI Semilight"
   ],
-  "legacy_localized_fonts": [
-    "宋体",
-    "新宋体",
-    "微软雅黑",
-    "微软雅黑 Light",
-    "微軟正黑體",
-    "微軟正黑體 Light",
-    "細明體-ExtB",
-    "新細明體-ExtB",
-    "細明體_HKSCS-ExtB",
-    "游ゴシック",
-    "游ゴシック Light",
-    "游ゴシック Medium",
-    "ＭＳ ゴシック",
-    "ＭＳ Ｐゴシック",
-    "맑은 고딕",
-    "맑은 고딕 Semilight"
-  ],
   "optional_font_packs": [
     {
       "name": "win11",

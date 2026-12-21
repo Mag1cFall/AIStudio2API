@@ -408,7 +408,7 @@ export type UpstreamChannel = 'playground' | 'build' | 'assistant'
 export interface Cooldown {
   account_id: string
   account_label: string
-  channel: UpstreamChannel
+  channel: UpstreamChannel | 'search'
   model_id: string
   scope: string
   until: string
@@ -440,6 +440,44 @@ export interface FirstEventLatency {
 }
 
 // PathListing 是路径选择器当前位置的内容，path 为空表示文件系统根列表
+// CamoufoxInstallation 是本机识别到的一个 Camoufox
+export interface CamoufoxInstallation {
+  path: string
+  dir: string
+  version: string
+  source: string
+  builtin: boolean
+  same_major: boolean
+  firefox_major: number
+  warning?: string
+  unavailable_features?: string[]
+}
+
+// CamoufoxLocalReport 对应 GET /api/camoufox/local
+export interface CamoufoxLocalReport {
+  builtin_version: string
+  firefox_major: number
+  installations: CamoufoxInstallation[]
+}
+
+// CamoufoxRelease 是可下载的一个 Camoufox 版本标签
+export interface CamoufoxRelease {
+  tag: string
+  version: string
+  builtin: boolean
+  same_major: boolean
+  firefox_major: number
+  has_asset: boolean
+  installed: boolean
+}
+
+// CamoufoxVersionReport 对应 GET /api/camoufox/versions
+export interface CamoufoxVersionReport {
+  builtin_version: string
+  firefox_major: number
+  versions: CamoufoxRelease[]
+}
+
 export interface PathListing {
   path: string
   parent: string
@@ -507,12 +545,21 @@ export interface ServiceConfig {
   account_order: string
   upstream_channels: UpstreamChannel[]
   model_mapping: string
+  model_groups: string
   model_channels: string
   model_accounts: string
   api_key_accounts: string
   waa_backend: 'camoufox' | 'spidermonkey'
   camoufox_headed: boolean
   camoufox_browser_mode: 'isolated' | 'shared'
+  // camoufox_path 与 camoufox_version 都为空时使用内置版本，填了路径以路径为准
+  camoufox_path: string
+  camoufox_version: string
+  camoufox_builtin_version: string
+  camoufox_firefox_major: number
+  camoufox_active_version: string
+  camoufox_version_warning: string
+  camoufox_unavailable_features?: string[]
   camoufox_display_available: boolean
   media_output: 'inline' | 'url'
   media_base_url: string
@@ -591,6 +638,76 @@ export interface UsagePair extends UsageStats {
   model: string
 }
 
+export interface QuotaDailyModel {
+  qday: string
+  model: string
+  ok: number
+  reqs: number
+  zero_tok_ok: number
+  in_tokens: number
+  uncached_tokens: number
+  cached_tokens: number
+  out_tokens: number
+  accts_used: number
+  tpd_accts: number
+  rpd_accts: number
+  tpd_med_in: number
+  tpd_min_in: number
+  tpd_max_in: number
+  tpd_med_ok: number
+  tpd_min_ok: number
+  tpd_max_ok: number
+  vs_base_pct?: number
+  status_flag: string
+}
+
+export interface QuotaModelSummary {
+  id: string
+  active_days: number
+  tpd_days: number
+  total_ok: number
+  total_in_tokens: number
+  avg_day_ok: number
+  avg_day_in_tokens: number
+  baseline_tpd_in: number
+  baseline_ok_med: number
+  observed_rpd_limit: number
+  latest_tpd_in: number
+  latest_tpd_qday: string
+  latest_tpd_accts: number
+  latest_tpd_med_ok: number
+  latest_tpd_min_ok: number
+  latest_tpd_max_ok: number
+  delta_pct?: number
+  verdict: string
+  recent_hour_ok: number
+  recent_hour_in: number
+  today: QuotaDailyModel
+}
+
+export interface QuotaAccountUsage {
+  account: string
+  model: string
+  requests: number
+  input_tokens: number
+  cached_tokens: number
+  output_tokens: number
+  tpd_hits: number
+  rpd_hits: number
+  // rpd_limit 是该账户历史与当日观测到的每日次数上限，0 表示未观测到
+  rpd_limit: number
+  // observed_tpd_in 是该账户观测到的每日输入 Token 上限
+  observed_tpd_in?: number
+}
+
+export interface QuotaReport {
+  today_qday: string
+  quota_start: string
+  next_reset: string
+  models: QuotaModelSummary[]
+  accounts: QuotaAccountUsage[]
+}
+
 interface UsageSeries {
   key: string
   other?: boolean
@@ -620,6 +737,7 @@ export interface UsageReport {
 
 interface RequestAttempt {
   account: string
+  model?: string
   channel: string
   error: string
   duration_ms: number
@@ -639,6 +757,8 @@ export interface UsageRecord {
   protocol: string
   path: string
   model: string
+  // model_group 是请求所用的模型组名，model 为实际回答的成员
+  model_group?: string
   account: string
   channel: string
   api_key: string

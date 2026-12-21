@@ -2565,6 +2565,20 @@ func (s *server) streamResponses(w http.ResponseWriter, r *http.Request, request
 	if err != nil {
 		return
 	}
+	if !events.hasFirst && AccessLogModelGroup(r.Context()) != "" {
+		var waitErr error
+		events, waitErr = waitFirstModelEvent(r.Context(), events)
+		if waitErr != nil {
+			if shouldWriteRequestError(r, waitErr) {
+				writer := newResponsesWriter(stream, id, created, request)
+				_ = writer.failed(waitErr)
+			}
+			return
+		}
+	}
+	if events.hasFirst {
+		request.Model = responseModel(r.Context(), request.Model, events.first.ProviderModel)
+	}
 	writer := newResponsesWriter(stream, id, created, request)
 	writer.output.ctx = r.Context()
 	if err := writer.emit("response.created", map[string]any{"response": responseShell(id, created, "in_progress", request)}); err != nil {
@@ -3004,6 +3018,7 @@ func (writer *responsesStreamWriter) response(result generationResult) map[strin
 		incompleteReason = "content_filter"
 	}
 	response := responseShell(writer.id, writer.created, status, writer.request)
+	response["model"] = responseModel(writer.output.ctx, writer.request.Model, result.providerModel)
 	response["service_tier"] = openAIResponseServiceTier(result.usage)
 	if status == "completed" {
 		response["completed_at"] = time.Now().Unix()

@@ -54,21 +54,6 @@ const firefoxTaskbar = 48
 // firefoxGPUVendors 是 Firefox 硬件报告中 Windows 硬件显卡厂商占比，剔除 Microsoft Basic Render Driver 软件渲染器
 var firefoxGPUVendors = map[string]float64{"Intel": 0.6381, "AMD": 0.1422, "NVIDIA": 0.1308}
 
-// windowsMediaDeviceCounts 是综合 BrowserForge 桌面数据与台式机/笔记本配比标定的麦克风、摄像头、扬声器个数组合占比
-var windowsMediaDeviceCounts = []weighted[[3]int]{
-	{[3]int{1, 1, 1}, 0.36},
-	{[3]int{1, 1, 2}, 0.21},
-	{[3]int{2, 1, 2}, 0.07},
-	{[3]int{1, 1, 3}, 0.04},
-	{[3]int{1, 0, 1}, 0.11},
-	{[3]int{1, 0, 2}, 0.07},
-	{[3]int{2, 0, 2}, 0.03},
-	{[3]int{1, 0, 3}, 0.02},
-	{[3]int{0, 0, 1}, 0.06},
-	{[3]int{0, 0, 2}, 0.02},
-	{[3]int{0, 1, 1}, 0.01},
-}
-
 // laptopMediaDeviceCounts 是 Windows 笔记本常见麦克风、摄像头与扬声器个数组合占比（内建摄像头占比约 90%）
 var laptopMediaDeviceCounts = []weighted[[3]int]{
 	{[3]int{1, 1, 1}, 0.49},
@@ -350,11 +335,6 @@ func windowsWebGLForVendor(vendor string, allow func(renderer string) bool) map[
 		profiles = fallback
 	}
 	return maps.Clone(draw(profiles))
-}
-
-// windowsMediaDevices 按 windowsMediaDeviceCounts 抽取 Camoufox 媒体设备个数，Firefox 未授权时每类输入设备至多列出一个、不列出扬声器
-func windowsMediaDevices() map[string]any {
-	return mediaDevicesMap(draw(windowsMediaDeviceCounts))
 }
 
 func mediaDevicesMap(counts [3]int) map[string]any {

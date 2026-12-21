@@ -15,6 +15,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"unicode"
 
@@ -34,7 +35,10 @@ func ensurePlatformImport() error {
 	return nil
 }
 
+const discoverConcurrency = 8
+
 // Discover 只读列出本机 Chrome Google 账号，本机没有 Chrome 用户数据时为空
+// 按自然序排列 Profile，并发读取各 Profile 的 Preferences 与 Web Data 副本
 func Discover(chromeRoot string) ([]Account, error) {
 	data, err := os.ReadFile(filepath.Join(chromeRoot, "Local State"))
 	if errors.Is(err, fs.ErrNotExist) {
@@ -65,30 +69,52 @@ func Discover(chromeRoot string) ([]Account, error) {
 	sort.Slice(profiles, func(i int, j int) bool {
 		return naturalLess(profiles[i], profiles[j])
 	})
-	accounts := make([]Account, 0, len(profiles))
-	for _, profile := range profiles {
-		info := state.Profile.InfoCache[profile]
-		identities, err := profileIdentities(chromeRoot, profile)
-		if err != nil {
-			accounts = append(accounts, Account{
-				ID: profile, Profile: profile, DisplayName: info.Name, Email: info.UserName,
-			})
-			continue
-		}
-		records, recordsErr := readTokenServices(chromeRoot, profile)
-		seen := map[string]bool{}
-		for _, identity := range identities {
-			if identity.Gaia == "" || seen[identity.Gaia] {
-				continue
+	perProfile := make([][]Account, len(profiles))
+	workers := min(discoverConcurrency, len(profiles))
+	jobs := make(chan int, len(profiles))
+	for index := range profiles {
+		jobs <- index
+	}
+	close(jobs)
+	var group sync.WaitGroup
+	for range workers {
+		group.Go(func() {
+			for index := range jobs {
+				profile := profiles[index]
+				info := state.Profile.InfoCache[profile]
+				identities, acceptLanguage, err := profilePreferences(chromeRoot, profile)
+				if err != nil {
+					perProfile[index] = []Account{{
+						ID: profile, Profile: profile, DisplayName: info.Name, Email: info.UserName,
+					}}
+					continue
+				}
+				records, recordsErr := readTokenServices(chromeRoot, profile)
+				seen := map[string]bool{}
+				var items []Account
+				for _, identity := range identities {
+					if identity.Gaia == "" || seen[identity.Gaia] {
+						continue
+					}
+					seen[identity.Gaia] = true
+					record, found := records[identity.Gaia]
+					items = append(items, Account{
+						ID: profile + "/" + identity.Gaia, GaiaID: identity.Gaia,
+						Profile: profile, DisplayName: info.Name, Email: identity.Email,
+						Importable:     recordsErr == nil && found && strings.HasPrefix(string(record.encryptedToken), "v20"),
+						token:          record,
+						hasToken:       recordsErr == nil && found,
+						acceptLanguage: acceptLanguage,
+					})
+				}
+				perProfile[index] = items
 			}
-			seen[identity.Gaia] = true
-			record, found := records[identity.Gaia]
-			accounts = append(accounts, Account{
-				ID: profile + "/" + identity.Gaia, GaiaID: identity.Gaia,
-				Profile: profile, DisplayName: info.Name, Email: identity.Email,
-				Importable: recordsErr == nil && found && strings.HasPrefix(string(record.encryptedToken), "v20"),
-			})
-		}
+		})
+	}
+	group.Wait()
+	accounts := make([]Account, 0, len(profiles))
+	for _, items := range perProfile {
+		accounts = append(accounts, items...)
 	}
 	return accounts, nil
 }
@@ -98,18 +124,26 @@ type profileIdentity struct {
 	Email string `json:"email"`
 }
 
-func profileIdentities(chromeRoot string, profile string) ([]profileIdentity, error) {
+func profilePreferences(chromeRoot string, profile string) ([]profileIdentity, string, error) {
 	data, err := os.ReadFile(filepath.Join(chromeRoot, profile, "Preferences"))
 	if err != nil {
-		return nil, fmt.Errorf("读取 %s Preferences: %w", profile, err)
+		return nil, "", fmt.Errorf("读取 %s Preferences: %w", profile, err)
 	}
 	var preferences struct {
 		Accounts []profileIdentity `json:"account_info"`
+		Intl     struct {
+			AcceptLanguages   string `json:"accept_languages"`
+			SelectedLanguages string `json:"selected_languages"`
+		} `json:"intl"`
 	}
 	if err := json.Unmarshal(data, &preferences); err != nil {
-		return nil, fmt.Errorf("解析 %s Preferences: %w", profile, err)
+		return nil, "", fmt.Errorf("解析 %s Preferences: %w", profile, err)
 	}
-	return preferences.Accounts, nil
+	languages := preferences.Intl.AcceptLanguages
+	if strings.TrimSpace(languages) == "" {
+		languages = preferences.Intl.SelectedLanguages
+	}
+	return preferences.Accounts, acceptLanguageHeader(languages), nil
 }
 
 func copyFile(src string, dst string) error {
@@ -156,11 +190,6 @@ func openWebData(chromeRoot string, profile string) (database *sql.DB, closeData
 		database.Close()
 		os.RemoveAll(tempDir)
 	}, nil
-}
-
-type tokenRecord struct {
-	encryptedToken []byte
-	bindingKey     []byte
 }
 
 // readTokenServices 读取 Profile 中全部 Google 账号的 token_service 记录，键为 Gaia ID

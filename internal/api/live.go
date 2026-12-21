@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
@@ -167,17 +168,21 @@ func (s *server) serveBidi(w http.ResponseWriter, r *http.Request, mode aistudio
 		finishBidiSession(r, cancel, connection, nil, false, readerDone, nil)
 		return
 	}
-	session := wrapLiveRelay(service, request, opened, nil)
-	writerDone := make(chan struct{})
+	session := wrapLiveRelay(ctx, service, request, opened, nil, request.ContextWindow != nil)
+	meter := newLiveMeter(time.Now())
+	writerDone := make(chan bool, 1)
 	senderDone := make(chan struct{})
-	go s.writeBidiEvents(
-		ctx, connection, r, opened.Model(), session.Events(), startedAt, writerDone,
-	)
+	go func() {
+		writerDone <- s.streamBidiEvents(
+			ctx, connection, r, opened.Model(), session.Events(), startedAt, meter,
+		)
+	}()
 	go sendBidiClientMessages(
-		ctx, cancel, session, inputModalities, len(request.Tools) > 0, clientMessages, senderDone,
+		ctx, cancel, session, inputModalities, len(request.Tools) > 0, clientMessages, meter, senderDone,
 	)
-	<-writerDone
-	finishBidiSession(r, cancel, connection, session.Close, false, readerDone, senderDone)
+	waitClose := <-writerDone
+	meter.apply(r.Context())
+	finishBidiSession(r, cancel, connection, session.Close, waitClose, readerDone, senderDone)
 }
 
 // finishBidiSession 取消会话上下文、关闭上游会话并回收读写协程，waitClose 为 true 时先等待对端回应关闭帧至多 1 秒再关闭连接
@@ -378,6 +383,105 @@ func closeBidiTooBig(connection *websocket.Conn) {
 	_ = connection.Close()
 }
 
+// liveMeter 累计单个 Live 会话的整秒音视频时长与上游用量
+type liveMeter struct {
+	mu           sync.Mutex
+	startedAt    time.Time
+	lastVideoSec int64
+	videoSecs    int64
+	total        *aistudio.Usage
+	turn         *aistudio.Usage
+}
+
+func newLiveMeter(startedAt time.Time) *liveMeter {
+	return &liveMeter{startedAt: startedAt, lastVideoSec: -1}
+}
+
+func (m *liveMeter) markVideo() {
+	if m == nil {
+		return
+	}
+	sec := max(int64(time.Since(m.startedAt)/time.Second), 0)
+	m.mu.Lock()
+	if sec > m.lastVideoSec {
+		m.lastVideoSec = sec
+		m.videoSecs++
+	}
+	m.mu.Unlock()
+}
+
+func (m *liveMeter) recordUsage(raw json.RawMessage) {
+	if m == nil {
+		return
+	}
+	usage, ok := aistudio.DecodeBidiUsage(raw)
+	if !ok {
+		return
+	}
+	m.mu.Lock()
+	m.turn = &usage
+	m.mu.Unlock()
+}
+
+func (m *liveMeter) endTurn() {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	if m.turn != nil {
+		m.total = accumulateLiveUsage(m.total, *m.turn)
+		m.turn = nil
+	}
+	m.mu.Unlock()
+}
+
+func (m *liveMeter) apply(ctx context.Context) {
+	if m == nil {
+		return
+	}
+	totalSecs := max(int64(time.Since(m.startedAt)/time.Second), 0)
+	m.mu.Lock()
+	if m.turn != nil {
+		m.total = accumulateLiveUsage(m.total, *m.turn)
+		m.turn = nil
+	}
+	videoSecs := min(m.videoSecs, totalSecs)
+	audioSecs := totalSecs - videoSecs
+	usage := m.total
+	m.mu.Unlock()
+	if usage != nil {
+		SetAccessLogGenerationResult(ctx, usage, 0)
+	}
+	SetAccessLogLiveDuration(ctx, audioSecs, videoSecs)
+}
+
+func accumulateLiveUsage(base *aistudio.Usage, add aistudio.Usage) *aistudio.Usage {
+	if base == nil {
+		copied := add
+		if add.Details != nil {
+			details := *add.Details
+			copied.Details = &details
+		}
+		return &copied
+	}
+	base.InputTokens += add.InputTokens
+	base.CachedTokens += add.CachedTokens
+	base.OutputTokens += add.OutputTokens
+	base.ReasoningTokens += add.ReasoningTokens
+	base.ToolTokens += add.ToolTokens
+	base.TotalTokens += add.TotalTokens
+	if add.Details != nil {
+		if base.Details == nil {
+			base.Details = &aistudio.UsageDetails{}
+		}
+		base.Details.PromptTokensDetails = addModalityTokens(base.Details.PromptTokensDetails, add.Details.PromptTokensDetails)
+		base.Details.CacheTokensDetails = addModalityTokens(base.Details.CacheTokensDetails, add.Details.CacheTokensDetails)
+		base.Details.CandidatesTokensDetails = addModalityTokens(base.Details.CandidatesTokensDetails, add.Details.CandidatesTokensDetails)
+		base.Details.ToolUsePromptTokensDetails = addModalityTokens(base.Details.ToolUsePromptTokensDetails, add.Details.ToolUsePromptTokensDetails)
+	}
+	return base
+}
+
 func sendBidiClientMessages(
 	ctx context.Context,
 	cancel context.CancelCauseFunc,
@@ -385,6 +489,7 @@ func sendBidiClientMessages(
 	inputModalities map[string]bool,
 	toolsEnabled bool,
 	messages <-chan bidiClientMessage,
+	meter *liveMeter,
 	done chan<- struct{},
 ) {
 	defer close(done)
@@ -428,7 +533,9 @@ func sendBidiClientMessages(
 					message.MIMEType = "image/jpeg"
 				}
 				if err == nil {
-					err = session.SendMedia(ctx, message.MIMEType, message.Data)
+					if err = session.SendMedia(ctx, message.MIMEType, message.Data); err == nil {
+						meter.markVideo()
+					}
 				}
 			case "media_end":
 				if !inputModalities["audio"] && !inputModalities["image"] {
@@ -498,11 +605,25 @@ func (s *server) writeBidiEvents(
 	model string,
 	events <-chan aistudio.BidiEvent,
 	startedAt time.Time,
+	meter *liveMeter,
 	done chan<- struct{},
 ) {
 	defer close(done)
+	s.streamBidiEvents(ctx, connection, r, model, events, startedAt, meter)
+}
+
+// streamBidiEvents 将上游事件写到 /v1/live 连接，正常结束或收到 go_away(0s) 时发送 1000 关闭帧并返回 true
+func (s *server) streamBidiEvents(
+	ctx context.Context,
+	connection *websocket.Conn,
+	r *http.Request,
+	model string,
+	events <-chan aistudio.BidiEvent,
+	startedAt time.Time,
+	meter *liveMeter,
+) bool {
 	if err := writeBidiJSON(connection, bidiServerMessage{Type: "session_opened", Model: model}); err != nil {
-		return
+		return false
 	}
 	first := true
 	for {
@@ -511,14 +632,23 @@ func (s *server) writeBidiEvents(
 			if err := bidiClientError(ctx); err != nil {
 				SetAccessLogError(r.Context(), err)
 				_ = writeBidiJSON(connection, bidiErrorMessage(err))
-				return
+				return false
 			}
 			if !ok {
-				return
+				if ctx.Err() == nil {
+					return closeGeminiLive(connection, nil) == nil
+				}
+				return false
 			}
 			if first {
 				SetAccessLogFirstEvent(r.Context(), time.Since(startedAt), 0)
 				first = false
+			}
+			switch event.Kind {
+			case aistudio.BidiEventUsage:
+				meter.recordUsage(event.Raw)
+			case aistudio.BidiEventTurnComplete:
+				meter.endTurn()
 			}
 			message := mapBidiServerEvent(event)
 			if event.Err != nil {
@@ -527,17 +657,20 @@ func (s *server) writeBidiEvents(
 				message.Raw = event.Raw
 			}
 			if err := writeBidiJSON(connection, message); err != nil {
-				return
+				return false
 			}
-			if event.Kind == aistudio.BidiEventError || event.Kind == aistudio.BidiEventClosed {
-				return
+			if event.Kind == aistudio.BidiEventError {
+				return false
+			}
+			if event.Kind == aistudio.BidiEventClosed || event.Kind == aistudio.BidiEventGoAway && event.TimeLeft == "0s" {
+				return closeGeminiLive(connection, nil) == nil
 			}
 		case <-ctx.Done():
 			if err := bidiClientError(ctx); err != nil {
 				SetAccessLogError(r.Context(), err)
 				_ = writeBidiJSON(connection, bidiErrorMessage(err))
 			}
-			return
+			return false
 		}
 	}
 }

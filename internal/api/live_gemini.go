@@ -151,6 +151,8 @@ type geminiLiveOutput struct {
 	outputTranscription bool
 	sessionResumption   bool
 	includeThoughts     bool
+	// contextCompression 表示 setup 带了 contextWindowCompression（含空对象），上游到达时长上限后由服务重建会话
+	contextCompression bool
 }
 
 // 标准 BidiGenerateContent 枚举名映射：前三张转为 /v1/live setup 字符串，后两张转为上游活动检测敏感度枚举号
@@ -218,10 +220,11 @@ func (s *server) handleGeminiLiveStandard(w http.ResponseWriter, r *http.Request
 	var session liveUpstream
 	resumed := s.liveInteractions.get(request.SessionToken)
 	var opened *aistudio.BidiSession
+	autoReconnect := output.contextCompression
 	if resumed != nil && resumed.request.Model == request.Model {
 		request.SessionToken = ""
 		var relay *liveRelay
-		if relay, err = newLiveRelay(ctx, openLiveUpstream(service), request, resumed, output.sessionResumption); err == nil {
+		if relay, err = newLiveRelay(ctx, openLiveUpstream(service), request, resumed, output.sessionResumption, autoReconnect); err == nil {
 			session = relay
 		}
 	} else {
@@ -248,15 +251,17 @@ func (s *server) handleGeminiLiveStandard(w http.ResponseWriter, r *http.Request
 				return entry
 			}
 		}
-		session = wrapLiveRelay(service, request, opened, newSaveTo)
+		session = wrapLiveRelay(ctx, service, request, opened, newSaveTo, autoReconnect)
 	}
+	meter := newLiveMeter(time.Now())
 	writerDone := make(chan bool, 1)
 	senderDone := make(chan struct{})
-	go s.writeGeminiLiveEvents(ctx, connection, r, session.Events(), startedAt, output, writerDone)
+	go s.writeGeminiLiveEvents(ctx, connection, r, session.Events(), startedAt, output, meter, writerDone)
 	go sendBidiClientMessages(
-		ctx, cancel, session, map[string]bool{"text": true, "audio": true, "image": true}, len(request.Tools) > 0, clientMessages, senderDone,
+		ctx, cancel, session, map[string]bool{"text": true, "audio": true, "image": true}, len(request.Tools) > 0, clientMessages, meter, senderDone,
 	)
 	waitClose := <-writerDone
+	meter.apply(r.Context())
 	finishBidiSession(r, cancel, connection, session.Close, waitClose, readerDone, senderDone)
 }
 
@@ -276,8 +281,8 @@ func geminiLiveRequest(frame []byte) (aistudio.BidiRequest, geminiLiveOutput, er
 	request, _, err := bidiRequestFromSetup(aistudio.BidiModeLive, setup)
 	output := geminiLiveOutput{
 		inputTranscription: message.Setup.InputAudioTranscription != nil, outputTranscription: message.Setup.OutputAudioTranscription != nil,
-		sessionResumption: message.Setup.SessionResumption != nil,
-		includeThoughts:   message.Setup.GenerationConfig.ThinkingConfig != nil && message.Setup.GenerationConfig.ThinkingConfig.IncludeThoughts,
+		sessionResumption: message.Setup.SessionResumption != nil, contextCompression: message.Setup.ContextWindowCompression != nil,
+		includeThoughts: message.Setup.GenerationConfig.ThinkingConfig != nil && message.Setup.GenerationConfig.ThinkingConfig.IncludeThoughts,
 	}
 	return request, output, err
 }
@@ -680,6 +685,7 @@ func (s *server) writeGeminiLiveEvents(
 	events <-chan aistudio.BidiEvent,
 	startedAt time.Time,
 	output geminiLiveOutput,
+	meter *liveMeter,
 	done chan<- bool,
 ) {
 	waitClose := false
@@ -716,6 +722,13 @@ func (s *server) writeGeminiLiveEvents(
 				closeWith(nil)
 				return
 			}
+			switch event.Kind {
+			case aistudio.BidiEventUsage:
+				meter.recordUsage(event.Raw)
+				continue
+			case aistudio.BidiEventTurnComplete:
+				meter.endTurn()
+			}
 			message, ok := geminiLiveEventMessage(event, output)
 			if !ok {
 				continue
@@ -728,6 +741,10 @@ func (s *server) writeGeminiLiveEvents(
 				err = connection.WriteMessage(websocket.BinaryMessage, payload)
 			}
 			if err != nil {
+				return
+			}
+			if event.Kind == aistudio.BidiEventGoAway && event.TimeLeft == "0s" {
+				closeWith(nil)
 				return
 			}
 		case <-ctx.Done():

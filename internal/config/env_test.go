@@ -78,6 +78,12 @@ func TestLoadInvalidValueUsesDefault(t *testing.T) {
 
 // TestEnvironmentKeepsSavedFile 核对环境变量决定的项按环境变量生效，保存时保留 .env 中原有的值
 func TestEnvironmentKeepsSavedFile(t *testing.T) {
+	for _, key := range []string{"CAMOUFOX_PATH", "CAMOUFOX_VERSION"} {
+		if orig, ok := os.LookupEnv(key); ok {
+			_ = os.Unsetenv(key)
+			t.Cleanup(func() { _ = os.Setenv(key, orig) })
+		}
+	}
 	path := writeTestEnv(t, "ROUTING_STRATEGY=fill-first\n")
 	t.Setenv("ROUTING_STRATEGY", "round-robin")
 	saved, err := Load(path)

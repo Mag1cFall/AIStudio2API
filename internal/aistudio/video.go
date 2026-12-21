@@ -61,6 +61,8 @@ type VideoRequest struct {
 	Share *bool
 	// TaskContext 返回后台视频任务的上下文：生成服务停止时取消，期限从任务开始计算
 	TaskContext func() (context.Context, context.CancelFunc, error)
+	// Finished 在任务已创建、后台生成结束时以生成用量与错误调用一次，为空时不调用
+	Finished func(usage *Usage, err error)
 }
 
 // VideoOperation 表示视频长任务状态

@@ -253,31 +253,31 @@ func importCurrentChromeState(ctx context.Context, source aistudio.AuthSource, m
 	if err != nil {
 		return aistudio.StorageState{}, err
 	}
-	accounts, err := chromeauth.Discover(root)
+	session, err := chromeauth.OpenSession(root)
 	if err != nil {
 		return aistudio.StorageState{}, err
 	}
-	var selected string
-	for _, account := range accounts {
+	var selected chromeauth.Account
+	for _, account := range session.Accounts() {
 		if !account.Importable || !strings.EqualFold(account.Email, source.Email) || account.GaiaID != material.GaiaID {
 			continue
 		}
-		selected = account.ID
+		selected = account
 		if account.Profile == source.Profile {
 			break
 		}
 	}
-	if selected == "" {
+	if selected.ID == "" {
 		return aistudio.StorageState{}, fmt.Errorf("Chrome 中没有可更新的原账户 %s", source.Email)
 	}
-	results, err := chromeauth.Import(ctx, chromeauth.ImportOptions{ChromeRoot: root, Proxy: proxy, AccountIDs: []string{selected}})
+	result, err := session.ImportAccount(ctx, proxy, selected)
 	if err != nil {
 		return aistudio.StorageState{}, err
 	}
-	if len(results) != 1 || !strings.EqualFold(results[0].Email, source.Email) {
+	if !strings.EqualFold(result.Email, source.Email) {
 		return aistudio.StorageState{}, fmt.Errorf("Chrome 更新账户与原账户不匹配")
 	}
-	return results[0].State, nil
+	return result.State, nil
 }
 
 // markAuthenticationRequired 在 cause 为明确认证失败且 ctx 未取消时确认账户需重新登录并推送账户状态
@@ -518,6 +518,16 @@ func (transport *authRetryProtectedTransport) DoProtectedTitle(
 ) (*aistudio.RPCResponse, error) {
 	return transport.refresher.do(ctx, rpc.Method, func() (*aistudio.RPCResponse, error) {
 		return transport.transport.(aistudio.TitleProtectedTransport).DoProtectedTitle(ctx, request, rpc)
+	})
+}
+
+func (transport *authRetryProtectedTransport) DoProtectedTerms(
+	ctx context.Context,
+	binding string,
+	rpc aistudio.RPCRequest,
+) (*aistudio.RPCResponse, error) {
+	return transport.refresher.do(ctx, rpc.Method, func() (*aistudio.RPCResponse, error) {
+		return transport.transport.(aistudio.TermsProtectedTransport).DoProtectedTerms(ctx, binding, rpc)
 	})
 }
 

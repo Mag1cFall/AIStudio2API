@@ -64,12 +64,17 @@ type accessLogMetadata struct {
 	thinking               string
 	maxOutputTokens        string
 	requestID              string
+	modelGroup             string
 	startedAt              time.Time
 	queueWait              time.Duration
 	proof                  ProofTiming
 	attempts               []RequestAttempt
 	upstreamCalls          []UpstreamCall
 	searched               bool
+	outputImages           int
+	outputSongs            int
+	audioSeconds           int64
+	audioVideoSeconds      int64
 	authorized             bool
 	apiKey                 string
 }
@@ -169,9 +174,12 @@ func (metadata *accessLogMetadata) finished(status int, disconnected bool) Acces
 		InputMessages: metadata.inputMessages, InputTextChars: metadata.inputTextChars,
 		InputMedia: metadata.inputMedia, InputMediaBytes: metadata.inputMediaBytes, InputFiles: metadata.inputFiles,
 		Temperature: metadata.temperature, TopP: metadata.topP, Thinking: metadata.thinking, MaxOutputTokens: metadata.maxOutputTokens,
-		RequestID: metadata.requestID, Model: metadata.model, Account: metadata.account, Channel: metadata.channel,
+		RequestID: metadata.requestID, Model: metadata.model, ModelGroup: metadata.modelGroup, Account: metadata.account, Channel: metadata.channel,
 		FinishReason: metadata.finishReason, Error: metadata.err, Canceled: metadata.canceled, Generation: metadata.generation,
-		Attempts: slices.Clone(metadata.attempts), UpstreamCalls: calls, Searched: metadata.searched, Authorized: metadata.authorized, APIKey: metadata.apiKey,
+		Attempts: slices.Clone(metadata.attempts), UpstreamCalls: calls, Searched: metadata.searched,
+		OutputImages: metadata.outputImages, OutputSongs: metadata.outputSongs,
+		AudioSeconds: metadata.audioSeconds, AudioVideoSeconds: metadata.audioVideoSeconds,
+		Authorized: metadata.authorized, APIKey: metadata.apiKey,
 	}
 }
 
@@ -381,6 +389,36 @@ func SetAccessLogChannel(ctx context.Context, channel string) {
 	}
 }
 
+// SetAccessLogModelGroup 记录请求经由的模型组名（未经过模型组时为空）
+func SetAccessLogModelGroup(ctx context.Context, group string) {
+	if metadata, ok := ctx.Value(accessLogContextKey{}).(*accessLogMetadata); ok {
+		metadata.mu.Lock()
+		metadata.modelGroup = strings.TrimSpace(group)
+		metadata.mu.Unlock()
+	}
+}
+
+// AccessLogModelGroup 返回请求经由的模型组名，未经过模型组时为空
+func AccessLogModelGroup(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	if metadata, ok := ctx.Value(accessLogContextKey{}).(*accessLogMetadata); ok {
+		metadata.mu.Lock()
+		defer metadata.mu.Unlock()
+		return metadata.modelGroup
+	}
+	return ""
+}
+
+// responseModel 在请求经由模型组且已知实际回答模型时返回实际模型，其余返回原请求模型
+func responseModel(ctx context.Context, requested, provider string) string {
+	if AccessLogModelGroup(ctx) != "" && provider != "" {
+		return provider
+	}
+	return requested
+}
+
 // SetAccessLogError 记录请求最终错误并推算 failureStatus（context.Canceled 记为 499 并标记 canceled）
 func SetAccessLogError(ctx context.Context, err error) {
 	if err == nil {
@@ -499,6 +537,29 @@ func AddAccessLogReplyToolContinuation(ctx context.Context) {
 	}
 }
 
+// AddAccessLogOutputMedia 累加本次生成输出的图片张数与音频首数
+func AddAccessLogOutputMedia(ctx context.Context, images, songs int) {
+	if images <= 0 && songs <= 0 {
+		return
+	}
+	if metadata, ok := ctx.Value(accessLogContextKey{}).(*accessLogMetadata); ok {
+		metadata.mu.Lock()
+		metadata.outputImages += images
+		metadata.outputSongs += songs
+		metadata.mu.Unlock()
+	}
+}
+
+// SetAccessLogLiveDuration 记录 Live 会话的纯音频与音视频整秒时长
+func SetAccessLogLiveDuration(ctx context.Context, audioSeconds, audioVideoSeconds int64) {
+	if metadata, ok := ctx.Value(accessLogContextKey{}).(*accessLogMetadata); ok {
+		metadata.mu.Lock()
+		metadata.audioSeconds = audioSeconds
+		metadata.audioVideoSeconds = audioVideoSeconds
+		metadata.mu.Unlock()
+	}
+}
+
 // MarkAccessLogSearch 在上游事件带有 Google 搜索依据时记下本次请求执行了搜索
 func MarkAccessLogSearch(ctx context.Context, grounding *aistudio.GroundingMetadata) {
 	if grounding == nil || grounding.SearchEntryPoint == nil && len(grounding.WebSearchQueries) == 0 && len(grounding.ImageSearchQueries) == 0 {
@@ -512,11 +573,11 @@ func MarkAccessLogSearch(ctx context.Context, grounding *aistudio.GroundingMetad
 }
 
 // upstreamCallObserver 返回上游调用观察器：登记每次实际调用，返回的完成回调经 sync.Once 至多记录一次终态
-func (metadata *accessLogMetadata) upstreamCallObserver() func(account, channel string) func(state string, rateLimited bool) {
-	return func(account, channel string) func(state string, rateLimited bool) {
+func (metadata *accessLogMetadata) upstreamCallObserver() func(account, model, channel string) func(state string, rateLimited bool) {
+	return func(account, model, channel string) func(state string, rateLimited bool) {
 		metadata.mu.Lock()
 		index := len(metadata.upstreamCalls)
-		metadata.upstreamCalls = append(metadata.upstreamCalls, UpstreamCall{Account: account, Channel: channel})
+		metadata.upstreamCalls = append(metadata.upstreamCalls, UpstreamCall{Account: account, Model: model, Channel: channel})
 		metadata.mu.Unlock()
 		var once sync.Once
 		return func(state string, rateLimited bool) {

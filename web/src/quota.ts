@@ -59,7 +59,7 @@ export function activeCooldowns(
 ): Map<string, Map<string, Cooldown>> {
   const result = new Map<string, Map<string, Cooldown>>()
   for (const cooldown of cooldowns) {
-    if (cooldown.channel === 'build') continue
+    if (cooldown.channel === 'build' || cooldown.channel === 'search') continue
     const until = cooldownUntil(cooldown)
     if (until <= now) continue
     let models = result.get(cooldown.account_id)

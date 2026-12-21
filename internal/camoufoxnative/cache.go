@@ -14,8 +14,6 @@ import (
 
 const accountCacheDirectoryName = "camoufox-cache"
 
-const legacyCloakProfileDirectoryName = "cloak-profile"
-
 const accountCacheCapacityKB = 32768
 
 // retiringCaches 记录正在后台关闭中的 Worker 仍占用的账户缓存目录
@@ -40,7 +38,6 @@ func lockAccountCache(storageStatePath string) (string, *flock.Flock, bool, erro
 	}
 	if locked {
 		cleanStaleProfileStaging(directory)
-		removeLegacyCloakProfile(storageStatePath)
 		return directory, lock, false, nil
 	}
 	if _, retiring := retiringCaches.Load(directory); retiring {
@@ -49,16 +46,8 @@ func lockAccountCache(storageStatePath string) (string, *flock.Flock, bool, erro
 	return "", nil, false, nil
 }
 
-func removeLegacyCloakProfile(storageStatePath string) {
-	if storageStatePath == "" {
-		return
-	}
-	_ = os.RemoveAll(filepath.Join(filepath.Dir(storageStatePath), legacyCloakProfileDirectoryName))
-}
-
-// RemoveAccountCache 删除账户目录下的 Camoufox 缓存目录与遗留 cloak-profile，目录正被其他浏览器占用时跳过
+// RemoveAccountCache 删除账户目录下的 Camoufox 缓存目录，目录正被其他浏览器占用时跳过
 func RemoveAccountCache(storageStatePath string) error {
-	removeLegacyCloakProfile(storageStatePath)
 	directory := filepath.Join(filepath.Dir(storageStatePath), accountCacheDirectoryName)
 	entries, err := os.ReadDir(directory)
 	if errors.Is(err, fs.ErrNotExist) {
