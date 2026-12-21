@@ -271,12 +271,13 @@ func encodeModelInteraction(request GenerateRequest, model Model, defaults Gener
 		priorCallNames = functionCallNames(request.Contents)
 		contents = AgentInput(request.Contents, true)
 	}
-	system := request.System
+	functionNames, _ := buildFunctionNameMap(request.Tools.Functions, request.Contents)
+	system := request.systemWithFunctionNames(functionNames)
 	if model.Capabilities["music_route"] {
 		contents, system = promptWithSystem(contents, system), nil
 	}
 	nativeTools := model.Capabilities["function_declarations"]
-	steps, binding, hasModelTurn, err := encodeInteractionSteps(contents, nativeTools, continued, priorCallNames)
+	steps, binding, hasModelTurn, err := encodeInteractionStepsWithNames(contents, nativeTools, continued, priorCallNames, functionNames)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -402,7 +403,7 @@ func encodeModelInteraction(request GenerateRequest, model Model, defaults Gener
 	}
 	var tools []any
 	if !isVideo && request.Tools.ToolConfig.Mode != "none" {
-		tools, err = interactionTools(request.Tools, model, false)
+		tools, err = interactionToolsWithNames(request.Tools, model, false, functionNames)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -631,6 +632,10 @@ func functionCallNames(contents []Content) map[string]string {
 // encodeInteractionSteps 将规范消息编码为 Interaction input steps，并返回参与 WAA 绑定的内容
 // field 1 为 user、field 2 为 model，nativeTools 为真时支持 field 4 tool_call 与 field 5 tool_result
 func encodeInteractionSteps(contents []Content, nativeTools bool, continued bool, priorCallNames map[string]string) ([]any, []Content, bool, error) {
+	return encodeInteractionStepsWithNames(contents, nativeTools, continued, priorCallNames, nil)
+}
+
+func encodeInteractionStepsWithNames(contents []Content, nativeTools bool, continued bool, priorCallNames map[string]string, names map[string]string) ([]any, []Content, bool, error) {
 	if !nativeTools {
 		var err error
 		contents, err = transcribeFunctionParts(contents)
@@ -731,7 +736,7 @@ func encodeInteractionSteps(contents []Content, nativeTools bool, continued bool
 					id = fmt.Sprintf("call_%d", callSeq)
 				}
 				pendingCalls = append(pendingCalls, pendingCall{id: id, name: part.FunctionCall.Name})
-				step, err := encodeInteractionFunctionCall(part.FunctionCall, id)
+				step, err := encodeInteractionFunctionCall(part.FunctionCall, id, names)
 				if err != nil {
 					return nil, nil, false, fmt.Errorf("Interaction 模型的 contents[%d]: %w", index, err)
 				}
@@ -772,7 +777,7 @@ func encodeInteractionSteps(contents []Content, nativeTools bool, continued bool
 					callSeq++
 					id = fmt.Sprintf("call_%d", callSeq)
 				}
-				step, err := encodeInteractionFunctionResult(part.FunctionResult, id, name)
+				step, err := encodeInteractionFunctionResult(part.FunctionResult, id, name, names)
 				if err != nil {
 					return nil, nil, false, fmt.Errorf("Interaction 模型的 contents[%d]: %w", index, err)
 				}
@@ -875,22 +880,22 @@ func encodeInteractionSteps(contents []Content, nativeTools bool, continued bool
 }
 
 // encodeInteractionFunctionCall 将函数调用编码为 step field 4（idx 3）-> field 3（idx 2）
-func encodeInteractionFunctionCall(call *FunctionCall, id string) ([]any, error) {
+func encodeInteractionFunctionCall(call *FunctionCall, id string, names map[string]string) ([]any, error) {
 	args := map[string]any{}
 	if trimmed := strings.TrimSpace(string(call.Arguments)); trimmed != "" {
 		if err := json.Unmarshal([]byte(trimmed), &args); err != nil {
 			return nil, fmt.Errorf("function call %q arguments: %w", call.Name, err)
 		}
 	}
-	fn := []any{wireFunctionName(call.Name), encodeWireStruct(args)}
+	fn := []any{mapWireFunctionName(names, call.Name), encodeWireStruct(args)}
 	return []any{nil, nil, nil, []any{id, nil, fn}}, nil
 }
 
 // encodeInteractionFunctionResult 将函数结果编码为 step field 5（idx 4）-> field 3（idx 2）
 // 结果体 idx 1 为函数名，JSON 对象写入 idx 9（Struct），其余字符串写入 idx 11
-func encodeInteractionFunctionResult(result *FunctionResult, id string, name string) ([]any, error) {
+func encodeInteractionFunctionResult(result *FunctionResult, id string, name string, names map[string]string) ([]any, error) {
 	if name != "" {
-		name = wireFunctionName(name)
+		name = mapWireFunctionName(names, name)
 	}
 	gw := make([]any, 12)
 	if name != "" {
@@ -1150,7 +1155,8 @@ func (c *Client) interactionEvents(ctx context.Context, request GenerateRequest,
 		if matcher != nil {
 			emit = stopSequenceEmitter(matcher, forward, &matchedStopSequence)
 		}
-		emit = restoreFunctionNames(request.Tools.Functions, emit)
+		_, originals := buildFunctionNameMap(request.Tools.Functions, request.Contents)
+		emit = restoreFunctionNamesMap(originals, emit)
 		var err error
 		defer func() {
 			_, terminal := unwrapInteractionTerminalError(err)
@@ -1723,7 +1729,11 @@ func (d *interactionStreamDecoder) decodeDelta(raw json.RawMessage, evidence jso
 			if err != nil {
 				return err
 			}
-			if err := emit(Event{Kind: EventMedia, InlineData: media}); err != nil {
+			mediaStep := int64(0)
+			if stepIndex >= 0 {
+				mediaStep = stepIndex + 1
+			}
+			if err := emit(Event{Kind: EventMedia, InlineData: media, MediaStep: mediaStep}); err != nil {
 				return err
 			}
 		case 5:
@@ -2074,7 +2084,7 @@ func decodeInteractionUsage(method string, raw json.RawMessage, evidence json.Ra
 		index  int
 		target *[]ModalityTokenCount
 	}{{1, &details.PromptTokensDetails}, {3, &details.CacheTokensDetails}, {5, &details.CandidatesTokensDetails}, {7, &details.ToolUsePromptTokensDetails}} {
-		counts, err := decodeModalityTokenCounts(rawAt(values, field.index), fmt.Sprintf("$usage[%d]", field.index), evidence)
+		counts, err := decodeModalityTokenCounts(rawAt(values, field.index), fmt.Sprintf("$usage[%d]", field.index), evidence, interactionModalityNames)
 		if err != nil {
 			return nil, withMethod(err, method)
 		}
@@ -2089,6 +2099,10 @@ func decodeInteractionUsage(method string, raw json.RawMessage, evidence json.Ra
 // applyDefaults 为真且未显式传 tools 时补入目录 field 82 默认开启的 agent 工具
 // 依据见 docs/protocol.md「6. 函数、Google 工具、Drive 与媒体」
 func interactionTools(tools Tools, model Model, applyDefaults bool) ([]any, error) {
+	return interactionToolsWithNames(tools, model, applyDefaults, nil)
+}
+
+func interactionToolsWithNames(tools Tools, model Model, applyDefaults bool, names map[string]string) ([]any, error) {
 	subject := "Interaction 模型"
 	if applyDefaults {
 		subject = "agent"
@@ -2132,7 +2146,7 @@ func interactionTools(tools Tools, model Model, applyDefaults bool) ([]any, erro
 		// Tool field 1 为函数声明：field 1 名称、field 2 说明、field 3 以 Value 表示的参数
 		name := function.Name
 		if !applyDefaults {
-			name = wireFunctionName(name)
+			name = mapWireFunctionName(names, name)
 		}
 		declaration := []any{name, nil, nil}
 		if function.Description != "" {

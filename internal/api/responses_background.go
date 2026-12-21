@@ -32,6 +32,15 @@ func (s *server) startBackground(r *http.Request, id string) (context.Context, f
 	}
 }
 
+// writeClosingJSON 以 200 写出完整 JSON 正文并关闭连接，处理函数随后在本请求内继续生成时客户端的下一个请求走新连接
+func writeClosingJSON(w http.ResponseWriter, body []byte) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+	w.Header().Set("Connection", "close")
+	_, _ = w.Write(body)
+	_ = http.NewResponseController(w).Flush()
+}
+
 // stopBackground 终止进行中的后台响应并等待生成结束
 func (s *server) stopBackground(id string) {
 	if value, running := s.background.Load(id); running {
@@ -61,11 +70,7 @@ func (s *server) respondBackground(w http.ResponseWriter, r *http.Request, reque
 	queued := responseShell(id, created, "queued", request)
 	s.storeResponse(id, request, prepared, generationResult{}, queued)
 	body, _ := json.Marshal(queued)
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
-	w.Header().Set("Connection", "close")
-	_, _ = w.Write(body)
-	_ = http.NewResponseController(w).Flush()
+	writeClosingJSON(w, body)
 
 	compaction, err := s.compactOverThreshold(ctx, &request, &prepared, id)
 	request.Input, request.split = nil, splitInput{}

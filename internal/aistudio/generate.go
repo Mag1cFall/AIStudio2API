@@ -59,11 +59,12 @@ func encodeGenerateContentPrepared(request GenerateRequest, defaults GenerationD
 // idx 10 非续写标志(1)、11 turnToken、13 toolConfig、16 continuationToken
 // 依据见 docs/protocol.md「4. ListModels、CountTokens 与 GenerateContent 请求」
 func buildGenerateContentWire(request GenerateRequest, defaults GenerationDefaults, runtime RequestContext) ([]any, error) {
-	tools, explicitTools, err := encodeRequestedTools(request.Tools)
+	functionNames, _ := buildFunctionNameMap(request.Tools.Functions, request.Contents)
+	tools, explicitTools, err := encodeRequestedToolsWithNames(request.Tools, functionNames)
 	if err != nil {
 		return nil, err
 	}
-	contents, err := encodeContents(request.Contents)
+	contents, err := encodeContentsWithNames(request.Contents, functionNames)
 	if err != nil {
 		return nil, err
 	}
@@ -118,7 +119,7 @@ func buildGenerateContentWire(request GenerateRequest, defaults GenerationDefaul
 	}
 	wire[3] = config
 	if len(request.System) > 0 {
-		wire[5] = encodeSystemInstruction(request.System)
+		wire[5] = encodeSystemInstruction(request.systemWithFunctionNames(functionNames))
 	}
 	if len(tools) > 0 {
 		wire[6] = tools
@@ -1449,8 +1450,9 @@ func (c *Client) sendPlayground(ctx context.Context, request GenerateRequest, en
 		return nil, nil, err
 	}
 	request.continuationProof = response.Proof
+	_, originals := buildFunctionNameMap(request.Tools.Functions, request.Contents)
 	return response, func(source io.Reader, emit func(Event) error) error {
-		return c.decodePlaygroundRounds(ctx, request, entry.defaults, runtime, source, response.finish, restoreFunctionNames(request.Tools.Functions, emit), switched)
+		return c.decodePlaygroundRounds(ctx, request, entry.defaults, runtime, source, response.finish, restoreFunctionNamesMap(originals, emit), switched)
 	}, nil
 }
 

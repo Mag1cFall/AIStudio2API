@@ -196,6 +196,7 @@ func (s *server) handleInteraction(w http.ResponseWriter, r *http.Request) {
 		var steps []map[string]any
 		steps, err = interactionSteps(result, request.audioFormat(), request.Generation.ThinkingSummaries != "none")
 		if err == nil {
+			generate.Model = responseModel(ctx, generate.Model, result.providerModel)
 			response := interactionObject(generate, request.PreviousID, created, interactionStatus(result), &result)
 			response["steps"] = steps
 			if request.Store == nil || *request.Store {

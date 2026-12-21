@@ -163,7 +163,7 @@ go build -o aistudio2api.exe ./cmd/aistudio2api
 
 - 下载经 `PROXY` 的第一个代理发出，未设置时使用系统代理
 - 下载中断或连续 30 秒收不到数据时，管理页面显示原因并可重试，重试从已下载的部分继续
-- 环境变量 `CAMOUFOX_PATH` 可以指定已有的同版本可执行文件，版本不符时管理页面给出所需版本；Linux 与 macOS 在首次使用 Camoufox 登录、验证或启用 `WAA_BACKEND=camoufox` 时自动下载或复用 `runtime/camoufox-win-fonts/` 补齐 Windows 指纹字体
+- 可通过 `CAMOUFOX_PATH`（可执行文件本体或安装目录）或 `CAMOUFOX_VERSION`（`Mag1cFall/camoufox` 的浏览器 Release 标签）自定义 Camoufox，两项同时填写时以 `CAMOUFOX_PATH` 为准；账户指纹始终按内置版本生成，选用其他版本时管理页面与服务日志会提示版本不一致且不建议，缺失自建改动的功能在用到时报出原因；Linux 与 macOS 在首次使用 Camoufox 登录、验证或启用 `WAA_BACKEND=camoufox` 时自动下载或复用 `runtime/camoufox-win-fonts/` 补齐 Windows 指纹字体
 
 ### 方式二：macOS 与 Linux 桌面版
 
@@ -742,6 +742,8 @@ cp .env.example .env
 | `WAA_BACKEND` | `spidermonkey` | WAA 运行的位置，`spidermonkey` 或 `camoufox` |
 | `CAMOUFOX_HEADED` | `false` | 仅 `WAA_BACKEND=camoufox` 时生效：`true` 以可见浏览器窗口启动 Worker，便于实时查看页面与排查问题；无图形界面（如无 `DISPLAY` 的 Linux 或 Docker）时记录原因并按无头运行 |
 | `CAMOUFOX_BROWSER_MODE` | `isolated` | 仅 `WAA_BACKEND=camoufox` 时生效：`isolated` 每个账户一个浏览器（默认）；`shared` 多个账户共用一个浏览器（3 个以上账户内存与启动更省，多个请求同时进行时响应更慢）；两种方式都可开启有头模式 |
+| `CAMOUFOX_PATH` | 空 | 自定义 Camoufox 可执行文件本体或安装目录（留空使用托管下载目录）；与 `CAMOUFOX_VERSION` 同时填写时以路径为准，停止再启动生成服务后生效 |
+| `CAMOUFOX_VERSION` | 空 | 指定自动下载的 `Mag1cFall/camoufox` 浏览器 Release 标签（下载到 `runtime/camoufox-versions/<版本>/`，留空使用内置版本）；停止再启动生成服务后生效 |
 | `MEDIA_OUTPUT` | `inline` | Chat Completions 与 Messages 正文中生成图片与音频的引用方式，`inline` 或 `url` |
 | `MEDIA_BASE_URL` | 空 | 媒体 URL 使用的服务地址，例如 `https://ai.example.com`；留空时使用每个请求访问的地址，经反向代理时跟随 `X-Forwarded-Proto` |
 

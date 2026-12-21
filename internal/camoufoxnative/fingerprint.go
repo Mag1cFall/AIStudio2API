@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"maps"
 	"math"
 	"math/rand/v2"
@@ -101,7 +102,62 @@ func buildCamoufoxConfigAndProfile(ffVersion int, locale string, timezone string
 	return config, newAccountProfile(hw.frameRate, hw.bookmarksToolbar, hw.audioSampleRate, hw.audioMaxChannels), nil
 }
 
-// loadAccountCamoufoxConfig 读取或首次生成账户指纹，按当前版本与区域补齐规范化后按需落盘
+// generateAndSaveAccountFingerprintLocked 按当前版本生成并原子写入新账户指纹，调用方须持有 fingerprintMu
+func generateAndSaveAccountFingerprintLocked(path string, ffVersion int, locale string, timezone string) (savedFingerprint, error) {
+	locale = normalizeLocale(locale)
+	timezone = strings.TrimSpace(timezone)
+	if timezone == "" {
+		timezone = "UTC"
+	}
+	config, profile, err := buildCamoufoxConfigAndProfile(ffVersion, locale, timezone)
+	if err != nil {
+		return savedFingerprint{}, err
+	}
+	account := rhythm.New()
+	saved := savedFingerprint{FirefoxVersion: ffVersion, Locale: locale, Timezone: timezone, Config: config, Rhythm: &account, Profile: &profile}
+	if err := writeAccountCamoufoxConfig(path, saved); err != nil {
+		return savedFingerprint{}, err
+	}
+	return saved, nil
+}
+
+func hasMediaDeviceConfig(config map[string]any) bool {
+	for _, key := range []string{"mediaDevices:enabled", "mediaDevices:micros", "mediaDevices:webcams", "mediaDevices:speakers"} {
+		if _, ok := config[key]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// fingerprintMissingRequiredField 判断已保存指纹是否缺少当前版本必需且不由近期修补补齐的字段
+func fingerprintMissingRequiredField(saved savedFingerprint) bool {
+	if len(saved.Config) == 0 || saved.Rhythm == nil {
+		return true
+	}
+	if saved.Rhythm.Press <= 0 || saved.Rhythm.Hold <= 0 || saved.Rhythm.Proof <= 0 ||
+		saved.Rhythm.Control <= 0 || saved.Rhythm.Key <= 0 || saved.Rhythm.Release <= 0 {
+		return true
+	}
+	if userAgent, _ := saved.Config["navigator.userAgent"].(string); strings.TrimSpace(userAgent) == "" {
+		return true
+	}
+	if width, _ := integer(saved.Config, "screen.width"); width <= 0 {
+		return true
+	}
+	if height, _ := integer(saved.Config, "screen.height"); height <= 0 {
+		return true
+	}
+	if renderer, _ := saved.Config["webGl:renderer"].(string); strings.TrimSpace(renderer) == "" {
+		return true
+	}
+	if len(fontList(saved.Config["fonts"])) == 0 {
+		return true
+	}
+	return !hasMediaDeviceConfig(saved.Config)
+}
+
+// loadAccountCamoufoxConfig 读取或首次生成账户指纹，缺必需字段时按当前版本重新生成并写回
 func loadAccountCamoufoxConfig(storageStatePath string, ffVersion int, locale string, timezone string) (map[string]any, error) {
 	locale = normalizeLocale(locale)
 	timezone = strings.TrimSpace(timezone)
@@ -113,15 +169,11 @@ func loadAccountCamoufoxConfig(storageStatePath string, ffVersion int, locale st
 	defer fingerprintMu.Unlock()
 	data, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
-		config, profile, buildErr := buildCamoufoxConfigAndProfile(ffVersion, locale, timezone)
+		saved, buildErr := generateAndSaveAccountFingerprintLocked(path, ffVersion, locale, timezone)
 		if buildErr != nil {
 			return nil, buildErr
 		}
-		account := rhythm.New()
-		if writeErr := writeAccountCamoufoxConfig(path, savedFingerprint{FirefoxVersion: ffVersion, Locale: locale, Timezone: timezone, Config: config, Rhythm: &account, Profile: &profile}); writeErr != nil {
-			return nil, writeErr
-		}
-		return config, nil
+		return saved.Config, nil
 	}
 	if err != nil {
 		return nil, fmt.Errorf("读取账户 Camoufox 指纹: %w", err)
@@ -130,15 +182,17 @@ func loadAccountCamoufoxConfig(storageStatePath string, ffVersion int, locale st
 	if err := json.Unmarshal(data, &saved); err != nil {
 		return nil, fmt.Errorf("解析账户 Camoufox 指纹: %w", err)
 	}
-	if len(saved.Config) == 0 {
-		return nil, fmt.Errorf("账户 Camoufox 指纹为空")
+	if fingerprintMissingRequiredField(saved) {
+		oldVersion := saved.FirefoxVersion
+		regenerated, buildErr := generateAndSaveAccountFingerprintLocked(path, ffVersion, locale, timezone)
+		if buildErr != nil {
+			return nil, buildErr
+		}
+		slog.Warn("账户浏览器指纹来自过旧的版本，已重新生成", "account", filepath.Base(filepath.Dir(storageStatePath)), "old_firefox_version", oldVersion)
+		return regenerated.Config, nil
 	}
 	changed := false
-	if saved.Rhythm == nil {
-		account := rhythm.New()
-		saved.Rhythm = &account
-		changed = true
-	} else if saved.Rhythm.FillMissing() {
+	if saved.Rhythm.FillMissing() {
 		changed = true
 	}
 	if saved.FirefoxVersion != ffVersion {
@@ -378,9 +432,8 @@ type windowsFontPack struct {
 }
 
 type windowsProfileData struct {
-	Fonts                []string          `json:"fonts"`
-	LegacyLocalizedFonts []string          `json:"legacy_localized_fonts"`
-	OptionalFontPacks    []windowsFontPack `json:"optional_font_packs"`
+	Fonts             []string          `json:"fonts"`
+	OptionalFontPacks []windowsFontPack `json:"optional_font_packs"`
 }
 
 var windowsProfile = sync.OnceValue(func() windowsProfileData {
@@ -728,30 +781,6 @@ func fontList(value any) []string {
 	return fonts
 }
 
-func isOptionalWindowsFont(profile windowsProfileData, font string) bool {
-	for _, pack := range profile.OptionalFontPacks {
-		if slices.Contains(pack.Fonts, font) {
-			return true
-		}
-	}
-	return false
-}
-
-// windowsFonts 校验字体列表是否全部属于基础清单、可选字体包、区域补充字体或已保存的 Windows 本地化字体名
-func windowsFonts(value any, locale string) bool {
-	fonts := fontList(value)
-	if len(fonts) == 0 {
-		return false
-	}
-	profile := windowsProfile()
-	for _, font := range fonts {
-		if !slices.Contains(profile.Fonts, font) && !slices.Contains(localeFonts(locale), font) && !slices.Contains(profile.LegacyLocalizedFonts, font) && !isOptionalWindowsFont(profile, font) {
-			return false
-		}
-	}
-	return true
-}
-
 // windowsVoiceListsJSON 为真实 Windows Firefox 指纹中的语音清单及其出现次数
 //
 //go:embed windows_voices.json
@@ -871,8 +900,8 @@ func truthy(value any) bool {
 }
 
 // normalizeCamoufoxConfig 规范化 Windows 桌面指纹并移除已废弃的 Camoufox 配置键
-// 统一修正空值、隐私信号、字体子集、触屏点数（仅允许 5 或 10）、WebGL 硬件渲染与必有扩展、媒体设备与语音
-// 可用区域按 Firefox 159 指纹保护口径计算，并将窗口尺寸与位置钳位到主屏工作区
+// 统一修正空值、隐私信号、基础字体、触屏点数（仅允许 5 或 10）、WebGL 软件渲染器与必有扩展、扬声器数与语音
+// 可用区域按 Firefox 159 指纹保护口径计算
 func normalizeCamoufoxConfig(config map[string]any) {
 	for key, value := range config {
 		derived := strings.HasPrefix(key, "navigator.") || strings.HasPrefix(key, "screen.") ||
@@ -882,8 +911,6 @@ func normalizeCamoufoxConfig(config map[string]any) {
 		}
 	}
 	for _, key := range []string{
-		"window.history.length", "canvas:aaOffset", "canvas:aaCapOffset", "canvas:seed", "audio:seed", "fonts:spacing_seed",
-		"navigator.doNotTrack", "navigator.globalPrivacyControl",
 		"navigator.appCodeName", "navigator.appName", "navigator.languages", "navigator.product",
 		"webGl:contextAttributes", "webGl2:contextAttributes", "allowMainWorld",
 		"headers.Accept-Encoding", "headers.Accept-Language",
@@ -892,18 +919,15 @@ func normalizeCamoufoxConfig(config map[string]any) {
 		delete(config, key)
 	}
 	language, _ := config["navigator.language"].(string)
-	if !windowsFonts(config["fonts"], language) {
-		config["fonts"] = windowsFontSubset(language)
-	}
 	config["fonts"] = withWindowsEssentialFonts(fontList(config["fonts"]))
 	if touch, ok := integer(config, "navigator.maxTouchPoints"); ok && touch != 5 && touch != 10 {
 		delete(config, "navigator.maxTouchPoints")
 	}
 	delete(config, "screen.availLeft")
 	delete(config, "screen.availTop")
-	renderer, hasRenderer := config["webGl:renderer"].(string)
+	renderer, _ := config["webGl:renderer"].(string)
 	vendor, _ := config["webGl:vendor"].(string)
-	if !hasRenderer || strings.Contains(vendor, "Microsoft") || strings.Contains(renderer, "Microsoft Basic Render Driver") {
+	if strings.Contains(vendor, "Microsoft") || strings.Contains(renderer, "Microsoft Basic Render Driver") {
 		for key := range config {
 			if strings.HasPrefix(key, "webGl:") || strings.HasPrefix(key, "webGl2:") {
 				delete(config, key)
@@ -914,25 +938,15 @@ func normalizeCamoufoxConfig(config map[string]any) {
 		ensureWebGLExtensions(config, "webGl:supportedExtensions", windowsWebGL1RequiredExtensions)
 		ensureWebGLExtensions(config, "webGl2:supportedExtensions", windowsWebGL2RequiredExtensions)
 	}
-	hasMediaDevices := false
-	for key := range config {
-		hasMediaDevices = hasMediaDevices || strings.HasPrefix(key, "mediaDevices:")
-	}
-	if !hasMediaDevices {
-		maps.Copy(config, windowsMediaDevices())
-	} else {
-		micros, _ := integer(config, "mediaDevices:micros")
-		webcams, _ := integer(config, "mediaDevices:webcams")
-		speakers, hasSpeakers := integer(config, "mediaDevices:speakers")
-		if hasSpeakers && micros > 0 && webcams > 0 && speakers == 0 {
-			config["mediaDevices:speakers"] = 1
-		}
+	micros, _ := integer(config, "mediaDevices:micros")
+	webcams, _ := integer(config, "mediaDevices:webcams")
+	speakers, hasSpeakers := integer(config, "mediaDevices:speakers")
+	if hasSpeakers && micros > 0 && webcams > 0 && speakers == 0 {
+		config["mediaDevices:speakers"] = 1
 	}
 	normalizeVoices(config, language)
 	reportAvailArea(config)
 	normalizeLegacyDisplay(config)
-	clampWindowDimensions(config)
-	clampWindowPosition(config)
 }
 
 func hasLocaleVoiceCatalog(locale string) bool {
@@ -1113,58 +1127,4 @@ func windowBorder(config map[string]any) int {
 		return 0
 	}
 	return int(math.Round(9 / ratio))
-}
-
-// windowsTaskbarMin 是 Windows 任务栏以 DIP 计的最小高度（Windows 10）
-const windowsTaskbarMin = 40
-
-// clampWindowDimensions 约束两个方向上 inner <= outer，且 outer 不超过 Windows 工作区加两侧边框
-// 工作区宽为屏幕宽，高最多为屏幕高减 windowsTaskbarMin
-func clampWindowDimensions(config map[string]any) {
-	border := windowBorder(config)
-	for _, axis := range []string{"Width", "Height"} {
-		screen, _ := integer(config, "screen."+strings.ToLower(axis))
-		outer, _ := integer(config, "window.outer"+axis)
-		inner, _ := integer(config, "window.inner"+axis)
-		outerCap := 0
-		if screen != 0 {
-			outerCap = screen + 2*border
-			if axis == "Height" {
-				outerCap -= windowsTaskbarMin
-			}
-		}
-		if outer != 0 && outerCap != 0 && outer > outerCap {
-			chrome := 0
-			if inner != 0 {
-				chrome = max(0, outer-inner)
-			}
-			config["window.outer"+axis] = outerCap
-			outer = outerCap
-			if inner != 0 {
-				inner = max(1, outerCap-chrome)
-				config["window.inner"+axis] = inner
-			}
-		}
-		if inner != 0 && outer != 0 && inner > outer {
-			config["window.inner"+axis] = outer
-		}
-	}
-}
-
-// clampWindowPosition 保证窗口除两侧边框外位于 Windows 工作区内：水平在屏幕内，垂直底边不超过屏幕高减 windowsTaskbarMin 加边框
-func clampWindowPosition(config map[string]any) {
-	border := windowBorder(config)
-	for axis, key := range map[string]string{"Width": "window.screenX", "Height": "window.screenY"} {
-		screen, _ := integer(config, "screen."+strings.ToLower(axis))
-		outer, _ := integer(config, "window.outer"+axis)
-		position, ok := integer(config, key)
-		if !ok || screen == 0 || outer == 0 {
-			continue
-		}
-		limit := screen - outer + border
-		if axis == "Height" {
-			limit -= windowsTaskbarMin
-		}
-		config[key] = max(-border, min(position, limit))
-	}
 }

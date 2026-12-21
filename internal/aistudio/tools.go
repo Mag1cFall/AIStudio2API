@@ -18,10 +18,10 @@ import (
 	"time"
 )
 
-// encodeRequestedTools 编码 Playground Tool 数组，见 docs/protocol.md「函数与 Google 工具」
+// encodeRequestedToolsWithNames 按 names 把函数声明名换成 Playground 函数名后编码 Tool 数组，names 中没有的名称按 wireFunctionName 改写，见 docs/protocol.md「函数与 Google 工具」
 // Tool 槽位（索引 = field-1）：0 codeExecution、1 functionDeclarations、3 googleSearch、
 // 5 computerUse、7 urlContext、8 mcpServers、10 googleMaps
-func encodeRequestedTools(tools Tools) ([]any, bool, error) {
+func encodeRequestedToolsWithNames(tools Tools, names map[string]string) ([]any, bool, error) {
 	switch tools.ToolConfig.Mode {
 	case "none":
 		return nil, true, nil
@@ -36,7 +36,7 @@ func encodeRequestedTools(tools Tools) ([]any, bool, error) {
 	if len(tools.Functions) > 0 {
 		declarations := make([]any, 0, len(tools.Functions))
 		for index, declaration := range tools.Functions {
-			declaration.Name = wireFunctionName(declaration.Name)
+			declaration.Name = mapWireFunctionName(names, declaration.Name)
 			encoded, err := encodeFunctionDeclaration(declaration)
 			if err != nil {
 				return nil, false, fmt.Errorf("编码 function declaration %d: %w", index, err)
@@ -207,24 +207,160 @@ func functionBehavior(declaration FunctionDeclaration) (string, int64, error) {
 // maxWireFunctionNameLength 是 Playground GenerateContent 与 CountTokens 接受的最长函数名
 const maxWireFunctionNameLength = 63
 
-// wireFunctionName 返回发往 Playground 的函数名，超长时截短并以原名的哈希结尾
-func wireFunctionName(name string) string {
-	if len(name) <= maxWireFunctionNameLength {
-		return name
+// validWireFunctionName 判断函数名是否满足 Playground 接受规则：首字符 [a-zA-Z_]，其余 [a-zA-Z0-9_.-]，长度 1..63
+func validWireFunctionName(name string) bool {
+	if len(name) == 0 || len(name) > maxWireFunctionNameLength {
+		return false
 	}
-	digest := sha256.Sum256([]byte(name))
-	suffix := "_" + hex.EncodeToString(digest[:6])
-	return name[:maxWireFunctionNameLength-len(suffix)] + suffix
-}
-
-// restoreFunctionNames 在 emit 前把函数调用中的 Playground 函数名换回声明的原名
-func restoreFunctionNames(functions []FunctionDeclaration, emit func(Event) error) func(Event) error {
-	originals := map[string]string{}
-	for _, declaration := range functions {
-		if wire := wireFunctionName(declaration.Name); wire != declaration.Name {
-			originals[wire] = declaration.Name
+	first := name[0]
+	if !(first >= 'a' && first <= 'z' || first >= 'A' && first <= 'Z' || first == '_') {
+		return false
+	}
+	for i := 1; i < len(name); i++ {
+		if !isWireFunctionChar(name[i]) {
+			return false
 		}
 	}
+	return true
+}
+
+// isWireFunctionChar 判断字节是否为 Playground 函数名首字符之后允许的字符
+func isWireFunctionChar(c byte) bool {
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '.' || c == '-'
+}
+
+// isWireFunctionChars 判断非空名称的每个字节都是 isWireFunctionChar 允许的字符
+func isWireFunctionChars(name string) bool {
+	if len(name) == 0 {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		if !isWireFunctionChar(name[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+// wireFunctionName 返回发往 Playground 的合法函数名：空名保持为空交由调用方报错；合法原名不动；仅首字符不合法且加 f_ 后不超长时补 f_；含非法字符或超长时规范化并附原名哈希
+func wireFunctionName(name string) string {
+	if name == "" || validWireFunctionName(name) {
+		return name
+	}
+	if isWireFunctionChars(name) && len(name)+2 <= maxWireFunctionNameLength {
+		return "f_" + name
+	}
+	return hashedWireFunctionName(name, "")
+}
+
+// hashedWireFunctionName 返回以原名（salt 非空时加 salt）SHA-256 前 6 字节结尾的合法 Playground 函数名
+func hashedWireFunctionName(name string, salt string) string {
+	input := name
+	if salt != "" {
+		input += "\x00" + salt
+	}
+	digest := sha256.Sum256([]byte(input))
+	suffix := "_" + hex.EncodeToString(digest[:6])
+	prefixLen := maxWireFunctionNameLength - len(suffix)
+	if isWireFunctionChars(name) && (name[0] >= 'a' && name[0] <= 'z' || name[0] >= 'A' && name[0] <= 'Z' || name[0] == '_') {
+		return name[:min(len(name), prefixLen)] + suffix
+	}
+	var cleaned strings.Builder
+	prevUnderscore := false
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if isWireFunctionChar(c) {
+			if c == '_' {
+				if prevUnderscore {
+					continue
+				}
+				prevUnderscore = true
+			} else {
+				prevUnderscore = false
+			}
+			cleaned.WriteByte(c)
+		} else if !prevUnderscore {
+			cleaned.WriteByte('_')
+			prevUnderscore = true
+		}
+	}
+	prefix := strings.Trim(cleaned.String(), "_")
+	if prefix == "" {
+		prefix = "f"
+	} else if first := prefix[0]; !(first >= 'a' && first <= 'z' || first >= 'A' && first <= 'Z' || first == '_') {
+		prefix = "f_" + prefix
+	}
+	if len(prefix) > prefixLen {
+		prefix = prefix[:prefixLen]
+	}
+	return prefix + suffix
+}
+
+// buildFunctionNameMap 为同一请求里的声明与历史轮次建立无冲突的函数名双向映射
+func buildFunctionNameMap(functions []FunctionDeclaration, contents ...[]Content) (map[string]string, map[string]string) {
+	seen := make([]string, 0, len(functions))
+	added := make(map[string]bool, len(functions))
+	add := func(name string) {
+		if name == "" || added[name] {
+			return
+		}
+		added[name] = true
+		seen = append(seen, name)
+	}
+	for _, declaration := range functions {
+		add(declaration.Name)
+	}
+	for _, list := range contents {
+		for _, content := range list {
+			for _, part := range content.Parts {
+				if part.FunctionCall != nil {
+					add(part.FunctionCall.Name)
+				}
+				if part.FunctionResult != nil {
+					add(part.FunctionResult.Name)
+				}
+			}
+		}
+	}
+	if len(seen) == 0 {
+		return nil, nil
+	}
+	toWire := make(map[string]string, len(seen))
+	toOrig := make(map[string]string)
+	used := make(map[string]bool, len(seen))
+	for _, name := range seen {
+		if validWireFunctionName(name) {
+			toWire[name] = name
+			used[name] = true
+		}
+	}
+	for _, name := range seen {
+		if _, ok := toWire[name]; ok {
+			continue
+		}
+		candidate := wireFunctionName(name)
+		for attempt := 0; used[candidate]; attempt++ {
+			candidate = hashedWireFunctionName(name, strconv.Itoa(attempt+1))
+		}
+		toWire[name] = candidate
+		toOrig[candidate] = name
+		used[candidate] = true
+	}
+	return toWire, toOrig
+}
+
+// mapWireFunctionName 返回 names 中 name 对应的 Playground 函数名，没有时按 wireFunctionName 改写
+func mapWireFunctionName(names map[string]string, name string) string {
+	if names != nil {
+		if mapped, ok := names[name]; ok {
+			return mapped
+		}
+	}
+	return wireFunctionName(name)
+}
+
+// restoreFunctionNamesMap 在 emit 前按 originals 把函数调用中的 Playground 函数名换回原名
+func restoreFunctionNamesMap(originals map[string]string, emit func(Event) error) func(Event) error {
 	if len(originals) == 0 {
 		return emit
 	}

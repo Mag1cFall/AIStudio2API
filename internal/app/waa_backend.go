@@ -51,6 +51,7 @@ const camoufoxWorkerPath = "camoufox"
 // prepareWAABackend 按 WAA 后端返回 Worker 路径与登录驱动
 // SpiderMonkey 返回空路径并后台清理账户 Camoufox 缓存；Camoufox 后台下载并返回占位路径；登录始终用 Camoufox
 func prepareWAABackend(cfg config.Config, requests *requestRegistry, accounts []*aistudio.Account, proxy func() string) (string, aistudio.IsolatedLoginDriver) {
+	camoufoxnative.ConfigureSource(cfg.CamoufoxPath, cfg.CamoufoxVersion)
 	go removeStaleCamoufoxProfiles(requests)
 	removeStaleCamoufoxHostArtifactsAsync(requests)
 	login := camoufoxLoginDriver{proxy: proxy}
@@ -72,6 +73,14 @@ func prepareWAABackend(cfg config.Config, requests *requestRegistry, accounts []
 		return "", login
 	}
 	requests.logStage("service", "INFO", api.LogStage{Name: "运行时装配", Step: 2, Steps: 3}, "使用 Camoufox WAA 后端", "accounts", len(accounts))
+	if build, ok := camoufoxnative.ResolveBuildNotice(); ok {
+		if build.Warning != "" {
+			requests.log("service", "WARN", build.Warning, "version", build.Version, "builtin_version", camoufoxnative.BuiltinVersion())
+		}
+		if len(build.UnavailableFeatures) > 0 {
+			requests.log("service", "WARN", "当前 Camoufox 缺少部分自建改动，对应功能不可用", "version", build.Version, "unavailable_features", build.UnavailableFeatures)
+		}
+	}
 	if _, _, noDisplayFallback := effectiveCamoufoxOptions(cfg, camoufoxHasDisplay()); noDisplayFallback {
 		requests.log("service", "WARN", "当前环境没有图形界面，Camoufox 有头模式不可用，改按无头模式运行")
 	}

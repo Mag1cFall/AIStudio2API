@@ -25,13 +25,19 @@ const PlanLimitKind = "套餐限额"
 // DailyLimitKind 是每日限额冷却的类型名，也是其冷却原因的前缀
 const DailyLimitKind = "每日限额"
 
+// SearchLimitKind 是搜索每日额度冷却的类型名，也是其冷却原因的前缀
+const SearchLimitKind = "搜索限额"
+
+// SearchCooldownScope 是账户级 Google Search 额度冷却键，只限制带搜索的请求
+const SearchCooldownScope = "search"
+
 // RequestQuotaCooldown 判断冷却原因是上游按每个请求判定是否放行的套餐限额或每日限额，用尽后较短的请求仍可能完成
 func RequestQuotaCooldown(reason string) bool {
 	return strings.HasPrefix(reason, PlanLimitKind) || strings.HasPrefix(reason, DailyLimitKind)
 }
 
 // quotaCooldownKinds 是上游以 429 限制额度时冷却的类型名
-var quotaCooldownKinds = []string{ShortLimitKind, "分钟限额", DailyLimitKind, PlanLimitKind, "无配额"}
+var quotaCooldownKinds = []string{ShortLimitKind, "分钟限额", DailyLimitKind, SearchLimitKind, PlanLimitKind, "无配额"}
 
 // quotaCooldownReason 判断冷却原因是否来自上游 429 额度限制
 func quotaCooldownReason(reason string) bool {
@@ -81,8 +87,10 @@ type QuotaCooldown struct {
 	Until time.Time
 	// Global 为 true 时冷却整个账户全部模型，否则仅冷却当前 scope
 	Global bool
-	Kind   string
-	Reason string
+	// SearchOnly 为 true 时仅冷却带 Google Search 的请求，不影响同一账户上的普通生成
+	SearchOnly bool
+	Kind       string
+	Reason     string
 	// Escalate 为 true 时按 planLimitBackoff 逐次升级时长，否则直接使用 Until
 	Escalate bool
 	// RequestSize 是被拒请求输入正文的字节数，0 表示未知
@@ -108,7 +116,8 @@ func QuotaCooldownForError(err error, now time.Time) (QuotaCooldown, bool) {
 		rpcError.Metadata["quota_unit"],
 	}, " "))
 	message := strings.ToLower(rpcError.Message)
-	global := (strings.Contains(metadata, "_global") || strings.Contains(metadata, "perprojectperuser")) &&
+	searchOnly := isSearchQuotaEvidence(metadata) || isSearchQuotaEvidence(message)
+	global := !searchOnly && (strings.Contains(metadata, "_global") || strings.Contains(metadata, "perprojectperuser")) &&
 		!strings.Contains(metadata, "per_model") && !strings.Contains(metadata, "permodel") && !strings.Contains(metadata, "{model}")
 	until, kind := now.Add(time.Minute), ShortLimitKind
 	for _, evidence := range []string{rpcError.Metadata["quota_unit"], rpcError.Metadata["quota_limit"], rpcError.Metadata["quota_metric"], message} {
@@ -136,7 +145,37 @@ func QuotaCooldownForError(err error, now time.Time) (QuotaCooldown, bool) {
 			kind = PlanLimitKind
 		}
 	}
-	return QuotaCooldown{Until: until, Global: global, Kind: kind, Reason: kind + ": " + err.Error(), Escalate: escalate}, true
+	if searchOnly && kind == DailyLimitKind {
+		kind = SearchLimitKind
+	}
+	return QuotaCooldown{Until: until, Global: global, SearchOnly: searchOnly, Kind: kind, Reason: kind + ": " + err.Error(), Escalate: escalate}, true
+}
+
+// isSearchQuotaEvidence 判断小写的额度元数据或报文是否指向 Google Search 每日额度
+func isSearchQuotaEvidence(value string) bool {
+	return strings.Contains(value, "search_grounding_request_per_project_per_day_per_user")
+}
+
+// ClassifyDailyQuotaErrorText 复用 QuotaCooldownForError 判断已记录的 429 错误文本属于 TPD、RPD 或其他限额
+// 仅每日限额返回 "tpd" 或 "rpd"（RPD 同时从报文提取单日次数上限），分钟限额、搜索限额等返回 "other"
+func ClassifyDailyQuotaErrorText(errText string) (kind string, limit int64) {
+	cooldown, ok := QuotaCooldownForError(&RPCError{StatusCode: http.StatusTooManyRequests, Message: errText}, time.Unix(0, 0).UTC())
+	if !ok || cooldown.Kind != DailyLimitKind {
+		return "other", 0
+	}
+	low := strings.ToLower(errText)
+	if strings.Contains(low, "requests_per_model_per_user") {
+		if match := quotaLimitPattern.FindStringSubmatch(low); len(match) == 2 {
+			if n, err := strconv.ParseInt(match[1], 10, 64); err == nil && n > 0 {
+				limit = n
+			}
+		}
+		return "rpd", limit
+	}
+	if strings.Contains(low, "tokens_per_model_per_user") {
+		return "tpd", 0
+	}
+	return "other", 0
 }
 
 // BuildRejectionCooldown 返回 Build 代理以参数错误拒绝、同账户 Playground 完成的请求对应的 Build 递增冷却

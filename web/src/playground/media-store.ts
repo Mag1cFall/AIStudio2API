@@ -1,5 +1,6 @@
 import { markRaw, toRaw } from 'vue'
 import { api } from '@/api'
+import { useI18n } from '@/i18n'
 import { base64Bytes } from './bytes'
 import type { Part, Turn } from './types'
 
@@ -53,7 +54,7 @@ export function hasSameAttachmentBlob(
   return mediaBlobs.get(toRaw(inline)) === blob
 }
 
-// loadAttachmentBlob 返回附件的 Blob：已落盘附件以服务端副本为准，未落盘附件复用本地缓存或解码 Base64
+// loadAttachmentBlob 返回附件的 Blob：已落盘附件以服务端副本为准，服务端返回 404 时改用本地缓存或提示重新上传；未落盘附件复用本地缓存或解码 Base64
 export async function loadAttachmentBlob(
   part: Part,
   signal: AbortSignal | null = null,
@@ -61,7 +62,14 @@ export async function loadAttachmentBlob(
   const raw = toRaw(part.inlineData!)
   if (raw.mediaId) {
     const response = await fetch(promptMediaURL(raw.mediaId), { signal })
-    if (!response.ok) throw new Error(`${response.status} ${response.statusText}`)
+    if (!response.ok) {
+      if (response.status === 404) {
+        const cached = mediaBlobs.get(raw)
+        if (cached !== undefined) return cached
+        throw new Error(useI18n().t('pg.attachmentMissing'))
+      }
+      throw new Error(`${response.status} ${response.statusText}`)
+    }
     const blob = await response.blob()
     return raw.mimeType && blob.type !== raw.mimeType
       ? blob.slice(0, blob.size, raw.mimeType)

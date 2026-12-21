@@ -290,7 +290,11 @@ func (t *WorkerProtectedTransport) doPreparedDigest(
 				callMu.Unlock()
 				return
 			}
-			settle = beginUpstreamCall(ctx, lease.Account().Config.Label, string(lease.Channel()))
+			callModel := strings.TrimPrefix(strings.TrimSpace(selection.ModelID), "models/")
+			if chosen := lease.ModelID(); chosen != "" {
+				callModel = chosen
+			}
+			settle = beginUpstreamCall(ctx, lease.Account().Config.Label, callModel, string(lease.Channel()))
 			callMu.Unlock()
 		}
 		if counted {
@@ -308,7 +312,11 @@ func (t *WorkerProtectedTransport) doPreparedDigest(
 		}
 		callMu.Lock()
 		if err == nil && counted && settle == nil {
-			settle = beginUpstreamCall(ctx, lease.Account().Config.Label, string(lease.Channel()))
+			callModel := strings.TrimPrefix(strings.TrimSpace(selection.ModelID), "models/")
+			if chosen := lease.ModelID(); chosen != "" {
+				callModel = chosen
+			}
+			settle = beginUpstreamCall(ctx, lease.Account().Config.Label, callModel, string(lease.Channel()))
 		}
 		sendDone = true
 		callSettle := settle
@@ -411,6 +419,11 @@ func (t *WorkerProtectedTransport) prepareProtectedRequest(
 	}
 	rpc.Header.Set("Content-Type", JSONProtobufContentType)
 	return lease, worker, rpc, prepared, nil
+}
+
+// DoProtectedTerms 写入 AcceptTerms fresh proof 后经 Worker 页面发送请求，binding 为条款同意原文，页面输入框为空
+func (t *WorkerProtectedTransport) DoProtectedTerms(ctx context.Context, binding string, rpc RPCRequest) (*RPCResponse, error) {
+	return t.doPrepared(ctx, binding, "", "", AccountSelection{AccountID: rpc.AccountID}, rpc)
 }
 
 // DoProtectedTitle 写入 GenerateTitle fresh proof 后经 Worker 页面发送请求，binding 为提示词与回答以空格连接，页面输入框为空
@@ -858,7 +871,9 @@ func (s *PooledService) markRetryableFailure(ctx context.Context, lease *Account
 	if !ok {
 		cooldown = QuotaCooldown{Until: now.Add(30 * time.Second), Reason: err.Error()}
 	}
-	if cooldown.Global {
+	if cooldown.SearchOnly {
+		modelAccessScope = SearchCooldownScope
+	} else if cooldown.Global {
 		modelAccessScope = ""
 	}
 	_, _, markErr := s.pool.MarkQuotaCooldownIfGeneration(accountID, modelAccessScope, lease.ModelAccessGeneration(), now, cooldown)
@@ -1213,7 +1228,9 @@ func forwardEventsWithLease(
 				}
 			} else if cooldown, ok := QuotaCooldownForError(event.Err, time.Now()); ok {
 				scope := lease.CooldownScope(modelID)
-				if cooldown.Global {
+				if cooldown.SearchOnly {
+					scope = SearchCooldownScope
+				} else if cooldown.Global {
 					scope = ""
 				}
 				if _, _, err := pool.MarkQuotaCooldownIfGeneration(accountID, scope, accessGeneration, time.Now(), cooldown); err != nil {

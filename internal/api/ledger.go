@@ -32,6 +32,7 @@ type RequestLedger interface {
 	SaveBody(RequestBody)
 	Usage(context.Context, UsageQuery) (UsageReport, error)
 	UsagePairs(context.Context, UsageQuery) ([]UsagePair, error)
+	Quotas(context.Context, time.Time) (QuotaReport, error)
 	Records(context.Context, UsageRecordQuery) (UsageRecordPage, error)
 	ExportRecords(context.Context, UsageRecordQuery, io.Writer) error
 	RequestBody(context.Context, string) (RequestBody, error)
@@ -147,6 +148,7 @@ type UsageReport struct {
 // RequestAttempt 记录一次未成功的上游尝试
 type RequestAttempt struct {
 	Account    string `json:"account"`
+	Model      string `json:"model,omitempty"`
 	Channel    string `json:"channel"`
 	Error      string `json:"error"`
 	DurationMS int64  `json:"duration_ms"`
@@ -158,6 +160,7 @@ type RequestAttempt struct {
 // UpstreamCall 记录一次实际发往上游的生成调用
 type UpstreamCall struct {
 	Account     string `json:"account"`
+	Model       string `json:"model,omitempty"`
 	Channel     string `json:"channel"`
 	State       string `json:"state,omitempty"`
 	RateLimited bool   `json:"rate_limited,omitempty"`
@@ -219,6 +222,7 @@ type UsageRecord struct {
 	Protocol               string           `json:"protocol"`
 	Path                   string           `json:"path"`
 	Model                  string           `json:"model"`
+	ModelGroup             string           `json:"model_group,omitempty"`
 	Account                string           `json:"account"`
 	Channel                string           `json:"channel"`
 	APIKey                 string           `json:"api_key"`
@@ -265,9 +269,82 @@ type RequestBody struct {
 	ResponseSize int64     `json:"response_size"`
 }
 
+// QuotaReport 是按太平洋配额日汇总的号池额度趋势、单账号当日用量与预估依据
+type QuotaReport struct {
+	TodayQDay  string              `json:"today_qday"`
+	QuotaStart time.Time           `json:"quota_start"`
+	NextReset  time.Time           `json:"next_reset"`
+	Models     []QuotaModelSummary `json:"models"`
+	Accounts   []QuotaAccountUsage `json:"accounts"`
+}
+
+// QuotaModelSummary 是一个模型在历史有效配额日的撞限基线、波动状态与当日用量
+type QuotaModelSummary struct {
+	ID               string          `json:"id"`
+	ActiveDays       int             `json:"active_days"`
+	TPDDays          int             `json:"tpd_days"`
+	TotalOK          int64           `json:"total_ok"`
+	TotalInTokens    int64           `json:"total_in_tokens"`
+	AvgDayOK         int64           `json:"avg_day_ok"`
+	AvgDayInTokens   int64           `json:"avg_day_in_tokens"`
+	BaselineTPDIn    int64           `json:"baseline_tpd_in"`
+	BaselineOKMed    int64           `json:"baseline_ok_med"`
+	ObservedRPDLimit int64           `json:"observed_rpd_limit"`
+	LatestTPDIn      int64           `json:"latest_tpd_in"`
+	LatestTPDQDay    string          `json:"latest_tpd_qday"`
+	LatestTPDAccts   int             `json:"latest_tpd_accts"`
+	LatestTPDMedOK   int64           `json:"latest_tpd_med_ok"`
+	LatestTPDMinOK   int64           `json:"latest_tpd_min_ok"`
+	LatestTPDMaxOK   int64           `json:"latest_tpd_max_ok"`
+	DeltaPct         *float64        `json:"delta_pct,omitempty"`
+	Verdict          string          `json:"verdict"`
+	RecentHourOK     int64           `json:"recent_hour_ok"`
+	RecentHourIn     int64           `json:"recent_hour_in"`
+	Today            QuotaDailyModel `json:"today"`
+}
+
+// QuotaAccountUsage 是一个账号在一个模型上当前配额日的已用量、撞限计数与该账号历史观测上限
+type QuotaAccountUsage struct {
+	Account       string `json:"account"`
+	Model         string `json:"model"`
+	Requests      int64  `json:"requests"`
+	InputTokens   int64  `json:"input_tokens"`
+	CachedTokens  int64  `json:"cached_tokens"`
+	OutputTokens  int64  `json:"output_tokens"`
+	TPDHits       int64  `json:"tpd_hits"`
+	RPDHits       int64  `json:"rpd_hits"`
+	RPDLimit      int64  `json:"rpd_limit"`
+	ObservedTPDIn int64  `json:"observed_tpd_in,omitempty"`
+}
+
+// QuotaDailyModel 是一个模型在单个太平洋配额日的用量与撞限分布
+type QuotaDailyModel struct {
+	QDay           string   `json:"qday"`
+	Model          string   `json:"model"`
+	OK             int64    `json:"ok"`
+	Reqs           int64    `json:"reqs"`
+	ZeroTokOK      int64    `json:"zero_tok_ok"`
+	InTokens       int64    `json:"in_tokens"`
+	UncachedTokens int64    `json:"uncached_tokens"`
+	CachedTokens   int64    `json:"cached_tokens"`
+	OutTokens      int64    `json:"out_tokens"`
+	AcctsUsed      int      `json:"accts_used"`
+	TPDAccts       int      `json:"tpd_accts"`
+	RPDAccts       int      `json:"rpd_accts"`
+	TPDMedIn       int64    `json:"tpd_med_in"`
+	TPDMinIn       int64    `json:"tpd_min_in"`
+	TPDMaxIn       int64    `json:"tpd_max_in"`
+	TPDMedOK       int64    `json:"tpd_med_ok"`
+	TPDMinOK       int64    `json:"tpd_min_ok"`
+	TPDMaxOK       int64    `json:"tpd_max_ok"`
+	VsBasePct      *float64 `json:"vs_base_pct,omitempty"`
+	StatusFlag     string   `json:"status_flag"`
+}
+
 func (s *server) registerLedger(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/usage", s.handleUsage)
 	mux.HandleFunc("GET /api/usage/pairs", s.handleUsagePairs)
+	mux.HandleFunc("GET /api/usage/quotas", s.handleUsageQuotas)
 	mux.HandleFunc("GET /api/usage/records", s.handleUsageRecords)
 	mux.HandleFunc("GET /api/usage/records.csv", s.handleUsageExport)
 	mux.HandleFunc("GET /api/requests/{id}/body", s.handleRequestBody)
@@ -376,6 +453,15 @@ func (s *server) handleUsagePairs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string][]UsagePair{"pairs": pairs})
+}
+
+func (s *server) handleUsageQuotas(w http.ResponseWriter, r *http.Request) {
+	report, err := s.config.Ledger.Quotas(r.Context(), time.Now())
+	if err != nil {
+		writeAdminError(w, statusFromError(err), "usage_failed", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, report)
 }
 
 func parseUsageRecordQuery(r *http.Request) (UsageRecordQuery, error) {

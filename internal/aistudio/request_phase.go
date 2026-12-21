@@ -26,13 +26,13 @@ type regenerationContextKey struct{}
 type upstreamCallContextKey struct{}
 
 // ContextWithUpstreamCallObserver 记录每次实际发往上游的生成调用，返回在调用结束时写入终态与是否 429 的结算函数
-func ContextWithUpstreamCallObserver(ctx context.Context, observer func(accountLabel, channel string) func(state string, rateLimited bool)) context.Context {
+func ContextWithUpstreamCallObserver(ctx context.Context, observer func(accountLabel, model, channel string) func(state string, rateLimited bool)) context.Context {
 	return context.WithValue(ctx, upstreamCallContextKey{}, observer)
 }
 
-func beginUpstreamCall(ctx context.Context, accountLabel, channel string) func(state string, rateLimited bool) {
-	if observer, ok := ctx.Value(upstreamCallContextKey{}).(func(string, string) func(string, bool)); ok && observer != nil {
-		return observer(accountLabel, channel)
+func beginUpstreamCall(ctx context.Context, accountLabel, model, channel string) func(state string, rateLimited bool) {
+	if observer, ok := ctx.Value(upstreamCallContextKey{}).(func(string, string, string) func(string, bool)); ok && observer != nil {
+		return observer(accountLabel, model, channel)
 	}
 	return nil
 }

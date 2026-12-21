@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"reflect"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -41,7 +42,7 @@ type generationAdmin interface {
 	CheckChromeImportTiers(context.Context, api.ChromeTierCheckInput, func(api.ChromeProfileTier)) error
 	CookieBrowsers(ctx context.Context, proxy string) ([]api.CookieBrowser, error)
 	DiscoverCookieAccounts(context.Context, api.CookieImportInput) ([]api.CookieBrowser, error)
-	ImportChromeAccounts(context.Context, api.ChromeImportInput) ([]api.AdminAccount, error)
+	ImportChromeAccountBatch(context.Context, api.ChromeImportInput, func(int, func(*api.AccountTaskItem)))
 	ImportAccountState(context.Context, api.AccountStateInput) (api.AdminAccount, error)
 	RenewAccountCookies(ctx context.Context, accountID string, token string, cookies []aistudio.StateCookie) (api.AdminAccount, error)
 	UpdateAccount(context.Context, string, api.AccountInput) (api.AdminAccount, error)
@@ -406,6 +407,16 @@ func (manager *runtimeManager) DownloadCamoufox(ctx context.Context) (api.AdminS
 	return manager.Status(ctx)
 }
 
+// CamoufoxVersions 经当前出口代理读取 Mag1cFall/camoufox 的全部浏览器 Release 标签
+func (manager *runtimeManager) CamoufoxVersions(ctx context.Context) (camoufoxnative.ReleaseCatalog, error) {
+	return camoufoxnative.ListAvailableVersions(ctx, manager.egressProxy())
+}
+
+// CamoufoxLocal 自动识别本机已有的 Camoufox 安装（含各版本路径与不一致提醒）
+func (manager *runtimeManager) CamoufoxLocal(context.Context) (camoufoxnative.LocalCatalog, error) {
+	return camoufoxnative.DetectLocalInstallations(), nil
+}
+
 // autoStartContext 返回手动启动或停止生成服务时取消的自动启动上下文
 func (manager *runtimeManager) autoStartContext(parent context.Context) context.Context {
 	ctx, cancel := context.WithCancel(parent)
@@ -723,9 +734,9 @@ func (manager *runtimeManager) DiscoverCookieAccounts(ctx context.Context, input
 	return current.admin.DiscoverCookieAccounts(ctx, input)
 }
 
-// ImportChromeAccounts 批量导入 Chrome 账号，导入准备期间不阻止换代，提交阶段经 accountCommit 取读锁
-func (manager *runtimeManager) ImportChromeAccounts(ctx context.Context, input api.ChromeImportInput) ([]api.AdminAccount, error) {
-	return manager.currentAdmin().ImportChromeAccounts(ctx, input)
+// ImportChromeAccountBatch 在单次管理任务中复用发现结果、主密钥与官网公共头，并发导入所选 Chrome 账号并逐项回报状态
+func (manager *runtimeManager) ImportChromeAccountBatch(ctx context.Context, input api.ChromeImportInput, update func(index int, change func(*api.AccountTaskItem))) {
+	manager.currentAdmin().ImportChromeAccountBatch(ctx, input, update)
 }
 
 // ImportAccountState 导入远程配对或 Cookie 账户，准备期间不阻止换代，提交阶段经 accountCommit 取读锁
@@ -829,6 +840,9 @@ func (manager *runtimeManager) UpdateRuntimeConfig(ctx context.Context, value ap
 	manager.activeManagement.AdminAuthEnabled = saved.AdminAuthEnabled
 	manager.activeManagement.AdminUsername = saved.AdminUsername
 	manager.activeManagement.AdminPassword = saved.AdminPassword
+	if current.service.State() == "STOPPED" {
+		camoufoxnative.ConfigureSource(saved.CamoufoxPath, saved.CamoufoxVersion)
+	}
 	manager.applyGenerationHotConfig(current, saved)
 	proxyErr := current.admin.ApplyProxy(saved.Proxy)
 	updated.ActiveProxy, updated.ProxyPool = current.admin.ProxyState()
@@ -916,14 +930,22 @@ func (manager *runtimeManager) decorateRuntimeConfig(value api.RuntimeConfig, ac
 	return value
 }
 
-// sameDataConfig 比较必须重建生成服务才能生效的配置项（账户目录与 WAA 后端）
+// sameDataConfig 比较必须重建生成服务才能生效的配置项（账户目录、WAA 后端与 Camoufox 后端下的路径/版本）
 func sameDataConfig(value api.RuntimeConfig, active config.Config, overrides dataConfigOverrides) bool {
 	saved := config.Config{
-		AuthStates: value.AuthStates,
-		WAABackend: value.WAABackend,
+		AuthStates:      value.AuthStates,
+		WAABackend:      value.WAABackend,
+		CamoufoxPath:    strings.TrimSpace(value.CamoufoxPath),
+		CamoufoxVersion: strings.TrimSpace(value.CamoufoxVersion),
 	}
 	overrides.Apply(&saved)
-	return saved.AuthStates == active.AuthStates && saved.WAABackend == active.WAABackend
+	if saved.AuthStates != active.AuthStates || saved.WAABackend != active.WAABackend {
+		return false
+	}
+	if saved.WAABackend == config.WAABackendCamoufox {
+		return saved.CamoufoxPath == active.CamoufoxPath && saved.CamoufoxVersion == active.CamoufoxVersion
+	}
+	return true
 }
 
 var _ aistudio.Service = (*runtimeManager)(nil)

@@ -167,6 +167,25 @@ func awaitStreamStart(ctx context.Context, events <-chan aistudio.Event) (eventS
 	}
 }
 
+// waitFirstModelEvent 在模型组流式请求尚未拿到首个事件时等待首事件（期间由响应心跳保持连接），避免先发出的业务事件报出组名
+func waitFirstModelEvent(ctx context.Context, stream eventStream) (eventStream, error) {
+	if stream.hasFirst || AccessLogModelGroup(ctx) == "" {
+		return stream, nil
+	}
+	select {
+	case <-ctx.Done():
+		return eventStream{}, ctx.Err()
+	case event, ok := <-stream.ch:
+		if !ok {
+			return eventStream{}, errIncompleteStream
+		}
+		if event.Kind == aistudio.EventError {
+			return eventStream{}, event.Err
+		}
+		return eventStream{first: event, hasFirst: true, ch: stream.ch}, nil
+	}
+}
+
 // channel 返回依次交付首个事件与其后事件的通道，没有预读事件时直接返回上游通道
 func (stream eventStream) channel(ctx context.Context) <-chan aistudio.Event {
 	if !stream.hasFirst {

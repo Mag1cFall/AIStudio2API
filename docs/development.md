@@ -118,14 +118,13 @@ Google 要求验证账户时，登录窗口与验证账户的窗口停在验证�
 - `--locale` 和 `--timezone` 设置账户环境；未指定的项按 setup 出口（`--proxy`，未指定时为 `PROXY` 中的第一个代理或直连）的地理位置填写，命令输出出口 IP、国家与采用的语言和时区；`--remote` 上传的账户由远程实例按它的出口填写
 - `--timezone` 不是有效的 IANA 时区名时命令报错退出；`account.json` 中的时区无效或为 `Local` 时，服务记录告警并按 `UTC` 运行，不改写文件
 
-Camoufox 按以下顺序定位，只使用发行目录 `application.ini` 中 `Version` 与程序固定版本相同的 Camoufox：
+Camoufox 按以下顺序定位：
 
-1. 进程环境变量 `CAMOUFOX_PATH`，版本不符时报告实际版本
-2. `runtime/camoufox/`
-3. 可执行文件旁的同名目录
-4. Windows 本机 Camoufox 缓存
+1. `CAMOUFOX_PATH`（`.env` 或进程环境变量），可填可执行文件本体或安装目录（macOS 支持 `.app` 目录）；同时填了 `CAMOUFOX_VERSION` 时以路径为准；路径不存在或读不出 `application.ini` 版本时报错，版本与内置版本不同时照常使用并在服务日志与管理端提示不一致及缺失的自建改动
+2. `CAMOUFOX_VERSION`（`.env` 或进程环境变量），定位 `runtime/camoufox-versions/<版本>/`（及可执行文件旁的同名目录）中同版本构建，缺失时经服务代理从 `Mag1cFall/camoufox` Releases 下载；内置版本用代码内置校验值，其他版本用 Release 自带的校验文件，没有校验文件时记录提示并照常使用；标签不存在或该平台没有安装包时报错并列出可用标签
+3. 未指定上述两项时，定位 `runtime/camoufox/` 及可执行文件旁的同名目录，只使用 `application.ini` 中 `Version` 与程序内置版本相同的构建，版本不符的候选被跳过
 
-版本不符的候选被跳过。都没有时自动下载当前平台的固定版本：
+两项留空且本地没有内置版本时自动下载当前平台的内置版本：
 
 - 连接中断、停滞（连续 30 秒没有收到数据）或服务端返回 5xx 时，依次等 1、2、4、8 秒后从断点续传，共尝试 5 次
 - 下载完成后校验 SHA-256，流式解压期间并行将 `omni.ja` 与 `browser/omni.ja` 重压为 DEFLATE
@@ -295,8 +294,8 @@ profile、缓存与进程：
 
 - 每个 runtime 使用关闭时删除的临时 profile；创建临时 profile 的进程在 profile 内持有锁文件，运行时装配时删除锁已释放的遗留 profile
 - HTTP 磁盘缓存写入账户目录的 `camoufox-cache/`，同一账户重启时复用官网静态资源；同一账户同时存在的第二个 runtime 使用临时 profile 内的缓存；账户缓存由后台关闭中的旧 Worker 占用时，新 runtime 在载入页面前等它释放
-- Firefox 启动缓存（`startupCache` 与 `compatibility.ini`）按 Camoufox 的版本、BuildID 与界面语言保存在 `auth/.camoufox-startup-cache/<版本>-<BuildID>-<语言>/`，新 profile 从中硬链接（跨卷时复制），浏览器干净退出后写回，Camoufox 升级后删除旧版本的目录；账户目录下旧版留下的 `cloak-profile/` 在启动时删除
-- Windows 上服务启动时在后台删除精确指向本产品 Camoufox（通过版本校验的 `CAMOUFOX_PATH` 与 `runtime/camoufox/` 中已安装的各版本）的跳转列表与通知中心注册项、目标为其中 `private_browsing.exe` 的开始菜单快捷方式，以及系统临时目录中无人占用的旧版 `aistudio2api-account-login-*` 登录目录；解析不到本产品的 Camoufox 时不清理
+- Firefox 启动缓存（`startupCache` 与 `compatibility.ini`）按 Camoufox 的版本、BuildID 与界面语言保存在 `auth/.camoufox-startup-cache/<版本>-<BuildID>-<语言>/`，新 profile 从中硬链接（跨卷时复制），浏览器干净退出后写回，Camoufox 升级后删除旧版本的目录
+- Windows 上服务启动时在后台删除精确指向本产品 Camoufox（通过版本校验的 `CAMOUFOX_PATH` 与 `runtime/camoufox/` 中已安装的各版本）的跳转列表与通知中心注册项以及目标为其中 `private_browsing.exe` 的开始菜单快捷方式；解析不到本产品的 Camoufox 时不清理
 - Windows 上每个 Camoufox 进程树加入服务进程持有的 Job，服务进程退出时由系统一并结束
 
 每个 runtime 以临时对话打开官网新对话页 `/prompts/new_chat?model=<模型>&temporary=true`：
@@ -441,6 +440,7 @@ Camoufox 运行中与服务的 WebDriver BiDi 连接断开时，服务最多等 
 | `MODEL_MAPPING` | 模型别名映射 | 空 |
 | `MODEL_CHANNELS` | 按模型指定上游通道 | 空 |
 | `MODEL_ACCOUNTS` | 按模型限定可用账户 | 空 |
+| `MODEL_GROUPS` | 模型组（组名与有序模型列表） | 空 |
 | `HIDE_MODELS` | 不在 API 中显示的模型 | 空 |
 | `GENERATE_CONTENT_ACCOUNTS` | 迁移模型改走 GenerateContent 的账户 | 空 |
 | `BUILD_NATIVE_NONSTREAM` | Build 非流式优先原生单次调用 | `true` |
@@ -466,6 +466,8 @@ Camoufox 运行中与服务的 WebDriver BiDi 连接断开时，服务最多等 
 | `WAA_BACKEND` | WAA 后端 | `spidermonkey` |
 | `CAMOUFOX_HEADED` | Camoufox 可见浏览器窗口 | `false` |
 | `CAMOUFOX_BROWSER_MODE` | Camoufox 浏览器实例方式 | `isolated` |
+| `CAMOUFOX_PATH` | 自定义 Camoufox 文件或安装目录 | 空 |
+| `CAMOUFOX_VERSION` | 自定义自动下载的 Camoufox 标签 | 空 |
 | `MEDIA_OUTPUT` | 生成媒体的引用方式 | `inline` |
 | `MEDIA_BASE_URL` | 媒体 URL 的服务地址 | 空 |
 
@@ -492,6 +494,7 @@ Camoufox 运行中与服务的 WebDriver BiDi 连接断开时，服务最多等 
 - `MODEL_MAPPING`：逗号分隔，每项以最后一个 `:` 分成别名与模型 ID；保存后立即生效
 - `MODEL_CHANNELS`：逗号分隔，每项以最后一个 `:` 分成模型 ID 与通道 `playground` 或 `build`；保存后立即生效
 - `MODEL_ACCOUNTS`：逗号分隔，每项以最后一个 `:` 分成模型 ID 与以 `|` 分隔的账户 ID，该模型的自动选号只在这些账户中进行并与 `API_KEY_ACCOUNTS` 取交集；指定账户与绑定文件的请求不受此限制；未列出的模型可用全部账户；保存后立即生效
+- `MODEL_GROUPS`：逗号分隔，每项以最后一个 `:` 分成组名与以 `|` 分隔的有序模型 ID；组名公开在 `/v1/models`，选号时在当前账户按顺序取首个未冷却且受支持的模型，组内模型在该账户用尽后再换号，响应写明实际使用的模型；保存后立即生效
 - `HIDE_MODELS`：逗号分隔的模型 ID，可带 `models/` 前缀；公开目录去掉这些模型与指向它们的 `MODEL_MAPPING` 别名，生成、计数、embedding、Live、视频与转录请求解析别名与后缀后命中时返回 404；管理端目录照常列出；保存后立即生效
 - `GENERATE_CONTENT_ACCOUNTS`：逗号分隔的账户 ID；模型目录 field 79 为 kind `2` 且 background 为真（`interaction_model` 与 `interaction_task`）的模型在这些账户上改走 `GenerateContent`，其余模型与账户不变；保存后立即生效
 - `BUILD_NATIVE_NONSTREAM`：启用 Build 通道时，非流式请求优先选择 Build 原生单次调用
@@ -514,6 +517,8 @@ Camoufox 运行中与服务的 WebDriver BiDi 连接断开时，服务最多等 
 - `WAA_BACKEND`：`spidermonkey` 或 `camoufox`
 - `CAMOUFOX_HEADED`：`true` 或 `false`（默认 `false`），仅 `WAA_BACKEND=camoufox` 时生效；开启后以可见窗口启动 Worker，可与 `isolated` 或 `shared` 自由组合，无图形界面（无 `DISPLAY`/`WAYLAND_DISPLAY` 或容器环境）时记录日志并按无头运行；保存后下一次请求生效，账户有在途请求时待在途请求结束后切换
 - `CAMOUFOX_BROWSER_MODE`：`isolated`（默认，每个账户独立浏览器）或 `shared`（多个账户共用一个浏览器进程，每个账户独立容器、独立指纹、独立代理与独立窗口），仅 `WAA_BACKEND=camoufox` 时生效；保存后下一次请求生效，账户有在途请求时待在途请求结束后切换
+- `CAMOUFOX_PATH`：可执行文件本体或安装目录（留空使用托管目录），与 `CAMOUFOX_VERSION` 同时填写时以路径为准；管理端可经 `GET /api/camoufox/local` 自动识别本机安装（托管目录、`CAMOUFOX_INSTALL_DIR`、Python `camoufox` 与 Playwright 常见缓存目录及 `PATH`），也可复用 `POST /api/paths/pick`（桌面版）或 `GET /api/paths?kind=camoufox`（浏览器端）浏览选择；保存后停止再启动生成服务生效
+- `CAMOUFOX_VERSION`：`Mag1cFall/camoufox` 的浏览器 Release 标签（可带或不带前导 `v`，留空使用内置版本），下载到 `runtime/camoufox-versions/<版本>/`；管理端经 `GET /api/camoufox/versions` 获取全部浏览器 Release 标签并标记是否与内置主版本一致；保存后停止再启动生成服务生效
 - `MEDIA_OUTPUT`：Chat Completions 与 Messages 正文中生成媒体的引用方式，`inline` 或 `url`
 - `MEDIA_BASE_URL`：`http` 或 `https`；留空时取请求的协议与 Host
 
@@ -536,6 +541,7 @@ Camoufox 运行中与服务的 WebDriver BiDi 连接断开时，服务最多等 
 | `waa_backend` | 下一次启动生成服务时使用的 WAA 后端 |
 | `upstream_channels`、`build_native_nonstream` | 保存后立即作用于新请求的上游通道配置 |
 | `camoufox_headed`、`camoufox_browser_mode` | 保存后作用于下一次新请求的 Camoufox 可见窗口与浏览器实例方式，账户有在途请求时待在途请求结束后切换 |
+| `camoufox_path`、`camoufox_version` | 下一次启动生成服务时使用的自定义 Camoufox 路径与下载版本（`GET /api/config` 同时返回 `camoufox_builtin_version`、`camoufox_firefox_major`、`camoufox_active_version`、`camoufox_version_warning` 与 `camoufox_unavailable_features`） |
 | `nonstream_keepalive`、`fake_stream` | 保存后立即作用于新请求的非流式保活与假流式设置 |
 | `youtube_links` | 保存后立即作用于新请求的 YouTube 链接识别设置 |
 | `search_model_aliases` | 保存后立即作用于新请求与模型列表的搜索后缀型号开关 |

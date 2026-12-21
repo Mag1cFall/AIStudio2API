@@ -340,8 +340,10 @@ resource value 为 `{kind?,name?,mime?,size?,purpose?,created_at,video?:{model,s
 | 6 | `1` |
 | 7 | 日志上下文 field 15，为 0 时省略 |
 | 9 | 条款对话框为 `1`，onboarding 表单为 `5` |
+| 11 | 条款版本，未设置时省略 |
+| 12 | WAA proof，绑定内容为 `accept_terms <field 3> <field 7> <field 11> <field 9>`（省略的字段写 `0`）的十六进制 SHA-256 |
 
-服务在每个账户本进程的首次目录同步前读取 `GetLoggingContext`，需要同意时按 field 10 选择 field 9，以不订阅邮件发送 `AcceptTerms`；成功后本进程内不再读取，失败时本次目录同步失败，下次同步重新读取。
+服务在每个账户本进程的首次目录同步前读取 `GetLoggingContext`，需要同意时按 field 10 选择 field 9，以不订阅邮件经账户的 WAA 运行时发送带 proof 的 `AcceptTerms`；成功后本进程内不再读取，失败时本次目录同步失败，下次同步重新读取。
 
 ### Google AI 方案欢迎对话框
 
@@ -1106,7 +1108,7 @@ generation config、安全设置、工具与转写配置在选择账户前按各
 | Computer Use | 6 槽数组，索引 5 为 `[null, null, environment, null, excludedPredefinedFunctions?]`，environment 浏览器为 `1` |
 | MCP | 9 槽数组，索引 8 为 `[[name, [url, headers?, timeout?, sseReadTimeout?, terminateOnClose?], allowedTools?], ...]`；headers 为按键排序的 `[[key, value], ...]`，Duration 为 `[seconds, nanos]`，allowedTools 为 `[[toolName, ...]]` |
 
-FunctionDeclaration field 5 为 `behavior`，只在 Live 会话的函数声明中发送：`BLOCKING` 编码为 `1`，`NON_BLOCKING` 编码为 `2`；`UNSPECIFIED` 与省略相同，不写该字段，其他取值在建立会话前返回 `invalid_request` 错误帧。Build 通道写入 Gemini API 字段 `behavior`。generateContent 与 Gemini API 一样不使用 `behavior`。
+FunctionDeclaration field 5 为 `behavior`，只在 Live 会话的函数声明中发送：`BLOCKING` 编码为 `1`，`NON_BLOCKING` 编码为 `2`；`UNSPECIFIED` 与省略相同，不写该字段，其他取值在建立会话前返回 `invalid_request` 错误帧。Build 通道写入 Gemini API 字段 `behavior`。generateContent 与 Gemini API 一样不使用 `behavior`。发往 Playground 与 Live 通道的函数名须满足首字符 `[a-zA-Z_]`、其余 `[a-zA-Z0-9_.-]` 且长度不超过 63；仅首字符不合法且补前缀后不超长时补 `f_`，含非法字符或超长时规范化并附原名哈希；同请求内改写冲突时再附带序号哈希确保唯一，声明、历史、工具提示词与工具结果统一改写，返回时还原为原名。
 
 Search tool 的 index `3` 是 `[timeRange?,searchTypes]`。timeRange 为 `[start?,end?]`，每个时间值编码为 `["<UNIX_SECONDS>"]`；searchTypes 的索引 `0/1` 分别启用 web 与 image search。
 
@@ -1468,7 +1470,7 @@ Interaction 请求的内容转换：
 
 响应为 `[[<EVENT>...], <STATUS>?]`。
 
-事件索引 10 的 content delta 中 field 1 为正文、field 2 至 5 为图片、音频、文档与视频 `[<MIME 枚举>,"<BASE64>"]`、field 6 为思考摘要，分别映射为 text、媒体与 reasoning 事件；索引 19 的最终 interaction 状态 `3` 产生 usage（输入、输出、思考、总 token 位于 usage 索引 0、4、8、9）与 `stop` 终态，状态 `4`、`5` 返回错误。
+事件索引 10 的 content delta 中 field 1 为正文、field 2 至 5 为图片、音频、文档与视频 `[<MIME 枚举>,"<BASE64>"]`、field 6 为思考摘要，分别映射为 text、媒体与 reasoning 事件；索引 19 的最终 interaction 状态 `3` 产生 usage（输入、输出、思考、总 token 位于 usage 索引 0、4、8、9，输入、缓存、输出与工具的按模态明细位于索引 1、3、5、7，模态编号 1 文本、2 图片、3 音频、4 视频，与 GenerateContent 用量的 3 视频、4 音频不同）与 `stop` 终态，状态 `4`、`5` 返回错误。
 
 事件列表后的 google.rpc 状态按 code 映射 HTTP 状态，额度 code 8 为 429；首个正文事件之前的错误进入换号与冷却，之后的错误以流内 error 结束。
 
@@ -1885,7 +1887,7 @@ GET/DELETE /v1beta/files/{file}
 | 远程配对 | `GET /api/pairing`、`POST /api/pairing`、`POST /api/pairing/accounts`、`PUT /api/pairing/accounts/{account}/cookies` |
 | 配置 | `GET /api/config`、`PUT /api/config`、`GET /api/first-event-latency` |
 | 冷却与请求 | `GET /api/cooldowns`、`DELETE /api/accounts/{id}/cooldowns/{scope}`、`GET /api/requests`、`POST /api/requests/{id}/cancel` |
-| 用量与正文 | `GET /api/usage`、`GET /api/usage/pairs`、`GET /api/usage/records`、`GET /api/usage/records.csv`、`GET /api/requests/{id}/body` |
+| 用量与正文 | `GET /api/usage`、`GET /api/usage/pairs`、`GET /api/usage/quotas`、`GET /api/usage/records`、`GET /api/usage/records.csv`、`GET /api/requests/{id}/body` |
 | 日志与事件 | `DELETE /api/logs`、`GET /api/events` |
 | 对话库 | `GET /api/prompts`、`GET/PUT/PATCH/DELETE /api/prompts/{id}`、`POST /api/prompts/{id}/copy`、`POST /api/prompts/title`、`GET /api/prompts/system-instructions`、`PUT/DELETE /api/prompts/system-instructions/{id}` |
 | 视频 token | `POST /api/video-tokens` |
@@ -1925,6 +1927,7 @@ GET/DELETE /v1beta/files/{file}
 | `POST /api/requests/{id}/cancel` | 204 | 空 body |
 | `GET /api/usage` | 200 | `UsageReport` |
 | `GET /api/usage/pairs` | 200 | `{pairs:[UsagePair]}` |
+| `GET /api/usage/quotas` | 200 | `QuotaReport`（可选 `?now=<RFC3339>`；按太平洋配额日汇总模型基线、单账号用量与历史观测上限、滚动近一小时速率） |
 | `GET /api/usage/records` | 200 | `UsageRecordPage` |
 | `GET /api/usage/records.csv` | 200 | 带 UTF-8 BOM 的 CSV 附件 |
 | `GET /api/requests/{id}/body` | 200 | `RequestBody` |
@@ -2141,7 +2144,7 @@ Chrome 导入列表按 `Preferences.account_info` 中的 Gaia ID 与邮箱逐个
 | `auth_states`、`waa_backend` | 保存值；重启生成服务后生效（生成服务运行中保存时返回 `service_restart_required: true` 与 `active_requests`，可经 `POST /api/control/restart` 一键重启） |
 | `proxy`、`init_timeout`、`request_timeout`、`upstream_channels`、`discover_hidden_models` | 保存值；保存后立即作用于下一次请求与新启动的 Worker，不中断进行中的请求（修改 `proxy` 时后台排空换绑受影响账户的 Worker） |
 | `warm_worker_limit`、`max_active_workers`、`warm_startup_concurrency`、`per_account_concurrency`、`max_account_switches`、`account_switch_interval`、`max_quota_switches` | 保存值；保存后立即作用于当前生成服务 |
-| `model_mapping`、`search_model_aliases`、`google_search`、`media_output`、`media_base_url`、`continuation_rewrite`、`continuation_prompt`、`strip_thought_signatures` | 保存值；保存后作用于新请求，进行中的请求沿用开始时的值 |
+| `model_mapping`、`model_groups`、`search_model_aliases`、`google_search`、`media_output`、`media_base_url`、`continuation_rewrite`、`continuation_prompt`、`strip_thought_signatures` | 保存值；保存后作用于新请求，进行中的请求沿用开始时的值 |
 | `build_native_nonstream`、`youtube_links` | 保存值；保存后作用于新请求，进行中的请求沿用开始时的值 |
 | `nonstream_keepalive`、`fake_stream` | 保存值；保存后决定新的非流式请求是否保活、新的流式请求是否按非流式生成 |
 | `first_event_hedge`、`first_event_hedge_models`、`first_event_timeout` | 保存值；保存后作用于新请求 |
@@ -4023,6 +4026,7 @@ duration、aspect ratio 与 resolution 的取值：
 - 扩展参数 `share` 为 `true` 或 `false`，指定结果视频是否分享，省略时按设置 `FILE_SHARING_VIDEOS`；OpenAI 写在请求 JSON 或表单字段中，Gemini 以 `predictLongRunning` 的查询参数 `share` 指定；`FILE_SHARING=false` 时 `share=true` 返回 400。分享的结果视频在上传后以与上传文件相同的 Drive 权限设为知道链接的任何人可查看，分享失败时删除该 MP4，任务以 Drive 的错误结束；完成后 OpenAI 视频对象带扩展字段 `drive_link`，Gemini operation 的 `generatedSamples[].video` 带 `driveLink`
 - 请求没有指定账户时，生成账户在冷却中或上游返回 401、403、429 与 5xx 时换另一个能运行该模型的账户重新生成，图片输入重新上传到该账户，任务与结果仍属于创建账户；指定账户时以该错误结束
 - 生成失败时 Gemini operation 为 `done` 并带 `error:{code,message,status}`，OpenAI 对象 status 为 `failed` 并带 `error:{"code":"video_generation_failed","message"}`
+- 创建请求的响应带 `Content-Length` 与 `Connection: close`，写出后服务在本请求内等本请求创建的任务生成结束，把各任务最后一次生成的用量（含视频模态细分）相加并与失败原因一起记入这条请求记录
 - 服务重启时尚未完成的任务为已结束且没有结果，说明为 `服务重启前任务没有生成完成`
 
 ### 标准 Live 端点
@@ -4066,7 +4070,7 @@ duration、aspect ratio 与 resolution 的取值：
   - `serverContent`：`modelTurn` 的文本、请求了 `includeThoughts` 时的 `thought: true` 思考文本与 `inlineData` part、`groundingMetadata`、`inputTranscription`、`outputTranscription`、`interimInputTranscription`、`generationComplete`、`turnComplete`、`interrupted`
     - `inputTranscription` 与 `outputTranscription` 只在 setup 请求了对应转写时发送
   - `toolCall`（`functionCalls` 的 `id`、`name`、`args`）与 `toolCallCancellation`（`ids`）
-  - `goAway`（可选 `timeLeft`）
+  - `goAway`（可选 `timeLeft`）；上游 WebChannel 返回 `google.rpc.Code` `0`（`OK`）时按正常结束关闭，`1`（`CANCELLED`，上游到达单连接时长上限，约 2 分钟）时：走 Interactions Live 会话的模型在 setup 带 `contextWindowCompression`（`/v1/live` 为 `context_window_compression`）时，服务紧接着以已有对话的文字记录重建上游会话，客户端连接不断，新会话的 `setupComplete` 不转发，此前的画面与音频不带入新会话；重建期间客户端发来的输入按顺序在新会话上发送，手动语音检测的 `activityStart` 在新会话上恢复；重建失败时以写明上游原因的错误关闭；其余情况发出 `timeLeft: "0s"` 的 `goAway` 后以 1000 正常关闭
   - 请求了 `sessionResumption` 时的 `sessionResumptionUpdate`（`newHandle`、`resumable`）
 - 会话结束与出错都以 WebSocket 关闭帧表示，关闭码与官方 Live API 一致，原因为英文错误文本，超过 123 字节时保留放得下的完整句子：
 
@@ -4106,7 +4110,7 @@ WebSocket 首个客户端事件为 `interaction.connect`（`id`）或 `interacti
 
 断开后重新连接同一会话时，此前的对话按“Interactions Live 会话”节的重建会话写进新会话。
 
-服务端事件：setup complete 为 `interaction.connected`（`interaction.create` 时为带会话对象的 `interaction.created`）；音频为 `output.audio.start`（`mime_type`、`stream_id`）、`output.audio.append`（`data`）与 `output.audio.stop`；转写按片段 ID 为 `output.transcript.start`（`transcript_id`、`source` 为 `user` 或 `model`）、`output.transcript.delta`（`text`、`transcription_type` 为 `final` 或 `interim`）与 `output.transcript.stop`（同一来源换片段、一轮结束或会话结束时）；函数调用为 `function_call`（`call_id`、`name`、`arguments`）；一轮结束（“Interactions Live 会话”节的 turn complete）时先发 `output.audio.stop` 与 `output.transcript.stop`，再发 `interaction.status_update`（`status: "idle"`）；错误为 `error`（`error.code`、`error.message`）后按标准 Live 端点的关闭码关闭连接。
+服务端事件：setup complete 为 `interaction.connected`（`interaction.create` 时为带会话对象的 `interaction.created`）；音频为 `output.audio.start`（`mime_type`、`stream_id`）、`output.audio.append`（`data`）与 `output.audio.stop`；转写按片段 ID 为 `output.transcript.start`（`transcript_id`、`source` 为 `user` 或 `model`）、`output.transcript.delta`（`text`、`transcription_type` 为 `final` 或 `interim`）与 `output.transcript.stop`（同一来源换片段、一轮结束或会话结束时）；函数调用为 `function_call`（`call_id`、`name`、`arguments`）；上游到达单连接时长上限（`google.rpc.Code` `1`）时发 `interaction.requires_reconnection` 后以 1000 关闭，客户端重新连接同一会话后沿用已有对话的文字记录；一轮结束（“Interactions Live 会话”节的 turn complete）时先发 `output.audio.stop` 与 `output.transcript.stop`，再发 `interaction.status_update`（`status: "idle"`）；错误为 `error`（`error.code`、`error.message`）后按标准 Live 端点的关闭码关闭连接。
 
 ### Live 与 Robotics 公开帧
 

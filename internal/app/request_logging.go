@@ -123,7 +123,7 @@ func requestRow(entry api.AccessLog, finished time.Time) requestdb.Row {
 	}
 	row := requestdb.Row{
 		ID: entry.RequestID, Time: finished, Protocol: requestProtocol(entry.Path), Path: entry.Path,
-		Model: entry.Model, Account: entry.Account, Channel: entry.Channel, APIKey: entry.APIKey, Status: entry.Status, State: data.State,
+		Model: entry.Model, ModelGroup: entry.ModelGroup, Account: entry.Account, Channel: entry.Channel, APIKey: entry.APIKey, Status: entry.Status, State: data.State,
 		Duration: entry.Latency, FirstEvent: entry.FirstEvent, LastOutput: entry.LastOutput,
 		FirstOutputTokens: entry.FirstOutput, OutputChunks: entry.OutputChunks, ReasoningChunks: entry.ReasoningChunks, MaxChunkGap: entry.MaxChunkGap,
 		NonStream: entry.NonStream,
@@ -132,11 +132,53 @@ func requestRow(entry api.AccessLog, finished time.Time) requestdb.Row {
 		Error:         cmp.Or(data.Error, entry.TrailingError),
 		Attempts:      entry.Attempts,
 		UpstreamCalls: calls,
-		Searched:      entry.Searched,
+		Searched:          entry.Searched,
+		OutputImageCount:  int64(entry.OutputImages),
+		AudioSeconds:      entry.AudioSeconds,
+		AudioVideoSeconds: entry.AudioVideoSeconds,
+	}
+	if data.State != "failed" && data.State != "cancelled" && data.State != "blocked" {
+		row.OutputSongCount = int64(entry.OutputSongs)
+	}
+	if entry.Usage != nil && entry.Usage.Details != nil {
+		row.HasBreakdown = true
 	}
 	if usage := data.Usage; usage != nil {
 		row.InputTokens, row.CachedTokens, row.ReasoningTokens, row.ReplyTokens, row.TotalTokens =
 			usage.InputTokens, usage.CachedTokens, usage.ReasoningTokens, usage.ReplyTokens, usage.TotalTokens
+	}
+	if entry.Usage != nil && entry.Usage.Details != nil {
+		details := entry.Usage.Details
+		addInputModalities := func(counts []aistudio.ModalityTokenCount) {
+			for _, item := range counts {
+				switch item.Modality {
+				case "AUDIO":
+					row.InputAudioTokens += item.TokenCount
+				case "IMAGE", "VIDEO", "DOCUMENT":
+					row.InputMediaTokens += item.TokenCount
+				}
+			}
+		}
+		addInputModalities(details.PromptTokensDetails)
+		addInputModalities(details.ToolUsePromptTokensDetails)
+		for _, item := range details.CacheTokensDetails {
+			switch item.Modality {
+			case "AUDIO":
+				row.CachedAudioTokens += item.TokenCount
+			case "IMAGE", "VIDEO", "DOCUMENT":
+				row.CachedMediaTokens += item.TokenCount
+			}
+		}
+		for _, item := range details.CandidatesTokensDetails {
+			switch item.Modality {
+			case "IMAGE":
+				row.OutputImageTokens += item.TokenCount
+			case "VIDEO":
+				row.OutputVideoTokens += item.TokenCount
+			case "AUDIO":
+				row.OutputAudioTokens += item.TokenCount
+			}
+		}
 	}
 	return row
 }

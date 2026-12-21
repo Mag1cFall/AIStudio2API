@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
+	"github.com/Mag1cFall/AIStudio2API/internal/camoufoxnative"
 )
 
 // pathRootsQuery 是路径选择器请求文件系统根时的 path 取值
@@ -47,10 +48,12 @@ func nearestDir(path string) (string, error) {
 	}
 }
 
-// handlePaths 列出 path（或其最近已存在上级目录）下的非隐藏目录与账户状态文件
+// handlePaths 列出 path（或其最近已存在上级目录）下的非隐藏目录与目标文件
 // path 为 "roots" 或无已存在上级目录时返回文件系统根列表，path 为空时从工作目录开始
+// kind 为 "camoufox" 时额外列出各平台 Camoufox 可执行文件，默认列出账户状态文件
 func (s *server) handlePaths(w http.ResponseWriter, r *http.Request) {
 	path := r.URL.Query().Get("path")
+	kind := r.URL.Query().Get("kind")
 	if path == pathRootsQuery {
 		writeJSON(w, http.StatusOK, pathListing{Entries: pathRoots()})
 		return
@@ -74,7 +77,11 @@ func (s *server) handlePaths(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(item.Name(), ".") {
 			continue
 		}
-		if item.IsDir() || item.Name() == aistudio.StorageStateName {
+		matchFile := item.Name() == aistudio.StorageStateName
+		if kind == "camoufox" {
+			matchFile = camoufoxnative.IsCamoufoxExecutableName(item.Name())
+		}
+		if item.IsDir() || matchFile {
 			entries = append(entries, pathEntry{Name: item.Name(), Path: filepath.Join(absolute, item.Name()), Dir: item.IsDir()})
 		}
 	}

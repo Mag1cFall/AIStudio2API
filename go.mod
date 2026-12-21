@@ -3,10 +3,10 @@ module github.com/Mag1cFall/AIStudio2API
 go 1.27.4
 
 require (
-	github.com/Mag1cFall/fhttp v0.7.3-chrome.2
+	github.com/Mag1cFall/fhttp v0.7.3-chrome.3
 	github.com/Mag1cFall/jxl v0.2.4-lazy.1
-	github.com/bogdanfinn/utls v1.8.2-barnius
-	github.com/dlclark/regexp2/v2 v2.14.0
+	github.com/bogdanfinn/utls v1.8.3-barnius
+	github.com/dlclark/regexp2/v2 v2.15.0
 	github.com/gen2brain/gav1d v0.4.1
 	github.com/godbus/dbus/v5 v5.2.4
 	github.com/gofrs/flock v0.13.2
@@ -17,7 +17,7 @@ require (
 	github.com/nationallibraryofnorway/whatwg-url v0.9.1
 	github.com/santhosh-tekuri/jsonschema/v6 v6.0.3
 	github.com/thesyncim/gopus v0.2.11
-	github.com/tphakala/go-aac v0.7.2
+	github.com/tphakala/go-aac v0.8.0
 	github.com/tphakala/go-mp3 v0.5.0
 	github.com/wailsapp/wails/v3 v3.1.0
 	golang.org/x/crypto/x509roots/fallback v0.0.0-20261216131220-24b868333c62
@@ -34,7 +34,7 @@ require (
 	github.com/ebitengine/purego v0.11.3 // indirect
 	github.com/go-ole/go-ole v1.3.0 // indirect
 	github.com/molecule-man/go-brrr v1.2.0 // indirect
-	github.com/tphakala/simd v1.16.0 // indirect
+	github.com/tphakala/simd v1.19.0 // indirect
 	golang.org/x/crypto v0.61.0 // indirect
 	golang.org/x/term v0.49.0 // indirect
 	golang.org/x/text v0.45.0 // indirect

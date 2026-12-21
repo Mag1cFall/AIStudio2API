@@ -509,7 +509,7 @@ func (s *server) handleLiveInteractions(w http.ResponseWriter, r *http.Request) 
 	scoped, _ := r.Context().Value(liveTokenContextKey{}).(string)
 	go readLiveInteractionEvents(ctx, cancel, connection, entry.inputMIME, scoped != "", clientMessages, ending, notices, readerDone)
 	request := entry.settings()
-	session, err := newLiveRelay(ctx, openLiveUpstream(service), request, entry, false)
+	session, err := newLiveRelay(ctx, openLiveUpstream(service), request, entry, false, false)
 	if err != nil {
 		if clientErr := bidiClientError(ctx); clientErr != nil {
 			err = clientErr
@@ -519,12 +519,16 @@ func (s *server) handleLiveInteractions(w http.ResponseWriter, r *http.Request) 
 		finishBidiSession(r, cancel, connection, nil, false, readerDone, nil)
 		return
 	}
-	writerDone := make(chan struct{})
+	meter := newLiveMeter(time.Now())
+	writerDone := make(chan bool, 1)
 	senderDone := make(chan struct{})
-	go s.writeLiveInteractionEvents(ctx, connection, r, entry, created, session.Events(), ending, notices, writerDone)
-	go sendBidiClientMessages(ctx, cancel, session, map[string]bool{"text": true, "audio": true, "image": true}, len(request.Tools) > 0, clientMessages, senderDone)
-	<-writerDone
-	finishBidiSession(r, cancel, connection, session.Close, false, readerDone, senderDone)
+	go func() {
+		writerDone <- s.streamLiveInteractionEvents(ctx, connection, r, entry, created, session.Events(), ending, notices, meter)
+	}()
+	go sendBidiClientMessages(ctx, cancel, session, map[string]bool{"text": true, "audio": true, "image": true}, len(request.Tools) > 0, clientMessages, meter, senderDone)
+	waitClose := <-writerDone
+	meter.apply(r.Context())
+	finishBidiSession(r, cancel, connection, session.Close, waitClose, readerDone, senderDone)
 }
 
 // liveInteractionForConnect 按首个事件取出已创建的会话或创建新会话；以临时令牌连接时只能连接令牌绑定的会话
@@ -787,9 +791,25 @@ func (s *server) writeLiveInteractionEvents(
 	events <-chan aistudio.BidiEvent,
 	ending <-chan string,
 	notices <-chan error,
+	meter *liveMeter,
 	done chan<- struct{},
 ) {
 	defer close(done)
+	s.streamLiveInteractionEvents(ctx, connection, r, entry, created, events, ending, notices, meter)
+}
+
+// streamLiveInteractionEvents 将会话事件写成 Live Interactions 服务端事件，正常关闭发送 1000 控制帧并返回 true
+func (s *server) streamLiveInteractionEvents(
+	ctx context.Context,
+	connection *websocket.Conn,
+	r *http.Request,
+	entry *liveInteraction,
+	created bool,
+	events <-chan aistudio.BidiEvent,
+	ending <-chan string,
+	notices <-chan error,
+	meter *liveMeter,
+) bool {
 	send := func(event map[string]any) bool {
 		return writeBidiJSON(connection, event) == nil
 	}
@@ -814,7 +834,7 @@ func (s *server) writeLiveInteractionEvents(
 		}
 		return written
 	}
-	finish := func(eventType string) {
+	finish := func(eventType string) bool {
 		stopAudio()
 		stopTranscripts()
 		switch eventType {
@@ -823,31 +843,29 @@ func (s *server) writeLiveInteractionEvents(
 		case "interaction.cancel":
 			send(map[string]any{"event_type": "interaction.cancelled"})
 		}
-		_ = connection.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""), time.Now().Add(bidiWriteTimeout))
+		return closeGeminiLive(connection, nil) == nil
 	}
 	for {
 		select {
 		case eventType := <-ending:
-			finish(eventType)
-			return
+			return finish(eventType)
 		case notice := <-notices:
 			if !send(liveInteractionErrorEvent(notice)) {
-				return
+				return false
 			}
 		case event, ok := <-events:
 			if err := bidiClientError(ctx); err != nil {
 				SetAccessLogError(r.Context(), err)
 				writeLiveInteractionError(connection, err)
-				return
+				return false
 			}
 			if !ok || event.Kind == aistudio.BidiEventClosed {
-				finish("interaction.complete")
-				return
+				return finish("interaction.complete")
 			}
 			if event.Err != nil {
 				SetAccessLogError(r.Context(), event.Err)
 				writeLiveInteractionError(connection, event.Err)
-				return
+				return false
 			}
 			var written = true
 			switch event.Kind {
@@ -886,18 +904,26 @@ func (s *server) writeLiveInteractionEvents(
 				written = stopAudio() && send(map[string]any{"event_type": "function_call", "call_id": event.ToolCall.ID, "name": event.ToolCall.Name, "arguments": event.ToolCall.Arguments})
 			case aistudio.BidiEventInterrupted:
 				written = stopAudio() && send(map[string]any{"event_type": "output.interrupted"})
+			case aistudio.BidiEventGoAway:
+				written = stopAudio() && stopTranscripts() && send(map[string]any{"event_type": "interaction.requires_reconnection"})
+				if written && event.TimeLeft == "0s" {
+					return finish("")
+				}
+			case aistudio.BidiEventUsage:
+				meter.recordUsage(event.Raw)
 			case aistudio.BidiEventTurnComplete:
+				meter.endTurn()
 				written = stopAudio() && stopTranscripts() && send(map[string]any{"event_type": "interaction.status_update", "interaction_id": entry.id, "status": "idle"})
 			}
 			if !written {
-				return
+				return false
 			}
 		case <-ctx.Done():
 			if err := bidiClientError(ctx); err != nil {
 				SetAccessLogError(r.Context(), err)
 				writeLiveInteractionError(connection, err)
 			}
-			return
+			return false
 		}
 	}
 }

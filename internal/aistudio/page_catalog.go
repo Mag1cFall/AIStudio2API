@@ -98,7 +98,12 @@ func withInteractionModels(listModels []byte, names []string, background bool) [
 	return source
 }
 
-// acceptTerms 按 GetLoggingContext 响应在未同意条款时发送 AcceptTerms，并在 termsAccepted（受 termsMu 保护）中记下
+// TermsProtectedTransport 写入 fresh proof 后经账户 WAA 运行时发送 AcceptTerms
+type TermsProtectedTransport interface {
+	DoProtectedTerms(ctx context.Context, binding string, rpc RPCRequest) (*RPCResponse, error)
+}
+
+// acceptTerms 按 GetLoggingContext 响应在未同意条款时以带 proof 的 AcceptTerms 同意条款，并在 termsAccepted（受 termsMu 保护）中记下
 func (c *Client) acceptTerms(ctx context.Context, accountID string, logging []byte) error {
 	c.termsMu.Lock()
 	_, accepted := c.termsAccepted[accountID]
@@ -106,14 +111,24 @@ func (c *Client) acceptTerms(ctx context.Context, accountID string, logging []by
 	if accepted {
 		return nil
 	}
-	body, err := acceptTermsBody(logging)
+	request, binding, err := acceptTermsBody(logging)
 	if err != nil {
 		return err
 	}
-	if body != nil {
-		response, err := c.do(ctx, "AcceptTerms", accountID, "", body, false)
+	if request != nil {
+		body, proofAt, err := marshalWAAArray(request, 12)
 		if err != nil {
 			return err
+		}
+		rpc := newRPCRequest("AcceptTerms", accountID, "", body, false)
+		rpc.ProofAt = proofAt
+		c.applyBenefitTier(rpc.Method, accountID, rpc.Header)
+		response, err := c.protected.(TermsProtectedTransport).DoProtectedTerms(ctx, binding, rpc)
+		if err == nil {
+			response, err = validateRPCResponse(rpc.Method, response)
+		}
+		if err != nil {
+			return fmt.Errorf("发送 AI Studio %s: %w", rpc.Method, err)
 		}
 		_, err = io.Copy(io.Discard, response.Body)
 		response.Body.Close()

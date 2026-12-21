@@ -8,6 +8,8 @@ import type {
   AccountRefresh,
   AccountTask,
   AdminEvent,
+  CamoufoxLocalReport,
+  CamoufoxVersionReport,
   ChromeImportInput,
   ChromeProfileTier,
   CookieAccountsInput,
@@ -28,6 +30,7 @@ import type {
   ServiceConfig,
   ServiceStatus,
   UpdateStatus,
+  QuotaReport,
   UsagePair,
   UsageRecordPage,
   UsageReport,
@@ -157,6 +160,7 @@ export const api = {
     requestJSON<UsageReport>(`/api/usage?${query.toString()}`, { signal }),
   usagePairs: async (query: URLSearchParams) =>
     (await requestJSON<{ pairs: UsagePair[] }>(`/api/usage/pairs?${query.toString()}`)).pairs,
+  usageQuotas: () => requestJSON<QuotaReport>('/api/usage/quotas'),
   usageRecords: (query: URLSearchParams, signal: AbortSignal) =>
     requestJSON<UsageRecordPage>(`/api/usage/records?${query.toString()}`, { signal }),
   usageExportURL: (query: URLSearchParams) => `/api/usage/records.csv?${query.toString()}`,
@@ -261,7 +265,10 @@ export const api = {
     ).task,
   loginViewURL: (view: string) =>
     `${window.location.protocol === 'https:' ? 'wss' : 'ws'}://${window.location.host}/api/login-view/${encodeURIComponent(view)}`,
-  paths: (path: string) => requestJSON<PathListing>(`/api/paths?path=${encodeURIComponent(path)}`),
+  paths: (path: string, kind = '') =>
+    requestJSON<PathListing>(
+      `/api/paths?path=${encodeURIComponent(path)}${kind ? `&kind=${encodeURIComponent(kind)}` : ''}`,
+    ),
   pickPath: (path: string) =>
     requestJSON<{ path: string }>(`/api/paths/pick?path=${encodeURIComponent(path)}`, {
       method: 'POST',
@@ -281,6 +288,8 @@ export const api = {
   stopService: () => requestJSON<ServiceStatus>('/api/control/stop', { method: 'POST' }),
   restartService: () => requestJSON<ServiceStatus>('/api/control/restart', { method: 'POST' }),
   downloadCamoufox: () => requestJSON<ServiceStatus>('/api/camoufox/download', { method: 'POST' }),
+  camoufoxLocal: () => requestJSON<CamoufoxLocalReport>('/api/camoufox/local'),
+  camoufoxVersions: () => requestJSON<CamoufoxVersionReport>('/api/camoufox/versions'),
   clearLogs: () => requestCommand('/api/logs', { method: 'DELETE' }),
   firstEventLatency: async () =>
     (await requestJSON<{ latencies: FirstEventLatency[] }>('/api/first-event-latency')).latencies,

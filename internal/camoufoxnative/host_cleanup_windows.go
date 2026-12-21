@@ -93,11 +93,6 @@ func removeStaleHostArtifactsAt(
 
 func productCamoufoxTargets() hostCleanupTargets {
 	targets := newHostCleanupTargets()
-	if configured := strings.TrimSpace(os.Getenv("CAMOUFOX_PATH")); configured != "" {
-		if path, err := validateCamoufoxExecutable(configured); err == nil {
-			targets.addCamoufoxDir(filepath.Dir(path))
-		}
-	}
 	var downloadDirs []string
 	if abs, err := filepath.Abs(filepath.Join("runtime", "camoufox")); err == nil {
 		downloadDirs = append(downloadDirs, abs)
@@ -109,6 +104,7 @@ func productCamoufoxTargets() hostCleanupTargets {
 	}
 	for _, dir := range downloadDirs {
 		collectProductDownloadTargets(&targets, dir)
+		collectProductDownloadTargets(&targets, filepath.Join(filepath.Dir(dir), camoufoxVersionsDirName))
 	}
 	return targets
 }

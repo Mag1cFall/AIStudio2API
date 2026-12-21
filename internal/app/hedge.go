@@ -148,14 +148,24 @@ func (service *trackedService) hedgeDelay(modelID, channel string) (time.Duratio
 	return p95, samples >= firstEventMinSamples
 }
 
+// hedgeSelection 是备用请求的一次选号候选，allowBusy 为真时允许复用原账户其余并发槽位（WarmAvailable）
+type hedgeSelection struct {
+	selection aistudio.AccountSelection
+	allowBusy bool
+}
+
 // hedgeSelections 返回备用请求依次尝试的账户选择：引用已上传文件或指定账户的请求只用原账户；其余先用尚未尝试的其他账户，再用原账户
-func (service *trackedService) hedgeSelections(primary aistudio.AccountSelection, accountID string, fixed bool, attempted map[string]struct{}) []aistudio.AccountSelection {
+// 未固定账户时的同账户候选经 AllowedAccountIDs 缩小范围，不写入 AccountID 以免绕过 MODEL_ACCOUNTS 限定
+func (service *trackedService) hedgeSelections(primary aistudio.AccountSelection, accountID string, fixed bool, attempted map[string]struct{}) []hedgeSelection {
 	same := primary
 	same.AllowedAccountIDs = nil
-	same.AccountID = accountID
 	if fixed {
-		return []aistudio.AccountSelection{same}
+		if same.ResourceID == "" {
+			same.AccountID = accountID
+		}
+		return []hedgeSelection{{selection: same, allowBusy: true}}
 	}
+	same.AllowedAccountIDs = []string{accountID}
 	other := primary
 	other.AllowedAccountIDs = nil
 	for _, id := range service.pool.EnabledAccounts() {
@@ -163,13 +173,14 @@ func (service *trackedService) hedgeSelections(primary aistudio.AccountSelection
 			other.AllowedAccountIDs = append(other.AllowedAccountIDs, id)
 		}
 	}
-	return []aistudio.AccountSelection{other, same}
+	return []hedgeSelection{{selection: other}, {selection: same, allowBusy: true}}
 }
 
 // tryHedgeLease 按顺序立即取得不会启用回复工具的备用请求租约，无合适槽位时返回 nil
 // 其他账户仅用已就绪且空闲的 Worker（WarmReady），原账户可复用同账户其余并发槽位（WarmAvailable）
-func (service *trackedService) tryHedgeLease(ctx context.Context, selections []aistudio.AccountSelection, request aistudio.GenerateRequest, modelID string) (*aistudio.AccountLease, aistudio.AccountSelection) {
-	for _, selection := range selections {
+func (service *trackedService) tryHedgeLease(ctx context.Context, candidates []hedgeSelection, request aistudio.GenerateRequest, modelID string) (*aistudio.AccountLease, aistudio.AccountSelection) {
+	for _, cand := range candidates {
+		selection := cand.selection
 		if selection.AccountID == "" && len(selection.AllowedAccountIDs) == 0 {
 			continue
 		}
@@ -178,21 +189,25 @@ func (service *trackedService) tryHedgeLease(ctx context.Context, selections []a
 			continue
 		}
 		idle := groups.WarmReady
-		if selection.AccountID != "" {
+		if cand.allowBusy {
 			idle = append(slices.Clone(idle), groups.WarmAvailable...)
 		}
 		for len(idle) > 0 {
 			selection.AllowedAccountIDs = idle
 			lease, _, err := service.pool.TryAcquireFor(ctx, selection)
-			if err != nil {
+			if err != nil || lease == nil {
 				break
 			}
-			if !lease.ReplyToolActive(request, modelID) {
+			chosenModel := modelID
+			if actual := lease.ModelID(); actual != "" {
+				chosenModel = actual
+			}
+			if !lease.ReplyToolActive(request, chosenModel) {
 				return lease, selection
 			}
 			rejectedID := lease.Account().ID
 			_ = lease.Release()
-			if selection.AccountID != "" {
+			if cand.allowBusy {
 				break
 			}
 			idle = slices.DeleteFunc(slices.Clone(idle), func(id string) bool { return id == rejectedID })
@@ -204,7 +219,7 @@ func (service *trackedService) tryHedgeLease(ctx context.Context, selections []a
 // hedgePlan 是原请求可以发起的备用请求：等待阈值、依次尝试的账户选择与启动方式
 type hedgePlan struct {
 	delay      time.Duration
-	selections []aistudio.AccountSelection
+	selections []hedgeSelection
 	start      func(*aistudio.AccountLease, aistudio.AccountSelection) *generateAttempt
 }
 

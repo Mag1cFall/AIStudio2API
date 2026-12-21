@@ -107,12 +107,16 @@ func DownloadProgress() (Download, bool) {
 	return Download{Received: state.received.Load(), Total: state.total}, true
 }
 
-// Preparation 是 Camoufox 的准备状态：是否就绪、是否正在下载或解压、正在进行的下载与最近一次准备失败的原因
+// Preparation 是 Camoufox 的准备状态：是否就绪、是否正在下载或解压、正在进行的下载、最近一次准备失败的原因、版本与差异提醒
 type Preparation struct {
-	Ready     bool      `json:"ready"`
-	Preparing bool      `json:"preparing"`
-	Download  *Download `json:"download,omitempty"`
-	Error     string    `json:"error,omitempty"`
+	Ready               bool      `json:"ready"`
+	Preparing           bool      `json:"preparing"`
+	Download            *Download `json:"download,omitempty"`
+	Error               string    `json:"error,omitempty"`
+	BuiltinVersion      string    `json:"builtin_version,omitempty"`
+	Version             string    `json:"version,omitempty"`
+	Warning             string    `json:"warning,omitempty"`
+	UnavailableFeatures []string  `json:"unavailable_features,omitempty"`
 }
 
 // PreparingError 表示 Camoufox 正在准备，Download 为正在进行的下载，连接与解压期间为 nil；Remaining 为估计的剩余下载时间，无法估计时为 0
@@ -128,18 +132,19 @@ func (err *PreparingError) Error() string {
 	return fmt.Sprintf("正在下载 Camoufox %d/%d MB", err.Download.Received/1e6, err.Download.Total/1e6)
 }
 
-// preparationRound 是一轮后台准备，done 关闭后 path 与 err 为结果
+// preparationRound 是一轮后台准备，gen 为该轮绑定的来源世代，done 关闭后 path 与 err 为结果
 type preparationRound struct {
+	gen  uint64
 	done chan struct{}
 	path string
 	err  error
 }
 
-// preparation 是进程内共用的 Camoufox 准备：已就绪的路径、进行中的一轮与最近一轮失败的原因
+// preparation 是进程内共用的 Camoufox 准备：已就绪的路径、按来源世代保存的进行中轮次与最近一轮失败的原因
 var preparation struct {
 	mu      sync.Mutex
 	path    string
-	round   *preparationRound
+	rounds  map[uint64]*preparationRound
 	failure error
 }
 
@@ -148,30 +153,39 @@ func PrepareInBackground(proxy string) {
 	startPreparation(proxy)
 }
 
-// startPreparation 返回进行中的一轮准备，没有时开始一轮，已就绪时返回 nil
+// startPreparation 返回当前来源进行中的准备轮次，没有时开始一轮，已就绪时返回 nil
 func startPreparation(proxy string) *preparationRound {
+	configuredPath, configuredVersion, gen := currentSource()
 	preparation.mu.Lock()
 	defer preparation.mu.Unlock()
 	if preparation.path != "" {
 		return nil
 	}
-	if preparation.round != nil {
-		return preparation.round
+	if round := preparation.rounds[gen]; round != nil {
+		return round
 	}
-	round := &preparationRound{done: make(chan struct{})}
-	preparation.round, preparation.failure = round, nil
+	if preparation.rounds == nil {
+		preparation.rounds = make(map[uint64]*preparationRound)
+	}
+	round := &preparationRound{gen: gen, done: make(chan struct{})}
+	preparation.rounds[gen] = round
+	preparation.failure = nil
 	go func() {
-		round.path, round.err = FindExecutable(context.Background(), proxy)
+		round.path, round.err = findExecutableForSource(context.Background(), proxy, runtime.GOOS, configuredPath, configuredVersion)
 		if round.err != nil {
 			slog.Error("Camoufox 准备失败", "error", round.err)
 		}
 		preparation.mu.Lock()
-		preparation.round = nil
-		if round.err == nil {
-			preparation.path = round.path
-			preparation.failure = nil
-		} else {
-			preparation.failure = round.err
+		if preparation.rounds[gen] == round {
+			delete(preparation.rounds, gen)
+		}
+		if gen == currentSourceGen() {
+			if round.err == nil {
+				preparation.path = round.path
+				preparation.failure = nil
+			} else {
+				preparation.failure = round.err
+			}
 		}
 		preparation.mu.Unlock()
 		close(round.done)
@@ -179,7 +193,7 @@ func startPreparation(proxy string) *preparationRound {
 	return round
 }
 
-// Prepare 返回 Camoufox 路径，未就绪时开始或加入进程内共用的后台准备并等到完成；ctx 结束只停止等待，不中止准备
+// Prepare 返回 Camoufox 路径，未就绪时开始或加入当前来源的后台准备并等到完成；ctx 结束只停止等待，不中止准备
 func Prepare(ctx context.Context, proxy string) (string, error) {
 	round := startPreparation(proxy)
 	if round == nil {
@@ -198,12 +212,13 @@ func Prepare(ctx context.Context, proxy string) (string, error) {
 
 // ReadyPath 返回已就绪的 Camoufox 路径，正在准备时返回 *PreparingError，最近一轮准备失败时返回失败原因
 func ReadyPath() (string, error) {
+	gen := currentSourceGen()
 	preparation.mu.Lock()
 	defer preparation.mu.Unlock()
 	if preparation.path != "" {
 		return preparation.path, nil
 	}
-	if preparation.round == nil && preparation.failure != nil {
+	if preparation.rounds[gen] == nil && preparation.failure != nil {
 		return "", preparation.failure
 	}
 	err := &PreparingError{}
@@ -216,8 +231,13 @@ func ReadyPath() (string, error) {
 
 // PreparationState 返回 Camoufox 的准备状态
 func PreparationState() Preparation {
+	gen := currentSourceGen()
 	preparation.mu.Lock()
-	state := Preparation{Ready: preparation.path != "", Preparing: preparation.round != nil}
+	state := Preparation{
+		Ready:          preparation.path != "",
+		Preparing:      preparation.rounds[gen] != nil,
+		BuiltinVersion: camoufoxRelease,
+	}
 	if preparation.failure != nil && !state.Ready {
 		state.Error = preparation.failure.Error()
 	}
@@ -225,97 +245,176 @@ func PreparationState() Preparation {
 	if !state.Ready && !state.Preparing {
 		state.Ready = Installed()
 	}
+	if build, ok := ResolveBuildNotice(); ok {
+		state.Version = build.Version
+		state.Warning = build.Warning
+		state.UnavailableFeatures = build.UnavailableFeatures
+	}
 	if download, ok := DownloadProgress(); ok {
 		state.Download = &download
 	}
 	return state
 }
 
+// installSpec 描述一次 Camoufox 发行包的下载、校验、解压与发布参数
+type installSpec struct {
+	version         string
+	executableName  string
+	root            string
+	assetName       string
+	address         string
+	checksum        string
+	checksumURL     string
+	requireChecksum bool
+	proxy           string
+	isZip           bool
+	builtinExact    bool
+}
+
 // installCamoufox 下载并校验 camoufoxRelease，解压时将 omni.ja 重压为 DEFLATE，Linux/macOS 同时链接 Windows 字体分包
 func installCamoufox(ctx context.Context, executableName string, proxy string) (string, error) {
-	if err := ctx.Err(); err != nil {
-		return "", err
-	}
 	target, err := camoufoxTarget()
 	if err != nil {
 		return "", err
 	}
-	asset := fmt.Sprintf("camoufox-%s-%s.tar.zst", camoufoxRelease, target)
 	root, err := camoufoxInstallRoot()
 	if err != nil {
 		return "", err
 	}
-	if err := os.MkdirAll(filepath.Dir(root), 0o755); err != nil {
+	return installCamoufoxSpec(ctx, installSpec{
+		version:         camoufoxRelease,
+		executableName:  executableName,
+		root:            root,
+		assetName:       fmt.Sprintf("camoufox-%s-%s.tar.zst", camoufoxRelease, target),
+		address:         camoufoxBrowserDownloadURL(target),
+		checksum:        camoufoxAssetChecksums[target],
+		requireChecksum: true,
+		proxy:           proxy,
+		builtinExact:    true,
+	})
+}
+
+// installCamoufoxSpec 执行统一的 Camoufox 下载、校验、解压、字体补齐、可执行文件校验与原子发布流程
+func installCamoufoxSpec(ctx context.Context, spec installSpec) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	parentDir := filepath.Dir(spec.root)
+	if err := os.MkdirAll(parentDir, 0o755); err != nil {
 		return "", fmt.Errorf("创建 Camoufox 目录: %w", err)
 	}
-	archivePath := filepath.Join(filepath.Dir(root), asset+".part")
-	address := camoufoxBrowserDownloadURL(target)
-	if err := downloadCamoufoxArchive(ctx, address, archivePath, proxy); err != nil {
+	archivePath := filepath.Join(parentDir, spec.assetName+".part")
+	if err := downloadCamoufoxArchiveVersion(ctx, spec.address, archivePath, spec.proxy, spec.version); err != nil {
 		if ctx.Err() != nil {
 			return "", err
 		}
-		return "", manualDownloadHint(err, address, root, runtime.GOOS)
+		return "", manualDownloadHint(err, spec.address, spec.root, runtime.GOOS)
 	}
-	expected := camoufoxAssetChecksums[target]
-	if expected == "" {
+	expected := spec.checksum
+	if expected == "" && spec.checksumURL != "" {
+		var err error
+		expected, err = fetchReleaseChecksum(ctx, spec.checksumURL, spec.assetName, spec.proxy)
+		if err != nil {
+			if ctx.Err() == nil {
+				os.Remove(archivePath)
+			}
+			return "", err
+		}
+	}
+	switch {
+	case expected != "":
+		if err := verifyCamoufoxArchive(ctx, archivePath, expected); err != nil {
+			if ctx.Err() == nil {
+				os.Remove(archivePath)
+			}
+			return "", err
+		}
+	case spec.requireChecksum:
+		target, _ := camoufoxTarget()
 		if ctx.Err() == nil {
 			os.Remove(archivePath)
 		}
 		return "", fmt.Errorf("校验 Camoufox 压缩包: 缺少 %s 校验值", target)
+	default:
+		slog.Warn("该 Camoufox Release 未提供校验文件，跳过 SHA-256 校验照常使用", "version", spec.version, "asset", spec.assetName)
 	}
-	if err := verifyCamoufoxArchive(ctx, archivePath, expected); err != nil {
-		if ctx.Err() == nil {
-			os.Remove(archivePath)
-		}
-		return "", err
-	}
-	staging, err := os.MkdirTemp(filepath.Dir(root), ".camoufox-stage-*")
+	staging, err := os.MkdirTemp(parentDir, ".camoufox-stage-*")
 	if err != nil {
 		return "", fmt.Errorf("创建 Camoufox 临时目录: %w", err)
 	}
 	defer os.RemoveAll(staging)
-	if err := extractCamoufoxArchiveWithOmniDeflate(ctx, archivePath, staging, true); err != nil {
+	if spec.isZip {
+		err = extractCamoufoxZip(ctx, archivePath, staging)
+	} else {
+		err = extractCamoufoxArchiveWithOmniDeflate(ctx, archivePath, staging, true)
+	}
+	if err != nil {
 		if ctx.Err() == nil {
 			os.Remove(archivePath)
 		}
 		return "", err
 	}
+	stagedExecutable := filepath.Join(staging, spec.executableName)
 	if runtime.GOOS == "linux" || runtime.GOOS == "darwin" {
-		fontsRoot, err := ensureWindowsFonts(ctx, filepath.Dir(root), proxy)
-		if err != nil {
-			return "", err
-		}
-		if err := linkWindowsFonts(fontsRoot, staging, runtime.GOOS); err != nil {
-			return "", err
+		if spec.builtinExact {
+			fontsRoot, fontErr := ensureWindowsFonts(ctx, parentDir, spec.proxy)
+			if fontErr != nil {
+				return "", fontErr
+			}
+			if fontErr := linkWindowsFonts(fontsRoot, staging, runtime.GOOS); fontErr != nil {
+				return "", fontErr
+			}
+		} else if fontErr := ensureExecutableWindowsFonts(ctx, stagedExecutable, spec.proxy, runtime.GOOS); fontErr != nil {
+			return "", fontErr
 		}
 	}
-	stagedExecutable := filepath.Join(staging, executableName)
 	if runtime.GOOS != "windows" {
 		if err := os.Chmod(stagedExecutable, 0o755); err != nil {
 			return "", fmt.Errorf("设置 Camoufox 执行权限: %w", err)
 		}
 	}
-	if _, err := validateCamoufoxExecutable(stagedExecutable); err != nil {
-		return "", fmt.Errorf("校验 Camoufox 临时目录: %w", err)
+	var build CamoufoxBuildInfo
+	if spec.builtinExact {
+		if _, err := validateCamoufoxExecutable(stagedExecutable); err != nil {
+			return "", fmt.Errorf("校验 Camoufox 临时目录: %w", err)
+		}
+	} else {
+		build, err = inspectBuild(stagedExecutable, runtime.GOOS)
+		if err != nil {
+			return "", fmt.Errorf("校验 Camoufox 临时目录: %w", err)
+		}
+		if build.Version != spec.version {
+			return "", fmt.Errorf("校验 Camoufox 临时目录: 实际版本 %s 与指定的 %s 不一致", build.Version, spec.version)
+		}
 	}
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	if err := os.RemoveAll(root); err != nil {
+	if err := os.RemoveAll(spec.root); err != nil {
 		return "", fmt.Errorf("清理旧 Camoufox 目录: %w", err)
 	}
-	if err := os.Rename(staging, root); err != nil {
+	if err := os.Rename(staging, spec.root); err != nil {
 		return "", fmt.Errorf("发布 Camoufox 目录: %w", err)
 	}
 	os.Remove(archivePath)
-	executable := filepath.Join(root, executableName)
-	slog.Info("Camoufox 已就绪", "path", executable)
+	executable := filepath.Join(spec.root, spec.executableName)
+	if !spec.builtinExact {
+		build.Path = executable
+		logBuildNotice(build)
+		slog.Info("Camoufox 已就绪", "path", executable, "version", build.Version)
+	} else {
+		slog.Info("Camoufox 已就绪", "path", executable)
+	}
 	return executable, nil
 }
 
 // downloadCamoufoxArchive 经 proxy 将发行包下载并续传至 archivePath
 // 遇连接中断、停滞或 5xx 时以 1s 起指数退避重试，最多 downloadAttempts 次
 func downloadCamoufoxArchive(ctx context.Context, address string, archivePath string, proxy string) error {
+	return downloadCamoufoxArchiveVersion(ctx, address, archivePath, proxy, camoufoxRelease)
+}
+
+func downloadCamoufoxArchiveVersion(ctx context.Context, address string, archivePath string, proxy string, version string) error {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	egress := "直连"
 	if proxy != "" {
@@ -326,7 +425,7 @@ func downloadCamoufoxArchive(ctx context.Context, address string, archivePath st
 		transport.Proxy = http.ProxyURL(proxyURL)
 		egress = proxyURL.Redacted()
 	}
-	slog.Info("正在下载 Camoufox", "asset", strings.TrimSuffix(filepath.Base(archivePath), ".part"), "version", camoufoxRelease, "platform", runtime.GOOS+"/"+runtime.GOARCH, "egress", egress)
+	slog.Info("正在下载 Camoufox", "asset", strings.TrimSuffix(filepath.Base(archivePath), ".part"), "version", version, "platform", runtime.GOOS+"/"+runtime.GOARCH, "egress", egress)
 	client := &http.Client{Transport: transport}
 	for attempt := 1; ; attempt++ {
 		err := fetchCamoufoxArchive(ctx, client, address, archivePath)

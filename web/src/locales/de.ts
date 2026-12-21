@@ -809,6 +809,8 @@ export const messages: Record<TranslationKey, string> = {
   'pg.branchOf': 'Zweig von {title}',
   'pg.camera': 'Kamera',
   'pg.cameraDenied': 'Kein Zugriff auf die Kamera',
+  'pg.attachmentMissing':
+    'Dieser Anhang ist nicht mehr verfügbar. Bitte laden Sie ihn erneut hoch.',
   'pg.capture': 'Aufnehmen',
   'pg.categoryAgents': 'Agents',
   'pg.categoryAll': 'Alle',
@@ -2559,7 +2561,6 @@ export const messages: Record<TranslationKey, string> = {
   'quota.help':
     'Diese Ansicht zeigt die Aufzeichnungen des Dienstes: Die heutigen Anfragen zählen ab Mitternacht pazifischer Zeit (Kontingenttag); Cooldowns und Ausschöpfung stammen aus Limitfehlern des Upstreams, und Konten nehmen zum Zurücksetzungszeitpunkt automatisch wieder an der Auswahl teil; Tageslimits werden um Mitternacht pazifischer Zeit zurückgesetzt, Tariflimits zu dem vom Upstream genannten Zeitpunkt. Sind alle Konten eingeschränkt, gehen Anfragen trotzdem der Reihe nach an die eingeschränkten Konten, und kürzere Anfragen können durchlaufen.',
   'quota.quotaDay': 'Kontingenttag ab {start}; Tageslimits zurück {reset} ({relative})',
-  'quota.accounts': '{total} Konten, {usable} können Anfragen annehmen',
   'quota.legend': 'Legende',
   'quota.view': 'Ansicht',
   'quota.byModel': 'Nach Modell',
@@ -2575,8 +2576,6 @@ export const messages: Record<TranslationKey, string> = {
   'quota.statusUnavailable': 'Nicht verfügbar',
   'quota.barHelp':
     'Verfügbar {available} · Im Cooldown {cooling} · Ausgeschöpft {exhausted} · Nicht verfügbar {unavailable}',
-  'quota.recoversAt': 'Zurück {time}',
-  'quota.accountToday': 'Heute {count} Anfragen',
   'quota.othersAvailable': '{count} weitere Konten verfügbar',
   'quota.othersUnavailable': '{count} Konten nicht verfügbar ({states})',
   'quota.othersModels': '{count} weitere Modelle verfügbar',
@@ -2586,7 +2585,7 @@ export const messages: Record<TranslationKey, string> = {
   'quota.idle': 'Heute noch keine Anfragen und keine Konten im Cooldown oder ausgeschöpft',
   'quota.noAccounts':
     'Noch keine Konten. Nach dem Hinzufügen zeigt diese Ansicht, wie viele Konten jedem Modell heute noch zur Verfügung stehen',
-  'quota.pairsFailed': 'Heutige Nutzung konnte nicht geladen werden: {detail}',
+  'quota.runwayApprox': 'ca. {duration}',
   'quota.showQuotaDay': 'Zeitraum dieser Seite auf den Kontingenttag setzen',
   'app.panelCrashed':
     'Auf dieser Seite ist ein Fehler aufgetreten. Wechseln Sie die Seite oder laden Sie den Browser neu und versuchen Sie es erneut',
@@ -2895,4 +2894,55 @@ export const messages: Record<TranslationKey, string> = {
   'access.ep.liveStandard':
     'Standard-Live-WebSocket der Gemini API für die offiziellen SDKs öffnen',
   'access.ep.robotics': 'Gemini-Robotics-WebSocket-Stream öffnen',
+  'settings.modelGroups': 'Modellgruppen',
+  'settings.addModelGroup': 'Modellgruppe hinzufügen',
+  'quota.todayUsed': 'Heute',
+  'quota.estRemaining': 'Gesch. Rest',
+  'channel.search': 'Suche',
+  'quota.reqCount': '{count} Anfr.',
+  'settings.camoufoxMismatch':
+    'Weicht von der integrierten Version (Firefox {major}) ab; nicht empfohlen',
+  'settings.camoufoxUnavailableCount': '{count} Funktionen nicht verfügbar',
+  'settings.camoufoxImpactShared': 'Der gemeinsame Browsermodus ist nicht verfügbar',
+  'settings.camoufoxImpactIdle': 'Die CPU-Einsparung im Leerlauf greift nicht',
+  'settings.camoufoxImpactAntidetect': '{count} Anti-Erkennungs-Korrekturen fehlen',
+  'settings.camoufoxNotRecommended': 'Nicht empfohlen',
+  'settings.camoufoxSharedUnavailable':
+    'Die gewählte Camoufox-Version unterstützt keinen gemeinsamen Browser. Wechsle zurück zur integrierten Version oder nutze einen Browser pro Konto',
+  'settings.modelGroupsHelp':
+    'Der Gruppenname lässt sich direkt als Modell aufrufen, z. B. die Gruppe daily-pool mit gemini-3.8-flash und gemini-4-hydrogen per model=daily-pool. Mitglieder werden der Reihe nach genutzt: das nächste erst, wenn das vorige auf dem aktuellen Konto ausgeschöpft ist, und das Konto wechselt erst, wenn alle ausgeschöpft sind. Antworten nennen das tatsächlich genutzte Modell. Gilt nach dem Speichern für neue Anfragen',
+  'settings.camoufoxSource': 'Camoufox-Version',
+  'settings.camoufoxSourceHelp':
+    'Standardmäßig wird die integrierte Version verwendet; sie entspricht der offiziellen Website und ist mit dieser Version getestet. Du kannst auf eine Kopie auf diesem Computer, einen eigenen Pfad oder eine andere heruntergeladene Version wechseln; andere Versionen als die integrierte werden nicht empfohlen. Mit „Integriert“ wechselst du zurück. Gilt nach Stoppen und Neustarten des Generierungsdienstes',
+  'settings.camoufoxSourceBuiltin': 'Integriert',
+  'settings.camoufoxSourceLocal': 'Lokal',
+  'settings.camoufoxSourcePath': 'Pfad',
+  'settings.camoufoxSourceDownload': 'Download',
+  'settings.camoufoxUsingBuiltin': 'Verwendet integrierte Version {version}',
+  'settings.camoufoxUsingPath': 'Verwendet {path}',
+  'settings.camoufoxUsingVersion': 'Verwendet heruntergeladene Version {version}',
+  'settings.camoufoxLocalEmpty': 'Kein Camoufox auf diesem Computer gefunden',
+  'settings.camoufoxLoadFailed': 'Laden fehlgeschlagen: {detail}',
+  'settings.camoufoxPathPlaceholder': 'Camoufox-Programmdatei oder ihr Ordner',
+  'settings.camoufoxVersionPick': 'Version wählen',
+  'settings.camoufoxVersionManual': 'Versions-Tag, z. B. 159.0-beta.44-stealth.2',
+  'settings.camoufoxTagBuiltin': 'Integriert',
+  'settings.camoufoxTagInstalled': 'Heruntergeladen',
+  'settings.camoufoxTagOtherMajor': 'Firefox {major}',
+  'quota.dailyCap': 'Tageslimit je Konto',
+  'quota.pairsFailed': 'Heutige Nutzung konnte nicht geladen werden',
+  'quota.quotasFailed': 'Tageslimits und Schätzungen konnten nicht geladen werden',
+  'quota.capUp': 'Zuletzt {pct} über dem Üblichen',
+  'quota.capDrop': 'Zuletzt {pct} unter dem Üblichen',
+  'settings.groupNamePlaceholder': 'Gruppenname, von Clients als Modellname verwendet',
+  'settings.addGroupModel': 'Modell hinzufügen',
+  'quota.usableAccounts': '{usable} von {total} Konten können Anfragen annehmen',
+  'quota.todayUsedHelp': 'Erfolgreiche Anfragen und Eingabe-Tokens seit Beginn des Kontingenttags',
+  'quota.estRemainingHelp':
+    'Erfolgreiche Anfragen, die der Pool heute noch senden kann, geschätzt als Tageslimit je Konto minus heutige Nutzung. Die zweite Zeile zeigt, wie lange das beim Tempo der letzten Stunde reicht. Aufgeklappte Zeilen zeigen einzelne Konten.',
+  'quota.dailyCapHelp':
+    'Erfolgreiche Anfragen und Eingabe-Tokens, die ein Konto pro Tag nutzen kann, geschätzt aus früheren Tagen, an denen Konten ausgeschöpft waren. Das Etikett zeigt die letzte Änderung gegenüber dem üblichen Limit.',
+  'settings.moveEarlier': 'Nach vorne',
+  'settings.moveLater': 'Nach hinten',
+  'settings.removeModelGroup': 'Modellgruppe löschen',
 }

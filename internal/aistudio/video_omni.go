@@ -82,7 +82,7 @@ func (s *PooledService) generateOmniVideo(ctx context.Context, request VideoRequ
 	s.omniVideos.Store(operationID, nil)
 	go func() {
 		defer cancelTask()
-		s.runOmniVideo(taskCtx, operationID, generate, selection.AccountID != "", share)
+		s.runOmniVideo(taskCtx, operationID, generate, selection.AccountID != "", share, request.Finished)
 	}()
 	operation := VideoOperation{ID: operationID}
 	applyVideoOperationBinding(&operation, binding)
@@ -135,26 +135,31 @@ func omniVideoGenerateRequest(request VideoRequest, model Model) (GenerateReques
 	}, nil
 }
 
-// runOmniVideo 在后台生成 Omni 视频并保存结果，失败时记录错误供轮询返回；pinned 表示请求指定了账户，share 表示结果视频设为知道链接的任何人可查看
-func (s *PooledService) runOmniVideo(ctx context.Context, operationID string, generate GenerateRequest, pinned bool, share bool) {
-	if err := s.saveOmniVideo(ctx, operationID, generate, pinned, share); err != nil {
+// runOmniVideo 在后台生成 Omni 视频并保存结果，失败时记录错误供轮询返回，结束后以生成用量与错误调用 finished；pinned 表示请求指定了账户，share 表示结果视频设为知道链接的任何人可查看
+func (s *PooledService) runOmniVideo(ctx context.Context, operationID string, generate GenerateRequest, pinned bool, share bool, finished func(*Usage, error)) {
+	usage, err := s.saveOmniVideo(ctx, operationID, generate, pinned, share)
+	if err != nil {
 		slog.Warn("Omni 视频任务失败", "operation", operationID, "error", err)
 		s.omniVideos.Store(operationID, err)
-		return
+	} else {
+		s.omniVideos.Delete(operationID)
 	}
-	s.omniVideos.Delete(operationID)
+	if finished != nil {
+		finished(usage, err)
+	}
 }
 
-// saveOmniVideo 生成 Omni 视频并把 MP4 上传到任务所在账户的 Drive，share 时设为知道链接的任何人可查看，绑定为任务结果；请求没有指定账户时，生成账户在冷却或上游返回可换号的错误时换另一个可用账户重新生成
-func (s *PooledService) saveOmniVideo(ctx context.Context, operationID string, generate GenerateRequest, pinned bool, share bool) error {
+// saveOmniVideo 生成 Omni 视频并把 MP4 上传到任务所在账户的 Drive，share 时设为知道链接的任何人可查看，绑定为任务结果，返回最后一次生成的用量；请求没有指定账户时，生成账户在冷却或上游返回可换号的错误时换另一个可用账户重新生成
+func (s *PooledService) saveOmniVideo(ctx context.Context, operationID string, generate GenerateRequest, pinned bool, share bool) (*Usage, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	parts := generate.Contents[0].Parts
 	var video *Blob
+	var usage *Usage
 	var err error
 	for attempt := 1; ; attempt++ {
 		generate.Contents = []Content{{Role: RoleUser, Parts: slices.Clone(parts)}}
-		video, err = s.renderOmniVideo(ctx, operationID, generate)
+		video, usage, err = s.renderOmniVideo(ctx, operationID, generate)
 		if err == nil || pinned || !retryableAccountError(err) || attempt >= accountAttemptLimit(s.pool, false) {
 			break
 		}
@@ -169,16 +174,16 @@ func (s *PooledService) saveOmniVideo(ctx context.Context, operationID string, g
 		generate.AccountID = lease.Account().ID
 		if owned {
 			if releaseErr := lease.Release(); releaseErr != nil {
-				return releaseErr
+				return usage, releaseErr
 			}
 		}
 	}
 	if err != nil {
-		return err
+		return usage, err
 	}
 	lease, owned, err := resolveAccountLease(ctx, s.pool, AccountSelection{ResourceID: operationID})
 	if err != nil {
-		return err
+		return usage, err
 	}
 	name, err := videoResultName(lease.Account(), time.Now())
 	if err == nil {
@@ -201,11 +206,11 @@ func (s *PooledService) saveOmniVideo(ctx context.Context, operationID string, g
 	if owned {
 		err = errors.Join(err, lease.Release())
 	}
-	return err
+	return usage, err
 }
 
-// renderOmniVideo 把图片输入上传为生成账户的 Drive 文件后在该账户上生成 Omni 视频，返回视频数据，结束时删除上传的图片
-func (s *PooledService) renderOmniVideo(ctx context.Context, operationID string, generate GenerateRequest) (*Blob, error) {
+// renderOmniVideo 把图片输入上传为生成账户的 Drive 文件后在该账户上生成 Omni 视频，返回视频数据与上游用量，结束时删除上传的图片
+func (s *PooledService) renderOmniVideo(ctx context.Context, operationID string, generate GenerateRequest) (*Blob, *Usage, error) {
 	parts := generate.Contents[0].Parts
 	for index, part := range parts {
 		var image *Blob
@@ -215,7 +220,7 @@ func (s *PooledService) renderOmniVideo(ctx context.Context, operationID string,
 		case part.File != nil && s.pool.resourceAccountID(part.File.ID) != generate.AccountID:
 			var err error
 			if image, err = s.downloadFileBlob(ctx, part.File.ID); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 		default:
 			continue
@@ -227,7 +232,7 @@ func (s *PooledService) renderOmniVideo(ctx context.Context, operationID string,
 			Share: &share,
 		})
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		defer func() {
 			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), driveCleanupTimeout)
@@ -240,14 +245,18 @@ func (s *PooledService) renderOmniVideo(ctx context.Context, operationID string,
 	}
 	events, err := s.Generate(ctx, generate)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	var video *Blob
+	var usage *Usage
 	finish := ""
 	for event := range events {
+		if event.Usage != nil {
+			usage = event.Usage
+		}
 		switch {
 		case event.Err != nil:
-			return nil, event.Err
+			return nil, usage, event.Err
 		case event.Kind == EventMedia && event.InlineData != nil && strings.HasPrefix(event.InlineData.MIME, "video/"):
 			video = event.InlineData
 		case event.FinishReason != "":
@@ -255,7 +264,7 @@ func (s *PooledService) renderOmniVideo(ctx context.Context, operationID string,
 		}
 	}
 	if video == nil {
-		return nil, fmt.Errorf("模型 %s 没有返回视频：%s", generate.Model, finish)
+		return nil, usage, fmt.Errorf("模型 %s 没有返回视频：%s", generate.Model, finish)
 	}
-	return video, nil
+	return video, usage, nil
 }

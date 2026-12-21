@@ -26,7 +26,7 @@ type AdminService interface {
 	CheckChromeImportTiers(context.Context, ChromeTierCheckInput, func(ChromeProfileTier)) error
 	CookieBrowsers(ctx context.Context, proxy string) ([]CookieBrowser, error)
 	DiscoverCookieAccounts(context.Context, CookieImportInput) ([]CookieBrowser, error)
-	ImportChromeAccounts(context.Context, ChromeImportInput) ([]AdminAccount, error)
+	ImportChromeAccountBatch(context.Context, ChromeImportInput, func(int, func(*AccountTaskItem)))
 	ImportAccountState(context.Context, AccountStateInput) (AdminAccount, error)
 	RenewAccountCookies(ctx context.Context, accountID string, token string, cookies []aistudio.StateCookie) (AdminAccount, error)
 	UpdateAccount(context.Context, string, AccountInput) (AdminAccount, error)
@@ -39,6 +39,8 @@ type AdminService interface {
 	StopService(context.Context) (AdminStatus, error)
 	RestartService(context.Context) (AdminStatus, error)
 	DownloadCamoufox(context.Context) (AdminStatus, error)
+	CamoufoxVersions(context.Context) (camoufoxnative.ReleaseCatalog, error)
+	CamoufoxLocal(context.Context) (camoufoxnative.LocalCatalog, error)
 	ClearLogs(context.Context) error
 	RuntimeConfig(context.Context) (RuntimeConfig, error)
 	UpdateRuntimeConfig(context.Context, RuntimeConfig) (RuntimeConfig, error)
@@ -185,6 +187,8 @@ type AccessLog struct {
 	Method                 string
 	Path                   string
 	Model                  string
+	// ModelGroup 是请求经由的模型组名，直接调用单模型或映射别名时为空
+	ModelGroup             string
 	Account                string
 	Channel                string
 	FinishReason           string
@@ -197,7 +201,11 @@ type AccessLog struct {
 	// APIKey 是请求所用 API key 的标识，没有配置 key 时为空
 	APIKey string
 	// Searched 表示上游响应带有 Google 搜索依据
-	Searched bool
+	Searched          bool
+	OutputImages      int
+	OutputSongs       int
+	AudioSeconds      int64
+	AudioVideoSeconds int64
 }
 
 type AdminAccountCounts struct {
@@ -409,13 +417,21 @@ type RuntimeConfig struct {
 	MaxHighDemandSwitches     string               `json:"max_high_demand_switches"`
 	UpstreamChannels          []string             `json:"upstream_channels"`
 	ModelMapping              string               `json:"model_mapping"`
+	ModelGroups               string               `json:"model_groups"`
 	ModelChannels             string               `json:"model_channels"`
 	ModelAccounts             string               `json:"model_accounts"`
 	APIKeyAccounts            string               `json:"api_key_accounts"`
 	WAABackend                string               `json:"waa_backend"`
-	CamoufoxHeaded            bool                 `json:"camoufox_headed"`
-	CamoufoxBrowserMode       string               `json:"camoufox_browser_mode"`
-	CamoufoxDisplayAvailable  bool                 `json:"camoufox_display_available"`
+	CamoufoxHeaded              bool                 `json:"camoufox_headed"`
+	CamoufoxBrowserMode         string               `json:"camoufox_browser_mode"`
+	CamoufoxPath                string               `json:"camoufox_path"`
+	CamoufoxVersion             string               `json:"camoufox_version"`
+	CamoufoxBuiltinVersion      string               `json:"camoufox_builtin_version"`
+	CamoufoxFirefoxMajor        int                  `json:"camoufox_firefox_major"`
+	CamoufoxActiveVersion       string               `json:"camoufox_active_version"`
+	CamoufoxVersionWarning      string               `json:"camoufox_version_warning"`
+	CamoufoxUnavailableFeatures []string             `json:"camoufox_unavailable_features,omitempty"`
+	CamoufoxDisplayAvailable    bool                 `json:"camoufox_display_available"`
 	MediaOutput               string               `json:"media_output"`
 	MediaBaseURL              string               `json:"media_base_url"`
 	BuildChatModels           bool                 `json:"build_chat_models"`
@@ -487,6 +503,8 @@ func (s *server) registerAdmin(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/control/stop", s.handleStopService)
 	mux.HandleFunc("POST /api/control/restart", s.handleRestartService)
 	mux.HandleFunc("POST /api/camoufox/download", s.handleDownloadCamoufox)
+	mux.HandleFunc("GET /api/camoufox/versions", s.handleCamoufoxVersions)
+	mux.HandleFunc("GET /api/camoufox/local", s.handleCamoufoxLocal)
 	mux.HandleFunc("DELETE /api/logs", s.handleClearLogs)
 	mux.HandleFunc("GET /api/config", s.handleRuntimeConfig)
 	mux.HandleFunc("PUT /api/config", s.handleUpdateRuntimeConfig)
@@ -671,6 +689,24 @@ func (s *server) handleDownloadCamoufox(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	writeJSON(w, http.StatusOK, status)
+}
+
+func (s *server) handleCamoufoxVersions(w http.ResponseWriter, r *http.Request) {
+	catalog, err := s.config.Admin.CamoufoxVersions(r.Context())
+	if err != nil {
+		writeAdminError(w, http.StatusBadGateway, "upstream_error", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, catalog)
+}
+
+func (s *server) handleCamoufoxLocal(w http.ResponseWriter, r *http.Request) {
+	catalog, err := s.config.Admin.CamoufoxLocal(r.Context())
+	if err != nil {
+		writeAdminUpstreamError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, catalog)
 }
 
 func (s *server) handleStopService(w http.ResponseWriter, r *http.Request) {

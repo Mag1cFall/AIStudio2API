@@ -423,7 +423,7 @@ func (request interactionRequest) toGenerateRequest(id string) (aistudio.Generat
 		}
 		generate.Config.VideoConfig.Task = video.Task
 	}
-	if err := request.applyLegacyOutput(&generate); err != nil {
+	if err := request.applyOutputSettings(&generate); err != nil {
 		return generate, err
 	}
 	tools := make([]responsesTool, 0, len(request.Tools))
@@ -506,9 +506,9 @@ var interactionModalities = map[string]aistudio.ResponseModality{
 	"audio": aistudio.ResponseModalityAudio,
 }
 
-// applyLegacyOutput 映射 response_modalities、response_mime_type、safety_settings 与 image_config
+// applyOutputSettings 映射顶层的 response_modalities、response_mime_type、safety_settings 与 generation_config.image_config
 // 与 response_format 同项冲突时以 response_format 为准，且存在 response_format 时忽略 response_mime_type
-func (request interactionRequest) applyLegacyOutput(generate *aistudio.GenerateRequest) error {
+func (request interactionRequest) applyOutputSettings(generate *aistudio.GenerateRequest) error {
 	for _, name := range request.Modalities {
 		if strings.EqualFold(name, "video") {
 			if generate.Config.VideoConfig == nil {

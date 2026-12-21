@@ -30,7 +30,7 @@ const (
 	abeOutputEnv        = "AISTUDIO2API_ABE_OUTPUT"
 	abeHelperDLLName    = "abe_helper_amd64.dll"
 	abeKeyFileName      = "abe_key.bin"
-	abePollInterval     = 100 * time.Millisecond
+	abePollInterval     = 10 * time.Millisecond
 	abeInjectionTimeout = 30 * time.Second
 	abeCleanupTimeout   = 5 * time.Second
 )

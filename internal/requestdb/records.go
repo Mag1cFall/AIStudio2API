@@ -15,7 +15,7 @@ import (
 )
 
 // exportColumns 是请求记录与 CSV 导出共用的明细列
-const exportColumns = `r.id, r.time, r.protocol, r.path, r.model, r.account, r.channel, r.api_key, r.status, r.state,
+const exportColumns = `r.id, r.time, r.protocol, r.path, r.model, r.model_group, r.account, r.channel, r.api_key, r.status, r.state,
  r.duration_ms, r.first_event_ms, r.queue_ms, r.input_tokens, r.cached_tokens, r.reasoning_tokens, r.reply_tokens, r.total_tokens,
  r.tool_calls, r.reply_tool, r.reply_tool_calls, r.reply_tool_continuations, r.error, r.attempts, r.proof_ms, r.proof_lock_ms, r.proof_interaction_ms, r.proof_refresh_ms, r.proof_compute_ms,
  r.last_output_ms, r.first_output_tokens, r.output_chunks, r.reasoning_chunks, r.max_chunk_gap_ms, r.non_stream`
@@ -53,12 +53,12 @@ func recordWhere(query api.UsageRecordQuery, before *api.UsageCursor) (string, [
 	return where, args
 }
 
-// exportScanTargets 返回与 exportColumns 顺序一致的 35 列扫描目标
+// exportScanTargets 返回与 exportColumns 顺序一致的 36 列扫描目标
 //
 // 底层预留 1 位容量供 scanRecord 追加额外列，与 ExportRecords 共用同一列顺序
 func exportScanTargets(record *api.UsageRecord, at *int64, replyTool *int, attempts *string, nonStream *int) []any {
-	return append(make([]any, 0, 36),
-		&record.ID, at, &record.Protocol, &record.Path, &record.Model, &record.Account, &record.Channel, &record.APIKey,
+	return append(make([]any, 0, 37),
+		&record.ID, at, &record.Protocol, &record.Path, &record.Model, &record.ModelGroup, &record.Account, &record.Channel, &record.APIKey,
 		&record.Status, &record.State, &record.DurationMS, &record.FirstEventMS, &record.QueueMS, &record.InputTokens, &record.CachedTokens,
 		&record.ReasoningTokens, &record.ReplyTokens, &record.TotalTokens, &record.ToolCalls, replyTool, &record.ReplyToolCalls, &record.ReplyToolContinuations,
 		&record.Error, attempts,
@@ -113,7 +113,7 @@ func (store *Store) Records(ctx context.Context, query api.UsageRecordQuery) (ap
 }
 
 var csvHeader = []string{
-	"time", "id", "protocol", "path", "model", "account", "channel", "api_key", "status", "state", "duration_ms", "first_event_ms",
+	"time", "id", "protocol", "path", "model", "model_group", "account", "channel", "api_key", "status", "state", "duration_ms", "first_event_ms",
 	"queue_ms", "input_tokens", "cached_tokens", "reasoning_tokens", "reply_tokens", "total_tokens", "tool_calls", "reply_tool", "reply_tool_calls", "reply_tool_continuations", "error", "attempts",
 	"proof_ms", "proof_lock_ms", "proof_interaction_ms", "proof_refresh_ms", "proof_compute_ms",
 	"last_output_ms", "first_output_tokens", "output_chunks", "reasoning_chunks", "max_chunk_gap_ms", "non_stream",
@@ -165,36 +165,37 @@ func (store *Store) ExportRecords(ctx context.Context, query api.UsageRecordQuer
 		line[2] = record.Protocol
 		line[3] = csvText(record.Path)
 		line[4] = csvText(record.Model)
-		line[5] = csvText(record.Account)
-		line[6] = record.Channel
-		line[7] = record.APIKey
-		line[8] = strconv.Itoa(record.Status)
-		line[9] = record.State
-		line[10] = strconv.FormatInt(record.DurationMS, 10)
-		line[11] = strconv.FormatInt(record.FirstEventMS, 10)
-		line[12] = strconv.FormatInt(record.QueueMS, 10)
-		line[13] = strconv.FormatInt(record.InputTokens, 10)
-		line[14] = strconv.FormatInt(record.CachedTokens, 10)
-		line[15] = strconv.FormatInt(record.ReasoningTokens, 10)
-		line[16] = strconv.FormatInt(record.ReplyTokens, 10)
-		line[17] = strconv.FormatInt(record.TotalTokens, 10)
-		line[18] = strconv.Itoa(record.ToolCalls)
-		line[19] = strconv.FormatBool(replyTool != 0)
-		line[20] = strconv.Itoa(record.ReplyToolCalls)
-		line[21] = strconv.Itoa(record.ReplyToolContinuations)
-		line[22] = csvText(record.Error)
-		line[23] = attempts
-		line[24] = strconv.FormatInt(record.ProofMS, 10)
-		line[25] = milliseconds(record.ProofPhases.LockMS)
-		line[26] = milliseconds(record.ProofPhases.InteractionMS)
-		line[27] = milliseconds(record.ProofPhases.RefreshMS)
-		line[28] = milliseconds(record.ProofPhases.ComputeMS)
-		line[29] = strconv.FormatInt(record.LastOutputMS, 10)
-		line[30] = strconv.FormatInt(record.FirstOutputTokens, 10)
-		line[31] = strconv.Itoa(record.OutputChunks)
-		line[32] = strconv.Itoa(record.ReasoningChunks)
-		line[33] = strconv.FormatInt(record.MaxChunkGapMS, 10)
-		line[34] = strconv.FormatBool(nonStream != 0)
+		line[5] = csvText(record.ModelGroup)
+		line[6] = csvText(record.Account)
+		line[7] = record.Channel
+		line[8] = record.APIKey
+		line[9] = strconv.Itoa(record.Status)
+		line[10] = record.State
+		line[11] = strconv.FormatInt(record.DurationMS, 10)
+		line[12] = strconv.FormatInt(record.FirstEventMS, 10)
+		line[13] = strconv.FormatInt(record.QueueMS, 10)
+		line[14] = strconv.FormatInt(record.InputTokens, 10)
+		line[15] = strconv.FormatInt(record.CachedTokens, 10)
+		line[16] = strconv.FormatInt(record.ReasoningTokens, 10)
+		line[17] = strconv.FormatInt(record.ReplyTokens, 10)
+		line[18] = strconv.FormatInt(record.TotalTokens, 10)
+		line[19] = strconv.Itoa(record.ToolCalls)
+		line[20] = strconv.FormatBool(replyTool != 0)
+		line[21] = strconv.Itoa(record.ReplyToolCalls)
+		line[22] = strconv.Itoa(record.ReplyToolContinuations)
+		line[23] = csvText(record.Error)
+		line[24] = attempts
+		line[25] = strconv.FormatInt(record.ProofMS, 10)
+		line[26] = milliseconds(record.ProofPhases.LockMS)
+		line[27] = milliseconds(record.ProofPhases.InteractionMS)
+		line[28] = milliseconds(record.ProofPhases.RefreshMS)
+		line[29] = milliseconds(record.ProofPhases.ComputeMS)
+		line[30] = strconv.FormatInt(record.LastOutputMS, 10)
+		line[31] = strconv.FormatInt(record.FirstOutputTokens, 10)
+		line[32] = strconv.Itoa(record.OutputChunks)
+		line[33] = strconv.Itoa(record.ReasoningChunks)
+		line[34] = strconv.FormatInt(record.MaxChunkGapMS, 10)
+		line[35] = strconv.FormatBool(nonStream != 0)
 		if err := writer.Write(line); err != nil {
 			return errors.Join(err, rows.Close())
 		}
