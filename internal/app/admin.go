@@ -41,6 +41,7 @@ type runtimeAdmin struct {
 	requests    *requestRegistry
 	login       aistudio.IsolatedLoginDriver
 	workers     *accountWorkerManager
+	keeper      *sessionKeeper
 	configPath  string
 	config      config.Config
 	proxies     *aistudio.ProxyPool
@@ -143,6 +144,7 @@ func (admin *runtimeAdmin) Status(context.Context) (api.AdminStatus, error) {
 		Accounts:       counts,
 		Camoufox:       camoufoxnative.PreparationState(),
 		ChromeImport:   chromeauth.Supported,
+		SessionKeeper:  admin.keeper.status(),
 	}
 	if step, since := admin.service.Step(); step != "" {
 		status.Transition, status.TransitionSince = step, &since

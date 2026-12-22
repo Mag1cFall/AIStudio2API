@@ -16,18 +16,23 @@ const loginTimeout = 30 * time.Minute
 // NativeLoginDriver 通过纯 Go WebDriver BiDi 完成隔离登录与账户验证
 type NativeLoginDriver struct {
 	camoufox string
+	timeout  time.Duration
 }
 
 var _ IsolatedLoginDriver = (*NativeLoginDriver)(nil)
 var _ AccountVerifyDriver = (*NativeLoginDriver)(nil)
 
-// NewNativeLoginDriver 将 camoufoxPath 归一为绝对路径后创建登录驱动
-func NewNativeLoginDriver(camoufoxPath string) (*NativeLoginDriver, error) {
+// NewNativeLoginDriver 将 camoufoxPath 归一为绝对路径后创建登录驱动；timeout 缺省时使用 loginTimeout
+func NewNativeLoginDriver(camoufoxPath string, timeout ...time.Duration) (*NativeLoginDriver, error) {
 	absolute, err := filepath.Abs(camoufoxPath)
 	if err != nil {
 		return nil, fmt.Errorf("解析 Camoufox 路径: %w", err)
 	}
-	return &NativeLoginDriver{camoufox: absolute}, nil
+	limit := loginTimeout
+	if len(timeout) > 0 && timeout[0] > 0 {
+		limit = timeout[0]
+	}
+	return &NativeLoginDriver{camoufox: absolute, timeout: limit}, nil
 }
 
 // decodeIsolatedLoginState 解析隔离登录导出的 storage state 并标记 camoufox 来源
@@ -42,19 +47,24 @@ func decodeIsolatedLoginState(raw []byte, email string) (StorageState, error) {
 	return state, nil
 }
 
+// browserOptions 返回隔离登录与无头会话续期共用的浏览器环境
+func (driver *NativeLoginDriver) browserOptions(request IsolatedLoginRequest) camoufoxnative.LoginOptions {
+	return camoufoxnative.LoginOptions{
+		ExecutablePath: driver.camoufox,
+		Directory:      request.Directory,
+		Locale:         request.Locale,
+		Timezone:       request.Timezone,
+		Proxy:          request.Proxy,
+		Timeout:        driver.timeout,
+		View:           request.View,
+	}
+}
+
 // Login 启动隔离 Camoufox 供用户登录并导出认证状态
 func (driver *NativeLoginDriver) Login(ctx context.Context, request IsolatedLoginRequest) (IsolatedLoginResult, error) {
-	options := camoufoxnative.LoginOptions{
-		ExecutablePath:     driver.camoufox,
-		Directory:          request.Directory,
-		Locale:             request.Locale,
-		Timezone:           request.Timezone,
-		Proxy:              request.Proxy,
-		Timeout:            loginTimeout,
-		View:               request.View,
-		OnVerifyStep:       request.OnVerifyStep,
-		VerifyPollInterval: request.VerifyPollInterval,
-	}
+	options := driver.browserOptions(request)
+	options.OnVerifyStep = request.OnVerifyStep
+	options.VerifyPollInterval = request.VerifyPollInterval
 	if request.OnLoggedIn != nil {
 		options.OnLoggedIn = func(callbackCtx context.Context, raw camoufoxnative.LoginResult) error {
 			state, err := decodeIsolatedLoginState(raw.StorageStateJSON, raw.Email)
@@ -106,7 +116,7 @@ func (driver *NativeLoginDriver) Verify(ctx context.Context, request AccountVeri
 		Locale:           request.Locale,
 		Timezone:         request.Timezone,
 		Proxy:            request.Proxy,
-		Timeout:          loginTimeout,
+		Timeout:          driver.timeout,
 		View:             request.View,
 		OnVerifyStep:     request.OnVerifyStep,
 		PollInterval:     request.PollInterval,

@@ -72,6 +72,8 @@ type AdminStatus struct {
 	TransitionSince *time.Time `json:"transition_since,omitempty"`
 	// Time 是生成这份状态的服务端时刻，管理页以它换算各阶段的已用时间
 	Time time.Time `json:"time"`
+	// SessionKeeper 是后台会话续期的运行状态
+	SessionKeeper *SessionKeeperStatus `json:"session_keeper,omitempty"`
 }
 
 // InvalidConfigValue 表示加载时取值无效、按默认值生效的一个配置项
@@ -79,6 +81,26 @@ type InvalidConfigValue struct {
 	Key    string `json:"key"`
 	Value  string `json:"value"`
 	Reason string `json:"reason"`
+}
+
+// SessionKeeperStatus 是后台会话续期的状态；Summary 为一行摘要
+type SessionKeeperStatus struct {
+	Enabled  bool                   `json:"enabled"`
+	Summary  string                 `json:"summary"`
+	Interval string                 `json:"interval"`
+	Running  string                 `json:"running,omitempty"`
+	LastPass *time.Time             `json:"last_pass,omitempty"`
+	Accounts []SessionKeeperAccount `json:"accounts,omitempty"`
+}
+
+// SessionKeeperAccount 是单个账户的续期记录
+type SessionKeeperAccount struct {
+	ID          string     `json:"id"`
+	LastRefresh *time.Time `json:"last_refresh,omitempty"`
+	NextAttempt *time.Time `json:"next_attempt,omitempty"`
+	LastResult  string     `json:"last_result,omitempty"`
+	Failures    int        `json:"failures,omitempty"`
+	NeedsAction string     `json:"needs_action,omitempty"`
 }
 
 type AdminLog struct {
