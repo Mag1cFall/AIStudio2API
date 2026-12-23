@@ -162,7 +162,7 @@ func interactionRouting(model Model, defaults GenerationDefaults, channel Channe
 		kind = 1
 	}
 	background := model.Capabilities["interaction_task"] || defaults.InteractionTask
-	// 语音模型通过 GenerateContent 发送音色与朗读风格，并取得带采样率的 PCM。
+	// 语音模型通过 GenerateContent 发送音色与朗读风格，并取得带采样率的 PCM，与官网语音页一致，见 docs/protocol.md「ListModels」
 	if kind == 2 && !background && model.Capabilities["speech_route"] && slices.Contains(model.Methods, "generateContent") {
 		return ResolveInteractionRouting(0, false)
 	}

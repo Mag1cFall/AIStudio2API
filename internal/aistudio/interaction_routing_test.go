@@ -28,6 +28,7 @@ func listModelRowWithField79(id string, field79 any, extraCaps ...int64) []any {
 	return row
 }
 
+// TestSpeechStreamUsesGenerateContentWithVoice 核对目录标为流式模型目标的语音模型走 GenerateContent，并在 generation config 索引 15 带上音色
 func TestSpeechStreamUsesGenerateContentWithVoice(t *testing.T) {
 	row := listModelRowWithField79("gemini-3.8-flash-tts", []any{nil, nil, nil, 2}, 37)
 	raw, err := json.Marshal([]any{[]any{row}})

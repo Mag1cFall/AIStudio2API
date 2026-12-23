@@ -508,6 +508,7 @@ field 1 是 `request_key`，field 2 是 `botguard_response`。正确 proof、损
 - 每个主能力码都保留为 `capability_code_<N>`，同时为上表中的已知码增加语义键
 - 次能力码保留为 `secondary_capability_code_<N>`；field 82 中默认开启的码保留为 `default_capability_code_<N>`
 - field 79 的 kind 为 `1`（agent）或 `2`（模型）时带 `interactions_api`，按官网 `_.Ol`、`_.Pl`、`Rl`、`_.Sl` 换算为 `interaction_agent` / `interaction_model` 与 `interaction_stream`（非后台） / `interaction_task`（后台）；其余未知 kind 走 `GenerateContent`
+- 带能力码 `37`（`speech_route`）且 methods 含 `generateContent` 的语音模型，field 79 标为非后台的模型目标时仍走 `GenerateContent`，与官网语音页一致；音色、双人对话与朗读风格的写法见「Nano、TTS 与 Lyria」
 - 账户页面启动数据 TSDtV 的标志 `45898955` 列出模型名（如 `models/gemini-nano-banana-3`）时，名单中没有 field 79 的模型按官网前端 `_.oFb` 补上 kind 为 `2` 的 InteractionConfig，background 取标志 `45898956`；页面没有这份名单的账户上这些模型走 `GenerateContent`
 
 Live 模型的设置由主能力码决定：
@@ -1429,7 +1430,7 @@ Content 只写一项：field 1 文本 `[["<TEXT>"]]`，field 2 至 5 依次为�
 
 ### Omni Interaction
 
-模型目录 field 79 类型为 `2` 且不是后台任务的模型（`gemini-omni-1.1-flash`、`gemini-omni-flash-preview`）不接受 `GenerateContent`，四套公开生成接口对这类模型改用 `CreateInteractionStream`，账户选择、Worker 与 WAA 与 GenerateContent 相同，WAA proof 位于 field 5，binding 为发送的文本与内联图片的 Base64 按内容顺序以空格连接：
+模型目录 field 79 类型为 `2` 且不是后台任务的非语音模型（`gemini-omni-1.1-flash`、`gemini-omni-flash-preview`）不接受 `GenerateContent`，四套公开生成接口对这类模型改用 `CreateInteractionStream`，账户选择、Worker 与 WAA 与 GenerateContent 相同，WAA proof 位于 field 5，binding 为发送的文本与内联图片的 Base64 按内容顺序以空格连接：
 
 ```json
 [1, 1, null, <INTERACTION>, "<WAA_PROOF>", 1]
