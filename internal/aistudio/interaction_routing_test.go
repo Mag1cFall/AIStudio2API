@@ -28,6 +28,35 @@ func listModelRowWithField79(id string, field79 any, extraCaps ...int64) []any {
 	return row
 }
 
+func TestSpeechStreamUsesGenerateContentWithVoice(t *testing.T) {
+	row := listModelRowWithField79("gemini-3.8-flash-tts", []any{nil, nil, nil, 2}, 37)
+	raw, err := json.Marshal([]any{[]any{row}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	catalog, err := parseModelCatalog(strings.NewReader(string(raw)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry := catalog.entries["gemini-3.8-flash-tts"]
+	route := interactionRouting(entry.model, entry.defaults, ChannelPlayground)
+	if route.Method != InteractionMethodGenerateContent {
+		t.Fatalf("speech route=%+v", route)
+	}
+	wire, err := buildGenerateContentWire(GenerateRequest{
+		Model:    entry.model.ID,
+		Contents: []Content{{Role: RoleUser, Parts: []Part{{Text: "Hello"}}}},
+		Config:   GenerationConfig{SpeechConfig: &SpeechConfig{VoiceName: "Charon"}},
+	}, entry.defaults, RequestContext{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	config := wire[3].([]any)
+	if len(config) <= 15 || !reflect.DeepEqual(config[15], []any{[]any{[]any{"Charon"}}}) {
+		t.Fatalf("generationConfig=%v", config)
+	}
+}
+
 // TestField79InteractionRoutingMatrix 按官网 m=_b 四个谓词（_.Ol/_.Pl/Rl/_.Sl）核对 field 79 全部 kind 与 background 组合的选路、能力标记与编码信封目标槽位
 func TestField79InteractionRoutingMatrix(t *testing.T) {
 	cases := []struct {
