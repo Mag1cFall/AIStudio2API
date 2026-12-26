@@ -585,6 +585,12 @@ const statusOptions = computed(() =>
               :search="state.search"
               :total="report.totals.requests"
               :status-options="statusOptions"
+              :account-options="
+                state.filters.account?.length ? state.filters.account : filterOptions('account')
+              "
+              :model-options="
+                state.filters.model?.length ? state.filters.model : filterOptions('model')
+              "
               :refresh-key="recordsRefresh"
               :api-keys="apiKeys"
               @update:status="state.status = $event"

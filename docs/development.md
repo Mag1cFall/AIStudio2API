@@ -507,6 +507,8 @@ Camoufox 运行中与服务的 WebDriver BiDi 连接断开时，服务最多等 
 | `USER_MESSAGE_REWRITE` | 用户消息中的中文改写为繁体或火星文 | `off` |
 | `FIRST_EVENT_HEDGE` | 首字超时备用请求阈值 | `off` |
 | `FIRST_EVENT_HEDGE_MODELS` | 发起备用请求的模型 | 空（目录能力含 `output_continuation` 的模型） |
+| `NEON_HEDGE_ENABLED` | 允许 Neon 备用请求 | `true` |
+| `NEON_HEDGE_SECONDS` | Neon 自适应轮询的自动备用等待秒数 | `30` |
 | `FIRST_EVENT_TIMEOUT` | 单次尝试首字超时换号阈值 | `off` |
 | `WAA_BACKEND` | WAA 后端 | `spidermonkey` |
 | `CAMOUFOX_HEADED` | Camoufox 可见浏览器窗口 | `false` |
@@ -532,7 +534,7 @@ Camoufox 运行中与服务的 WebDriver BiDi 连接断开时，服务最多等 
 - `REQUEST_TIMEOUT`：从请求开始计时，每收到一次上游数据重新计时，上游仍在输出的请求不受总时长限制
 - `MAX_ACTIVE_WORKERS`：必须不小于热池目标
 - `WARM_STARTUP_CONCURRENCY`：限制按需扩容时的冷启动数，预热逐个启动；`WAA_BACKEND=spidermonkey` 时不限制
-- `ROUTING_STRATEGY`：账户轮询 `round-robin` 或粘性优先 `fill-first`
+- `ROUTING_STRATEGY` 可选 `round-robin`、`neon-adaptive` 或 `fill-first`
 - `ACCOUNT_ORDER`：逗号分隔的账户 ID，`fill-first` 依次使用并按此顺序预热，未列出的账户排在后面并按 ID 排序；保存后立即生效
 - `MAX_ACCOUNT_SWITCHES`：一个请求因上游 403、404、5xx、连接断开、首字超时等非额度失败换号的次数上限，`0` 为不换号，登录失效与额度失败不计入；保存后立即生效
 - `UPSTREAM_CHANNELS`：`playground`、`build`（旧通道，上游已停用其生成），逗号分隔
@@ -603,6 +605,7 @@ Camoufox 运行中与服务的 WebDriver BiDi 连接断开时，服务最多等 
 | `google_search` | 保存后立即作用于新请求的全模型 Google 搜索开关 |
 | `continuation_rewrite`、`continuation_prompt` | 保存后立即作用于新请求的末尾 assistant 轮改写开关与续写提示词 |
 | `first_event_hedge`、`first_event_hedge_models`、`first_event_timeout` | 保存后立即作用于新请求的首字超时备用请求与单次首字超时设置 |
+| `neon_hedge_enabled`、`neon_hedge_seconds` | 保存后立即作用于新请求，旧版客户端省略时保留原值 |
 | `strip_thought_signatures` | 保存后立即作用于新请求的思考签名去除开关 |
 | `routing_strategy`、`account_order` | 保存后立即作用于账户选择的策略与 `fill-first` 顺序 |
 | `max_account_switches`、`account_switch_interval`、`max_quota_switches` | 保存后立即作用于换号次数上限、换号间隔与额度用尽换号上限 |
@@ -747,6 +750,7 @@ POST /api/control/start
 选号顺序：
 
 - `ROUTING_STRATEGY=round-robin` 按最久未用在可用账户之间轮转，只有请求指定账户、Drive 文件绑定（`ResourceID`）与 `-build` 对话续接固定账户；策略为轮询且启用账户多于常驻数时，没载入的账户会在后台启动并加入轮转，同时载入的数量以峰值上限为限（峰值已满且存在空闲长冷却 Worker 时替换冷却 Worker）
+- 使用 `neon-adaptive` 时沿用轮询的预热、补位和顺序，Playground 单模型 Neon 请求会优先选近期响应快的账户。
 - `fill-first` 持续使用 `ACCOUNT_ORDER` 顺序（未列出的账户在后并按 ID 排序）中的首个可用账户，在该账户并发槽位用满、冷却或不可用时切换到下一个；需同步上传到 Drive 的大附件（单图超过 6 MiB、非图片超过 4 MiB、整批超过 6 MiB，或 Interactions 模型的非图片附件）优先选择已持有对应 Drive 缓存的账户，该账户并发槽位用满、冷却或不可用时再按策略选择
 - 会话粘性没有指定账户时，先在有空闲页面的账户中选择，都没有空闲页面时在全部有空槽位的账户中选择；`fill-first` 只在首选账户正在后台新开页面的几秒内先用下一个账户，其余时候留在首选账户
 - 已有生成请求在等待或生成 WAA proof（Camoufox 后端界面运行时到页面发出请求为止）的账户排在其余已就绪账户之后：会话粘性没有指定账户时，请求按策略先在没有 proof 排队的账户中选择，都在排队时再在全部有空槽位的账户中选择
@@ -828,9 +832,8 @@ Worker 容量由热池目标、活动上限和单账户并发共同约束。
 阈值：
 
 - 自定义秒数为固定阈值
-- `auto` 取该模型与通道近 24 小时最近 200 个原请求首字等待的 p95，常规模型需要至少 20 条样本。Playground 的 `gemini-4-neon` 在样本不足时以 30 秒为基础阈值，样本充足时把 p95 限在 20–45 秒
-- `neonRouting` 在进程内分别记录主请求与备用请求的首事件等待。单模型 Neon 轮询遇到多个候选账户时，上次等待超过 20 秒的 Playground 账户降权 5 分钟，连续两次至少 45 秒的降权 10 分钟
-- 自动模式下，未绑定的 Neon 请求可提前使用其他空闲账户的 Playground 槽位。取主账户近 30 分钟的最新记录，连续两次至少 45 秒时等 12 秒，上次超过 20 秒时等 15 秒，其他记录按上次等待加 5 秒且至少 15 秒计算。提前等待以基础阈值为上限，达到基础阈值后按常规规则选取备用账户
+- `neon-adaptive` 下 Playground 的 `gemini-4-neon` 按 `NEON_HEDGE_SECONDS` 等待，默认 30 秒。慢账户记录只参与排序，p95 继续按真实时长统计。全局自定义等待覆盖自动阈值。`NEON_HEDGE_ENABLED=false` 禁止 Neon 备用，保留降权。
+- `neonRouting` 在进程内分别记录主请求与备用请求的首事件等待。仅在 Neon 自适应轮询时对单模型 Neon 请求生效。上次等待超过 20 秒的 Playground 账户降权 5 分钟，连续两次至少 45 秒的降权 10 分钟。
 - 原请求的样本为取得账户到首事件的时长，被备用请求取代的原请求按已等时长计入，备用请求不计入；管理进程启动时从请求账本补入近 24 小时的样本
 
 备用请求的账户：

@@ -510,7 +510,7 @@ type AccountSelection struct {
 	ResourceID        string
 	AllowedAccountIDs []string
 	keyAllowed        []string
-	// PlaygroundPenalty 仅在轮询的 Playground 候选之间降权，较小值优先。快照不改变账户资格。
+	// PlaygroundPenalty 在 Neon 自适应轮询中按首事件等待时间降权，较小值优先。
 	PlaygroundPenalty map[string]uint8
 	// PreferredAccountID 是可用时先于其他账户选择的账户
 	PreferredAccountID string
@@ -1276,7 +1276,7 @@ func NewAccountPool(accounts []*Account, perAccountConcurrency int) *AccountPool
 	p := &AccountPool{
 		accounts: append([]*Account(nil), accounts...), byID: make(map[string]*Account, len(accounts)),
 		resources: make(map[string]string), perAccountConcurrency: perAccountConcurrency, changed: make(chan struct{}),
-		routingStrategy: "round-robin",
+		routingStrategy: appconfig.RoutingRoundRobin,
 		lastUsed:        make(map[string]map[channelUseKey]time.Time),
 	}
 	for _, account := range p.accounts {
@@ -3338,7 +3338,7 @@ func (p *AccountPool) PreferWarmPool(accountIDs []string, warm []string) []strin
 	}
 	today := QuotaDayStart(time.Now())
 	p.mu.Lock()
-	roundRobin := p.routingStrategy == "round-robin"
+	roundRobin := p.roundRobinLocked()
 	warmByPriority := make(map[int]int)
 	for _, accountID := range warm {
 		if account := p.byID[accountID]; account != nil {
@@ -3419,7 +3419,7 @@ func (p *AccountPool) PreferWarmPool(accountIDs []string, warm []string) []strin
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.routingStrategy != "round-robin" {
+	if !p.roundRobinLocked() {
 		sort.SliceStable(result, func(left int, right int) bool {
 			return p.accountRankLocked(result[left]) < p.accountRankLocked(result[right])
 		})
@@ -4202,7 +4202,7 @@ func (p *AccountPool) tryAcquireGroupLocked(indices []int, selection AccountSele
 	var earliest time.Time
 	withoutDrive := 0
 	ordered := slices.Clone(indices)
-	if p.routingStrategy == "round-robin" && len(ordered) > 1 {
+	if p.roundRobinLocked() && len(ordered) > 1 {
 		sort.SliceStable(ordered, func(left, right int) bool {
 			leftAcc := p.accounts[ordered[left]]
 			rightAcc := p.accounts[ordered[right]]
@@ -4569,7 +4569,7 @@ func (p *AccountPool) selectionIndicesLocked(selection AccountSelection) ([]int,
 	if len(indices) == 0 && withoutDrive > 0 {
 		return nil, ErrNoDriveAccount
 	}
-	if p.routingStrategy == "round-robin" {
+	if p.roundRobinLocked() {
 		scope := selectionAccessScope(selection)
 		channels := p.selectionChannelsLocked(selection)
 		sort.Slice(indices, func(left, right int) bool {
@@ -4649,14 +4649,19 @@ func (p *AccountPool) accountRankLocked(accountID string) int {
 	return math.MaxInt
 }
 
-// SetRoutingStrategy 设置账户轮询或优先填满策略
+// roundRobinLocked 让两种轮询共用预热、候选排序与待机账户补位逻辑。
+func (p *AccountPool) roundRobinLocked() bool {
+	return p.routingStrategy == appconfig.RoutingRoundRobin || p.routingStrategy == appconfig.RoutingNeonAdaptive
+}
+
+// SetRoutingStrategy 设置账户选择策略
 func (p *AccountPool) SetRoutingStrategy(strategy string) {
 	p.mu.Lock()
 	p.routingStrategy = strategy
 	p.mu.Unlock()
 }
 
-// RoutingStrategy 返回当前账户调度策略（round-robin 或 fill-first）
+// RoutingStrategy 返回当前账户调度策略
 func (p *AccountPool) RoutingStrategy() string {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -4700,7 +4705,7 @@ func (p *AccountPool) RoundRobinStandbyNext(selection AccountSelection, warmAvai
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.routingStrategy != "round-robin" {
+	if !p.roundRobinLocked() {
 		return false
 	}
 	if len(warmAvailable) == 1 {

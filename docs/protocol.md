@@ -2276,7 +2276,7 @@ GET/DELETE /v1beta/files/{file}
 
 `GET /api/usage/pairs` 接受同样的 `from`、`to` 与维度筛选，返回范围内账户与模型的组合，按请求数降序、账户与模型升序排列，管理页的用量排名展开一行时以该行取值作为筛选读取。
 
-`GET /api/usage/records` 与 `records.csv` 接受同样的 `from`、`to` 与维度筛选，另有 `status`（HTTP 状态码）与 `q`（匹配请求 ID 或错误文本的子串）。记录按完成时间与 ID 倒序；`limit` 为 1 到 200，默认 50；`next_cursor` 原样传回 `cursor` 读取更早的一页。
+`GET /api/usage/records` 与 `records.csv` 接受同样的 `from`、`to` 与维度筛选，另有 `status`（HTTP 状态码）与 `q`（匹配账户邮箱、模型、模型组、请求 ID 或错误文本的子串，`%` 和 `_` 按字面匹配）。记录按完成时间与 ID 倒序；`limit` 为 1 到 200，默认 50；`next_cursor` 原样传回 `cursor` 读取更早的一页。
 
 `attempts` 列出本次请求在最终结果之前未成功的上游尝试（`account`、`channel`、`error`、`duration_ms`）。CSV 导出范围内全部符合条件的记录，以 `=`、`+`、`-`、`@`、制表符或回车开头的文本加单引号前缀。
 
@@ -2341,6 +2341,7 @@ Chrome 导入列表按 `Preferences.account_info` 中的 Gaia ID 与邮箱逐个
 | `build_native_nonstream`、`youtube_links` | 保存值；保存后作用于新请求，进行中的请求沿用开始时的值 |
 | `nonstream_keepalive`、`fake_stream` | 保存值；保存后决定新的非流式请求是否保活、新的流式请求是否按非流式生成 |
 | `first_event_hedge`、`first_event_hedge_models`、`first_event_timeout` | 保存值；保存后作用于新请求 |
+| `neon_hedge_enabled`、`neon_hedge_seconds` | Neon 备用请求开关及自动等待秒数（1 到 86400）。缺省时保留已保存的值，初始为 `true` 和 `30` |
 | `auto_start` | 保存值；下次启动程序时是否自动启动生成服务（不触发重启标记） |
 | `hide_dock_icon` | 保存值；macOS 桌面版是否只在菜单栏显示图标，保存后立即生效 |
 | `request_body_log` | 保存值；保存后立即决定是否保存请求与响应正文 |

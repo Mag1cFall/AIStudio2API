@@ -598,6 +598,9 @@ export const messages: Record<TranslationKey, string> = {
   'settings.perAccountConcurrency': 'Gleichzeitige Anfragen pro Konto',
   'settings.routingStrategy': 'Kontoauswahl',
   'settings.routingRoundRobin': 'Reihum',
+  'settings.routingNeonAdaptive': 'Neon adaptiv reihum',
+  'settings.routingNeonHint':
+    'Playground Neon stuft langsame Konten vorübergehend zurück. Andere Modelle wechseln reihum. Neon-Ersatzanfragen unter Laufzeit und Kanäle einstellen.',
   'settings.accountOrder': 'Kontoreihenfolge',
   'settings.accountOrderHelp':
     'Beim Bevorzugen desselben Kontos werden diese Konten der Reihe nach verwendet; ist ein Konto ausgelastet, in der Abklingzeit oder nicht verfügbar, folgt das nächste',
@@ -2419,7 +2422,22 @@ export const messages: Record<TranslationKey, string> = {
   'settings.firstEventHedgeSeconds': 'Wartezeit in Sekunden',
   'settings.firstEventHedgeUnit': 'Sekunden',
   'settings.firstEventHedgeAutoHint':
-    'Playground Neon wartet bei weniger als 20 Werten 30 s, danach gemäß dem 24-h-p95 zwischen 20 und 45 s. Andere Modelle verwenden ab 20 Werten das 24-h-p95 je Kanal.',
+    'Ab 20 Messwerten gilt das 24-Stunden-p95 der Wartezeit pro Modell und Kanal.',
+  'settings.neonHedge': 'Neon-Ersatzanfragen',
+  'settings.neonWait': 'Neon-Wartezeit',
+  'settings.neonHedgeHelp':
+    'Fehlt das erste Token nach Ablauf der Wartezeit, wird eine Ersatzanfrage versucht. Sie verbraucht zusätzliches Kontingent.',
+  'settings.neonHedgeHint':
+    'Neon adaptiv verwendet für Playground die eingestellte Wartezeit. Andere Modelle und Kanäle verwenden ab 20 Werten das 24-Stunden-p95.',
+  'settings.neonGlobalOff':
+    'Globale Ersatzanfragen sind aus. Zum Einstellen der Neon-Wartezeit Automatisch auswählen.',
+  'settings.neonExcluded': 'gemini-4-neon fehlt in der Modellauswahl für Ersatzanfragen.',
+  'settings.neonDisabled':
+    'Neon-Ersatzanfragen sind aus. Langsame Konten werden weiterhin niedriger priorisiert.',
+  'settings.neonManual': 'Globale Wartezeit von {seconds} s aktiv. Für Neon Automatisch auswählen.',
+  'settings.neonStandard':
+    'Das normale p95 gilt. Für eine feste Wartezeit unter Kapazität Neon adaptiv wählen.',
+  'settings.neonWaitInvalid': 'Ganze Sekunden zwischen 1 und 86400 eingeben.',
   'settings.firstEventHedgeCustomHint':
     'Zum Vergleich: p95 des ersten Tokens von {model} in den letzten 24 h: {seconds} s',
   'settings.firstEventHedgeModels': 'Modelle mit Ersatzanfrage',
@@ -2649,7 +2667,7 @@ export const messages: Record<TranslationKey, string> = {
   'usage.records': 'Anfrageverlauf',
   'usage.recordsCount': '{count} Einträge, neueste zuerst',
   'usage.recordsCountOne': '{count} Eintrag',
-  'usage.recordsSearch': 'Anfrage-ID oder Fehler suchen',
+  'usage.recordsSearch': 'E-Mail, Modell, Anfrage-ID oder Fehler',
   'usage.recordsAllStatus': 'Alle Statuscodes',
   'usage.export': 'Als CSV exportieren',
   'usage.columns': 'Spalten',

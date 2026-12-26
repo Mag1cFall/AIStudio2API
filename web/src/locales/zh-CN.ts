@@ -575,7 +575,11 @@ export const messages = {
   'settings.accountOrderUp': '上移 {account}',
   'settings.accountOrderDown': '下移 {account}',
   'settings.routingFillFirst': '账户粘性优先',
-  'settings.routingHelp': '轮询依次使用各账户；粘性优先持续用同一账户，满载或不可用时切换',
+  'settings.routingNeonAdaptive': 'Neon 自适应轮询',
+  'settings.routingHelp':
+    '轮询优先选最久未用的账户。Neon 自适应轮询会考虑首字速度。粘性优先会复用同一账户，满载或不可用时切换。',
+  'settings.routingNeonHint':
+    'Playground 的 Neon 暂时降低慢账户的优先级。其他模型按常规轮询。可在「运行与通道」设置 Neon 备用请求。',
   'settings.waaBackend': 'WAA 后端',
   'settings.waaBackendCamoufox': 'Camoufox',
   'settings.waaBackendSpiderMonkey': 'SpiderMonkey',
@@ -2247,7 +2251,19 @@ export const messages = {
   'settings.firstEventHedgeSeconds': '等待秒数',
   'settings.firstEventHedgeUnit': '秒',
   'settings.firstEventHedgeAutoHint':
-    'Playground 的 Neon 样本不足 20 条时等待 30 秒，之后按近 24 小时 p95 等待 20–45 秒。其他模型与通道满 20 条后按近 24 小时 p95 触发。',
+    '每个模型和通道满 20 条样本后按近 24 小时首字等待的 p95 触发。',
+  'settings.neonHedge': 'Neon 备用请求',
+  'settings.neonWait': 'Neon 等待时间',
+  'settings.neonHedgeHelp':
+    '等到设定时间仍未收到首字时，尝试一次备用请求。实际发出会额外消耗请求额度。',
+  'settings.neonHedgeHint':
+    'Neon 自适应轮询使用下方的固定秒数，其他模型和通道满 20 条样本后按近 24 小时 p95 触发。',
+  'settings.neonGlobalOff': '全局备用请求已关闭。选择「自动」后可设置 Neon 的等待时间。',
+  'settings.neonExcluded': '当前备用模型名单未包含 gemini-4-neon。',
+  'settings.neonDisabled': 'Neon 只发主请求。自适应轮询仍会降低慢账户的优先级。',
+  'settings.neonManual': '当前使用全局自定义等待 {seconds} 秒。选择「自动」后可单独设置 Neon。',
+  'settings.neonStandard': '当前按常规 p95 等待。选择「容量 → Neon 自适应轮询」可设置固定秒数。',
+  'settings.neonWaitInvalid': '请输入 1 到 86400 之间的整数秒。',
   'settings.firstEventHedgeCustomHint': '参考：{model} 近 24 小时首字 p95 为 {seconds} 秒',
   'settings.firstEventHedgeModels': '发起备用请求的模型',
   'settings.firstEventHedgeModelsHelp': '备用请求即使被取消也计入一次请求额度，会让额度更快耗尽',
@@ -2459,7 +2475,7 @@ export const messages = {
   'usage.records': '请求记录',
   'usage.recordsCount': '共 {count} 条，按完成时间倒序',
   'usage.recordsCountOne': '共 {count} 条，按完成时间倒序',
-  'usage.recordsSearch': '搜索请求 ID 或错误',
+  'usage.recordsSearch': '搜索邮箱、模型、请求 ID 或错误',
   'usage.recordsAllStatus': '全部状态码',
   'usage.export': '导出 CSV',
   'usage.columns': '显示列',

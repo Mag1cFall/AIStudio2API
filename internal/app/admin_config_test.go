@@ -25,6 +25,26 @@ type stubStateService struct {
 func (s *stubStateService) State() string { return s.state }
 
 // TestAdminConfig 验证凭据保存、密码保留、热加载键不触发重启与仅必要键触发重启标记
+func TestNeonHedgeEnvironmentOverrides(t *testing.T) {
+	t.Setenv("NEON_HEDGE_ENABLED", "false")
+	t.Setenv("NEON_HEDGE_SECONDS", "52")
+	path := filepath.Join(t.TempDir(), ".env")
+	pool := aistudio.NewAccountPool(nil, 1)
+	admin := &runtimeAdmin{configPath: path, requests: newRequestRegistry(), pool: pool, service: &trackedService{pool: pool}}
+	value, err := admin.RuntimeConfig(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	*value.NeonHedgeEnabled, *value.NeonHedgeSeconds = true, 17
+	got, err := admin.UpdateRuntimeConfig(t.Context(), value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if *got.NeonHedgeEnabled || *got.NeonHedgeSeconds != 52 {
+		t.Fatal("admin update overrode environment-locked Neon configuration")
+	}
+}
+
 func TestAdminConfig(t *testing.T) {
 	path := filepath.Join(t.TempDir(), ".env")
 	cfg := config.Default()
@@ -85,6 +105,11 @@ func TestAdminConfig(t *testing.T) {
 	value.RequestTimeout = "90s"
 	value.InitTimeout = "45s"
 	value.FirstEventTimeout = "30"
+	if value.NeonHedgeEnabled == nil || !*value.NeonHedgeEnabled || value.NeonHedgeSeconds == nil || *value.NeonHedgeSeconds != 30 {
+		t.Fatal("expected Neon defaults enabled with 30s wait")
+	}
+	*value.NeonHedgeEnabled = false
+	*value.NeonHedgeSeconds = 42
 	value.FirstEventHedge = "10"
 	value.FirstEventHedgeModels = "gemini-2.5-pro"
 	value.UpstreamChannels = []string{"playground", "build"}
@@ -92,6 +117,9 @@ func TestAdminConfig(t *testing.T) {
 	value, err = admin.UpdateRuntimeConfig(ctx, value)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if *value.NeonHedgeEnabled || *value.NeonHedgeSeconds != 42 {
+		t.Fatal("custom Neon wait must persist when disabled")
 	}
 	decorated := manager.decorateRuntimeConfig(value, cfg)
 	if decorated.ManagementRestartRequired || decorated.ServiceRestartRequired || decorated.AdminPassword != nil || decorated.ActiveRequests != 1 {

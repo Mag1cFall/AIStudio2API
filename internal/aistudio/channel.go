@@ -7,6 +7,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	appconfig "github.com/Mag1cFall/AIStudio2API/internal/config"
 )
 
 // Channel 表示生成请求的上游额度来源
@@ -543,7 +545,7 @@ func (p *AccountPool) channelCandidatesLocked(indices []int, selection AccountSe
 			candidates = append(candidates, channelCandidate{index: index, channel: channel})
 		}
 	}
-	if p.routingStrategy != "round-robin" || len(indices) <= 1 && len(channels) <= 1 {
+	if !p.roundRobinLocked() || len(indices) <= 1 && len(channels) <= 1 {
 		return candidates
 	}
 	scope := selectionAccessScope(selection)
@@ -562,7 +564,7 @@ func (p *AccountPool) channelCandidatesLocked(indices []int, selection AccountSe
 		}
 		return rank(candidates[left].channel) < rank(candidates[right].channel)
 	})
-	if len(selection.PlaygroundPenalty) > 0 {
+	if p.routingStrategy == appconfig.RoutingNeonAdaptive && len(selection.PlaygroundPenalty) > 0 {
 		// 只重排 Playground 占用的位置，保留其他通道的顺序和同档账户的轮询顺序。
 		playground := make([]channelCandidate, 0, len(indices))
 		for _, c := range candidates {

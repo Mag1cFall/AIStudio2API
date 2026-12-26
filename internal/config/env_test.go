@@ -54,6 +54,47 @@ func TestSaveWritesOnlyChangedKeys(t *testing.T) {
 	}
 }
 
+func TestNeonHedgeSettings(t *testing.T) {
+	path := writeTestEnv(t, "FIRST_EVENT_HEDGE=auto\nFIRST_EVENT_HEDGE_MODELS=gemini-4-neon\n")
+	cfg, err := Load(path)
+	if err != nil || !cfg.NeonHedgeEnabled || cfg.NeonHedgeSeconds != 30 {
+		t.Fatalf("default enabled=%v seconds=%d err=%v", cfg.NeonHedgeEnabled, cfg.NeonHedgeSeconds, err)
+	}
+	cfg.NeonHedgeEnabled = false
+	for _, seconds := range []int{0, -1, 86401} {
+		cfg.NeonHedgeSeconds = seconds
+		if cfg.Save(path) == nil {
+			t.Fatalf("accepted %d seconds", seconds)
+		}
+	}
+	cfg.NeonHedgeSeconds = 47
+	if err := cfg.Save(path); err != nil {
+		t.Fatal(err)
+	}
+	saved, err := Load(path)
+	if err != nil || saved.NeonHedgeEnabled || saved.NeonHedgeSeconds != 47 || saved.FirstEventHedge != "auto" || saved.FirstEventHedgeModels != "gemini-4-neon" {
+		t.Fatal("Neon settings did not round trip")
+	}
+}
+
+func TestRoutingStrategySaveAndReload(t *testing.T) {
+	path := writeTestEnv(t, "")
+	cfg := Default()
+	if cfg.RoutingStrategy != RoutingRoundRobin {
+		t.Fatalf("default strategy: %s", cfg.RoutingStrategy)
+	}
+	for _, strategy := range []string{RoutingNeonAdaptive, RoutingFillFirst, RoutingRoundRobin} {
+		cfg.RoutingStrategy = strategy
+		if err := cfg.Save(path); err != nil {
+			t.Fatal(err)
+		}
+		loaded, err := Load(path)
+		if err != nil || loaded.RoutingStrategy != strategy || loaded.FirstEventHedge != cfg.FirstEventHedge {
+			t.Fatalf("saved %q, got %q, hedge=%q err=%v", strategy, loaded.RoutingStrategy, loaded.FirstEventHedge, err)
+		}
+	}
+}
+
 // TestLoadInvalidValueUsesDefault 核对取值无效的项按默认值加载并记录键与原值
 func TestLoadInvalidValueUsesDefault(t *testing.T) {
 	path := writeTestEnv(t, "ROUTING_STRATEGY=fill-first\nMEDIA_OUTPUT=file\nPER_ACCOUNT_CONCURRENCY=abc\nWARM_WORKER_LIMIT=30\nWAA_BACKEND=go\n")

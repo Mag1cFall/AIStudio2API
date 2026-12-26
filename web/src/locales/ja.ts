@@ -596,6 +596,9 @@ export const messages: Record<TranslationKey, string> = {
   'settings.perAccountConcurrency': 'アカウントあたりの同時リクエスト数',
   'settings.routingStrategy': 'アカウントの選択方法',
   'settings.routingRoundRobin': 'ラウンドロビン',
+  'settings.routingNeonAdaptive': 'Neon 適応型ラウンドロビン',
+  'settings.routingNeonHint':
+    'Playground の Neon では遅いアカウントの優先度を一時的に下げます。予備リクエストは実行とチャネルで設定できます。',
   'settings.accountOrder': 'アカウントの順序',
   'settings.accountOrderHelp':
     '同じアカウントを優先する場合、この順序で使用し、上限到達・クールダウン中・利用不可のときは次のアカウントに切り替えます',
@@ -2366,7 +2369,21 @@ export const messages: Record<TranslationKey, string> = {
   'settings.firstEventHedgeSeconds': '待機秒数',
   'settings.firstEventHedgeUnit': '秒',
   'settings.firstEventHedgeAutoHint':
-    'Playground の Neon は 20 件未満なら 30 秒、以降は直近 24 時間の p95 を 20～45 秒に制限します。他のモデルとチャネルでは 20 件以上で直近 24 時間の p95 を使います。',
+    'モデルとチャネルごとに 20 件以上で直近 24 時間の初回応答時間の p95 を使います。',
+  'settings.neonHedge': 'Neon の予備リクエスト',
+  'settings.neonWait': 'Neon の待ち時間',
+  'settings.neonHedgeHelp':
+    '設定時間内に最初のトークンが届かなければ予備リクエストを 1 回試します。送信時に追加の割り当てを消費します。',
+  'settings.neonHedgeHint':
+    'Playground の Neon 適応型は下の固定秒数を使います。他のモデルとチャネルは 20 件以降、直近 24 時間の p95 を使います。',
+  'settings.neonGlobalOff':
+    '予備リクエストは全体でオフです。自動を選ぶと Neon の待ち時間を設定できます。',
+  'settings.neonExcluded': '予備リクエストの対象に gemini-4-neon が含まれていません。',
+  'settings.neonDisabled': 'Neon の予備リクエストはオフです。適応型の優先度調整は有効です。',
+  'settings.neonManual': '全体の設定は {seconds} 秒です。自動を選ぶと Neon を個別に設定できます。',
+  'settings.neonStandard':
+    '通常の p95 を使用中です。容量で Neon 適応型を選ぶと秒数を指定できます。',
+  'settings.neonWaitInvalid': '1～86400 の整数を入力してください。',
   'settings.firstEventHedgeCustomHint':
     '参考：{model} の直近 24 時間の初回トークン p95 は {seconds} 秒',
   'settings.firstEventHedgeModels': '予備リクエストを送るモデル',
@@ -2589,7 +2606,7 @@ export const messages: Record<TranslationKey, string> = {
   'usage.records': 'リクエストの記録',
   'usage.recordsCount': '{count} 件（新しい順）',
   'usage.recordsCountOne': '{count} 件（新しい順）',
-  'usage.recordsSearch': 'リクエスト ID またはエラーで検索',
+  'usage.recordsSearch': 'メール、モデル、リクエスト ID、エラーを検索',
   'usage.recordsAllStatus': 'すべてのステータス コード',
   'usage.export': 'CSV をエクスポート',
   'usage.columns': '表示する列',

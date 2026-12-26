@@ -724,7 +724,7 @@ Process environment variables override the same keys in `.env`, and those settin
 | `MAX_ACTIVE_WORKERS` | `20`, `10` with Camoufox | Maximum workers active during peak load |
 | `WARM_STARTUP_CONCURRENCY` | `5` | Camoufox workers started concurrently during prewarming and on-demand scaling (local preparation runs in parallel, page navigation is staggered per egress and parallel across egresses); unlimited with `WAA_BACKEND=spidermonkey` |
 | `PER_ACCOUNT_CONCURRENCY` | `2` | Concurrent requests allowed per account |
-| `ROUTING_STRATEGY` | `round-robin` | `round-robin` rotates across available accounts by least-recently-used (attachments do not pin an account); `fill-first` reuses accounts in order |
+| `ROUTING_STRATEGY` | `round-robin` | `round-robin` rotates across available accounts by least recent use (attachments do not pin an account). `neon-adaptive` adds latency-aware routing for Playground Neon. `fill-first` reuses accounts in order |
 | `ACCOUNT_ORDER` | empty | Accounts `fill-first` uses in order, comma-separated; unlisted accounts follow in ID order. Also adjustable on the Settings page |
 | `MAX_ACCOUNT_SWITCHES` | `3` | How many times a request moves to another account after a non-quota upstream error such as 403 or 5xx; `0` disables switching |
 | `ACCOUNT_SWITCH_INTERVAL` | `off` | Minimum wait in seconds from a failed account attempt before the next account sends any request to Google; `off` disables waiting |
@@ -760,6 +760,8 @@ Process environment variables override the same keys in `.env`, and those settin
 | `USER_MESSAGE_REWRITE` | `off` | Rewrite Chinese text in user messages to Traditional Chinese or Martian Chinese before sending; `off`, `traditional`, or `martian` |
 | `FIRST_EVENT_HEDGE` | `off` | When a request has no first token for a while, send a backup request on an idle account; `off`, `auto`, or a wait in seconds |
 | `FIRST_EVENT_HEDGE_MODELS` | empty | Comma-separated model IDs that get backup requests; empty means models with automatic output continuation |
+| `NEON_HEDGE_ENABLED` | `true` | Permit Neon backups within the global mode and model list. Sending one consumes extra request quota. |
+| `NEON_HEDGE_SECONDS` | `30` | Wait in seconds (1–86400) for automatic Playground backups under Neon adaptive routing |
 | `FIRST_EVENT_TIMEOUT` | `off` | Longest time a single attempt waits for its first upstream event after taking an account before cancelling and switching accounts; `off` or a positive integer in seconds |
 | `WAA_BACKEND` | `spidermonkey` | Where WAA runs: `spidermonkey` or `camoufox` |
 | `CAMOUFOX_HEADED` | `false` | Camoufox backend only: `true` opens real visible browser windows for workers to inspect pages live and troubleshoot; falls back to headless with a log notice when no graphical display is available (headless Linux or Docker) |
@@ -791,9 +793,8 @@ Notes:
   - The backup request uses another account first, otherwise a free slot on the same account; the first to answer continues and the other is cancelled
   - Backup requests also count against account quota
   - `auto` normally uses the 95th percentile of first-token waits for each model and channel over the last 24 hours once it has 20 samples.
-  - For Playground `gemini-4-neon`, the base delay is 30 seconds until 20 samples are available, then the p95 bounded to 20–45 seconds. Statistics show the measured p95. Set `FIRST_EVENT_HEDGE=auto` and `FIRST_EVENT_HEDGE_MODELS=gemini-4-neon` to enable this for Neon alone.
-  - In automatic mode a single-model Neon request can try a different idle account early based on the primary account’s first-event waits over the last 30 minutes. A wait over 20 seconds sets the delay to 15 seconds. Two consecutive waits of at least 45 seconds set it to 12 seconds. Backups on the same account keep the base delay.
-  - Round-robin scheduling temporarily lowers the priority of slow Neon accounts in the Playground warm pool. Those accounts remain available when the other accounts are busy.
+  - Choose **Settings → Capacity → Neon adaptive round robin** (`ROUTING_STRATEGY=neon-adaptive`) to temporarily lower the priority of slow Playground Neon accounts. Other models keep regular round robin.
+  - To restrict backups to Neon, set `FIRST_EVENT_HEDGE=auto` and `FIRST_EVENT_HEDGE_MODELS=gemini-4-neon`. In **Runtime & channels**, set the Neon wait (30 s by default). Account history and measured p95 do not shorten this delay. Global custom seconds take precedence. Switch Neon backups off to keep adaptive ordering without spending backup quota.
   - A positive integer is the wait in seconds; choosing Custom in settings fills in the recent p95 of the busiest model
 - `FIRST_EVENT_TIMEOUT`:
   - Each attempt is timed independently from taking an account until the first semantic event arrives; on timeout it cancels the attempt and switches accounts (counts toward `MAX_ACCOUNT_SWITCHES`, does not cool the account), returning 504 if no account is left
@@ -855,6 +856,10 @@ HTML previews in the API playground run on a separate origin served at `PREVIEW_
 - **Camoufox**: Local ports are allocated dynamically
 
 ## Advanced Features
+
+### Filter request records
+
+Under **Usage → Request records**, search for part of an email address, model, model group, request ID or error. Use the Account and Model menus for exact matches. These filters narrow the list and CSV export within the current report range. The charts keep their existing filters.
 
 ### Proxy Configuration
 

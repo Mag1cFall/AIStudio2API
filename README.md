@@ -724,7 +724,7 @@ cp .env.example .env
 | `MAX_ACTIVE_WORKERS` | `20`，Camoufox 后端 `10` | 高峰期最多同时运行的 Worker 数 |
 | `WARM_STARTUP_CONCURRENCY` | `5` | 预热与按需扩容时同时启动的 Camoufox Worker 数（预热本机准备并行，同一出口的页面导航逐个错开，不同出口并行）；`WAA_BACKEND=spidermonkey` 时不限制 |
 | `PER_ACCOUNT_CONCURRENCY` | `2` | 单账号同时执行的请求数 |
-| `ROUTING_STRATEGY` | `round-robin` | `round-robin` 按最久未用在可用账户间轮询（不因附件固定账户）；`fill-first` 按顺序优先复用 |
+| `ROUTING_STRATEGY` | `round-robin` | `round-robin` 按最久未用在可用账户间轮询（不因附件固定账户）。`neon-adaptive` 在轮询基础上为 Playground 的 Neon 启用自适应调度。`fill-first` 按顺序优先复用 |
 | `ACCOUNT_ORDER` | 空 | `fill-first` 依次使用的账户，逗号分隔，未列出的账户排在后面并按 ID 排序；也可在设置页调整 |
 | `MAX_ACCOUNT_SWITCHES` | `3` | 上游返回 403、5xx 等非额度错误时一个请求最多换几次账户重试，`0` 为不换号 |
 | `ACCOUNT_SWITCH_INTERVAL` | `off` | 同一请求内前一个账户失败后，下一个账户向 Google 发出请求前从上次失败起等待的最短秒数；`off` 为不等待，正整数为秒数 |
@@ -760,6 +760,8 @@ cp .env.example .env
 | `USER_MESSAGE_REWRITE` | `off` | 发送前将用户消息中的中文改写为繁体中文或火星文，取值 `off`、`traditional` 或 `martian` |
 | `FIRST_EVENT_HEDGE` | `off` | 原请求迟迟没有首字时用空闲账户发起一个备用请求，取值 `off`、`auto` 或等待秒数 |
 | `FIRST_EVENT_HEDGE_MODELS` | 空 | 发起备用请求的模型 ID，逗号分隔，留空时为可自动续写的模型 |
+| `NEON_HEDGE_ENABLED` | `true` | 允许在全局备用开关和模型范围内为 Neon 发起备用，实际发出会额外占用额度 |
+| `NEON_HEDGE_SECONDS` | `30` | Neon 自适应轮询时，Playground 自动备用等待的整数秒数（1 到 86400） |
 | `FIRST_EVENT_TIMEOUT` | `off` | 单次尝试从取得账户起等待首个上游事件的最长时间，到时取消并换号，取值 `off` 或正整数秒 |
 | `WAA_BACKEND` | `spidermonkey` | WAA 运行的位置，`spidermonkey` 或 `camoufox` |
 | `CAMOUFOX_HEADED` | `false` | 仅 `WAA_BACKEND=camoufox` 时生效：`true` 以可见浏览器窗口启动 Worker，便于实时查看页面与排查问题；无图形界面（如无 `DISPLAY` 的 Linux 或 Docker）时记录原因并按无头运行 |
@@ -791,9 +793,8 @@ cp .env.example .env
   - 备用请求优先用其他账户，没有时用原账户的空闲槽位；先出首字的一方继续，另一方取消
   - 备用请求同样计入账户额度
   - `auto` 按各模型与通道近 24 小时首字等待的 p95，通常至少需要 20 条样本
-  - Playground 的 `gemini-4-neon` 在自动模式下以 30 秒为基础等待时间，满 20 条样本后按 p95 限在 20–45 秒。统计页显示实测 p95。设置 `FIRST_EVENT_HEDGE=auto` 和 `FIRST_EVENT_HEDGE_MODELS=gemini-4-neon` 可为 Neon 单独启用
-  - 自动模式下，单模型 Neon 请求可根据主账户近 30 分钟的首事件等待时间提前尝试其他空闲账户。上次超过 20 秒时等 15 秒，连续两次达到 45 秒时等 12 秒。原账户的备用请求沿用基础等待时间
-  - 轮询会暂时降低近期响应慢的 Neon 账户在 Playground 热池中的优先级。其他账户都忙时，这些账户仍可接收请求
+  - 在「服务配置 → 容量 → 账户选择策略」选择 Neon 自适应轮询（`ROUTING_STRATEGY=neon-adaptive`），临时降低慢账户在 Playground 的优先级。其他模型照常轮询。
+  - 设置 `FIRST_EVENT_HEDGE=auto` 和 `FIRST_EVENT_HEDGE_MODELS=gemini-4-neon` 可只为 Neon 启用备用请求。在「运行与通道」调整等待时间，默认 30 秒。慢账户记录和 p95 不会缩短这段等待。全局自定义秒数优先生效。关闭 Neon 备用请求后仍会降低慢账户优先级。
   - 正整数为等待秒数，设置页选自定义时填入请求最多的模型的近期 p95
 - `FIRST_EVENT_TIMEOUT`：
   - 每次尝试从取得账户起独立计时，收到首个语义事件即停止；到时取消这次尝试并换号，计入 `MAX_ACCOUNT_SWITCHES`、不冷却账户，没有可换账户时返回 504
@@ -855,6 +856,10 @@ API 试用页的 HTML 预览运行在 `PREVIEW_LISTEN_ADDR` 提供的独立来�
 - **Camoufox**: 由程序动态分配本机端口
 
 ## 高级功能
+
+### 筛选请求记录
+
+在「用量 → 请求记录」输入邮箱、模型名、模型组、请求 ID 或错误的一部分，也可用账户和模型菜单精确多选。条件可叠加，适用于当前统计范围内的全部分页和 CSV 导出，上方图表保持原筛选范围。
 
 ### 代理配置
 

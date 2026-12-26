@@ -395,6 +395,8 @@ type RuntimeConfig struct {
 	GoogleSearch              bool                 `json:"google_search"`
 	FirstEventHedge           string               `json:"first_event_hedge"`
 	FirstEventHedgeModels     string               `json:"first_event_hedge_models"`
+	NeonHedgeEnabled          *bool                `json:"neon_hedge_enabled"`
+	NeonHedgeSeconds          *int                 `json:"neon_hedge_seconds"`
 	FirstEventTimeout         string               `json:"first_event_timeout"`
 	ContinuationRewrite       bool                 `json:"continuation_rewrite"`
 	ContinuationPrompt        string               `json:"continuation_prompt"`

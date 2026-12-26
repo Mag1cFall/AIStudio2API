@@ -131,6 +131,8 @@ const sections: {
       'first_event_timeout',
       'first_event_hedge',
       'first_event_hedge_models',
+      'neon_hedge_enabled',
+      'neon_hedge_seconds',
     ],
   },
   {
@@ -460,11 +462,17 @@ const firstEventTimeoutHedgeWarning = computed(() => {
   )
 })
 
-const hedgeDescription = computed(() =>
-  hedgeMode.value === 'auto'
-    ? `${t('settings.firstEventHedgeHelp')}。${t('settings.firstEventHedgeAutoHint')}`
-    : t('settings.firstEventHedgeHelp'),
-)
+const adaptiveRouting = computed(() => form.routing_strategy === 'neon-adaptive')
+const hedgeDescription = computed(() => {
+  const description = t('settings.firstEventHedgeHelp')
+  if (hedgeMode.value !== 'auto') return description
+  const hint = t(
+    adaptiveRouting.value && form.neon_hedge_enabled
+      ? 'settings.neonHedgeHint'
+      : 'settings.firstEventHedgeAutoHint',
+  )
+  return [description, hint].join(' ')
+})
 
 const hedgeHint = computed(() => {
   const item = busiest.value
@@ -584,6 +592,23 @@ const hedgeModels = computed(() =>
     .split(',')
     .map((id) => id.trim())
     .filter(Boolean),
+)
+
+const neonHedgeNote = computed(() => {
+  if (hedgeMode.value === 'off') return t('settings.neonGlobalOff')
+  if (hedgeModels.value.length && !hedgeModels.value.includes('gemini-4-neon'))
+    return t('settings.neonExcluded')
+  if (!form.neon_hedge_enabled) return t('settings.neonDisabled')
+  if (hedgeMode.value === 'custom')
+    return t('settings.neonManual').replace('{seconds}', form.first_event_hedge)
+  if (!adaptiveRouting.value) return t('settings.neonStandard')
+  return ''
+})
+const neonDelayInvalid = computed(
+  () =>
+    !Number.isInteger(form.neon_hedge_seconds) ||
+    form.neon_hedge_seconds < 1 ||
+    form.neon_hedge_seconds > 86400,
 )
 
 const hedgeModelsLabel = computed(() => {
@@ -780,6 +805,12 @@ onUnmounted(() => {
 })
 
 async function saveConfig(): Promise<void> {
+  if (neonDelayInvalid.value) {
+    section.value = 'runtime'
+    await nextTick()
+    formEl.value?.querySelector<HTMLInputElement>('#setting-neon-hedge-seconds')?.focus()
+    return
+  }
   if (form.admin_auth_enabled && !form.admin_password_set && adminPassword.value.trim() === '') {
     adminPasswordError.value = t('settings.adminPasswordRequired')
     section.value = 'security'
@@ -1201,8 +1232,12 @@ async function saveConfig(): Promise<void> {
             >
               <UiSelect id="setting-routing" v-model="form.routing_strategy" :class="inputClass">
                 <option value="round-robin">{{ t('settings.routingRoundRobin') }}</option>
+                <option value="neon-adaptive">{{ t('settings.routingNeonAdaptive') }}</option>
                 <option value="fill-first">{{ t('settings.routingFillFirst') }}</option>
               </UiSelect>
+              <p v-if="adaptiveRouting" class="mt-2 text-xs leading-5 text-gray-400">
+                {{ t('settings.routingNeonHint') }}
+              </p>
             </SettingRow>
             <SettingRow
               v-if="form.routing_strategy === 'fill-first' && accounts.length > 1"
@@ -1616,6 +1651,68 @@ async function saveConfig(): Promise<void> {
                 :clear-label="t('settings.selectionClear')"
                 @change="form.first_event_hedge_models = $event.join(',')"
               />
+            </SettingRow>
+            <SettingRow
+              :label="t('settings.neonHedge')"
+              control-id="setting-neon-hedge"
+              :description="t('settings.neonHedgeHelp')"
+              effect="immediate"
+              :changed="changedFields.has('neon_hedge_enabled')"
+              :env="environmentKey('neon_hedge_enabled')"
+            >
+              <template #note>
+                <p
+                  v-if="neonHedgeNote"
+                  class="mt-1.5 text-xs leading-5 text-gray-400"
+                  role="status"
+                >
+                  {{ neonHedgeNote }}
+                </p>
+                <p v-else class="mt-1.5 text-xs leading-5 text-gray-400">
+                  {{ t('settings.neonHedgeHelp') }}
+                </p>
+              </template>
+              <UiSwitch id="setting-neon-hedge" v-model="form.neon_hedge_enabled" />
+            </SettingRow>
+            <SettingRow
+              v-if="!neonHedgeNote || neonDelayInvalid || changedFields.has('neon_hedge_seconds')"
+              :label="t('settings.neonWait')"
+              control-id="setting-neon-hedge-seconds"
+              :description="t('settings.neonHedgeHint')"
+              effect="immediate"
+              :changed="changedFields.has('neon_hedge_seconds')"
+              :env="environmentKey('neon_hedge_seconds')"
+              :disabled="!!neonHedgeNote && !neonDelayInvalid"
+            >
+              <div class="flex items-center gap-2">
+                <input
+                  id="setting-neon-hedge-seconds"
+                  v-model.number="form.neon_hedge_seconds"
+                  type="number"
+                  min="1"
+                  max="86400"
+                  step="1"
+                  inputmode="numeric"
+                  :class="inputClass"
+                  :aria-invalid="neonDelayInvalid || undefined"
+                />
+                <span class="shrink-0 text-sm text-gray-400">{{
+                  t('settings.firstEventHedgeUnit')
+                }}</span>
+              </div>
+              <p v-if="neonDelayInvalid" class="mt-1.5 text-xs text-red-400" role="alert">
+                {{ t('settings.neonWaitInvalid') }}
+              </p>
+              <p
+                v-else-if="
+                  !neonHedgeNote &&
+                  firstEventTimeoutMode === 'custom' &&
+                  Number(form.first_event_timeout) <= form.neon_hedge_seconds
+                "
+                class="mt-1.5 text-xs leading-5 text-amber-400"
+              >
+                {{ t('settings.firstEventTimeoutHedgeHint') }}
+              </p>
             </SettingRow>
           </template>
 

@@ -160,6 +160,8 @@ func newRuntime(
 
 // firstEventPolicy 是单次请求开始时快照的首字超时与备用请求策略
 type firstEventPolicy struct {
+	neonAdaptive      bool
+	neonHedgeAfter    time.Duration // 零值禁止 Neon 备用请求，保留慢账户降权
 	hedgeAuto         bool
 	hedgeAfter        time.Duration
 	hedgeModels       []string
@@ -501,7 +503,13 @@ func (service *trackedService) ApplyHotConfig(cfg config.Config) {
 	}
 	hedgeAuto, hedgeAfter, _ := config.ParseFirstEventHedge(cfg.FirstEventHedge)
 	firstEventTimeout, _ := config.ParseFirstEventTimeout(cfg.FirstEventTimeout)
+	var neonHedgeAfter time.Duration
+	if cfg.NeonHedgeEnabled {
+		neonHedgeAfter = time.Duration(cfg.NeonHedgeSeconds) * time.Second
+	}
 	service.firstEventPolicy.Store(&firstEventPolicy{
+		neonHedgeAfter:    neonHedgeAfter,
+		neonAdaptive:      cfg.RoutingStrategy == config.RoutingNeonAdaptive,
 		hedgeAuto:         hedgeAuto,
 		hedgeAfter:        hedgeAfter,
 		hedgeModels:       config.ModelList(cfg.FirstEventHedgeModels),
@@ -2356,7 +2364,9 @@ func (service *trackedService) acquireWarmLease(ctx context.Context, selection a
 			}
 			candidate := selection
 			candidate.AllowedAccountIDs = warmAvailable
-			candidate.PlaygroundPenalty = service.requests.neon.penalties(candidate, time.Now())
+			if service.currentFirstEventPolicy().neonAdaptive {
+				candidate.PlaygroundPenalty = service.requests.neon.penalties(candidate, time.Now())
+			}
 			// 会话粘性没有指定账户时先选有空闲页面、没有请求在等待或生成 proof 的账户，不等开页与同账户的 proof
 			// fill-first 只在首选账户正在新开页面的几秒内先用下一个账户
 			var lease *aistudio.AccountLease
@@ -2368,7 +2378,7 @@ func (service *trackedService) acquireWarmLease(ctx context.Context, selection a
 				hasPreferred = slices.Contains(warmAvailable, selection.PreferredAccountID)
 			}
 			if !hasPreferred {
-				idle := service.pool.WithIdlePage(warmAvailable, service.pool.RoutingStrategy() != "round-robin")
+				idle := service.pool.WithIdlePage(warmAvailable, service.pool.RoutingStrategy() == config.RoutingFillFirst)
 				if len(idle) == 0 {
 					idle = warmAvailable
 				}
@@ -2552,7 +2562,7 @@ func (service *trackedService) sparePage(lease *aistudio.AccountLease, accountID
 	if lease.Channel() == aistudio.ChannelAssistant {
 		modelID = ""
 	}
-	if service.pool.RoutingStrategy() != "round-robin" {
+	if service.pool.RoutingStrategy() == config.RoutingFillFirst {
 		accountIDs = []string{accountID}
 	}
 	lease.AfterSend(func() {
@@ -3045,7 +3055,7 @@ func (service *trackedService) buildMemberSelection(
 		fallbackReason = "Build 拒绝请求参数"
 	}
 	if !member.assistant && selection.Channel != aistudio.ChannelBuild &&
-		service.pool.RoutingStrategy() != "round-robin" &&
+		service.pool.RoutingStrategy() == config.RoutingFillFirst &&
 		aistudio.RequestNeedsSyncDriveUpload(member.request.Contents, member.keepImages) {
 		if preferred := service.pool.InlineMediaAccounts(member.request.Contents, selection.AllowedAccountIDs); len(preferred) > 0 {
 			selection.PreferredAccountIDs = preferred

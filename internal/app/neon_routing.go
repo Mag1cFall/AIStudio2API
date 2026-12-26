@@ -84,27 +84,6 @@ func (r *neonRouting) penalties(sel aistudio.AccountSelection, now time.Time) ma
 	return penalties
 }
 
-// otherDelay 仅提前尝试其他空闲账户。同账户重发仍等模型阈值，避免额外挤占原账户。
-func (r *neonRouting) otherDelay(primary *generateAttempt, baseline time.Duration, now time.Time) time.Duration {
-	if !neonAttempt(primary) || !primary.unbound {
-		return baseline
-	}
-	r.mu.Lock()
-	s, ok := r.accounts[primary.lease.Account().ID]
-	r.mu.Unlock()
-	if !ok || now.Sub(s.at) >= neonMemory {
-		return baseline
-	}
-	if s.repeatedLong {
-		return min(baseline, 12*time.Second)
-	}
-	if s.wait > neonSlow {
-		return min(baseline, 15*time.Second)
-	}
-	// 给近期正常返回的账户留 5 秒余量，避免刚好在上次首字时间重复发出请求。
-	return min(baseline, max(15*time.Second, s.wait+5*time.Second))
-}
-
 func neonAttempt(a *generateAttempt) bool {
 	return a.lease.ModelID() == neonModel && a.lease.Channel() == aistudio.ChannelPlayground &&
 		len(a.selection.Models) == 0 && !a.replyTool && !a.interaction.IsAgent()

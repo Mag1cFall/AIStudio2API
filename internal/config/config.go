@@ -28,6 +28,13 @@ const (
 	defaultAccountConcurrency = 2
 )
 
+// 账户选择策略，Neon 自适应在轮询基础上按近期首事件表现调整优先级。
+const (
+	RoutingRoundRobin   = "round-robin"
+	RoutingFillFirst    = "fill-first"
+	RoutingNeonAdaptive = "neon-adaptive"
+)
+
 type configField struct {
 	key string
 	set func(*Config, string) error
@@ -100,6 +107,8 @@ var configFields = []configField{
 	boolField("GOOGLE_SEARCH", func(c *Config) *bool { return &c.GoogleSearch }),
 	textField("FIRST_EVENT_HEDGE", func(c *Config) *string { return &c.FirstEventHedge }, lowerTrim),
 	textField("FIRST_EVENT_HEDGE_MODELS", func(c *Config) *string { return &c.FirstEventHedgeModels }, strings.TrimSpace),
+	boolField("NEON_HEDGE_ENABLED", func(c *Config) *bool { return &c.NeonHedgeEnabled }),
+	intField("NEON_HEDGE_SECONDS", func(c *Config) *int { return &c.NeonHedgeSeconds }),
 	textField("FIRST_EVENT_TIMEOUT", func(c *Config) *string { return &c.FirstEventTimeout }, lowerTrim),
 	boolField("CONTINUATION_REWRITE", func(c *Config) *bool { return &c.ContinuationRewrite }),
 	textField("CONTINUATION_PROMPT", func(c *Config) *string { return &c.ContinuationPrompt }, strings.TrimSpace),
@@ -208,6 +217,8 @@ type Config struct {
 	GoogleSearch           bool
 	FirstEventHedge        string
 	FirstEventHedgeModels  string
+	NeonHedgeEnabled       bool
+	NeonHedgeSeconds       int
 	FirstEventTimeout      string
 	ContinuationRewrite    bool
 	ContinuationPrompt     string
@@ -292,6 +303,8 @@ func Default() Config {
 		NonstreamKeepalive:     true,
 		SearchModelAliases:     true,
 		FirstEventHedge:        FirstEventHedgeOff,
+		NeonHedgeEnabled:       true,
+		NeonHedgeSeconds:       30,
 		FirstEventTimeout:      FirstEventTimeoutOff,
 		ContinuationRewrite:    true,
 		ContinuationPrompt:     DefaultContinuationPrompt,
@@ -306,7 +319,7 @@ func Default() Config {
 		MaxActiveWorkers:       defaultMaxActiveWorkers,
 		WarmStartupConcurrency: defaultWarmConcurrency,
 		PerAccountConcurrency:  defaultAccountConcurrency,
-		RoutingStrategy:        "round-robin",
+		RoutingStrategy:        RoutingRoundRobin,
 		MaxAccountSwitches:     DefaultMaxAccountSwitches,
 		AccountSwitchInterval:  AccountSwitchIntervalOff,
 		MaxQuotaSwitches:       MaxQuotaSwitchesOff,
@@ -486,10 +499,12 @@ var configChecks = []configCheck{
 		return nil
 	}},
 	{[]string{"ROUTING_STRATEGY"}, func(c Config) error {
-		if c.RoutingStrategy != "round-robin" && c.RoutingStrategy != "fill-first" {
-			return fmt.Errorf("ROUTING_STRATEGY 必须是 round-robin 或 fill-first")
+		switch c.RoutingStrategy {
+		case RoutingRoundRobin, RoutingNeonAdaptive, RoutingFillFirst:
+			return nil
+		default:
+			return fmt.Errorf("ROUTING_STRATEGY 必须是 round-robin、neon-adaptive 或 fill-first")
 		}
-		return nil
 	}},
 	{[]string{"MAX_ACCOUNT_SWITCHES"}, func(c Config) error {
 		if c.MaxAccountSwitches < 0 {
@@ -545,6 +560,12 @@ var configChecks = []configCheck{
 	{[]string{"FIRST_EVENT_HEDGE"}, func(c Config) error {
 		_, _, err := ParseFirstEventHedge(c.FirstEventHedge)
 		return err
+	}},
+	{[]string{"NEON_HEDGE_SECONDS"}, func(c Config) error {
+		if c.NeonHedgeSeconds < 1 || c.NeonHedgeSeconds > 86400 {
+			return fmt.Errorf("NEON_HEDGE_SECONDS 必须是 1 到 86400 之间的整数秒")
+		}
+		return nil
 	}},
 	{[]string{"FIRST_EVENT_TIMEOUT"}, func(c Config) error {
 		_, err := ParseFirstEventTimeout(c.FirstEventTimeout)

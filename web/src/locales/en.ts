@@ -593,6 +593,9 @@ export const messages: Record<TranslationKey, string> = {
   'settings.perAccountConcurrency': 'Concurrent requests per account',
   'settings.routingStrategy': 'Account selection strategy',
   'settings.routingRoundRobin': 'Round robin',
+  'settings.routingNeonAdaptive': 'Neon adaptive round robin',
+  'settings.routingNeonHint':
+    'Playground Neon temporarily lowers the priority of slow accounts. Other models use round robin. Configure Neon backups under Runtime & channels.',
   'settings.accountOrder': 'Account order',
   'settings.accountOrderHelp':
     'Fill first uses these accounts in order and moves to the next one when an account is full, cooling down, or unavailable',
@@ -2379,7 +2382,22 @@ export const messages: Record<TranslationKey, string> = {
   'settings.firstEventHedgeSeconds': 'Wait in seconds',
   'settings.firstEventHedgeUnit': 'seconds',
   'settings.firstEventHedgeAutoHint':
-    'Playground Neon waits 30s with fewer than 20 samples, then uses the 24h p95 bounded to 20–45s. Other models need 20 samples and use the 24h p95 for each channel.',
+    'Each model and channel uses its 24-hour p95 first-token latency after 20 samples.',
+  'settings.neonHedge': 'Neon backup requests',
+  'settings.neonWait': 'Neon wait time',
+  'settings.neonHedgeHelp':
+    'Try one backup if the first token has not arrived by the deadline. Sending a backup consumes extra request quota.',
+  'settings.neonHedgeHint':
+    'Neon adaptive round robin uses the fixed delay below on Playground. Other models and channels use the 24-hour p95 after 20 samples.',
+  'settings.neonGlobalOff': 'Global backups are off. Select Auto to configure the Neon delay.',
+  'settings.neonExcluded': 'The backup model list excludes gemini-4-neon.',
+  'settings.neonDisabled':
+    'Neon backups are off. Adaptive routing still deprioritizes slow accounts.',
+  'settings.neonManual':
+    'The global custom delay is {seconds} s. Select Auto to set a separate Neon delay.',
+  'settings.neonStandard':
+    'Standard p95 applies. Choose Neon adaptive round robin under Capacity for a fixed delay.',
+  'settings.neonWaitInvalid': 'Enter a whole number of seconds from 1 to 86400.',
   'settings.firstEventHedgeCustomHint':
     'For reference, {model} first-token p95 over the last 24 hours: {seconds} s',
   'settings.firstEventHedgeModels': 'Models to hedge',
@@ -2602,7 +2620,7 @@ export const messages: Record<TranslationKey, string> = {
   'usage.records': 'Request records',
   'usage.recordsCount': '{count} records, newest first',
   'usage.recordsCountOne': '{count} record, newest first',
-  'usage.recordsSearch': 'Search request ID or error',
+  'usage.recordsSearch': 'Search email, model, request ID or error',
   'usage.recordsAllStatus': 'All status codes',
   'usage.export': 'Export CSV',
   'usage.columns': 'Columns',

@@ -526,6 +526,8 @@ export interface ServiceConfig {
   strip_thought_signatures: boolean
   first_event_hedge: string
   first_event_hedge_models: string
+  neon_hedge_enabled: boolean
+  neon_hedge_seconds: number
   first_event_timeout: string
   auth_states: string
   listen_addr: string
@@ -553,7 +555,7 @@ export interface ServiceConfig {
   max_quota_switches: string
   // max_high_demand_switches 是上游返回 503 后的换号次数上限，shared 为与 max_account_switches 共用
   max_high_demand_switches: string
-  routing_strategy: 'round-robin' | 'fill-first'
+  routing_strategy: 'round-robin' | 'neon-adaptive' | 'fill-first'
   account_order: string
   upstream_channels: UpstreamChannel[]
   model_mapping: string

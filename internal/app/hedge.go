@@ -140,18 +140,17 @@ func (service *trackedService) canHedge(request aistudio.GenerateRequest, assist
 
 // hedgeDelay 返回原请求等待首事件多久后发起备用请求，不发起时第二个返回值为 false
 func (service *trackedService) hedgeDelay(modelID, channel string, policy firstEventPolicy) (time.Duration, bool) {
+	if modelID == neonModel && policy.neonHedgeAfter <= 0 {
+		return 0, false
+	}
 	if !policy.hedgeAuto {
 		return policy.hedgeAfter, policy.hedgeAfter > 0
 	}
-	p95, samples := service.requests.firstEvents.p95(modelID, channel, time.Now())
-	// Neon 的首事件长尾可能达到数分钟。仅在自动模式下限制 Playground
-	// 的等待时间，保留真实 p95 供诊断，不改变手动等待秒数或单次超时。
-	if modelID == neonModel && channel == string(aistudio.ChannelPlayground) {
-		if samples < firstEventMinSamples {
-			return 30 * time.Second, true
-		}
-		return min(45*time.Second, max(20*time.Second, p95)), true
+	// Neon 自适应模式下，自动备用严格使用配置的秒数，慢账户记录只参与选号。
+	if policy.neonAdaptive && modelID == neonModel && channel == string(aistudio.ChannelPlayground) {
+		return policy.neonHedgeAfter, true
 	}
+	p95, samples := service.requests.firstEvents.p95(modelID, channel, time.Now())
 	return p95, samples >= firstEventMinSamples
 }
 
@@ -199,7 +198,9 @@ func (service *trackedService) tryHedgeLease(ctx context.Context, candidates []h
 		}
 		for len(idle) > 0 {
 			selection.AllowedAccountIDs = idle
-			selection.PlaygroundPenalty = service.requests.neon.penalties(selection, time.Now())
+			if service.currentFirstEventPolicy().neonAdaptive {
+				selection.PlaygroundPenalty = service.requests.neon.penalties(selection, time.Now())
+			}
 			lease, _, err := service.pool.TryAcquireFor(ctx, selection)
 			if err != nil || lease == nil {
 				break
@@ -224,35 +225,21 @@ func (service *trackedService) tryHedgeLease(ctx context.Context, candidates []h
 
 // hedgePlan 是原请求可以发起的备用请求：等待阈值、依次尝试的账户选择与启动方式
 type hedgePlan struct {
-	delay time.Duration
-	// otherDelay 早于 delay 时，提前的窗口只允许使用其他空闲账户的 Playground 槽位。
-	otherDelay time.Duration
+	delay      time.Duration
 	selections []hedgeSelection
 	start      func(*aistudio.AccountLease, aistudio.AccountSelection) *generateAttempt
 }
 
-// planHedge 使用同一份策略快照计算常规阈值和仅限其他账户的提前窗口。
+// planHedge 按请求开始时的策略快照确定备用时间和可用账户。
 func (service *trackedService) planHedge(primary *generateAttempt, model string, selection aistudio.AccountSelection, fixed bool, attempted map[string]struct{}, policy firstEventPolicy) *hedgePlan {
 	delay, enabled := service.hedgeDelay(model, string(primary.lease.Channel()), policy)
 	if !enabled {
 		return nil
 	}
-	choices := service.hedgeSelections(selection, primary.lease.Account().ID, fixed, attempted)
-	plan := &hedgePlan{delay: delay, selections: choices}
-	if policy.hedgeAuto && !fixed && len(choices[0].selection.AllowedAccountIDs) > 0 {
-		plan.otherDelay = service.requests.neon.otherDelay(primary, delay, time.Now())
+	return &hedgePlan{
+		delay:      delay,
+		selections: service.hedgeSelections(selection, primary.lease.Account().ID, fixed, attempted),
 	}
-	return plan
-}
-
-// candidates 返回当前可用的选择和日志应显示的触发阈值。提前窗口内不扩大到原账户或其他通道。
-func (plan *hedgePlan) candidates(waited time.Duration) ([]hedgeSelection, time.Duration) {
-	if plan.otherDelay > 0 && waited < plan.delay && len(plan.selections) > 1 {
-		other := plan.selections[0]
-		other.selection.Channel = aistudio.ChannelPlayground
-		return []hedgeSelection{other}, plan.otherDelay
-	}
-	return plan.selections, plan.delay
 }
 
 // awaitFirstEvent 等待原请求首事件，plan 非 nil 时超过阈值发起备用请求，先出首事件者胜出
@@ -271,7 +258,7 @@ func (service *trackedService) awaitFirstEvent(
 	var hedgeDone <-chan struct{}
 	var check <-chan time.Time
 	if plan != nil {
-		timer := time.NewTimer(cmp.Or(plan.otherDelay, plan.delay) - time.Since(primary.startedAt))
+		timer := time.NewTimer(plan.delay - time.Since(primary.startedAt))
 		defer timer.Stop()
 		check = timer.C
 	}
@@ -283,7 +270,7 @@ func (service *trackedService) awaitFirstEvent(
 	for primaryDone != nil || hedgeDone != nil {
 		select {
 		case <-primaryDone:
-			if !request.Background && requestCtx.Err() == nil {
+			if service.currentFirstEventPolicy().neonAdaptive && !request.Background && requestCtx.Err() == nil {
 				service.requests.neon.completed(primary, hedge)
 			}
 			primaryDone = nil
@@ -300,7 +287,7 @@ func (service *trackedService) awaitFirstEvent(
 			}
 			failed(primary, hedgeDone != nil && hedge.lease.Account().ID == primary.lease.Account().ID)
 		case <-hedgeDone:
-			if requestCtx.Err() == nil {
+			if service.currentFirstEventPolicy().neonAdaptive && requestCtx.Err() == nil {
 				service.requests.neon.completed(hedge, primary)
 			}
 			hedgeDone = nil
@@ -330,8 +317,7 @@ func (service *trackedService) awaitFirstEvent(
 				check = time.After(schedulingRecheck)
 				continue
 			}
-			choices, threshold := plan.candidates(time.Since(primary.startedAt))
-			lease, selection := service.tryHedgeLease(requestCtx, choices, request, modelID)
+			lease, selection := service.tryHedgeLease(requestCtx, plan.selections, request, modelID)
 			if lease == nil {
 				service.hedges.Add(-1)
 				check = time.After(schedulingRecheck)
@@ -345,7 +331,7 @@ func (service *trackedService) awaitFirstEvent(
 			hedge = plan.start(lease, selection)
 			hedgeDone = hedge.done
 			service.requests.logRequestProgress(request.ID, hedge.accountLabel, "WARN", "备用请求发起",
-				"primary_waited", time.Since(primary.startedAt), "threshold", threshold, "model", modelID)
+				"primary_waited", time.Since(primary.startedAt), "threshold", plan.delay, "model", modelID)
 		}
 	}
 	return nil

@@ -601,6 +601,9 @@ export const messages: Record<TranslationKey, string> = {
   'settings.perAccountConcurrency': 'Requêtes simultanées par compte',
   'settings.routingStrategy': 'Stratégie de sélection des comptes',
   'settings.routingRoundRobin': 'Tourniquet',
+  'settings.routingNeonAdaptive': 'Tourniquet adaptatif Neon',
+  'settings.routingNeonHint':
+    'Neon sur Playground réduit temporairement la priorité des comptes lents. Les autres modèles gardent le tourniquet. Réglez les requêtes de secours Neon dans Exécution et canaux.',
   'settings.accountOrder': 'Ordre des comptes',
   'settings.accountOrderHelp':
     'Avec « Même compte en priorité », ces comptes sont utilisés dans cet ordre ; le compte suivant prend le relais lorsqu’un compte est saturé, en temporisation ou indisponible',
@@ -2423,7 +2426,23 @@ export const messages: Record<TranslationKey, string> = {
   'settings.firstEventHedgeSeconds': 'Délai en secondes',
   'settings.firstEventHedgeUnit': 'secondes',
   'settings.firstEventHedgeAutoHint':
-    'Playground Neon attend 30 s avant 20 mesures, puis utilise le p95 des dernières 24 h limité à 20–45 s. Les autres modèles utilisent le p95 sur 24 h par canal à partir de 20 mesures.',
+    'Chaque modèle et canal utilise le p95 du délai du premier jeton sur 24 h à partir de 20 mesures.',
+  'settings.neonHedge': 'Requêtes de secours Neon',
+  'settings.neonWait': 'Délai Neon',
+  'settings.neonHedgeHelp':
+    'Si le premier jeton tarde, une requête de secours est tentée après ce délai. Son envoi consomme du quota supplémentaire.',
+  'settings.neonHedgeHint':
+    'Le tourniquet adaptatif Neon utilise le délai fixe ci-dessous sur Playground. Les autres modèles et canaux utilisent le p95 sur 24 h dès 20 mesures.',
+  'settings.neonGlobalOff':
+    'Les requêtes de secours sont désactivées globalement. Sélectionnez Automatique pour régler le délai Neon.',
+  'settings.neonExcluded': 'La liste des modèles de secours exclut gemini-4-neon.',
+  'settings.neonDisabled':
+    'Les requêtes de secours Neon sont désactivées. La priorité des comptes lents reste réduite en mode adaptatif.',
+  'settings.neonManual':
+    'Le délai global de {seconds} s est actif. Sélectionnez Automatique pour régler le délai Neon.',
+  'settings.neonStandard':
+    'Le p95 ordinaire s’applique. Choisissez le tourniquet adaptatif Neon dans Capacité pour régler le délai.',
+  'settings.neonWaitInvalid': 'Saisissez un nombre entier de secondes entre 1 et 86400.',
   'settings.firstEventHedgeCustomHint':
     'Pour référence, p95 du premier jeton de {model} sur les dernières 24 h : {seconds} s',
   'settings.firstEventHedgeModels': 'Modèles avec requête de secours',
@@ -2653,7 +2672,7 @@ export const messages: Record<TranslationKey, string> = {
   'usage.records': 'Historique des requêtes',
   'usage.recordsCount': '{count} entrées, des plus récentes aux plus anciennes',
   'usage.recordsCountOne': '{count} entrée',
-  'usage.recordsSearch': 'Rechercher par ID de requête ou erreur',
+  'usage.recordsSearch': 'E-mail, modèle, ID ou erreur',
   'usage.recordsAllStatus': 'Tous les codes d’état',
   'usage.export': 'Exporter en CSV',
   'usage.columns': 'Colonnes',

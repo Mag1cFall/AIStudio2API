@@ -14,6 +14,7 @@ import { api } from '@/api'
 import { useI18n } from '@/i18n'
 import { clearSearchOnEscape } from '@/keyboard'
 import type { UsageRecord } from '@/types'
+import FilterMenu from '../FilterMenu.vue'
 import UiIcon from '../UiIcon.vue'
 import UiSelect from '../UiSelect.vue'
 import RecordDrawer from './RecordDrawer.vue'
@@ -39,6 +40,8 @@ const props = defineProps<{
   search: string
   total: number
   statusOptions: string[]
+  accountOptions: string[]
+  modelOptions: string[]
   refreshKey: number
   // apiKeys 表示提供 API key 列
   apiKeys: boolean
@@ -116,11 +119,37 @@ let lastTarget: { page: number; cursors: (string | undefined)[] } = {
   cursors: [undefined],
 }
 
-const filtered = computed(() => props.status !== '' || props.search !== '')
+// 明细筛选在用量页已有范围内进一步缩小记录与导出结果。
+const dimensions = ['account', 'model'] as const
+const selectedValues = ref<Record<(typeof dimensions)[number], string[]>>({
+  account: [],
+  model: [],
+})
+const activeFilters = computed(() =>
+  dimensions.flatMap((key) => selectedValues.value[key].map((value) => ({ key, value }))),
+)
+const filtered = computed(
+  () => props.status !== '' || props.search !== '' || activeFilters.value.length > 0,
+)
+function resetRecords() {
+  selectedValues.value = { account: [], model: [] }
+  searchText.value = ''
+  emit('update:search', '')
+  emit('update:status', '')
+}
+watch(
+  () => props.scope,
+  () => {
+    selectedValues.value = { account: [], model: [] }
+  },
+)
 
 function parameters(cursor?: string): URLSearchParams | null {
   const query = props.baseQuery()
   if (query === null) return null
+  for (const key of dimensions) {
+    if (selectedValues.value[key].length) query.set(key, selectedValues.value[key].join(','))
+  }
   if (props.status !== '') query.set('status', props.status)
   if (props.search !== '') query.set('q', props.search)
   if (cursor !== undefined) query.set('cursor', cursor)
@@ -174,7 +203,11 @@ function move(step: 1 | -1): void {
   void load(targetPage, targetCursors)
 }
 
-watch(() => [props.scope, props.status, props.search, pageSize.value], restart, { immediate: true })
+watch(
+  [() => props.scope, () => props.status, () => props.search, pageSize, activeFilters],
+  restart,
+  { immediate: true },
+)
 watch(
   () => props.refreshKey,
   () => void load(),
@@ -208,6 +241,10 @@ onUnmounted(() => {
 function download(): void {
   const query = parameters()
   if (query === null) return
+  // 输入防抖尚未结束时，导出也使用输入框当前的搜索词。
+  const term = searchText.value.trim()
+  if (term) query.set('q', term)
+  else query.delete('q')
   const link = document.createElement('a')
   link.href = api.usageExportURL(query)
   link.download = ''
@@ -239,6 +276,7 @@ function latencyWidth(milliseconds: number): number {
   <!-- 不在屏幕内时跳过排版，占位高度按行高估算 -->
   <section
     ref="root"
+    data-usage-records
     class="@container min-w-0 rounded-lg border border-line bg-panel [content-visibility:auto]"
     :style="{ containIntrinsicHeight: `auto ${items.length * (wide ? 53 : 91) + 146}px` }"
   >
@@ -256,7 +294,7 @@ function latencyWidth(milliseconds: number): number {
           }}
         </p>
       </div>
-      <label class="relative w-full @md:w-auto">
+      <label class="relative w-full @md:w-auto @md:min-w-52 @md:flex-1 @md:max-w-80">
         <span class="sr-only">{{ t('usage.recordsSearch') }}</span>
         <UiIcon
           name="search"
@@ -267,7 +305,7 @@ function latencyWidth(milliseconds: number): number {
           v-model="searchText"
           type="search"
           :placeholder="t('usage.recordsSearch')"
-          class="w-full rounded-md border border-line bg-canvas py-1.5 pr-2 pl-7 text-xs text-white focus:border-blue-500 focus:outline-none @md:w-80"
+          class="w-full rounded-md border border-line bg-canvas py-1.5 pr-2 pl-7 text-xs text-white focus:border-blue-500 focus:outline-none"
           @keydown.esc="
             clearSearchOnEscape($event, () => {
               searchText = ''
@@ -275,10 +313,22 @@ function latencyWidth(milliseconds: number): number {
           "
         />
       </label>
+      <FilterMenu
+        v-for="key in dimensions"
+        :key="key"
+        :label="t(`usage.dimension.${key}`)"
+        :options="key === 'account' ? accountOptions : modelOptions"
+        :selected="selectedValues[key]"
+        :format="(value: string) => dimensionLabel(key, value)"
+        :search-label="t(key === 'account' ? 'accounts.search' : 'settings.modelSearch')"
+        :empty-label="t('usage.filterNone')"
+        :clear-label="t('usage.filtersClear')"
+        @change="selectedValues[key] = $event"
+      />
       <UiSelect
         :model-value="status"
         :aria-label="t('usage.dimension.status')"
-        class="min-w-40 shrink-0 rounded-md border border-line bg-canvas px-2 py-1.5 text-xs text-gray-200"
+        class="min-w-28 flex-1 rounded-md border border-line bg-canvas px-2 py-1.5 text-xs text-gray-200 @md:flex-none"
         @update:model-value="emit('update:status', String($event))"
       >
         <option value="">{{ t('usage.recordsAllStatus') }}</option>
@@ -327,6 +377,28 @@ function latencyWidth(milliseconds: number): number {
         <UiIcon name="download" :size="13" />
         {{ t('usage.export') }}
       </button>
+      <div v-if="filtered" class="flex w-full flex-wrap items-center gap-2 text-xs">
+        <button
+          v-for="chip in activeFilters"
+          :key="chip.key + ':' + chip.value"
+          type="button"
+          class="inline-flex max-w-full min-w-0 items-center gap-1.5 rounded-md border border-blue-500/30 bg-blue-500/10 px-2 py-1.5 text-blue-300"
+          :aria-label="t('common.close') + ' ' + dimensionLabel(chip.key, chip.value)"
+          @click="
+            selectedValues[chip.key] = selectedValues[chip.key].filter((v) => v !== chip.value)
+          "
+        >
+          <span class="truncate">{{ dimensionLabel(chip.key, chip.value) }}</span
+          ><UiIcon name="close" :size="12" />
+        </button>
+        <button
+          type="button"
+          class="ml-auto rounded px-2 py-1.5 text-gray-400 hover:bg-raised hover:text-white"
+          @click="resetRecords"
+        >
+          {{ t('usage.filtersClear') }}
+        </button>
+      </div>
     </header>
 
     <div

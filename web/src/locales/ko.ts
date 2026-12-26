@@ -592,6 +592,9 @@ export const messages: Record<TranslationKey, string> = {
   'settings.perAccountConcurrency': '계정당 동시 요청 수',
   'settings.routingStrategy': '계정 선택 방식',
   'settings.routingRoundRobin': '라운드 로빈',
+  'settings.routingNeonAdaptive': 'Neon 적응형 라운드 로빈',
+  'settings.routingNeonHint':
+    'Playground Neon은 느린 계정의 우선순위를 일시적으로 낮춥니다. 다른 모델은 일반 라운드 로빈을 사용합니다. 실행 및 채널에서 Neon 예비 요청을 설정하세요.',
   'settings.accountOrder': '계정 순서',
   'settings.accountOrderHelp':
     '같은 계정 우선일 때 이 순서대로 사용하며, 한도에 도달했거나 쿨다운 중이거나 사용할 수 없으면 다음 계정으로 전환합니다',
@@ -2349,7 +2352,23 @@ export const messages: Record<TranslationKey, string> = {
   'settings.firstEventHedgeSeconds': '대기 시간(초)',
   'settings.firstEventHedgeUnit': '초',
   'settings.firstEventHedgeAutoHint':
-    'Playground Neon은 표본이 20개 미만이면 30초, 이후에는 최근 24시간 p95를 20~45초로 제한합니다. 다른 모델과 채널은 표본 20개부터 최근 24시간 p95를 사용합니다.',
+    '모델과 채널별로 표본이 20개 이상이면 최근 24시간 첫 응답 대기 시간의 p95를 사용합니다.',
+  'settings.neonHedge': 'Neon 예비 요청',
+  'settings.neonWait': 'Neon 대기 시간',
+  'settings.neonHedgeHelp':
+    '설정한 시간까지 첫 토큰이 도착하지 않으면 예비 요청을 한 번 시도합니다. 전송 시 추가 할당량을 사용합니다.',
+  'settings.neonHedgeHint':
+    'Playground Neon 적응형은 아래 고정 대기 시간을 사용합니다. 다른 모델과 채널은 표본 20개부터 24시간 p95를 사용합니다.',
+  'settings.neonGlobalOff':
+    '전체 예비 요청이 꺼져 있습니다. 자동으로 설정하면 Neon 대기 시간을 조절할 수 있습니다.',
+  'settings.neonExcluded': '예비 요청 목록에 gemini-4-neon이 없습니다.',
+  'settings.neonDisabled':
+    'Neon 예비 요청이 꺼져 있습니다. 적응형의 느린 계정 우선순위 조정은 유지됩니다.',
+  'settings.neonManual':
+    '전체 설정의 {seconds}초가 적용됩니다. 자동을 선택하면 Neon을 별도로 설정할 수 있습니다.',
+  'settings.neonStandard':
+    '일반 p95를 사용합니다. 용량에서 Neon 적응형을 선택하면 고정 시간을 설정할 수 있습니다.',
+  'settings.neonWaitInvalid': '1~86400 사이의 정수 초를 입력하세요.',
   'settings.firstEventHedgeCustomHint': '참고: {model}의 최근 24시간 첫 토큰 p95는 {seconds}초',
   'settings.firstEventHedgeModels': '예비 요청을 보낼 모델',
   'settings.firstEventHedgeModelsHelp':
@@ -2569,7 +2588,7 @@ export const messages: Record<TranslationKey, string> = {
   'usage.records': '요청 기록',
   'usage.recordsCount': '총 {count}건, 최신순',
   'usage.recordsCountOne': '총 {count}건, 최신순',
-  'usage.recordsSearch': '요청 ID 또는 오류 검색',
+  'usage.recordsSearch': '이메일, 모델, 요청 ID 또는 오류 검색',
   'usage.recordsAllStatus': '모든 상태 코드',
   'usage.export': 'CSV 내보내기',
   'usage.columns': '표시할 열',
