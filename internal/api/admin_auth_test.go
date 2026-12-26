@@ -60,6 +60,27 @@ func TestAdminSession(t *testing.T) {
 	}
 }
 
+// TestAdminCookiePath 验证登录与退出的 Cookie 限定在反向代理的子目录内，同一域名下的多个实例互不覆盖
+func TestAdminCookiePath(t *testing.T) {
+	auth := newAdminAuth(Config{AdminAuthEnabled: true, AdminUsername: "operator", AdminPassword: "test-password"})
+	handler := auth.handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusNoContent) }))
+	for prefix, want := range map[string]string{"": "/api", "/ais": "/ais/api", "/ais/": "/ais/api", "/a/b, /c": "/a/b/api"} {
+		for _, path := range []string{"/api/auth/login", "/api/auth/logout"} {
+			r := httptest.NewRequest("POST", "http://localhost"+path, strings.NewReader(`{"username":"operator","password":"test-password"}`))
+			r.Header.Set("Content-Type", "application/json")
+			if prefix != "" {
+				r.Header.Set("X-Forwarded-Prefix", prefix)
+			}
+			w := httptest.NewRecorder()
+			handler.ServeHTTP(w, r)
+			cookies := w.Result().Cookies()
+			if len(cookies) != 1 || cookies[0].Path != want {
+				t.Errorf("%s 前缀 %q 的 Cookie 为 %+v，路径应为 %s", path, prefix, cookies, want)
+			}
+		}
+	}
+}
+
 // TestAdminLoginModes 验证回环免密与远程登录页面的状态
 func TestAdminLoginModes(t *testing.T) {
 	for _, enabled := range []bool{false, true} {

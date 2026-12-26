@@ -1,4 +1,5 @@
 import { markRaw, toRaw } from 'vue'
+import { appURL } from '@/base'
 import { api } from '@/api'
 import { useI18n } from '@/i18n'
 import { base64Bytes } from './bytes'
@@ -10,7 +11,7 @@ const mediaURLs = new WeakMap<object, string>()
 const mediaRegistry = new FinalizationRegistry<string>((url) => URL.revokeObjectURL(url))
 
 export function promptMediaURL(id: string): string {
-  return `/api/prompts/media/${encodeURIComponent(id)}`
+  return appURL(`/api/prompts/media/${encodeURIComponent(id)}`)
 }
 
 export function cacheAttachmentBlob(inline: NonNullable<Part['inlineData']>, blob: Blob): void {
@@ -54,6 +55,17 @@ export function hasSameAttachmentBlob(
   return mediaBlobs.get(toRaw(inline)) === blob
 }
 
+// MissingMedia 表示服务端已没有该媒体，本地也没有缓存
+export class MissingMedia extends Error {}
+
+// markDeletedMedia 把片段换成已删除标记，之后显示占位并不再发给上游
+export function markDeletedMedia(part: Part): void {
+  revokeAttachmentURL(part)
+  part.deletedMedia = part.inlineData!.mimeType
+  delete part.inlineData
+  delete part.thoughtSignature
+}
+
 // loadAttachmentBlob 返回附件的 Blob：已落盘附件以服务端副本为准，服务端返回 404 时改用本地缓存或提示重新上传；未落盘附件复用本地缓存或解码 Base64
 export async function loadAttachmentBlob(
   part: Part,
@@ -66,7 +78,7 @@ export async function loadAttachmentBlob(
       if (response.status === 404) {
         const cached = mediaBlobs.get(raw)
         if (cached !== undefined) return cached
-        throw new Error(useI18n().t('pg.attachmentMissing'))
+        throw new MissingMedia(useI18n().t('pg.attachmentMissing'))
       }
       throw new Error(`${response.status} ${response.statusText}`)
     }

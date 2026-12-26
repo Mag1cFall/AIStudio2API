@@ -126,9 +126,6 @@ func ConfigureSource(path string, version string) {
 		preparation.path = ""
 		preparation.failure = nil
 		preparation.mu.Unlock()
-		buildNoticeCache.mu.Lock()
-		buildNoticeCache.valid = false
-		buildNoticeCache.mu.Unlock()
 	}
 }
 
@@ -254,25 +251,37 @@ func validateExecutablePathForOS(raw string, hostOS string) (string, CamoufoxBui
 	return executable, build, nil
 }
 
+// camoufoxNames 是 Camoufox 各发行包中可执行文件与 macOS 应用使用的名字
+var camoufoxNames = []string{"camoufox", "camoucat"}
+
+// camoufoxExecutableNames 返回 hostOS 上 Camoufox 可执行文件的文件名，按优先顺序排列
+func camoufoxExecutableNames(hostOS string) []string {
+	var names []string
+	for _, name := range camoufoxNames {
+		switch hostOS {
+		case "windows":
+			names = append(names, name+".exe")
+		case "linux":
+			names = append(names, name+"-bin", name)
+		default:
+			names = append(names, name)
+		}
+	}
+	return names
+}
+
 // resolveExecutableInDir 在给定的 Camoufox 安装目录（或 macOS .app）内定位可执行文件
 func resolveExecutableInDir(dir string, hostOS string) (string, error) {
 	var candidates []string
-	switch hostOS {
-	case "windows":
-		candidates = []string{filepath.Join(dir, "camoufox.exe")}
-	case "linux":
-		candidates = []string{
-			filepath.Join(dir, "camoufox-bin"),
-			filepath.Join(dir, "camoufox"),
+	for _, name := range camoufoxExecutableNames(hostOS) {
+		if hostOS == "darwin" {
+			bundle := strings.ToUpper(name[:1]) + name[1:] + ".app"
+			candidates = append(candidates,
+				filepath.Join(dir, bundle, "Contents", "MacOS", name),
+				filepath.Join(dir, "Contents", "MacOS", name),
+			)
 		}
-	case "darwin":
-		candidates = []string{
-			filepath.Join(dir, "Camoufox.app", "Contents", "MacOS", "camoufox"),
-			filepath.Join(dir, "Contents", "MacOS", "camoufox"),
-			filepath.Join(dir, "camoufox"),
-		}
-	default:
-		return "", fmt.Errorf("Camoufox 不支持 %s", hostOS)
+		candidates = append(candidates, filepath.Join(dir, name))
 	}
 	for _, candidate := range candidates {
 		info, err := os.Stat(candidate)
@@ -285,19 +294,13 @@ func resolveExecutableInDir(dir string, hostOS string) (string, error) {
 
 // IsCamoufoxExecutableName 判断文件名是否为各平台 Camoufox 可执行文件
 func IsCamoufoxExecutableName(name string) bool {
-	switch strings.ToLower(name) {
-	case "camoufox.exe", "camoufox-bin", "camoufox":
-		return true
-	default:
-		return false
-	}
+	lower := strings.ToLower(name)
+	return slices.ContainsFunc([]string{"windows", "linux", "darwin"}, func(hostOS string) bool {
+		return slices.Contains(camoufoxExecutableNames(hostOS), lower)
+	})
 }
 
-// InspectBuild 读取可执行文件旁的版本与自建改动能力信息
-func InspectBuild(executable string) (CamoufoxBuildInfo, error) {
-	return inspectBuild(executable, runtime.GOOS)
-}
-
+// inspectBuild 读取可执行文件旁的版本与自建改动能力信息
 func inspectBuild(executable string, hostOS string) (CamoufoxBuildInfo, error) {
 	absolute, err := requireRegularExecutable(executable)
 	if err != nil {
@@ -644,14 +647,37 @@ func camoufoxVersionAndBuildID(executable string) (string, string, error) {
 	return "", "", fmt.Errorf("Camoufox 缺少 application.ini 版本")
 }
 
+// buildNoticeCache 保存最近一次读出的浏览器版本信息，key 为读出时的来源版本号、路径、大小与修改时间
 var buildNoticeCache struct {
-	mu      sync.Mutex
-	valid   bool
-	gen     uint64
-	active  string
-	exeSize int64
-	exeMod  int64
-	build   CamoufoxBuildInfo
+	mu    sync.Mutex
+	key   buildNoticeKey
+	build CamoufoxBuildInfo
+}
+
+type buildNoticeKey struct {
+	gen            uint64
+	path           string
+	size, modified int64
+}
+
+// cachedBuild 返回 path 处浏览器的版本信息，来源与文件都未变时沿用上次读出的结果
+func cachedBuild(path string, gen uint64) (CamoufoxBuildInfo, bool) {
+	info, err := os.Stat(path)
+	if err != nil || info.IsDir() {
+		return CamoufoxBuildInfo{}, false
+	}
+	key := buildNoticeKey{gen, path, info.Size(), info.ModTime().UnixNano()}
+	buildNoticeCache.mu.Lock()
+	defer buildNoticeCache.mu.Unlock()
+	if buildNoticeCache.key == key {
+		return buildNoticeCache.build, true
+	}
+	build, err := inspectBuild(path, runtime.GOOS)
+	if err != nil {
+		return CamoufoxBuildInfo{}, false
+	}
+	buildNoticeCache.key, buildNoticeCache.build = key, build
+	return build, true
 }
 
 // ResolveBuildNotice 返回当前已就绪或已配置的 Camoufox 版本、不一致提醒与不可用功能列表，两项留空时为内置版本
@@ -667,44 +693,13 @@ func ResolveBuildNotice() (CamoufoxBuildInfo, bool) {
 	active := preparation.path
 	preparation.mu.Unlock()
 	if active != "" {
-		if info, err := os.Stat(active); err == nil && !info.IsDir() {
-			mod := info.ModTime().UnixNano()
-			buildNoticeCache.mu.Lock()
-			if buildNoticeCache.valid && buildNoticeCache.gen == gen && buildNoticeCache.active == active && buildNoticeCache.exeSize == info.Size() && buildNoticeCache.exeMod == mod {
-				cached := buildNoticeCache.build
-				buildNoticeCache.mu.Unlock()
-				return cached, true
-			}
-			buildNoticeCache.mu.Unlock()
-			if build, err := inspectBuild(active, runtime.GOOS); err == nil {
-				buildNoticeCache.mu.Lock()
-				buildNoticeCache.valid = true
-				buildNoticeCache.gen = gen
-				buildNoticeCache.active = active
-				buildNoticeCache.exeSize = info.Size()
-				buildNoticeCache.exeMod = mod
-				buildNoticeCache.build = build
-				buildNoticeCache.mu.Unlock()
-				return build, true
-			}
+		if build, ok := cachedBuild(active, gen); ok {
+			return build, true
 		}
 	}
 	if configuredPath != "" {
-		resolved, build, err := validateExecutablePathForOS(configuredPath, runtime.GOOS)
-		if err != nil {
-			return CamoufoxBuildInfo{}, false
-		}
-		if info, statErr := os.Stat(resolved); statErr == nil && !info.IsDir() {
-			buildNoticeCache.mu.Lock()
-			buildNoticeCache.valid = true
-			buildNoticeCache.gen = gen
-			buildNoticeCache.active = resolved
-			buildNoticeCache.exeSize = info.Size()
-			buildNoticeCache.exeMod = info.ModTime().UnixNano()
-			buildNoticeCache.build = build
-			buildNoticeCache.mu.Unlock()
-		}
-		return build, true
+		_, build, err := validateExecutablePathForOS(configuredPath, runtime.GOOS)
+		return build, err == nil
 	}
 	name, err := camoufoxExecutablePath()
 	if err != nil {
@@ -721,21 +716,7 @@ func ResolveBuildNotice() (CamoufoxBuildInfo, bool) {
 	if !ok {
 		return CamoufoxBuildInfo{}, false
 	}
-	build, err := inspectBuild(path, runtime.GOOS)
-	if err != nil {
-		return CamoufoxBuildInfo{}, false
-	}
-	if info, statErr := os.Stat(path); statErr == nil && !info.IsDir() {
-		buildNoticeCache.mu.Lock()
-		buildNoticeCache.valid = true
-		buildNoticeCache.gen = gen
-		buildNoticeCache.active = path
-		buildNoticeCache.exeSize = info.Size()
-		buildNoticeCache.exeMod = info.ModTime().UnixNano()
-		buildNoticeCache.build = build
-		buildNoticeCache.mu.Unlock()
-	}
-	return build, true
+	return cachedBuild(path, gen)
 }
 
 func camoufoxVersionInstallRoot(version string) (string, error) {
@@ -1226,26 +1207,21 @@ func detectLocalInstallationsForOS(hostOS string) LocalCatalog {
 		scanSubdirs(envDir, "env")
 	}
 
-	// 3. Python camoufox 默认下载目录（platformdirs.user_cache_dir("camoufox")）与 Playwright 缓存目录
+	// 3. Python 与 npm 包的默认下载目录（各版本在 browsers/<来源>/<版本>）与 Playwright 缓存目录
 	for _, dir := range camoufoxDefaultCacheDirs(hostOS) {
 		scanSubdirs(dir, "camoufox_cache")
 		scanSubdirs(filepath.Join(dir, "versions"), "camoufox_cache")
+		sources, _ := filepath.Glob(filepath.Join(dir, "browsers", "*"))
+		for _, source := range sources {
+			scanSubdirs(source, "camoufox_cache")
+		}
 	}
 	for _, dir := range playwrightDefaultCacheDirs(hostOS) {
 		scanSubdirs(dir, "playwright_cache")
 	}
 
 	// 4. 系统 PATH
-	var names []string
-	switch hostOS {
-	case "windows":
-		names = []string{"camoufox.exe"}
-	case "linux":
-		names = []string{"camoufox-bin", "camoufox"}
-	default:
-		names = []string{"camoufox"}
-	}
-	for _, name := range names {
+	for _, name := range camoufoxExecutableNames(hostOS) {
 		if found, err := exec.LookPath(name); err == nil {
 			addCandidate(found, "path")
 		}
@@ -1255,20 +1231,22 @@ func detectLocalInstallationsForOS(hostOS string) LocalCatalog {
 
 func camoufoxDefaultCacheDirs(hostOS string) []string {
 	var dirs []string
-	switch hostOS {
-	case "windows":
-		if local := strings.TrimSpace(os.Getenv("LOCALAPPDATA")); local != "" {
-			dirs = append(dirs, filepath.Join(local, "camoufox", "camoufox", "Cache"))
-		}
-	case "darwin":
-		if home, err := os.UserHomeDir(); err == nil && home != "" {
-			dirs = append(dirs, filepath.Join(home, "Library", "Caches", "camoufox"))
-		}
-	default:
-		if xdg := strings.TrimSpace(os.Getenv("XDG_CACHE_HOME")); xdg != "" {
-			dirs = append(dirs, filepath.Join(xdg, "camoufox"))
-		} else if home, err := os.UserHomeDir(); err == nil && home != "" {
-			dirs = append(dirs, filepath.Join(home, ".cache", "camoufox"))
+	for _, name := range camoufoxNames {
+		switch hostOS {
+		case "windows":
+			if local := strings.TrimSpace(os.Getenv("LOCALAPPDATA")); local != "" {
+				dirs = append(dirs, filepath.Join(local, name, name, "Cache"))
+			}
+		case "darwin":
+			if home, err := os.UserHomeDir(); err == nil && home != "" {
+				dirs = append(dirs, filepath.Join(home, "Library", "Caches", name))
+			}
+		default:
+			if xdg := strings.TrimSpace(os.Getenv("XDG_CACHE_HOME")); xdg != "" {
+				dirs = append(dirs, filepath.Join(xdg, name))
+			} else if home, err := os.UserHomeDir(); err == nil && home != "" {
+				dirs = append(dirs, filepath.Join(home, ".cache", name))
+			}
 		}
 	}
 	return dirs

@@ -1,5 +1,14 @@
 <script setup lang="ts">
-import { computed, onUnmounted, ref, shallowRef, useId, watch } from 'vue'
+import {
+  computed,
+  onMounted,
+  onUnmounted,
+  ref,
+  shallowRef,
+  useId,
+  useTemplateRef,
+  watch,
+} from 'vue'
 import { PopoverContent, PopoverPortal, PopoverRoot, PopoverTrigger } from 'reka-ui'
 import { api } from '@/api'
 import { useI18n } from '@/i18n'
@@ -9,7 +18,7 @@ import UiIcon from '../UiIcon.vue'
 import UiSelect from '../UiSelect.vue'
 import RecordDrawer from './RecordDrawer.vue'
 import { useUsageFormat } from './format'
-import { readPreference, writePreference } from '@/preference'
+import { preference } from '@/preference'
 import { latencyTone } from './model'
 
 type Column =
@@ -65,15 +74,11 @@ const columnLabels: Record<Column, () => string> = {
 // secondary 是内容区较窄时收起的列，详情悬窗中仍完整显示
 const secondary: Column[] = ['protocol', 'queue']
 const secondaryClass = 'hidden @min-[72rem]:table-cell'
-const pageSize = ref(
-  readPreference('usage.pageSize', 20, (value) => pageSizes.includes(value as number)),
-)
-const visible = ref<Column[]>(
-  readPreference<Column[]>(
-    'usage.columns',
-    ['model', 'account', 'api_key', 'channel', 'tokens', 'latency', 'attempts'],
-    (value) => Array.isArray(value) && value.every((item) => allColumns.includes(item as Column)),
-  ),
+const pageSize = preference('usage.pageSize', 20, (value) => pageSizes.includes(value as number))
+const visible = preference<Column[]>(
+  'usage.columns',
+  ['model', 'account', 'api_key', 'channel', 'tokens', 'latency', 'attempts'],
+  (value) => Array.isArray(value) && value.every((item) => allColumns.includes(item as Column)),
 )
 const columns = computed(() => allColumns.filter((item) => item !== 'api_key' || props.apiKeys))
 const shownColumns = computed(() => columns.value.filter((item) => visible.value.includes(item)))
@@ -84,14 +89,15 @@ const cellX = computed(() => (dense.value ? 'px-2.5' : 'px-4'))
 const latencyBox = computed(() =>
   dense.value ? { text: 'min-w-24', bar: 'w-full' } : { text: 'w-36', bar: 'w-36' },
 )
-// nameWidths 是模型与账户两列分到的剩余宽度，内容区不足 66rem 时模型列多分
+// nameWidths 是模型与账户两列分到的剩余宽度，内容区不足 66rem 时模型列多分；其他列放不下时各保留 6rem
 const nameWidths = computed(() =>
   dense.value
-    ? { model: 'w-3/5 @min-[66rem]:w-1/2', account: 'w-2/5 @min-[66rem]:w-1/2' }
-    : { model: 'w-1/2', account: 'w-1/2' },
+    ? {
+        model: 'w-3/5 min-w-24 @min-[66rem]:w-1/2',
+        account: 'w-2/5 min-w-24 @min-[66rem]:w-1/2',
+      }
+    : { model: 'w-1/2 min-w-24', account: 'w-1/2 min-w-24' },
 )
-watch(pageSize, (value) => writePreference('usage.pageSize', value))
-watch(visible, (value) => writePreference('usage.columns', value), { deep: true })
 
 const items = shallowRef<UsageRecord[]>([])
 const cursors = ref<(string | undefined)[]>([undefined])
@@ -183,7 +189,18 @@ watch(searchText, (value) => {
   window.clearTimeout(searchTimer)
   searchTimer = window.setTimeout(() => emit('update:search', value.trim()), 300)
 })
+
+// wide 表示宽度放得下表格，由表格外框的容器查询决定；放不下时显示卡片列表，两者只渲染一种
+const wide = ref(true)
+const root = useTemplateRef<HTMLElement>('root')
+const tableBox = useTemplateRef<HTMLElement>('tableBox')
+const resize = new ResizeObserver(() => {
+  if (root.value!.clientWidth > 0 && tableBox.value)
+    wide.value = getComputedStyle(tableBox.value).display !== 'none'
+})
+onMounted(() => resize.observe(root.value!))
 onUnmounted(() => {
+  resize.disconnect()
   controller?.abort()
   window.clearTimeout(searchTimer)
 })
@@ -219,7 +236,12 @@ function latencyWidth(milliseconds: number): number {
 </script>
 
 <template>
-  <section class="@container min-w-0 rounded-lg border border-line bg-panel">
+  <!-- 不在屏幕内时跳过排版，占位高度按行高估算 -->
+  <section
+    ref="root"
+    class="@container min-w-0 rounded-lg border border-line bg-panel [content-visibility:auto]"
+    :style="{ containIntrinsicHeight: `auto ${items.length * (wide ? 53 : 91) + 146}px` }"
+  >
     <header class="flex flex-wrap items-center gap-2 border-b border-line px-4 py-3">
       <div class="mr-auto min-w-0">
         <h3 :id="`${id}-title`" class="text-sm font-semibold text-gray-200">
@@ -333,9 +355,9 @@ function latencyWidth(milliseconds: number): number {
       {{ t('usage.recordsEmpty') }}
     </div>
     <template v-else>
-      <div class="hidden overflow-x-auto @min-[56rem]:block">
-        <table class="w-full text-left text-xs" :aria-labelledby="`${id}-title`">
-          <thead class="text-gray-500">
+      <div ref="tableBox" class="hidden overflow-x-auto @min-[56rem]:block">
+        <table v-if="wide" class="w-full text-left text-xs" :aria-labelledby="`${id}-title`">
+          <thead class="align-bottom text-gray-500">
             <tr>
               <th scope="col" class="px-4 py-2 font-normal whitespace-nowrap">
                 {{ t('usage.time') }}
@@ -347,7 +369,7 @@ function latencyWidth(milliseconds: number): number {
                 v-for="column in shownColumns"
                 :key="column"
                 scope="col"
-                class="py-2 font-normal whitespace-nowrap"
+                class="py-2 font-normal break-keep"
                 :class="[
                   cellX,
                   ['tokens', 'queue', 'attempts'].includes(column) ? 'text-right' : '',
@@ -364,8 +386,8 @@ function latencyWidth(milliseconds: number): number {
             :aria-busy="loading"
           >
             <tr
-              v-for="record in items"
-              :key="record.id"
+              v-for="(record, index) in items"
+              :key="index"
               class="cursor-pointer border-t border-line/60 text-gray-300 hover:bg-raised/50"
               :class="record.state === 'failed' ? 'bg-red-500/[0.06]' : ''"
               @click="selected = record"
@@ -432,7 +454,7 @@ function latencyWidth(milliseconds: number): number {
                 </td>
                 <td v-else-if="column === 'latency'" class="py-2" :class="cellX">
                   <div
-                    class="flex items-center justify-between gap-2 tabular-nums"
+                    class="flex items-center justify-between gap-2 whitespace-nowrap tabular-nums"
                     :class="latencyBox.text"
                   >
                     <span class="text-gray-200">{{ duration(record.duration_ms) }}</span>
@@ -470,11 +492,12 @@ function latencyWidth(milliseconds: number): number {
         </table>
       </div>
       <ul
-        class="divide-y divide-line/60 transition-opacity duration-150 @min-[56rem]:hidden"
+        v-if="!wide"
+        class="divide-y divide-line/60 transition-opacity duration-150"
         :class="{ 'opacity-50': loading }"
         :aria-busy="loading"
       >
-        <li v-for="record in items" :key="record.id">
+        <li v-for="(record, index) in items" :key="index">
           <button
             type="button"
             class="w-full px-4 py-3 text-left text-xs"

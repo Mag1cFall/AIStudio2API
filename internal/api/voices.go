@@ -150,7 +150,7 @@ func (s *server) resolveVoices(ctx context.Context, request aistudio.GenerateReq
 			return request, err
 		}
 		if model, _ := LookupPublicModel(s.searchModels(models), request.Model); model.Capabilities["speech_metadata"] {
-			segmented = aistudio.SplitSpeakerSegments(request.Contents, speech.Speakers)
+			segmented, request.Config.SpeechConfig = aistudio.SplitSpeakerSegments(request.Contents, &speech, model)
 		}
 	}
 	contents := make([]aistudio.Content, len(segmented))

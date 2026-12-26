@@ -14,7 +14,8 @@ import (
 	"github.com/Mag1cFall/AIStudio2API/internal/config"
 )
 
-const maxCookieAge = 400 * 24 * time.Hour
+// MaxCookieAge 是 Chrome 允许 Cookie 从写入到到期的最长时长，即 400 天，更晚的到期时间按它截断
+const MaxCookieAge = 400 * 24 * time.Hour
 
 // MaxImportConcurrency 是同一出口上并发导入 Chrome 账号与校验的请求数上限
 const MaxImportConcurrency = 8
@@ -395,8 +396,8 @@ func toStorageCookies(cookies []multiloginCookie) []aistudio.StateCookie {
 		expires := float64(-1)
 		if cookie.MaxAge != nil {
 			lifetime := time.Duration(*cookie.MaxAge * float64(time.Second))
-			if lifetime > maxCookieAge {
-				lifetime = maxCookieAge
+			if lifetime > MaxCookieAge {
+				lifetime = MaxCookieAge
 			}
 			expires = float64(now.Add(lifetime).UnixNano()) / 1e9
 		}

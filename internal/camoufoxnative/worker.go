@@ -18,6 +18,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Mag1cFall/AIStudio2API/internal/i18n"
 	"github.com/Mag1cFall/AIStudio2API/internal/proxydial"
 	"github.com/Mag1cFall/AIStudio2API/internal/waa/prooftime"
 	"github.com/Mag1cFall/AIStudio2API/internal/waa/rhythm"
@@ -31,9 +32,6 @@ const generateContentPath = "/$rpc/google.internal.alkali.applications.makersuit
 
 // directGenerateMark 是 SendProtected 发出的 GenerateContent 在页面 XHR 的 Content-Type 值后追加的参数，浏览器桥在请求发出前删去，不发往上游
 const directGenerateMark = "; aistudio2api-direct=1"
-
-// collectedBodyLimit 为 BiDi 数据收集器保存单个响应正文的字节上限
-const collectedBodyLimit = 20_000_000
 
 // publicHeaderNames 是页面 MakerSuite 请求共用的公共头，x-goog-ext-519733851-bin 由页面 GetLoggingContext 响应得出
 var publicHeaderNames = []string{
@@ -68,10 +66,18 @@ type Worker struct {
 	rhythm     rhythm.Rhythm
 	profile    AccountProfile
 	// page 为页面主世界中保存官方 WAA service 与受保护请求状态的对象
-	page      pageHandle
-	state     State
-	closed    bool
+	page   pageHandle
+	state  State
+	closed bool
+	// closedReason 是窗口被用户关掉或浏览器没有回应而结束时的原因，服务自己关闭时为空
+	closedReason error
+	// abandoned 在 closedReason 非空时为真，供调度无锁读取
+	abandoned atomic.Bool
+	// openTabs 是有头窗口中账户打开着的标签页数
+	openTabs  atomic.Int32
 	cacheLock *flock.Flock
+	// cookieChanges 是尚未交给 options.CookiesChanged 的登录 Cookie 变化次数
+	cookieChanges atomic.Int32
 	// cookieOrder 是启动时写入浏览器的各 Cookie 的序号
 	cookieOrder map[cookieKey]int
 	// interactionOrigins 是已恢复 Cookie 对应站点及官网的 origin 列表，用于写入与刷新 Firefox 交互权限
@@ -92,7 +98,7 @@ type Worker struct {
 	// chatsChanged 在界面对话标签页空出或新开结束时关闭
 	chatsChanged chan struct{}
 	// chatOpening 表示正在后台新开界面对话标签页，chatOpenErr 是最近一次新开失败的原因
-	chatOpening bool
+	chatOpening atomic.Bool
 	chatOpenErr error
 	// reloads 是重新载入切换标签页的次数，用于丢弃切换前开始新开的标签页
 	reloads uint64
@@ -133,7 +139,7 @@ type Worker struct {
 	// bridgeStreams 按 streamID 分发主窗口流式响应桥推送的发出确认、响应头、正文块与结束标记
 	bridgeStreams map[string]*bridgeStream
 	// bridgeCancel 结束主窗口流式响应桥的分发协程
-	bridgeCancel context.CancelFunc
+	bridgeCancel context.CancelCauseFunc
 
 	// host 为多账户共享单浏览器进程时的宿主对象，单进程直接启动模式为 nil
 	host *browserHost
@@ -146,6 +152,8 @@ type Worker struct {
 	proxyRelay        *proxydial.Relay
 	// workerBoosts 记录本账户在共享宿主上的活跃提帧计数，由 host.frameMu 保护
 	workerBoosts int
+
+	window windowStatus
 }
 
 // tabUse 是一个标签页中进行中的受保护请求数，retired 表示该标签页已被重新载入的页面替换
@@ -260,6 +268,7 @@ func Start(ctx context.Context, options Options) (*Worker, error) {
 	if len(worker.chats) > 0 {
 		worker.scheduleIdlePrepare(worker.chats[0])
 	}
+	worker.showIdle(i18n.Translate(i18n.Console, "空闲"), false)
 	failed = false
 	return worker, nil
 }
@@ -268,7 +277,7 @@ func Start(ctx context.Context, options Options) (*Worker, error) {
 const browserStartupTimeout = 30 * time.Second
 
 // pageImageTimeout 为页面载入等待官方 WAA 程序图片请求结束的上限，到期后页面照常就绪
-const pageImageTimeout = 30 * time.Second
+const pageImageTimeout = 3 * time.Second
 
 // pageReleaseTimeout 为页面载入结束后移除载入期间 BiDi 资源的期限
 const pageReleaseTimeout = 10 * time.Second
@@ -319,28 +328,40 @@ func (worker *Worker) launch(ctx context.Context, options Options, fingerprint m
 	}
 	worker.process = process
 	options.reportStartup(StartupConnectingBiDi)
-	dialer := websocket.Dialer{HandshakeTimeout: 30 * time.Second}
-	connection, _, err := dialer.DialContext(ctx, endpoint, nil)
+	worker.connection, worker.client, err = openBrowserSession(ctx, endpoint, process, worker.rhythm, worker.profile)
 	if err != nil {
-		return fmt.Errorf("连接 Camoufox BiDi: %w", err)
-	}
-	worker.connection = connection
-	worker.client = newBiDiClient(connection, process)
-	worker.client.headed = !options.Headless
-	worker.client.rhythm = worker.rhythm
-	worker.client.pointerStyle = worker.profile.Pointer
-	sessionCtx, cancel := context.WithTimeout(ctx, browserStartupTimeout)
-	defer cancel()
-	if _, err := worker.client.command(sessionCtx, "session.new", map[string]any{"capabilities": map[string]any{}}); err != nil {
-		if ctx.Err() == nil && errors.Is(err, context.DeadlineExceeded) {
-			return errBrowserStartupStalled
-		}
 		return err
 	}
 	if runtime.GOOS != "windows" && options.Headless {
-		return placeWindow(sessionCtx, worker.client)
+		return placeWindow(ctx, worker.client)
 	}
 	return nil
+}
+
+// openBrowserSession 连接浏览器的 BiDi 端点并建立会话，浏览器在 browserStartupTimeout 内没有回应连接或 session.new 时返回 errBrowserStartupStalled
+func openBrowserSession(ctx context.Context, endpoint string, process *browserProcess, account rhythm.Rhythm, profile AccountProfile) (*websocket.Conn, *bidiClient, error) {
+	dialer := websocket.Dialer{HandshakeTimeout: browserStartupTimeout}
+	connection, _, err := dialer.DialContext(ctx, endpoint, nil)
+	if err != nil {
+		if ctx.Err() == nil && os.IsTimeout(err) {
+			return nil, nil, errBrowserStartupStalled
+		}
+		return nil, nil, fmt.Errorf("连接 Camoufox BiDi: %w", err)
+	}
+	client := newBiDiClient(connection, process)
+	client.headed = process.headed
+	client.rhythm = account
+	client.pointerStyle = profile.Pointer
+	sessionCtx, cancel := context.WithTimeout(ctx, browserStartupTimeout)
+	defer cancel()
+	if _, err := client.command(sessionCtx, "session.new", map[string]any{"capabilities": map[string]any{}}); err != nil {
+		_ = connection.Close()
+		if ctx.Err() == nil && errors.Is(err, context.DeadlineExceeded) {
+			return nil, nil, errBrowserStartupStalled
+		}
+		return nil, nil, err
+	}
+	return connection, client, nil
 }
 
 // placeWindow 移动主窗口，使页面内容区的屏幕坐标与 Windows 版一致
@@ -356,30 +377,8 @@ func placeWindow(ctx context.Context, client *bidiClient) error {
 	return err
 }
 
-// stopRendering 经浏览器界面层关闭当前标签页的 renderLayers，标签页不再光栅化与合成，页面的可见状态、焦点、动画帧与定时器不变
-func (worker *Worker) stopRendering(ctx context.Context) error {
-	_, err := worker.chromeEvaluate(ctx, "gBrowser.selectedBrowser.renderLayers = false")
-	return err
-}
-
 // interactiveFrameRate 是无头 Worker 未指定账户刷新率时的默认软件 vsync 频率（Hz）
 const interactiveFrameRate = 60
-
-// idleFrameDivisor 是默认刷新率下空闲 1 Hz 对应的 vsync 分频值
-const idleFrameDivisor = interactiveFrameRate
-
-func idleRenderingForDivisor(divisor int) string {
-	return fmt.Sprintf(
-		"Services.prefs.setIntPref('gfx.display.frame-rate-divisor', %d); for (const tab of gBrowser.tabs) { if (tab.linkedBrowser) tab.linkedBrowser.renderLayers = false; }",
-		divisor,
-	)
-}
-
-// idleRenderingExpr 按账户刷新率计算空闲 1 Hz 所需的 vsync 分频表达式
-func (worker *Worker) idleRenderingExpr() string {
-	divisor := max(interactiveFrameRate, worker.profile.FrameRate)
-	return idleRenderingForDivisor(divisor)
-}
 
 // idleMinimizeDelay 为无头 Worker 最后一次界面操作后发出 memory-pressure 的空闲时长
 const idleMinimizeDelay = 25 * time.Second
@@ -471,96 +470,60 @@ func (worker *Worker) boostFrames(ctx context.Context) (func(), error) {
 		host.frameBoosts++
 		host.frameMu.Unlock()
 
+		release := sync.OnceFunc(func() {
+			var restoreWorker, restoreGlobal bool
+			var restoreCtxID string
+			var restoreDiv int
+			var rwSeq, rgSeq uint64
+			host.frameMu.Lock()
+			worker.workerBoosts--
+			host.frameBoosts--
+			if host.frameClosed {
+				host.frameMu.Unlock()
+				return
+			}
+			if worker.workerBoosts == 0 {
+				restoreWorker = true
+				rwSeq = host.nextContainerFrameSeqLocked(worker.userContextID)
+				worker.mu.Lock()
+				restoreCtxID = worker.contextID
+				worker.mu.Unlock()
+			}
+			if host.frameBoosts == 0 {
+				restoreGlobal = true
+				restoreDiv = host.idleDivisor
+				host.globalFrameSeq++
+				rgSeq = host.globalFrameSeq
+				if host.minimizePending {
+					if host.settle != nil {
+						host.settle.Reset(readyMinimizeDelay)
+					} else {
+						host.settle = time.AfterFunc(readyMinimizeDelay, host.minimizeMemory)
+					}
+				}
+				if host.idle != nil {
+					host.idle.Reset(idleMinimizeDelay)
+				}
+			}
+			host.frameMu.Unlock()
+			if restoreWorker || restoreGlobal {
+				restoreCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				if err := worker.applySharedRenderState(restoreCtx, restoreCtxID, false, containerDiv, restoreDiv, rwSeq, rgSeq); err != nil {
+					slog.Warn("恢复 Camoufox 刷新帧率失败", "ucid", worker.userContextID, "error", err)
+				}
+			}
+		})
 		if needWorker || needGlobal {
 			applyCtx, cancelApply := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 			err := worker.applySharedRenderState(applyCtx, ctxID, true, containerDiv, globalDiv, wSeq, gSeq)
 			cancelApply()
 			if err != nil {
-				var rollWorker, rollGlobal bool
-				var rollDiv int
-				var rwSeq, rgSeq uint64
-				host.frameMu.Lock()
-				worker.workerBoosts--
-				host.frameBoosts--
-				closed := host.frameClosed
-				if !closed {
-					if worker.workerBoosts == 0 {
-						rollWorker = true
-						rwSeq = host.nextContainerFrameSeqLocked(worker.userContextID)
-					}
-					if host.frameBoosts == 0 {
-						rollGlobal = true
-						rollDiv = host.idleDivisor
-						host.globalFrameSeq++
-						rgSeq = host.globalFrameSeq
-						if host.minimizePending {
-							if host.settle != nil {
-								host.settle.Reset(readyMinimizeDelay)
-							} else {
-								host.settle = time.AfterFunc(readyMinimizeDelay, host.minimizeMemory)
-							}
-						}
-						if host.idle != nil {
-							host.idle.Reset(idleMinimizeDelay)
-						}
-					}
-				}
-				host.frameMu.Unlock()
-				if !closed && (rollWorker || rollGlobal) {
-					rollCtx, cancelRoll := context.WithTimeout(context.Background(), 2*time.Second)
-					_ = worker.applySharedRenderState(rollCtx, ctxID, false, containerDiv, rollDiv, rwSeq, rgSeq)
-					cancelRoll()
-				}
+				release()
 				return nil, fmt.Errorf("提高 Camoufox 刷新帧率: %w", err)
 			}
 		}
-		var once sync.Once
-		return func() {
-			once.Do(func() {
-				var restoreWorker, restoreGlobal bool
-				var restoreCtxID string
-				var restoreDiv int
-				var rwSeq, rgSeq uint64
-				host.frameMu.Lock()
-				worker.workerBoosts--
-				host.frameBoosts--
-				if host.frameClosed {
-					host.frameMu.Unlock()
-					return
-				}
-				if worker.workerBoosts == 0 {
-					restoreWorker = true
-					rwSeq = host.nextContainerFrameSeqLocked(worker.userContextID)
-					worker.mu.Lock()
-					restoreCtxID = worker.contextID
-					worker.mu.Unlock()
-				}
-				if host.frameBoosts == 0 {
-					restoreGlobal = true
-					restoreDiv = host.idleDivisor
-					host.globalFrameSeq++
-					rgSeq = host.globalFrameSeq
-					if host.minimizePending {
-						if host.settle != nil {
-							host.settle.Reset(readyMinimizeDelay)
-						} else {
-							host.settle = time.AfterFunc(readyMinimizeDelay, host.minimizeMemory)
-						}
-					}
-					if host.idle != nil {
-						host.idle.Reset(idleMinimizeDelay)
-					}
-				}
-				host.frameMu.Unlock()
-				if restoreWorker || restoreGlobal {
-					restoreCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-					defer cancel()
-					if err := worker.applySharedRenderState(restoreCtx, restoreCtxID, false, containerDiv, restoreDiv, rwSeq, rgSeq); err != nil {
-						slog.Warn("恢复 Camoufox 刷新帧率失败", "ucid", worker.userContextID, "error", err)
-					}
-				}
-			})
-		}, nil
+		return release, nil
 	}
 	worker.frameMu.Lock()
 	defer worker.frameMu.Unlock()
@@ -813,6 +776,15 @@ const selectTabAndRenderExpression = `(() => {
   }
 })()`
 
+// trackTab 登记账户新开的标签页：按账户设置它的输入节奏，有头窗口另记下用户关掉它时的处理
+func (worker *Worker) trackTab(contextID string) {
+	worker.client.setContextBehavior(contextID, worker.rhythm, worker.profile.Pointer)
+	if worker.headedWindow() {
+		worker.openTabs.Add(1)
+		worker.client.watchTab(contextID, worker.tabClosed)
+	}
+}
+
 func (worker *Worker) createWindow(ctx context.Context) (string, error) {
 	params := map[string]any{"type": "window"}
 	if worker.userContext != "" {
@@ -826,7 +798,7 @@ func (worker *Worker) createWindow(ctx context.Context) (string, error) {
 	if contextID == "" {
 		return "", errors.New("浏览器打开新窗口失败")
 	}
-	worker.client.setContextBehavior(contextID, worker.rhythm, worker.profile.Pointer)
+	worker.trackTab(contextID)
 	return contextID, nil
 }
 
@@ -849,7 +821,7 @@ func (worker *Worker) createTab(ctx context.Context) (string, error) {
 	if contextID == "" {
 		return "", errors.New("Camoufox BiDi 新标签页无效")
 	}
-	worker.client.setContextBehavior(contextID, worker.rhythm, worker.profile.Pointer)
+	worker.trackTab(contextID)
 	return contextID, nil
 }
 
@@ -960,11 +932,8 @@ func (worker *Worker) openTab(ctx context.Context) (string, error) {
 
 // closeBrowser 关闭未完成启动的 Camoufox，保留账户缓存锁
 func (worker *Worker) closeBrowser() error {
-	worker.stopChromeStreamBridge()
-	_ = worker.connection.Close()
 	err := worker.process.Close()
-	worker.connection, worker.client, worker.process = nil, nil, nil
-	worker.chromeCtxID, worker.chromeSubscribed, worker.chromeBridgeReady, worker.chromeBridgeChID = "", false, false, ""
+	worker.process = nil
 	return err
 }
 
@@ -1039,8 +1008,9 @@ func (worker *Worker) DriveAccessToken() (string, time.Time, bool) {
 func (worker *Worker) Reload(ctx context.Context) error {
 	worker.mu.Lock()
 	if worker.closed {
+		err := worker.closedErrorLocked()
 		worker.mu.Unlock()
-		return errors.New("Camoufox runtime 已关闭")
+		return err
 	}
 	options := worker.options
 	worker.mu.Unlock()
@@ -1157,6 +1127,9 @@ func (worker *Worker) closeTab(contextID string) error {
 	if client == nil {
 		return nil
 	}
+	if client.unwatchTab(contextID) != nil {
+		worker.openTabs.Add(-1)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if _, err := client.command(ctx, "browsingContext.close", map[string]any{"context": contextID}); err != nil {
@@ -1174,7 +1147,7 @@ func (worker *Worker) ProtocolHeaders(ctx context.Context) (http.Header, error) 
 		return nil, err
 	}
 	if worker.closed {
-		return nil, errors.New("Camoufox runtime 已关闭")
+		return nil, worker.closedErrorLocked()
 	}
 	return worker.state.Headers.Clone(), nil
 }
@@ -1189,7 +1162,7 @@ func (worker *Worker) Proof(ctx context.Context, digest string, prompt string) (
 	locked := time.Now()
 	prooftime.Observe(ctx, prooftime.Lock, locked.Sub(lockStarted))
 	if worker.closed {
-		return "", errors.New("Camoufox runtime 已关闭")
+		return "", worker.closedErrorLocked()
 	}
 	prompt = normalizePromptNewlines(prompt)
 	deadline := time.Now().Add(5 * time.Second)
@@ -1265,21 +1238,43 @@ var retiring sync.WaitGroup
 // Retire 将 Worker 标记关闭并在后台执行卸载上报与进程清理，调用后立即返回
 // 期间同账户新启动的 Worker 会等待其释放账户缓存锁；后续调用 Close 直接返回
 func (worker *Worker) Retire() {
-	if worker == nil {
-		return
+	if worker != nil {
+		worker.retire(nil)
 	}
+}
+
+// Abandoned 报告 Worker 是否因窗口被用户关掉或浏览器没有回应而结束
+func (worker *Worker) Abandoned() bool {
+	return worker.abandoned.Load()
+}
+
+// closedErrorLocked 返回已结束的 Worker 拒绝请求的原因，调用方持有 mu
+func (worker *Worker) closedErrorLocked() error {
+	if worker.closedReason != nil {
+		return worker.closedReason
+	}
+	return errors.New("Camoufox runtime 已关闭")
+}
+
+// retire 将 Worker 标记关闭并在后台清理，reason 非空表示窗口已被用户关掉或浏览器没有回应
+func (worker *Worker) retire(reason error) {
 	worker.mu.Lock()
 	if worker.closed {
 		worker.mu.Unlock()
 		return
 	}
-	worker.closed = true
+	worker.closed, worker.closedReason = true, reason
+	worker.abandoned.Store(reason != nil)
 	for _, tab := range worker.chats {
 		stopIdlePrepare(tab)
 		stopExtraTabTimer(tab)
 	}
 	worker.syncReadyPages()
+	worker.notifyChats()
 	worker.mu.Unlock()
+	if reason != nil {
+		slog.Info("下一次请求时重新打开账户的浏览器窗口", "source", worker.accountName(), "reason", reason)
+	}
 	directory := worker.options.CacheDirectory
 	if directory != "" {
 		retiringCaches.Store(directory, struct{}{})
@@ -1300,15 +1295,23 @@ func WaitRetired() {
 // gracefulBrowserExitTimeout 为正常关闭发送 browser.close 后等待浏览器自行退出的上限，覆盖并行高负载下的 SQLite 落盘
 const gracefulBrowserExitTimeout = 15 * time.Second
 
+// gracefulLeaveTimeout 为正常关闭时标签页离开官网页面的上限
+const gracefulLeaveTimeout = 6 * time.Second
+
+// CloseTimeout 是正常关闭一个 Worker 的最长时间：离开页面、等浏览器自行退出，没有退出时结束进程树并等主进程退出，再删除 profile
+const CloseTimeout = gracefulLeaveTimeout + gracefulBrowserExitTimeout + 2*browserProcessCloseTimeout + profileRemoveTimeout
+
 // shutdown 将全部标签页导航至 about:blank 等待卸载上报，随后关闭浏览器并释放账户缓存锁
 //   - graceful=true（Close）：先并行导航空白页并等待卸载上报，再经 browser.close 给足退出窗口落盘持久化站点状态
 //   - graceful=false（Retire）：3 秒上限，直接结束会话并回收进程，不等待落盘
+//   - closedReason 非空：不再操作页面；用户关掉窗口时等浏览器自行退出至多 windowCloseWait，没有回应时立即结束进程树；共用浏览器只清理本账户
 func (worker *Worker) shutdown(graceful bool) error {
 	worker.mu.Lock()
 	host := worker.host
 	client := worker.client
 	connection := worker.connection
 	process := worker.process
+	reason := worker.closedReason
 	contexts := make([]string, 0, len(worker.chats)+len(worker.tabs))
 	seen := make(map[string]struct{}, len(worker.chats)+len(worker.tabs))
 	for _, tab := range worker.chats {
@@ -1324,25 +1327,13 @@ func (worker *Worker) shutdown(graceful bool) error {
 	}
 	worker.mu.Unlock()
 	if host != nil {
-		if client != nil && connection != nil && host.alive() {
+		if reason == nil && client != nil && connection != nil && host.alive() {
 			limit := 3 * time.Second
 			if graceful {
-				limit = 6 * time.Second
+				limit = gracefulLeaveTimeout
 			}
 			closeCtx, cancel := context.WithTimeout(context.Background(), limit)
-			if len(contexts) > 0 {
-				navCtx, cancelNav := context.WithTimeout(closeCtx, 2*time.Second)
-				navTasks := make([]func() error, len(contexts))
-				for i, contextID := range contexts {
-					navTasks[i] = func() error {
-						_, err := client.command(navCtx, "browsingContext.navigate", map[string]any{"context": contextID, "url": "about:blank", "wait": "complete"})
-						return err
-					}
-				}
-				_ = parallel(navTasks...)
-				cancelNav()
-				_ = waitContext(closeCtx, pageUnloadDelay)
-			}
+			client.leavePages(closeCtx, contexts)
 			if graceful {
 				saveCtx, cancelSave := context.WithTimeout(context.Background(), gracefulBrowserExitTimeout)
 				if err := worker.saveContainerPersistedState(saveCtx); err != nil {
@@ -1355,27 +1346,26 @@ func (worker *Worker) shutdown(graceful bool) error {
 		return worker.releaseSharedHost(graceful, contexts)
 	}
 	worker.stopFrameTimers()
+	if reason != nil {
+		client.abandon(reason)
+	}
 	worker.stopChromeStreamBridge()
+	if errors.Is(reason, errWindowClosed) {
+		timer := time.NewTimer(windowCloseWait)
+		select {
+		case <-process.done:
+		case <-timer.C:
+		}
+		timer.Stop()
+	}
 	exitedCleanly := false
-	if client != nil && connection != nil {
+	if reason == nil && client != nil && connection != nil {
 		limit := 3 * time.Second
 		if graceful {
-			limit = 6 * time.Second
+			limit = gracefulLeaveTimeout
 		}
 		closeCtx, cancel := context.WithTimeout(context.Background(), limit)
-		if len(contexts) > 0 {
-			navCtx, cancelNav := context.WithTimeout(closeCtx, 2*time.Second)
-			navTasks := make([]func() error, len(contexts))
-			for i, contextID := range contexts {
-				navTasks[i] = func() error {
-					_, err := client.command(navCtx, "browsingContext.navigate", map[string]any{"context": contextID, "url": "about:blank", "wait": "complete"})
-					return err
-				}
-			}
-			_ = parallel(navTasks...)
-			cancelNav()
-			_ = waitContext(closeCtx, pageUnloadDelay)
-		}
+		client.leavePages(closeCtx, contexts)
 		if graceful {
 			// 独立计时等待 browser.close 与进程树退出，避免导航空白页或并行负载挤压 SQLite 落盘窗口
 			graceCtx, cancelGrace := context.WithTimeout(context.Background(), gracefulBrowserExitTimeout)
@@ -1404,6 +1394,24 @@ func (worker *Worker) shutdown(graceful bool) error {
 		closeErr = errors.Join(closeErr, releaseAccountCache(worker.cacheLock))
 	}
 	return closeErr
+}
+
+// leavePages 把各标签页导航到空白页并等页面的卸载请求发出
+func (client *bidiClient) leavePages(ctx context.Context, contexts []string) {
+	if len(contexts) == 0 {
+		return
+	}
+	navCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	tasks := make([]func() error, len(contexts))
+	for i, contextID := range contexts {
+		tasks[i] = func() error {
+			_, err := client.command(navCtx, "browsingContext.navigate", map[string]any{"context": contextID, "url": "about:blank", "wait": "complete"})
+			return err
+		}
+	}
+	_ = parallel(tasks...)
+	_ = waitContext(ctx, pageUnloadDelay)
 }
 
 func parallel(functions ...func() error) error {
@@ -1679,16 +1687,10 @@ func (worker *Worker) installCookiesChrome(ctx context.Context, cookies []storag
 }
 
 // applyCookies 按顺序写入 Cookie 并记录与写入对应站点的 Firefox 交互权限，供启动恢复与运行期 SetCookies 共用
-func (worker *Worker) applyCookies(ctx context.Context, client *bidiClient, useChrome bool, cookies []storageCookie, focusBrowser bool) error {
+func (worker *Worker) applyCookies(ctx context.Context, cookies []storageCookie, focusBrowser bool) error {
 	origins := cookieInteractionOrigins(cookies)
 	worker.recordInteractionOrigins(origins)
-	if useChrome {
-		return worker.installCookiesChrome(ctx, cookies, origins, focusBrowser)
-	}
-	if err := client.installCookiesForContext(ctx, cookies, worker.userContext); err != nil {
-		return err
-	}
-	return worker.grantInteractionPermissions(ctx, origins)
+	return worker.installCookiesChrome(ctx, cookies, origins, focusBrowser)
 }
 
 func (worker *Worker) restoreCookies(ctx context.Context, cookies []storageCookie) error {
@@ -1696,7 +1698,7 @@ func (worker *Worker) restoreCookies(ctx context.Context, cookies []storageCooki
 	for index, cookie := range cookies {
 		worker.cookieOrder[cookie.key()] = index
 	}
-	return worker.applyCookies(ctx, worker.client, chromeSystemAccess(worker.options), cookies, true)
+	return worker.applyCookies(ctx, cookies, true)
 }
 
 // openSharedAccountContext 在共享宿主中为当前账户打开独立顶层窗口；首个账户复用启动自带窗口并关闭空白页
@@ -1712,7 +1714,7 @@ func (worker *Worker) openSharedAccountContext(ctx context.Context) (string, err
 		if createdID == "" {
 			return "", errors.New("浏览器打开新窗口失败")
 		}
-		worker.client.setContextBehavior(createdID, worker.rhythm, worker.profile.Pointer)
+		worker.trackTab(createdID)
 		worker.setSelected(createdID)
 		if err := worker.bindOwnChromeContext(ctx, createdID); err != nil {
 			return "", errors.Join(err, worker.closeTab(createdID))
@@ -1785,10 +1787,13 @@ func (worker *Worker) bootstrap(ctx context.Context, options Options, storage st
 		if contextID == "" {
 			return errors.New("Camoufox BiDi 初始 tab 无效")
 		}
-		client.setContextBehavior(contextID, worker.rhythm, worker.profile.Pointer)
+		worker.trackTab(contextID)
 		worker.setSelected(contextID)
 	}
 	worker.contextID = contextID
+	if err := worker.prepareHeadedWindow(ctx); err != nil {
+		return err
+	}
 	if err := parallel(
 		func() error { return client.installLocalStorage(ctx, contextID, storage.Origins) },
 		func() error { return worker.restoreCookies(ctx, storage.Cookies) },
@@ -1807,7 +1812,7 @@ func (worker *Worker) bootstrap(ctx context.Context, options Options, storage st
 	return nil
 }
 
-// syncReadyPages 按当前未重置的界面对话标签页数更新 readyPages，调用方持有 mu
+// syncReadyPages 按可接收请求的界面对话标签页数更新 readyPages：正在新开对话的不算，后台空闲准备随时可被请求打断，照算；调用方持有 mu
 func (worker *Worker) syncReadyPages() {
 	if worker.closed {
 		worker.readyPages.Store(0)
@@ -1815,11 +1820,16 @@ func (worker *Worker) syncReadyPages() {
 	}
 	ready := 0
 	for _, tab := range worker.chats {
-		if !tab.resetting {
+		if !tab.resetting || tab.idlePrepCancel != nil {
 			ready++
 		}
 	}
 	worker.readyPages.Store(int32(ready))
+}
+
+// OpeningPage 无锁判断是否正在后台新开界面对话标签页
+func (worker *Worker) OpeningPage() bool {
+	return worker.chatOpening.Load()
 }
 
 // ReadyPages 返回当前可立即接收请求的界面对话标签页数
@@ -1863,10 +1873,9 @@ func (worker *Worker) openPage(ctx context.Context, options Options, contextID s
 	defer client.closeChannel(serviceChannel)
 	client.startLoad(contextID)
 	defer client.endLoad(contextID)
-	useChromeBridge := chromeSystemAccess(options)
-	var catalogCollector, preloadScript, networkSubscription string
+	var preloadScript string
 	var bridgeLoadActive, released bool
-	// release 移除载入期间登记的主窗口桥监听（或 BiDi 响应收集器与 network 事件订阅）以及 preload，原请求超时或取消后仍以独立期限执行
+	// release 移除载入期间登记的主窗口桥监听与 preload，原请求超时或取消后仍以独立期限执行
 	release := func() error {
 		releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), pageReleaseTimeout)
 		defer cancel()
@@ -1877,26 +1886,12 @@ func (worker *Worker) openPage(ctx context.Context, options Options, contextID s
 				return err
 			})
 		}
-		if catalogCollector != "" {
-			removals = append(removals, func() error {
-				if _, err := client.command(releaseCtx, "network.removeDataCollector", map[string]any{"collector": catalogCollector}); err != nil {
-					return fmt.Errorf("移除页面目录响应收集: %w", err)
-				}
-				return nil
-			})
-		}
 		if preloadScript != "" {
 			removals = append(removals, func() error {
 				if _, err := client.command(releaseCtx, "script.removePreloadScript", map[string]any{"script": preloadScript}); err != nil {
 					return fmt.Errorf("移除官网 WAA service preload: %w", err)
 				}
 				return nil
-			})
-		}
-		if networkSubscription != "" {
-			removals = append(removals, func() error {
-				_, err := client.command(releaseCtx, "session.unsubscribe", map[string]any{"subscriptions": []string{networkSubscription}})
-				return err
 			})
 		}
 		released = true
@@ -1924,17 +1919,6 @@ func (worker *Worker) openPage(ctx context.Context, options Options, contextID s
 			}); err != nil {
 				return err
 			}
-			if useChromeBridge {
-				return nil
-			}
-			subscription, err := client.command(ctx, "session.subscribe", map[string]any{
-				"events":   []string{"network.beforeRequestSent", "network.responseCompleted", "network.fetchError"},
-				"contexts": []string{contextID},
-			})
-			if err != nil {
-				return err
-			}
-			networkSubscription, _ = subscription["subscription"].(string)
 			return nil
 		},
 		func() error {
@@ -1951,9 +1935,7 @@ func (worker *Worker) openPage(ctx context.Context, options Options, contextID s
 			preloadScript, _ = preload["script"].(string)
 			return nil
 		},
-	}
-	if useChromeBridge {
-		setupTasks = append(setupTasks, func() error {
+		func() error {
 			if err := worker.ensureChromeStreamBridge(ctx); err != nil {
 				return err
 			}
@@ -1962,20 +1944,7 @@ func (worker *Worker) openPage(ctx context.Context, options Options, contextID s
 			}
 			bridgeLoadActive = true
 			return nil
-		})
-	} else {
-		setupTasks = append(setupTasks, func() error {
-			collector, err := client.command(ctx, "network.addDataCollector", map[string]any{
-				"dataTypes":          []string{"response"},
-				"maxEncodedDataSize": collectedBodyLimit,
-				"contexts":           []string{contextID},
-			})
-			if err != nil {
-				return fmt.Errorf("安装页面目录响应收集: %w", err)
-			}
-			catalogCollector, _ = collector["collector"].(string)
-			return nil
-		})
+		},
 	}
 	if err := parallel(setupTasks...); err != nil {
 		return loadedPage{}, err
@@ -2040,7 +2009,7 @@ func (worker *Worker) openPage(ctx context.Context, options Options, contextID s
 	if err := client.waitFor(ctx, contextID, loggingContextReadyExpression, 30*time.Second); err != nil {
 		return loadedPage{}, fmt.Errorf("等待官网 GetLoggingContext 响应: %w", err)
 	}
-	catalog, err := client.pageCatalog(ctx, contextID, catalogCollector, 30*time.Second)
+	catalog, err := client.pageCatalog(ctx, contextID, 30*time.Second)
 	if releaseNav != nil {
 		releaseNav()
 		releaseNav = nil
@@ -2073,7 +2042,7 @@ func (worker *Worker) openPage(ctx context.Context, options Options, contextID s
 	client.mu.Lock()
 	observed := client.loads[contextID].headers
 	client.mu.Unlock()
-	driveToken, driveTokenAt, driveDenied := client.pageAccessToken(ctx, contextID, catalogCollector)
+	driveToken, driveTokenAt, driveDenied := client.pageAccessToken(contextID)
 	if err := release(); err != nil {
 		return loadedPage{}, err
 	}

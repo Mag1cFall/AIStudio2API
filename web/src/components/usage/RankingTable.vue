@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { computed, ref, shallowRef, useId, watch } from 'vue'
+import { computed, ref, shallowRef, useId, useTemplateRef, watch } from 'vue'
 import { useI18n } from '@/i18n'
+import { useRevealCurrent } from '@/navScroll'
 import { usePaged } from '@/paging'
 import type { UsageDimension, UsagePair, UsageReport, UsageStats } from '@/types'
 import DisclosureChevron from '../DisclosureChevron.vue'
@@ -9,7 +10,7 @@ import UiIcon from '../UiIcon.vue'
 import UiPager from '../UiPager.vue'
 import UsageAgo from './UsageAgo.vue'
 import { useUsageFormat } from './format'
-import { readPreference, writePreference } from '@/preference'
+import { preference } from '@/preference'
 import { rateTone, successRate, upstreamRate } from './model'
 
 type Tab = UsageDimension | 'status'
@@ -46,28 +47,41 @@ const { compact, integer, duration, percent, dimensionLabel } = useUsageFormat()
 const id = useId()
 const allTabs: Tab[] = ['account', 'model', 'channel', 'protocol', 'state', 'api_key', 'status']
 const tabs = computed(() => allTabs.filter((item) => item !== 'api_key' || props.apiKeys))
-const chosen = ref<Tab>(
-  readPreference('usage.rankingTab', 'account', (value) => allTabs.includes(value as Tab)),
+const chosen = preference<Tab>('usage.rankingTab', 'account', (value) =>
+  allTabs.includes(value as Tab),
 )
 // tab 是显示的标签页，记住的 API key 标签页不可用时显示账户
 const tab = computed<Tab>({
   get: () => (tabs.value.includes(chosen.value) ? chosen.value : 'account'),
   set: (value) => (chosen.value = value),
 })
+useRevealCurrent(useTemplateRef<HTMLElement>('tabList'), tab)
 const sort = ref<{ key: SortKey; descending: boolean }>({ key: 'requests', descending: true })
 const expanded = ref(new Set<string>())
 // shown 是显示组合明细的行：展开的行与正在收起的行，收起过渡结束后移除
 const shown = ref(new Set<string>())
-watch(chosen, (value) => writePreference('usage.rankingTab', value))
 watch(tab, () => {
   expanded.value = new Set()
   shown.value = new Set()
 })
 
-const allColumns: { key: SortKey; label: () => string; numeric: boolean; help?: () => string }[] = [
+// Column 是一列：label 是一行放得下的列名，name 是它的完整说法，help 是列的说明
+interface Column {
+  key: SortKey
+  label: () => string
+  numeric: boolean
+  name?: () => string
+  help?: () => string
+}
+const allColumns: Column[] = [
   { key: 'key', label: () => t(`usage.dimension.${tab.value}`), numeric: false },
   { key: 'requests', label: () => t('usage.requests'), numeric: true },
-  { key: 'rate', label: () => t('usage.successRate'), numeric: true },
+  {
+    key: 'rate',
+    label: () => t('usage.column.rate'),
+    numeric: true,
+    name: () => t('usage.successRate'),
+  },
   {
     key: 'upstream',
     label: () => t('usage.upstreamCalls'),
@@ -88,10 +102,31 @@ const allColumns: { key: SortKey; label: () => string; numeric: boolean; help?: 
   },
   { key: 'tokens', label: () => t('usage.tokens'), numeric: true },
   { key: 'p50', label: () => `${t('usage.duration')} P50`, numeric: true },
-  { key: 'p95', label: () => `${t('usage.duration')} P95`, numeric: true },
-  { key: 'first', label: () => `${t('usage.firstEvent')} P95`, numeric: true },
-  { key: 'last', label: () => t('usage.lastRequest'), numeric: true },
+  {
+    key: 'p95',
+    label: () => t('usage.column.p95'),
+    numeric: true,
+    name: () => `${t('usage.duration')} P95`,
+  },
+  {
+    key: 'first',
+    label: () => t('usage.column.firstEvent'),
+    numeric: true,
+    name: () => `${t('usage.firstEvent')} P95`,
+  },
+  {
+    key: 'last',
+    label: () => t('usage.column.last'),
+    numeric: true,
+    name: () => t('usage.lastRequest'),
+  },
 ]
+
+// columnTip 是列名的悬停说明：列的说明，或与列名不同的完整说法
+function columnTip(column: Column): string | undefined {
+  const name = column.name?.()
+  return column.help?.() ?? (name === column.label() ? undefined : name)
+}
 
 function sortValue(row: Row, column: SortKey): number | string {
   switch (column) {
@@ -247,10 +282,19 @@ function childCells(stats: UsageStats): { key: string; text: string; tone?: stri
 </script>
 
 <template>
-  <section class="min-w-0 rounded-lg border border-line bg-panel">
+  <!-- 不在屏幕内时跳过排版，占位高度按行高估算 -->
+  <section
+    class="min-w-0 rounded-lg border border-line bg-panel [content-visibility:auto]"
+    :style="{ containIntrinsicHeight: `auto ${pagedRows.length * 43 + 119}px` }"
+  >
     <header class="flex flex-wrap items-center gap-3 border-b border-line px-4 pt-3">
       <h3 class="mr-auto pb-3 text-sm font-semibold text-gray-200">{{ t('usage.ranking') }}</h3>
-      <div role="tablist" :aria-label="t('usage.ranking')" class="flex gap-1 overflow-x-auto">
+      <div
+        ref="tabList"
+        role="tablist"
+        :aria-label="t('usage.ranking')"
+        class="flex gap-1 overflow-x-auto"
+      >
         <button
           v-for="item in tabs"
           :id="`${id}-tab-${item}`"
@@ -283,7 +327,7 @@ function childCells(stats: UsageStats): { key: string; text: string; tone?: stri
     >
       <table
         class="w-full text-left text-xs whitespace-nowrap"
-        :class="breakdown !== null ? 'min-w-[68rem]' : 'min-w-[60rem]'"
+        :class="breakdown !== null ? 'min-w-[67rem]' : 'min-w-[60rem]'"
       >
         <thead class="text-gray-500">
           <tr>
@@ -292,15 +336,15 @@ function childCells(stats: UsageStats): { key: string; text: string; tone?: stri
               :key="column.key"
               scope="col"
               class="py-2 font-normal"
-              :class="column.numeric ? 'px-2 text-right' : 'px-4'"
+              :class="column.numeric ? 'px-1.5 text-right' : 'px-4'"
               :aria-sort="
                 sort.key === column.key ? (sort.descending ? 'descending' : 'ascending') : 'none'
               "
             >
               <button
-                v-tooltip="column.help?.()"
+                v-tooltip="columnTip(column)"
                 type="button"
-                class="inline-flex items-center gap-1 hover:text-gray-200"
+                class="inline-flex items-center gap-1 text-right hover:text-gray-200"
                 :class="sort.key === column.key ? 'text-gray-200' : ''"
                 @click="toggleSort(column.key)"
               >
@@ -325,7 +369,7 @@ function childCells(stats: UsageStats): { key: string; text: string; tone?: stri
               :class="{ 'cursor-pointer': breakdown !== null }"
               @click="breakdown !== null && toggleRow(row.key)"
             >
-              <th scope="row" class="w-[30%] max-w-0 px-4 py-2 font-normal">
+              <th scope="row" class="w-[30%] max-w-0 min-w-52 px-4 py-2 font-normal">
                 <div class="flex items-center gap-1.5">
                   <button
                     v-if="breakdown !== null"
@@ -357,32 +401,36 @@ function childCells(stats: UsageStats): { key: string; text: string; tone?: stri
                   </div>
                 </div>
               </th>
-              <td class="px-2 py-2 text-right tabular-nums">
+              <td class="px-1.5 py-2 text-right tabular-nums">
                 {{ integer(row.requests) }}
                 <span class="ml-1 text-gray-500">{{ percent(row.requests / total, 0) }}</span>
               </td>
-              <td class="px-2 py-2 text-right tabular-nums" :class="rateTone(successRate(row))">
+              <td class="px-1.5 py-2 text-right tabular-nums" :class="rateTone(successRate(row))">
                 {{ percent(successRate(row)) }}
               </td>
               <template v-if="breakdown !== null">
-                <td class="px-2 py-2 text-right tabular-nums">
+                <td class="px-1.5 py-2 text-right tabular-nums">
                   {{ integer(row.upstream?.calls ?? 0) }}
                 </td>
                 <td
-                  class="px-2 py-2 text-right tabular-nums"
+                  class="px-1.5 py-2 text-right tabular-nums"
                   :class="rateTone(upstreamRate(row.upstream))"
                 >
                   {{ percent(upstreamRate(row.upstream)) }}
                 </td>
               </template>
-              <td class="px-2 py-2 text-right tabular-nums">{{ integer(row.searches) }}</td>
-              <td class="px-2 py-2 text-right tabular-nums">{{ compact(row.total_tokens) }}</td>
-              <td class="px-2 py-2 text-right tabular-nums">{{ duration(row.duration.p50_ms) }}</td>
-              <td class="px-2 py-2 text-right tabular-nums">{{ duration(row.duration.p95_ms) }}</td>
-              <td class="px-2 py-2 text-right tabular-nums">
+              <td class="px-1.5 py-2 text-right tabular-nums">{{ integer(row.searches) }}</td>
+              <td class="px-1.5 py-2 text-right tabular-nums">{{ compact(row.total_tokens) }}</td>
+              <td class="px-1.5 py-2 text-right tabular-nums">
+                {{ duration(row.duration.p50_ms) }}
+              </td>
+              <td class="px-1.5 py-2 text-right tabular-nums">
+                {{ duration(row.duration.p95_ms) }}
+              </td>
+              <td class="px-1.5 py-2 text-right tabular-nums">
                 {{ duration(row.first_event.p95_ms) }}
               </td>
-              <td class="px-2 py-2 text-right text-gray-400">
+              <td class="px-1.5 py-2 text-right text-gray-400">
                 <UsageAgo v-if="row.last_at" :at="row.last_at" /><template v-else>—</template>
               </td>
               <td class="px-2 py-2 text-right">
@@ -410,7 +458,7 @@ function childCells(stats: UsageStats): { key: string; text: string; tone?: stri
                 :key="`${row.key}/${child.key}`"
                 class="bg-canvas/60 text-gray-400"
               >
-                <th scope="row" class="w-[30%] max-w-0 p-0 font-normal">
+                <th scope="row" class="w-[30%] max-w-0 min-w-52 p-0 font-normal">
                   <UiCollapse :open="expanded.has(row.key)" @closed="hideRow(row.key)">
                     <span v-tooltip="child.label" class="block truncate py-1.5 pr-4 pl-11">{{
                       child.label
@@ -419,7 +467,7 @@ function childCells(stats: UsageStats): { key: string; text: string; tone?: stri
                 </th>
                 <td v-for="cell in childCells(child.stats)" :key="cell.key" class="p-0">
                   <UiCollapse :open="expanded.has(row.key)">
-                    <div class="px-2 py-1.5 text-right tabular-nums" :class="cell.tone">
+                    <div class="px-1.5 py-1.5 text-right tabular-nums" :class="cell.tone">
                       <UsageAgo
                         v-if="cell.key === 'last' && child.stats.last_at"
                         :at="child.stats.last_at"

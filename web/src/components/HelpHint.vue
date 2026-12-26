@@ -57,7 +57,7 @@ onBeforeUnmount(() => window.clearTimeout(timer))
         align="start"
         :side-offset="6"
         :collision-padding="12"
-        class="ui-popover z-[80] w-72 max-w-[var(--reka-popover-content-available-width)] rounded-lg border border-line bg-panel p-3 text-xs leading-5 text-gray-300 shadow-xl shadow-black/40"
+        class="ui-popover z-[80] max-h-(--reka-popover-content-available-height) w-72 max-w-[var(--reka-popover-content-available-width)] overflow-y-auto rounded-lg border border-line bg-panel p-3 text-xs leading-5 text-gray-300 shadow-xl shadow-black/40"
         @mouseenter="hover(true)"
         @mouseleave="hover(false)"
         @open-auto-focus.prevent

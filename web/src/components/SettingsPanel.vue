@@ -19,7 +19,7 @@ import { useConsole } from '@/console'
 import { desktopPlatform, keepPage, sendDesktop } from '@/desktop'
 import { channelLabelKey, useI18n, type TranslationKey } from '@/i18n'
 import type { IconName } from '@/icons'
-import { useHorizontalNavFade } from '@/navScroll'
+import { useHorizontalNavFade, useRevealCurrent } from '@/navScroll'
 import { maskedProxy } from '@/proxy'
 import type { Account, FirstEventLatency, Model, ServiceConfig, UpstreamChannel } from '@/types'
 import { useQueryParam } from '@/url'
@@ -345,6 +345,7 @@ const formEl = ref<HTMLFormElement>()
 const contentEl = ref<HTMLElement>()
 const sectionNav = useTemplateRef<HTMLElement>('sectionNav')
 const navFadeRight = useHorizontalNavFade(sectionNav)
+useRevealCurrent(sectionNav, section)
 // contentFits 表示内容列不加底部留白时放得下滚动区域，放得下时不留底部留白
 const contentFits = ref(true)
 
@@ -861,7 +862,7 @@ async function saveConfig(): Promise<void> {
               v-for="item in sections"
               :key="item.id"
               type="button"
-              class="flex shrink-0 items-center gap-2 rounded-md px-3 py-2 text-left text-sm whitespace-nowrap transition-colors @3xl:whitespace-normal"
+              class="relative flex shrink-0 items-center gap-2 rounded-md px-3 py-2 text-left text-sm whitespace-nowrap transition-colors @3xl:whitespace-normal"
               :class="
                 section === item.id
                   ? 'bg-raised text-white'

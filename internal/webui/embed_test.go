@@ -6,6 +6,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"regexp"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -118,5 +120,29 @@ func TestHandlerZstdFallbackAndETag(t *testing.T) {
 	handler.ServeHTTP(recIdx304, reqIdx304)
 	if recIdx304.Code != http.StatusNotModified || recIdx304.Body.Len() != 0 {
 		t.Fatalf("spa index 304 status=%d len=%d", recIdx304.Code, recIdx304.Body.Len())
+	}
+}
+
+// TestHandlerBaseHref 验证任意页面路径返回的 <base> 都指向管理端根目录，经反向代理放在子目录下时指向该子目录
+func TestHandlerBaseHref(t *testing.T) {
+	handler := newHandler(fstest.MapFS{"dist/index.html": {Data: []byte(`<!doctype html><base href="/" /><script src="./assets/app.js"></script>`)}})
+	href := regexp.MustCompile(`<base href="([^"]*)" />`)
+	for _, page := range []string{"/", "/index.html", "/login", "/prompts/new_chat", "/prompts/a%2Fb", "/library/images"} {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, page, nil))
+		match := href.FindStringSubmatch(rec.Body.String())
+		if rec.Code != http.StatusOK || match == nil {
+			t.Fatalf("%s status=%d body=%q", page, rec.Code, rec.Body)
+		}
+		for _, prefix := range []string{"", "/ais", "/a/b"} {
+			document, err := url.Parse("https://example.com" + prefix + page + "?tab=usage")
+			if err != nil {
+				t.Fatal(err)
+			}
+			root, err := document.Parse(match[1])
+			if err != nil || root.String() != "https://example.com"+prefix+"/" {
+				t.Errorf("%s%s 的根目录为 %v, %v", prefix, page, root, err)
+			}
+		}
 	}
 }

@@ -1,7 +1,7 @@
-import { reactive, watch } from 'vue'
+import { shallowReactive } from 'vue'
 import { driveNames } from './drive'
 import { attachmentURL, loadAttachmentBlob } from './media-store'
-import type { Part } from './types'
+import type { Part, Turn } from './types'
 
 export {
   attachmentURL,
@@ -10,6 +10,8 @@ export {
   hasSameAttachmentBlob,
   loadAttachmentBlob,
   localAttachment,
+  markDeletedMedia,
+  MissingMedia,
   revokeAttachmentURL,
   revokeTurnURLs,
   uploadAttachment,
@@ -24,6 +26,11 @@ export function attachmentKind(part: Part): MediaKind | '' {
   if (mime.startsWith('text/')) return 'text'
   if (mime === 'application/pdf') return 'pdf'
   return ''
+}
+
+// isImage 表示片段是图片，包括已删除的生成图片
+export function isImage(part: Part | undefined): boolean {
+  return (part?.inlineData?.mimeType ?? part?.deletedMedia)?.startsWith('image/') === true
 }
 
 // attachmentName 返回附件显示的文件名：记录的文件名、Drive 文件名、链接或 MIME 类型
@@ -41,42 +48,69 @@ export async function attachmentText(part: Part): Promise<string> {
   return (await loadAttachmentBlob(part)).text()
 }
 
-export function downloadAttachment(part: Part): void {
+// mediaExtensions 是扩展名与 MIME 子类型不同的媒体
+const mediaExtensions: Record<string, string> = {
+  'audio/mpeg': 'mp3',
+  'audio/x-wav': 'wav',
+  'image/jpeg': 'jpg',
+  'image/svg+xml': 'svg',
+}
+
+// generatedName 返回模型生成的媒体的文件名，与官网一样为 Generated Image 加生成时间
+export function generatedName(mimeType: string, created: number): string {
+  const [kind, subtype] = mimeType.split(';')[0]!.split('/') as [string, string]
+  const extension = mediaExtensions[`${kind}/${subtype}`] ?? subtype
+  const date = new Date(created)
+  const day = date.toLocaleDateString('en-US', { month: 'long', day: '2-digit', year: 'numeric' })
+  const time = date.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' })
+  return `Generated ${kind[0]!.toUpperCase()}${kind.slice(1)} ${day} - ${time.replace(/\s/, '')}.${extension}`
+}
+
+export interface ViewerItem {
+  part: Part
+  name: string
+}
+
+// conversationMedia 列出对话中与 part 同类的媒体及其文件名，用于大图查看时左右翻看
+export function conversationMedia(turns: readonly Turn[], part: Part): ViewerItem[] {
+  const kind = attachmentKind(part)
+  const items: ViewerItem[] = []
+  for (const turn of turns) {
+    for (const item of turn.parts) {
+      if (item.thought || attachmentKind(item) !== kind) continue
+      const name =
+        turn.role === 'user'
+          ? attachmentName(item)
+          : generatedName(item.inlineData!.mimeType, turn.created)
+      items.push({ part: item, name })
+    }
+  }
+  return items
+}
+
+export function downloadAttachment({ part, name }: ViewerItem): void {
   const link = document.createElement('a')
   link.href = attachmentURL(part)
-  link.download = attachmentName(part)
+  link.download = name
   link.click()
 }
 
-export interface AttachmentPreview {
-  open: boolean
-  part?: Part
-  kind: MediaKind
-  src: string
-  text: string
-}
+// viewer 是大图查看对话框的状态，items 为可左右翻看的附件，text 为文本附件的内容
+export const viewer = shallowReactive({
+  open: false,
+  items: [] as ViewerItem[],
+  index: 0,
+  text: '',
+})
 
-export function useAttachmentPreview() {
-  const preview = reactive<AttachmentPreview>({ open: false, kind: 'image', src: '', text: '' })
-  async function show(part: Part): Promise<void> {
-    const kind = attachmentKind(part)
-    if (kind === '') return
-    release()
-    preview.text = kind === 'text' ? await attachmentText(part) : ''
-    preview.src = kind === 'text' ? '' : attachmentURL(part)
-    Object.assign(preview, { part, kind, open: true })
+// viewAttachment 打开大图查看并显示 items 中的 part
+export async function viewAttachment(items: ViewerItem[], part: Part): Promise<void> {
+  const kind = attachmentKind(part)
+  if (kind === '') return
+  if (kind === 'text') {
+    viewer.text = await attachmentText(part)
+    items = items.filter((item) => item.part === part)
   }
-  function release(): void {
-    preview.src = ''
-  }
-  watch(
-    () => preview.open,
-    (open) => {
-      if (open) return
-      release()
-      delete preview.part
-      preview.text = ''
-    },
-  )
-  return { preview, show, release }
+  const index = items.findIndex((item) => item.part === part)
+  Object.assign(viewer, { items, index, open: true })
 }

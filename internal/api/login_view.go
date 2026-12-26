@@ -9,8 +9,8 @@ import (
 	"github.com/gorilla/websocket"
 )
 
-// loginViewUpgrader 使用默认同源校验升级管理页登录窗口的 WebSocket 连接
-var loginViewUpgrader = websocket.Upgrader{}
+// loginViewUpgrader 升级管理页登录窗口的 WebSocket 连接，来源由 sameOriginMiddleware 核对
+var loginViewUpgrader = websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
 
 // loginViews 按窗口 ID 共享 LiveView，使登录任务与前端 WebSocket 连接绑定到同一画面
 // mu 保护 items 以及各条目的 users 引用计数

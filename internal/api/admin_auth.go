@@ -380,7 +380,7 @@ func (auth *adminAuth) logout(w http.ResponseWriter, r *http.Request) {
 
 func (auth *adminAuth) setCookie(w http.ResponseWriter, r *http.Request, token string, age int) {
 	http.SetCookie(w, &http.Cookie{
-		Name: adminCookieName, Value: token, Path: "/api", MaxAge: age,
+		Name: adminCookieName, Value: token, Path: forwardedPrefix(r) + "/api", MaxAge: age,
 		HttpOnly: true, SameSite: http.SameSiteStrictMode,
 		Secure: r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https"),
 	})

@@ -6,7 +6,6 @@ import (
 	"cmp"
 	"compress/gzip"
 	"encoding/json"
-	"io"
 	"io/fs"
 	"slices"
 	"strconv"
@@ -69,25 +68,30 @@ var (
 	catalogs  = map[string]*catalog{}
 )
 
-// MessagesGzip 返回 locale 翻译表的原始 gzip 压缩字节，用于直接响应支持 gzip 的请求
-func MessagesGzip(locale string) ([]byte, bool) {
-	data, err := fs.ReadFile(messagesFS(), "messages/"+locale+".json.gz")
+// Messages 返回 locale 的翻译表原文，键为格式串，值为带编号占位符的译文
+func Messages(locale string) ([]byte, bool) {
+	data, err := fs.ReadFile(messagesFS(), "messages/"+locale+".json")
 	return data, err == nil
 }
 
-// Messages 返回 locale 的翻译表原文，键为格式串，值为带编号占位符的译文
-func Messages(locale string) ([]byte, bool) {
-	data, ok := MessagesGzip(locale)
+// messagesGzip 是各语言翻译表的 gzip 内容，首次使用时压缩
+var messagesGzip sync.Map
+
+// MessagesGzip 返回 locale 翻译表的 gzip 内容
+func MessagesGzip(locale string) ([]byte, bool) {
+	if packed, ok := messagesGzip.Load(locale); ok {
+		return packed.([]byte), true
+	}
+	raw, ok := Messages(locale)
 	if !ok {
 		return nil, false
 	}
-	reader, err := gzip.NewReader(bytes.NewReader(data))
-	if err != nil {
-		return nil, false
-	}
-	defer reader.Close()
-	raw, err := io.ReadAll(reader)
-	return raw, err == nil
+	var buffer bytes.Buffer
+	writer, _ := gzip.NewWriterLevel(&buffer, gzip.BestCompression)
+	_, _ = writer.Write(raw)
+	_ = writer.Close()
+	messagesGzip.Store(locale, buffer.Bytes())
+	return buffer.Bytes(), true
 }
 
 // Translate 返回 text 在 locale 下的译文，简体中文、不含汉字或没有匹配的文案原样返回

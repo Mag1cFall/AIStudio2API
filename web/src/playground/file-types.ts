@@ -88,13 +88,20 @@ const textExtensions = new Set(
   ),
 )
 
+// acceptOf 返回一类文件的 accept 值：类型通配与 extensionMIME 中的扩展名
+function acceptOf(prefix: string): string {
+  return [
+    `${prefix}*`,
+    ...Object.entries(extensionMIME)
+      .filter(([, mime]) => mime.startsWith(prefix))
+      .map(([ext]) => `.${ext}`),
+  ].join(',')
+}
+
 // imageAccept 供图片选择框使用的 accept 值，包含 image/* 与 extensionMIME 中的图片扩展名
-export const imageAccept = [
-  'image/*',
-  ...Object.entries(extensionMIME)
-    .filter(([, mime]) => mime.startsWith('image/'))
-    .map(([ext]) => `.${ext}`),
-].join(',')
+export const imageAccept = acceptOf('image/')
+// audioAccept 供音频选择框使用的 accept 值，包含 audio/* 与 extensionMIME 中的音频扩展名
+export const audioAccept = acceptOf('audio/')
 
 // fileMIME 取浏览器给出的类型，浏览器给出非 image/* 但扩展名表为 image/* 时优先扩展名表，没有类型时按扩展名表或文本扩展名判断
 export function fileMIME(file: File): string {

@@ -1,4 +1,5 @@
 import { computed, reactive } from 'vue'
+import { serviceFetch } from '@/base'
 import { jsonBody } from '@/api'
 import { useConsole } from '@/console'
 import { useI18n, type TranslationKey } from '@/i18n'
@@ -6,7 +7,9 @@ import { keepPage } from '@/desktop'
 import type { Model, VoiceDetail } from '@/types'
 import { apiKey, errorMessage, failureText } from '../request'
 import { newTurnID } from '../session'
-import { audioBlob, generateContent } from './api'
+import { base64Bytes, pcmToWav } from '../bytes'
+import { eventValues } from '../protocols'
+import { createPcmPlayer, pcmFormat } from './pcm-player'
 import { modelMatches } from '../catalog'
 import { pageKindOf } from './kinds'
 import type { SpeechTemplate } from './speech-templates'
@@ -42,6 +45,25 @@ export interface SpeechSettings {
   protocol: SpeechProtocol
   temperature: number | null
   conversational: boolean
+}
+
+// SpeechStream 是边生成边播放的状态：played 与 buffered 是已播放与已收到的秒数，progress 是进度条的比例，file 是生成结束后的完整文件
+export interface SpeechStream {
+  playing: boolean
+  played: number
+  buffered: number
+  progress: number
+  file: string
+}
+
+// SpeechEvent 是语音流的一个事件：Gemini 的候选内容，或 OpenAI Speech 的 speech.audio.delta
+interface SpeechEvent extends Record<string, unknown> {
+  audio?: string
+  candidates?: {
+    content?: { parts?: { inlineData?: { data: string; mimeType: string } }[] }
+    finishReason?: string
+  }[]
+  promptFeedback?: { blockReason?: string }
 }
 
 // StylePreset 是风格下拉的一项预设：label 与 description 是界面上的名称与说明，value 是写入请求的官网原文
@@ -192,6 +214,7 @@ const state = reactive({
   context: '',
   running: false,
   audio: '',
+  stream: undefined as SpeechStream | undefined,
   error: '',
   previewing: '',
   previewLoading: '',
@@ -199,9 +222,15 @@ const state = reactive({
 let controller: AbortController | undefined
 let previewController: AbortController | undefined
 let previewAudio: HTMLAudioElement | undefined
+const player = createPcmPlayer()
+// chunks 是正在播放的语音已收到的 PCM，chunkBytes 是它们的总字节数，audioType 是 MIME
+let chunks: Uint8Array<ArrayBuffer>[] = []
+let chunkBytes = 0
+let audioType = ''
+let streamTimer: number | undefined
 
 // 关闭桌面窗口时，生成中与只存在于页面的音频保留页面
-keepPage(() => state.running || state.audio.startsWith('blob:'))
+keepPage(() => state.running || state.stream !== undefined || state.audio.startsWith('blob:'))
 
 const currentModel = computed(() => models().find((model) => model.id === state.settings.model))
 const voices = computed(() => currentModel.value?.voice_details ?? [])
@@ -285,8 +314,80 @@ function stopPreview(): void {
 }
 
 function clearAudio(): void {
+  endStream()
   if (state.audio) URL.revokeObjectURL(state.audio)
   state.audio = ''
+}
+
+// startStream 开始边收边播，与官网一致从点击运行起显示播放栏
+function startStream(): void {
+  chunks = []
+  chunkBytes = 0
+  audioType = ''
+  state.stream = { playing: true, played: 0, buffered: 0, progress: 0, file: '' }
+  void player.resume()
+  streamTimer = window.setInterval(updateStream, 33)
+}
+
+// endStream 停止边收边播，有完整文件时换成它
+function endStream(): void {
+  window.clearInterval(streamTimer)
+  player.interrupt()
+  state.audio = state.stream?.file || state.audio
+  state.stream = undefined
+}
+
+// expected 是进度条的总秒数：生成中按官网估算为已收到的 1.25 倍且至少多 3 秒
+function expected(buffered: number): number {
+  return state.running ? Math.max(buffered + 3, buffered * 1.25) : buffered
+}
+
+// updateStream 更新播放进度，进度条按官网平滑前进；全部播完后换成完整文件
+function updateStream(): void {
+  const stream = state.stream!
+  stream.played = Math.max(0, stream.buffered - player.remaining())
+  if (stream.file && stream.playing && player.remaining() === 0) {
+    endStream()
+    return
+  }
+  const progress = stream.buffered > 0 ? stream.played / expected(stream.buffered) : 0
+  if (progress > stream.progress) stream.progress += (progress - stream.progress) * 0.35
+}
+
+function receive(data: string, mimeType: string): void {
+  const chunk = base64Bytes(data)
+  chunks.push(chunk)
+  chunkBytes += chunk.length
+  audioType = mimeType
+  const { rate, channels } = pcmFormat(mimeType)
+  state.stream!.buffered = chunkBytes / 2 / channels / rate
+  player.enqueue(chunk, mimeType)
+}
+
+function audioFile(list: readonly Uint8Array<ArrayBuffer>[], mimeType: string): Blob {
+  const { rate, channels } = pcmFormat(mimeType)
+  return pcmToWav(list, rate, channels)
+}
+
+// togglePlay 暂停或继续边收边播
+function togglePlay(): void {
+  const stream = state.stream!
+  stream.playing = !stream.playing
+  void (stream.playing ? player.resume() : player.suspend())
+}
+
+// seek 跳到进度条的 progress 处，最远到已收到的末尾
+function seek(progress: number): void {
+  const stream = state.stream!
+  const { rate, channels } = pcmFormat(audioType)
+  const seconds = Math.min(stream.buffered, progress * expected(stream.buffered))
+  stream.progress = seconds / expected(stream.buffered)
+  player.interrupt()
+  let skip = Math.floor(seconds * rate) * channels * 2
+  for (const chunk of chunks) {
+    if (skip < chunk.length) player.enqueue(chunk.subarray(skip), audioType)
+    skip = Math.max(0, skip - chunk.length)
+  }
 }
 
 function clear(): void {
@@ -464,32 +565,53 @@ function openAISpeechBody(
   }
 }
 
-async function openAISpeech(body: unknown, signal: AbortSignal): Promise<Blob> {
+// speechRequest 返回所选协议的流式语音请求
+function speechRequest(
+  model: Model,
+  blocks: readonly SpeechBlock[],
+): [path: string, body: unknown] {
+  return state.settings.protocol === 'openai-speech'
+    ? [
+        '/v1/audio/speech',
+        { ...openAISpeechBody(model.id, blocks), response_format: 'pcm', stream_format: 'sse' },
+      ]
+    : [
+        `/v1beta/models/${encodeURIComponent(model.id)}:streamGenerateContent?alt=sse`,
+        requestBody(model, blocks),
+      ]
+}
+
+// synthesize 生成语音，每收到一段 PCM 调用一次 onAudio，没有收到语音时抛出原因
+async function synthesize(
+  model: Model,
+  blocks: readonly SpeechBlock[],
+  signal: AbortSignal,
+  onAudio: (data: string, mimeType: string) => void,
+): Promise<void> {
+  const [path, body] = speechRequest(model, blocks)
   const headers = new Headers({ 'Content-Type': 'application/json' })
   const key = apiKey()
   if (key !== '') headers.set('Authorization', `Bearer ${key}`)
-  const response = await fetch('/v1/audio/speech', {
+  const response = await serviceFetch(path, {
     method: 'POST',
     headers,
     body: jsonBody(body),
     signal,
   })
   if (!response.ok) throw new Error(await errorMessage(response))
-  return response.blob()
-}
-
-async function synthesize(
-  model: Model,
-  blocks: readonly SpeechBlock[],
-  signal: AbortSignal,
-): Promise<Blob> {
-  if (state.settings.protocol === 'openai-speech')
-    return openAISpeech(openAISpeechBody(model.id, blocks), signal)
-  const response = await generateContent(model.id, requestBody(model, blocks), signal)
-  const blob = audioBlob(response.candidates?.[0]?.content?.parts ?? [])
-  if (blob) return blob
-  const reason = response.candidates?.[0]?.finishReason ?? response.promptFeedback?.blockReason
-  throw new Error(reason ? t('pg.noAudioReason').replace('{reason}', reason) : t('pg.noAudio'))
+  let received = false
+  let reason: string | undefined
+  for await (const event of eventValues(response) as AsyncGenerator<SpeechEvent>) {
+    const candidate = event.candidates?.[0]
+    const audio = event.audio
+      ? [{ data: event.audio, mimeType: 'audio/l16;rate=24000' }]
+      : (candidate?.content?.parts ?? []).flatMap((part) => part.inlineData ?? [])
+    for (const { data, mimeType } of audio) onAudio(data, mimeType)
+    received ||= audio.length > 0
+    reason = candidate?.finishReason ?? event.promptFeedback?.blockReason ?? reason
+  }
+  if (!received)
+    throw new Error(reason ? t('pg.noAudioReason').replace('{reason}', reason) : t('pg.noAudio'))
 }
 
 async function run(): Promise<void> {
@@ -501,18 +623,33 @@ async function run(): Promise<void> {
   state.running = true
   controller = new AbortController()
   const signal = controller.signal
+  startStream()
+  const stream = state.stream
   try {
-    state.audio = URL.createObjectURL(await synthesize(model, state.blocks, signal))
+    await synthesize(model, state.blocks, signal, receive)
   } catch (error) {
-    if (!signal.aborted) state.error = failureText(error, t('pg.speechUnreachable'))
+    if (!signal.aborted) {
+      if (chunks.length === 0) clearAudio()
+      state.error = failureText(error, t('pg.speechUnreachable'))
+    }
   } finally {
     state.running = false
     controller = undefined
   }
+  // 中途停止或出错时保留已生成的部分，已经离开或重新开始时不处理
+  if (stream === undefined || state.stream !== stream) return
+  if (chunks.length > 0) stream.file = URL.createObjectURL(audioFile(chunks, audioType))
+  if (signal.aborted) endStream()
 }
 
 function stop(): void {
   controller?.abort()
+}
+
+// leave 在离开语音页时停止试听并暂停边收边播，生成继续进行
+function leave(): void {
+  stopPreview()
+  if (state.stream?.playing) togglePlay()
 }
 
 async function preview(block: SpeechBlock): Promise<void> {
@@ -528,13 +665,18 @@ async function preview(block: SpeechBlock): Promise<void> {
   previewController = new AbortController()
   const signal = previewController.signal
   try {
-    const blob = await synthesize(model, [block], signal)
+    const audio: Uint8Array<ArrayBuffer>[] = []
+    let type = ''
+    await synthesize(model, [block], signal, (data, mimeType) => {
+      audio.push(base64Bytes(data))
+      type = mimeType
+    })
     if (state.previewing !== block.id) return
     previewAudio ??= new Audio()
     previewAudio.onended = () => (state.previewing = '')
     previewAudio.onerror = () => (state.previewing = '')
     if (previewAudio.src) URL.revokeObjectURL(previewAudio.src)
-    previewAudio.src = URL.createObjectURL(blob)
+    previewAudio.src = URL.createObjectURL(audioFile(audio, type))
     state.previewLoading = ''
     await previewAudio.play()
   } catch (error) {
@@ -584,7 +726,9 @@ export function useSpeech() {
     codePrompt,
     run,
     stop,
+    togglePlay,
+    seek,
     preview,
-    stopPreview,
+    leave,
   }
 }

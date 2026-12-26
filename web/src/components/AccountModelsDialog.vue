@@ -16,6 +16,7 @@ import {
   capabilityNames,
   categoryLabels,
   categoryOrder,
+  imageCategory,
   modelBadges,
   modelFamily,
   outputLimit,
@@ -85,6 +86,7 @@ const entries = computed<AccountModel[]>(() => {
 function familyName(family: ModelGroupKey): string {
   if (family === 'build') return t('channel.assistant')
   if (family === undefined) return t('accounts.modelsOther')
+  if (family === imageCategory) return 'Nano Banana'
   return t(categoryLabels[family]!)
 }
 
@@ -92,7 +94,12 @@ const groups = computed(() => {
   const needle = query.value.trim().toLowerCase()
   const families = new Map<ModelGroupKey, AccountModel[]>()
   for (const entry of entries.value) {
-    const text = [entry.id, entry.model?.name ?? '', familyName(entry.family)].join('\n')
+    const text = [
+      entry.id,
+      entry.model?.name ?? '',
+      familyName(entry.family),
+      ...(entry.family === imageCategory ? ['image', t('pg.categoryImages')] : []),
+    ].join('\n')
     if (!text.toLowerCase().includes(needle)) continue
     const items = families.get(entry.family)
     if (items) items.push(entry)

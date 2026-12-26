@@ -253,24 +253,20 @@ func (reporter *streamzReporter) flushLocked(ctx context.Context) {
 
 // stop 停止定时上报并等待进行中的上报结束，丢弃尚未发出的记录
 func (reporter *streamzReporter) stop() {
-	reporter.once.Do(func() {
-		reporter.mu.Lock()
-		reporter.stopping = true
-		if reporter.timer != nil {
-			reporter.timer.Stop()
-			reporter.timer = nil
-		}
-		reporter.mu.Unlock()
-		reporter.cancel()
-		reporter.inFlight.Wait()
-		reporter.flushMu.Lock()
-		reporter.closed = true
-		reporter.flushMu.Unlock()
-	})
+	reporter.finish(func() {})
 }
 
 // close 停止定时上报、等待进行中的定时回调结束并把尚未发出的记录作为最后一批发出
 func (reporter *streamzReporter) close() {
+	reporter.finish(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		reporter.flushLocked(ctx)
+	})
+}
+
+// finish 停止定时上报、等待进行中的上报结束后执行 last 并标记关闭，只生效一次
+func (reporter *streamzReporter) finish(last func()) {
 	reporter.once.Do(func() {
 		reporter.mu.Lock()
 		reporter.stopping = true
@@ -283,9 +279,7 @@ func (reporter *streamzReporter) close() {
 		reporter.inFlight.Wait()
 		reporter.flushMu.Lock()
 		defer reporter.flushMu.Unlock()
-		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-		defer cancel()
-		reporter.flushLocked(ctx)
+		last()
 		reporter.closed = true
 	})
 }

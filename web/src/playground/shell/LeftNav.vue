@@ -39,7 +39,7 @@ const entries: NavEntry[] = [
 const playgroundRoutes = new Set(['prompt', 'saved', 'image', 'speech', 'live'])
 
 function active(entry: NavEntry): boolean {
-  if (entry.tab === 'history') return route.name === 'library'
+  if (entry.tab === 'history') return route.name === 'library' || route.name === 'images'
   return entry.tab === 'playground' && playgroundRoutes.has(String(route.name))
 }
 

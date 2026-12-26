@@ -19,9 +19,11 @@ import PromptBox from './PromptBox.vue'
 import RunSettings from './RunSettings.vue'
 import ZeroState from './ZeroState.vue'
 import UiGradientSpinner from './ui/UiGradientSpinner.vue'
-import { defaultChatModel, defaultImageModel, isChatModel, modelMatches } from './catalog'
+import { defaultImageModel, isChatModel, modelMatches } from './catalog'
 import type { ZeroStarter } from './zero-configs'
-import { useCompare, usePlayground } from './session'
+import { startModel, useCompare, usePlayground } from './session'
+import { useNoticeDock } from './notice-dock'
+import { lastChatModel } from './shell/preferences'
 import { useRunSettingsPanel } from './shortcuts'
 import type { PromptData } from './types'
 import type { SavedPrompt } from '@/types'
@@ -56,6 +58,8 @@ onMounted(() => {
 })
 
 const promptBox = ref<InstanceType<typeof PromptBox>>()
+const dock = ref<HTMLElement | null>(null)
+useNoticeDock(dock)
 const { narrow, settingsOpen } = useRunSettingsPanel(
   () => {
     promptBox.value!.focus()
@@ -73,9 +77,9 @@ function useStarter(item: ZeroStarter): void {
   promptBox.value!.focus()
   void playground.applyStarter(item)
 }
-// otherModel 返回地址不带 model 的新对话页上，空白对话是否仍是目录默认模型以外的模型
+// otherModel 返回地址不带 model 的新对话页上，空白对话是否仍是新对话模型以外的模型
 function otherModel(): boolean {
-  const model = defaultChatModel(store.models.value)
+  const model = startModel()
   return (
     route.name === 'prompt' &&
     route.query.model === undefined &&
@@ -106,6 +110,7 @@ watch(
     if (model === undefined) return
     if (model.id !== id) void router.replace({ query: { ...route.query, model: model.id } })
     if (session.settings.model !== model.id) playground.selectModel(model.id)
+    if (route.name === 'prompt') lastChatModel.value = model.id
   },
   { immediate: true },
 )
@@ -161,6 +166,7 @@ function newChat(): void {
         @new-chat="newChat"
         @toggle-settings="settingsOpen = !settingsOpen"
       />
+      <div ref="dock"></div>
       <div v-if="comparing" class="chat-container">
         <template v-if="ComparePane">
           <component

@@ -97,19 +97,17 @@ func newHandler(root fs.FS) http.Handler {
 			}
 		}
 	}
-	return &spaHandler{
-		root:      root,
-		assets:    assets,
-		index:     index,
-		indexETag: StrongETag(index),
-	}
+	delete(assets, "/index.html")
+	return &spaHandler{root: root, assets: assets, index: index}
 }
 
+// baseTag 是入口页中指向管理端根目录的标签，返回时按页面路径换成相对地址
+var baseTag = []byte(`<base href="/" />`)
+
 type spaHandler struct {
-	root      fs.FS
-	assets    map[string]*embeddedAsset
-	index     []byte
-	indexETag string
+	root   fs.FS
+	assets map[string]*embeddedAsset
+	index  []byte
 }
 
 // ServeHTTP 服务静态资源并为普通页面路径返回 SPA 入口
@@ -124,30 +122,34 @@ func (handler *spaHandler) ServeHTTP(writer http.ResponseWriter, request *http.R
 		return
 	}
 
-	lookup := requestPath
-	if lookup == "/" {
-		lookup = "/index.html"
-	}
-	if asset, ok := handler.assets[lookup]; ok {
-		serveAsset(handler.root, writer, request, lookup, asset)
+	if asset, ok := handler.assets[requestPath]; ok {
+		serveAsset(handler.root, writer, request, requestPath, asset)
 		return
 	}
-	if request.Method == http.MethodHead {
+	if request.Method == http.MethodHead && requestPath != "/" && requestPath != "/index.html" {
 		http.NotFound(writer, request)
 		return
 	}
 
+	page := bytes.Replace(handler.index, baseTag, []byte(`<base href="`+relativeRoot(request.URL.EscapedPath())+`" />`), 1)
+	etag := StrongETag(page)
 	header := writer.Header()
-	header.Set("Cache-Control", "no-cache")
-	header.Set("ETag", handler.indexETag)
+	header.Set("Cache-Control", cacheControl(requestPath))
+	header.Set("ETag", etag)
 	header.Set("Content-Type", "text/html; charset=utf-8")
-	if ETagMatches(request.Header.Get("If-None-Match"), handler.indexETag) {
+	if ETagMatches(request.Header.Get("If-None-Match"), etag) {
 		writer.WriteHeader(http.StatusNotModified)
 		return
 	}
-	header.Set("Content-Length", strconv.Itoa(len(handler.index)))
-	writer.WriteHeader(http.StatusOK)
-	_, _ = writer.Write(handler.index)
+	writePayload(writer, request.Method, "", page)
+}
+
+// relativeRoot 返回从页面路径回到管理端根目录的相对地址，反向代理把管理端放在子目录下时资源、接口与路由仍以该子目录为根
+func relativeRoot(page string) string {
+	if depth := strings.Count(page, "/") - 1; depth > 0 {
+		return strings.Repeat("../", depth)
+	}
+	return "./"
 }
 
 func serveAsset(root fs.FS, writer http.ResponseWriter, request *http.Request, requestPath string, asset *embeddedAsset) {

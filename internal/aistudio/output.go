@@ -1,6 +1,7 @@
 package aistudio
 
 import (
+	"cmp"
 	"encoding/json"
 	"strings"
 	"unsafe"
@@ -35,6 +36,49 @@ func (output *Output) Add(event Event) {
 	}
 	output.Parts = append(output.Parts, part)
 	output.tail = nil
+}
+
+// locateSegments 按片段文字找出每个支撑片段所属的正文 Part，写入 TextOffset；上游不标出片段属于哪个 Part
+func (output *Output) locateSegments(grounding *GroundingMetadata) {
+	for index := range grounding.Supports {
+		segment, offset := &grounding.Supports[index].Segment, 0
+		for _, part := range output.Parts {
+			if part.Text == "" || part.Thought {
+				continue
+			}
+			if segment.EndIndex <= len(part.Text) && segment.StartIndex <= segment.EndIndex && part.Text[segment.StartIndex:segment.EndIndex] == segment.Text {
+				segment.TextOffset = offset
+				break
+			}
+			offset += len(part.Text)
+		}
+	}
+}
+
+// enumEmitter 把 text/x.enum 请求按 JSON 字符串生成的正文还原为枚举值，正文在下一个非正文事件之前一次发出
+func enumEmitter(emit func(Event) error) func(Event) error {
+	var text *Event
+	return func(event Event) error {
+		if event.Kind == EventText {
+			if text == nil {
+				text = &event
+				return nil
+			}
+			text.Text += event.Text
+			text.ThoughtSignature = cmp.Or(event.ThoughtSignature, text.ThoughtSignature)
+			return nil
+		}
+		if text != nil {
+			value := *text
+			text = nil
+			// 正文不是 JSON 字符串时原样输出
+			_ = json.Unmarshal([]byte(value.Text), &value.Text)
+			if err := emit(value); err != nil {
+				return err
+			}
+		}
+		return emit(event)
+	}
 }
 
 // Visible 返回非思考 Part

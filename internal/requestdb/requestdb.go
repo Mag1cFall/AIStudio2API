@@ -91,6 +91,7 @@ CREATE INDEX IF NOT EXISTS requests_time ON requests(time, id);
 CREATE INDEX IF NOT EXISTS requests_model_time ON requests(model, time, id);
 CREATE INDEX IF NOT EXISTS requests_account_time ON requests(account, time, id);
 CREATE INDEX IF NOT EXISTS requests_state_time ON requests(state, time, id);
+CREATE INDEX IF NOT EXISTS requests_quota ON requests(time) WHERE ` + quotaRowsWhere + `;
 CREATE TABLE IF NOT EXISTS hours (` + rollupColumns + `) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS days (` + rollupColumns + `) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS attempt_hours (` + attemptRollupColumns + `) WITHOUT ROWID;
@@ -162,17 +163,17 @@ type Logger func(level, message string, attrs ...any)
 //
 // mu 保护 closed 与 writes 的关闭时序：入队持读锁发送，Close 持写锁置 closed 并关闭 writes
 type Store struct {
-	db                *sql.DB
-	writes            chan write
-	done              chan struct{}
-	log               Logger
-	capture           atomic.Bool
-	dropped           atomic.Int64
-	mu                sync.RWMutex
-	closed            bool
-	quotaCacheMu      sync.Mutex
-	quotaCacheKey     quotaArchiveKey
-	quotaCacheBuckets map[quotaModelKey]*quotaDayBucket
+	db            *sql.DB
+	writes        chan write
+	done          chan struct{}
+	log           Logger
+	capture       atomic.Bool
+	dropped       atomic.Int64
+	mu            sync.RWMutex
+	closed        bool
+	quotaCacheMu  sync.Mutex
+	quotaCacheKey quotaArchiveKey
+	quotaCache    *quotaScan
 }
 
 // Open 打开或创建账本数据库，必要时重建过期或跨时区错位的汇总表，再启动后台写入协程

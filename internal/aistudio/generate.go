@@ -8,10 +8,11 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/Mag1cFall/AIStudio2API/internal/jsonscan"
 )
 
 var errStopSequenceMatched = errors.New("stop sequence matched")
@@ -24,34 +25,29 @@ type tokenCountResult struct {
 	err   error
 }
 
-// EncodeGenerateContentRequest 编码 GenerateContent 请求数组，返回正文与 WAA proof（field 5）起始字节偏移
-// 字段布局依据见 docs/protocol.md「4. ListModels、CountTokens 与 GenerateContent 请求」
-func EncodeGenerateContentRequest(request GenerateRequest, defaults GenerationDefaults, runtime RequestContext) ([]byte, int, error) {
-	wire, err := buildGenerateContentWire(request, defaults, runtime)
-	if err != nil {
-		return nil, 0, err
-	}
-	return marshalWAAArray(wire, 5)
-}
-
+// encodeGenerateContentPrepared 编码 GenerateContent 请求数组，返回正文与 WAA proof（field 5）起始字节偏移
+// 含 4 KiB 以上 Base64 附件时正文分段返回，proof 位置为段下标
 func encodeGenerateContentPrepared(request GenerateRequest, defaults GenerationDefaults, runtime RequestContext) ([]byte, int, [][]byte, int, *GenerateBodyMeta, error) {
 	wire, err := buildGenerateContentWire(request, defaults, runtime)
 	if err != nil {
 		return nil, 0, nil, -1, nil, err
 	}
-	meta := buildGenerateBodyMeta(request, wire)
 	if hasLargeRawBase64(request.Contents) {
 		parts, proofPart, err := marshalWAAArrayParts(wire, 5)
 		if err != nil {
 			return nil, 0, nil, -1, nil, err
 		}
-		return nil, 0, parts, proofPart, meta, nil
+		return nil, 0, parts, proofPart, buildGenerateBodyMeta(request, wire, nil), nil
 	}
 	body, proofAt, err := marshalWAAArray(wire, 5)
 	if err != nil {
 		return nil, 0, nil, -1, nil, err
 	}
-	return body, proofAt, nil, -1, meta, nil
+	var turns []json.RawMessage
+	if fields, ok := jsonscan.SplitArray(body); ok {
+		turns, _ = jsonscan.SplitArray(fields[1])
+	}
+	return body, proofAt, nil, -1, buildGenerateBodyMeta(request, wire, turns), nil
 }
 
 // buildGenerateContentWire 构造 GenerateContent 请求数组，末尾至少保留到 idx 4（field 5）供填入 WAA proof
@@ -64,6 +60,7 @@ func buildGenerateContentWire(request GenerateRequest, defaults GenerationDefaul
 	if err != nil {
 		return nil, err
 	}
+	request.Contents, request.Config.MediaResolution = modelMediaSettings(request.Contents, request.Config.MediaResolution, defaults)
 	contents, err := encodeContentsWithNames(request.Contents, functionNames)
 	if err != nil {
 		return nil, err
@@ -71,7 +68,6 @@ func buildGenerateContentWire(request GenerateRequest, defaults GenerationDefaul
 	if len(contents) == 0 {
 		return nil, fmt.Errorf("GenerateContent contents 不能为空")
 	}
-	request.Config.MediaResolution = cmp.Or(request.Config.MediaResolution, partMediaResolution(request.Contents))
 	config, err := encodeGenerationConfig(request.Config, defaults)
 	if err != nil {
 		return nil, err
@@ -223,6 +219,23 @@ type thinkingSettings struct {
 	budget *int64
 }
 
+// positiveSetting 返回客户端给出的上限类参数，0 与负数与没有设置相同
+func positiveSetting[T int | int64](value *T) *T {
+	if value == nil || *value <= 0 {
+		return nil
+	}
+	return value
+}
+
+// cappedSetting 返回客户端给出的采样参数，负数与没有设置相同，超过上限时取上限
+func cappedSetting(value *float64, limit float64) *float64 {
+	if value == nil || *value < 0 {
+		return nil
+	}
+	capped := min(*value, limit)
+	return &capped
+}
+
 // resolveGenerationSettings 校验生成配置并按模型默认值计算输出上限、采样参数、思考档位与预算和默认图片尺寸
 func resolveGenerationSettings(config GenerationConfig, defaults GenerationDefaults) (generationSettings, error) {
 	var settings generationSettings
@@ -259,31 +272,20 @@ func resolveGenerationSettings(config GenerationConfig, defaults GenerationDefau
 		thinkingBudget = nil
 	}
 	limit := max(defaults.MaxOutputTokens, defaults.ContinuedOutputTokens)
-	if config.MaxOutputTokens != nil && *config.MaxOutputTokens <= 0 {
-		return settings, fmt.Errorf("max output tokens %d 超出模型范围 1-%d", *config.MaxOutputTokens, limit)
-	}
-	if defaults.MaxOutputTokensSupported && (config.SpeechConfig == nil || config.MaxOutputTokens != nil) {
+	requested := positiveSetting(config.MaxOutputTokens)
+	if speech := config.SpeechConfig != nil; speech && requested != nil || !speech && defaults.MaxOutputTokensSupported {
 		if limit <= 0 {
 			return settings, fmt.Errorf("模型目录缺少有效 output token limit")
 		}
 		maxOutput := limit
-		if config.MaxOutputTokens != nil {
-			maxOutput = min(*config.MaxOutputTokens, limit)
+		if requested != nil {
+			maxOutput = min(*requested, limit)
 		}
 		settings.maxOutput = &maxOutput
 	}
-	settings.temperature = cmp.Or(config.Temperature, defaults.Temperature)
-	if settings.temperature != nil && (*settings.temperature < 0 || *settings.temperature > 2) {
-		return settings, fmt.Errorf("temperature 必须在 0 到 2 之间")
-	}
-	settings.topP = cmp.Or(config.TopP, defaults.TopP)
-	if settings.topP != nil && (*settings.topP < 0 || *settings.topP > 1) {
-		return settings, fmt.Errorf("top_p 必须在 0 到 1 之间")
-	}
-	settings.topK = cmp.Or(config.TopK, defaults.TopK)
-	if settings.topK != nil && *settings.topK < 0 {
-		return settings, fmt.Errorf("top_k 不能为负数")
-	}
+	settings.temperature = cmp.Or(cappedSetting(config.Temperature, 2), defaults.Temperature)
+	settings.topP = cmp.Or(cappedSetting(config.TopP, 1), defaults.TopP)
+	settings.topK = cmp.Or(positiveSetting(config.TopK), defaults.TopK)
 	if settings.modalities, err = encodeResponseModalities(config.ResponseModalities); err != nil {
 		return settings, err
 	}
@@ -628,18 +630,6 @@ func partMediaResolution(contents []Content) string {
 	return level
 }
 
-// mixedMediaResolution 表示 Part 级分辨率与请求级设置不能合并为一个请求级分辨率
-func mixedMediaResolution(global string, contents []Content) bool {
-	for _, content := range contents {
-		for _, part := range content.Parts {
-			if part.MediaResolution != "" && part.MediaResolution != cmp.Or(global, partMediaResolution(contents)) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
 // defaultSpeechVoice 是官网单说话人的默认声音
 const defaultSpeechVoice = "Zephyr"
 
@@ -687,12 +677,13 @@ func EffectiveResponseModalities(modalities []ResponseModality, model Model) []R
 	return modalities
 }
 
-func applySpeechTranscript(contents []Content, model Model, config GenerationConfig) []Content {
-	if !model.Capabilities["speech_route"] || config.SpeechConfig == nil {
-		return contents
+// applySpeechTranscript 按 TTS 模型的要求整理台词与说话人配置
+func applySpeechTranscript(contents []Content, model Model, speech *SpeechConfig) ([]Content, *SpeechConfig) {
+	if !model.Capabilities["speech_route"] || speech == nil {
+		return contents, speech
 	}
 	if model.Capabilities["speech_metadata"] {
-		return SplitSpeakerSegments(contents, config.SpeechConfig.Speakers)
+		return SplitSpeakerSegments(contents, speech, model)
 	}
 	result := foldSpeechMetadata(contents)
 	for contentIndex, content := range result {
@@ -704,10 +695,10 @@ func applySpeechTranscript(contents []Content, model Model, config GenerationCon
 			}
 			parts[partIndex].Text = "## Transcript:\n" + text
 			result[contentIndex].Parts = parts
-			return result
+			return result, speech
 		}
 	}
-	return result
+	return result, speech
 }
 
 // foldSpeechMetadata 将分段说话人与风格拼回台词文本，供不支持 speech_metadata 的 TTS 模型使用
@@ -736,67 +727,6 @@ func foldSpeechMetadata(contents []Content) []Content {
 	return result
 }
 
-// SplitSpeakerSegments 把 "说话人: 台词" 文本按多说话人配置拆成带 SpeechMetadata 的分段
-func SplitSpeakerSegments(contents []Content, speakers []SpeakerVoiceConfig) []Content {
-	if len(speakers) == 0 {
-		return contents
-	}
-	names := make([]string, 0, len(speakers))
-	for _, speaker := range speakers {
-		names = append(names, regexp.QuoteMeta(strings.TrimSpace(speaker.Speaker)))
-	}
-	pattern := regexp.MustCompile(`^\s*(` + strings.Join(names, "|") + `)\s*:\s*(.*)$`)
-	result := append([]Content(nil), contents...)
-	for contentIndex, content := range result {
-		parts := make([]Part, 0, len(content.Parts))
-		changed := false
-		for _, part := range content.Parts {
-			if part.Text == "" || part.SpeechMetadata != nil && part.SpeechMetadata.Speaker != "" {
-				parts = append(parts, part)
-				continue
-			}
-			segments := speakerSegments(part, pattern)
-			if len(segments) == 0 {
-				parts = append(parts, part)
-				continue
-			}
-			parts = append(parts, segments...)
-			changed = true
-		}
-		if changed {
-			result[contentIndex].Parts = parts
-		}
-	}
-	return result
-}
-
-// speakerSegments 返回文本中以说话人开头的各段台词，首个说话人之前的文本不进入分段
-func speakerSegments(part Part, pattern *regexp.Regexp) []Part {
-	style := ""
-	if part.SpeechMetadata != nil {
-		style = part.SpeechMetadata.Style
-	}
-	var segments []Part
-	for _, line := range strings.Split(part.Text, "\n") {
-		line = strings.TrimRight(line, "\r")
-		if match := pattern.FindStringSubmatch(line); match != nil {
-			segments = append(segments, Part{Text: match[2], SpeechMetadata: &SpeechMetadata{Speaker: match[1], Style: style}})
-			continue
-		}
-		if len(segments) > 0 {
-			segments[len(segments)-1].Text += "\n" + line
-		}
-	}
-	result := segments[:0]
-	for _, segment := range segments {
-		segment.Text = strings.TrimSpace(segment.Text)
-		if segment.Text != "" {
-			result = append(result, segment)
-		}
-	}
-	return result
-}
-
 // validateGenerateRequest 用各账户已载入的模型条目校验请求，任一条目接受即通过，目录未载入时交给生成路径
 func (c *Client) validateGenerateRequest(request GenerateRequest) error {
 	normalized := strings.TrimPrefix(strings.TrimSpace(request.Model), "models/")
@@ -821,7 +751,7 @@ func (c *Client) validateGenerateRequest(request GenerateRequest) error {
 
 // validateGenerateEntry 按 Generate 的顺序校验工具、转写、生成参数与安全设置
 func validateGenerateEntry(request GenerateRequest, entry modelEntry) error {
-	if err := validateVideoParts(request.Contents); err != nil {
+	if err := validateMediaParts(request.Contents); err != nil {
 		return fmt.Errorf("%w: %v", ErrInvalidArgument, err)
 	}
 	if _, err := supportedTools(request.Tools, entry.model); err != nil {
@@ -889,8 +819,11 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 		}
 		request.turnChain = turnChain{contents: request.Contents, tip: tip}
 	}
-	if err := validateVideoParts(request.Contents); err != nil {
+	if err := validateMediaParts(request.Contents); err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrInvalidArgument, err)
+	}
+	if !build && strings.EqualFold(strings.TrimSpace(request.Config.ResponseMIMEType), "text/x.enum") {
+		request.Config.ResponseMIMEType, request.enumText = "application/json", true
 	}
 	request.Tools, err = supportedTools(request.Tools, entry.model)
 	if err != nil {
@@ -904,6 +837,9 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 	}
 	if route.IsStream() && entry.defaults.VideoOutput {
 		request.Tools = Tools{}
+	}
+	if !build {
+		request.Tools = declaredComputerActions(request.Tools)
 	}
 	useReplyTool := !route.IsInteraction() && replyToolEligible(request, entry, build, assistant)
 	request, contract, err := prepareToolRequestWithReplyTool(request, true, useReplyTool)
@@ -944,7 +880,8 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 	}
 	request.Config = applyModelMediaDefaults(request.Config, entry.model)
 	request.ImageRoute = entry.defaults.ImageRoute
-	request.Contents = applySpeechTranscript(request.Contents, entry.model, request.Config)
+	request.Contents, request.Config.SpeechConfig = applySpeechTranscript(request.Contents, entry.model, request.Config.SpeechConfig)
+	request.Contents = alignTurnImages(request.Contents, entry.model)
 	wireRequest := request
 	wireRequest.Config.StopSequences = nil
 	// accountCtx 是发送请求所用的上下文，续写轮换账户后为新账户的上下文
@@ -1042,6 +979,9 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 				finish = &value
 				return nil
 			default:
+				if event.Kind == EventGrounding {
+					output.locateSegments(event.Grounding)
+				}
 				hiddenTool := serverToolHidden(request, event)
 				if hiddenTool && !serverSideInvocations(request.Tools, entry.defaults.ImageRoute) {
 					// 只为取得 URL context 读取状态而开启的工具步骤与不开启时一样不输出，签名属于工具步骤，回传时上游不接受
@@ -1087,6 +1027,9 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 		var roundUsage *Usage
 		roundEmit := func() func(Event) error {
 			emit := stopSequenceEmitter(matcher, emitEvent, &matchedStopSequence)
+			if request.enumText {
+				emit = enumEmitter(emit)
+			}
 			return func(event Event) error {
 				roundUsage = cmp.Or(event.FrameUsage, roundUsage)
 				return emit(event)

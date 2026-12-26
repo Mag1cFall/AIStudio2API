@@ -8,6 +8,7 @@ import {
   reactive,
   ref,
   shallowReactive,
+  shallowRef,
   toRaw,
   watch,
   type InjectionKey,
@@ -24,6 +25,7 @@ import {
   hasSameAttachmentBlob,
   loadAttachmentBlob,
   localAttachment,
+  markDeletedMedia,
   revokeAttachmentURL,
   revokeTurnURLs,
   uploadAttachment,
@@ -35,6 +37,7 @@ import {
   defaultOn,
   hasCode,
   isAgent,
+  isChatModel,
   toolCodes,
   toolCompatible,
   type Tool,
@@ -47,12 +50,14 @@ import {
   apiPart,
   appendParts,
   buildRequest,
+  contextTurns,
   continuation,
   countTokens,
   countTokensDetailed,
   failureText,
   hydratePart,
   hydrateRequestTurns,
+  upscaleRequest,
   type TokenCountResult,
 } from './request'
 import type {
@@ -65,7 +70,9 @@ import type {
   SafetyThreshold,
   Turn,
 } from './types'
+import { groundingTools, lastChatModel } from './shell/preferences'
 import { requestTitle } from './title'
+import type { ImageUpscale } from './upscale'
 import type { ZeroStarter } from './zero-configs'
 
 // safetyCategories 是官网安全设置对话框的类别顺序
@@ -107,6 +114,7 @@ function modelDefaults(model: Model | undefined): Partial<RunSettings> {
     thinkingBudget: -1,
     aspectRatio: '',
     imageSize: defaultImageSize(model),
+    imageBackground: '',
     videoAspectRatio: '',
     videoDuration: null,
     videoResolution: model?.capability_options?.video_output_resolutions?.[0] ?? '',
@@ -145,6 +153,7 @@ export function defaultSettings(model: Model | undefined): RunSettings {
     imageOutput: 'IMAGE_TEXT',
     aspectRatio: '',
     imageSize: '',
+    imageBackground: '',
     videoAspectRatio: '',
     videoDuration: null,
     videoResolution: '',
@@ -158,6 +167,36 @@ export function defaultSettings(model: Model | undefined): RunSettings {
     ...researchDefaults(undefined),
     ...modelDefaults(model),
   }
+}
+
+// startModel 返回新对话的模型：上次选用的模型还在目录中时沿用它，否则为目录默认模型
+export function startModel(): Model | undefined {
+  const list = models()
+  return (
+    list.find((model) => model.id === lastChatModel.value && isChatModel(model)) ??
+    defaultChatModel(list)
+  )
+}
+
+// compatibleTools 从 tools 中依次取模型支持且能与已取的工具同时开启的
+function compatibleTools(model: Model | undefined, tools: readonly Tool[]): Tool[] {
+  const enabled: Tool[] = []
+  for (const tool of tools)
+    if (
+      !enabled.includes(tool) &&
+      hasCode(model, toolCodes[tool]) &&
+      toolCompatible(model, tool, enabled)
+    )
+      enabled.push(tool)
+  return enabled
+}
+
+// startSettings 返回新对话的运行设置，与官网一样沿用上次开启的搜索与地图工具，agent 使用它自己的默认工具
+function startSettings(systemInstruction: string): RunSettings {
+  const model = startModel()
+  const settings = { ...defaultSettings(model), systemInstruction }
+  if (!isAgent(model)) settings.tools = compatibleTools(model, groundingTools.value)
+  return settings
 }
 
 export function newTurnID(): string {
@@ -245,6 +284,17 @@ function rawInlineMarks(turns: Turn[]): Turn[] {
   return turns
 }
 
+// answered 去掉末尾还没有任何输出的模型轮次，生成中保存的对话再次打开时停在用户的最后一条消息
+function answered(turns: Turn[]): Turn[] {
+  const last = turns.at(-1)
+  const empty =
+    last?.role === 'model' &&
+    last.parts.length === 0 &&
+    last.error === undefined &&
+    last.finishReason === undefined
+  return empty ? turns.slice(0, -1) : turns
+}
+
 // framedVideo 表示片段是已按抽帧统计过 token 数的视频
 function framedVideo(part: Part): boolean {
   return uploadedVideo(part) && part.tokenCount !== undefined
@@ -288,6 +338,13 @@ interface SessionLinks {
 // draftCountDelay 与官网一致：输入框停止输入 500 ms 后才统计输入框文本的 token
 const draftCountDelay = 500
 
+// originals 以页面上的轮次数组为键，存放重新运行之前的整份对话与 token 数：新回答生成完之前保存的是它，继续发送或关闭提示后以页面上的轮次为准
+// notice 是撤销提示的编号，提示不在时为 0，finished 表示新回答已生成完
+const originals = new WeakMap<
+  Turn[],
+  { turns: Turn[]; tokens: number | null; notice: number; finished: boolean }
+>()
+
 // createSession 创建一个对话实例，temporary 为真时不单独写入对话库
 function createSession(temporary = false, links: SessionLinks = {}, initial?: PaneData) {
   const session = reactive({
@@ -328,6 +385,11 @@ function createSession(temporary = false, links: SessionLinks = {}, initial?: Pa
   let tokenTimer = 0
   // opening 是对话读取的序号，每次丢弃读取时递增，读取返回时序号已变则丢弃结果
   let opening = 0
+  // drafts 按对话 ID 保存离开对话时输入框中未发送的内容，新对话为空字符串；draftOwner 是输入框当前内容所属的对话
+  const drafts = new Map<string, { draft: string; attachments: Part[] }>()
+  let draftOwner = ''
+  // undoNotice 是撤销删除消息的提示，离开对话时关闭
+  let undoNotice = -1
   // lastRun 是对话末尾模型轮次那次运行的输入与输出 token 数，取自生成用量或整段统计的逐轮明细
   const lastRun = ref<{ id: string; input: number; output: number } | null>(null)
   const scope = effectScope(true)
@@ -358,18 +420,31 @@ function createSession(temporary = false, links: SessionLinks = {}, initial?: Pa
     }),
   )!
 
+  // switchDraft 把输入框未发送的内容留给原对话，换入 id 对话上次留下的内容
+  function switchDraft(id: string): void {
+    if (draftOwner === id) return
+    const { draft, attachments } = session
+    if (draft.trim() !== '' || attachments.length > 0)
+      drafts.set(draftOwner, { draft, attachments })
+    Object.assign(session, drafts.get(id) ?? { draft: '', attachments: [] })
+    drafts.delete(id)
+    draftOwner = id
+  }
+
   function newChat(systemInstruction = ''): void {
+    cancelOpen()
     discard()
     revokeTurnURLs(session.turns)
-    for (const part of session.attachments) revokeAttachmentURL(part)
+    if (draftOwner === '') {
+      for (const part of session.attachments) revokeAttachmentURL(part)
+      Object.assign(session, { draft: '', attachments: [] })
+    } else switchDraft('')
     Object.assign(session, {
       id: null,
       title: '',
       description: '',
-      settings: { ...defaultSettings(defaultChatModel(models())), systemInstruction },
+      settings: startSettings(systemInstruction),
       turns: [],
-      draft: '',
-      attachments: [],
       running: false,
       promptTokens: null,
       draftTokens: 0,
@@ -383,28 +458,26 @@ function createSession(temporary = false, links: SessionLinks = {}, initial?: Pa
   }
 
   function ensureModel(): void {
-    if (session.settings.model === '' && models().length > 0) {
-      const model = defaultChatModel(models())
-      session.settings = {
-        ...defaultSettings(model),
-        systemInstruction: session.settings.systemInstruction,
-      }
-    }
+    if (session.settings.model === '' && models().length > 0)
+      session.settings = startSettings(session.settings.systemInstruction)
   }
 
   function selectModel(id: string): void {
     const model = models().find((item) => item.id === id)
     Object.assign(session.settings, modelDefaults(model))
-    session.settings.tools = session.settings.tools.filter((tool) =>
-      hasCode(model, toolCodes[tool]),
-    )
+    // 空白对话重新取上次开启的搜索与地图工具，原模型不能开启的随新模型打开
+    const blank = session.turns.length === 0 && !isAgent(model)
+    session.settings.tools = compatibleTools(model, [
+      ...session.settings.tools,
+      ...(blank ? groundingTools.value : []),
+    ])
     const protocols = protocolsFor(model)
     if (!protocols.some((item) => item.value === session.settings.protocol))
       session.settings.protocol = protocols[0]!.value
   }
 
   // open 从对话库读取指定对话，返回读取结果（已显示、读取期间切换或失败时返回 undefined）：
-  // - loaded 可传入预读内容；replacing 在确认仍为最新选择且替换当前对话前调用
+  // - loaded 可传入预读内容；replacing 在确认仍为最新选择且替换当前对话前调用，在此之前当前对话照常生成与保存
   // - 读取失败时重置为空白对话并记录 loadError
   async function open(
     id: string,
@@ -413,9 +486,11 @@ function createSession(temporary = false, links: SessionLinks = {}, initial?: Pa
   ): Promise<SavedPrompt<PromptData> | undefined> {
     if (session.id === id) {
       cancelOpen()
+      switchDraft(id)
       return undefined
     }
-    discard()
+    cancelOpen()
+    switchDraft(id)
     const current = opening
     session.loading = true
     session.loadError = ''
@@ -428,16 +503,14 @@ function createSession(temporary = false, links: SessionLinks = {}, initial?: Pa
         session.loadError = 'not_chat'
         return undefined
       }
+      discard()
       revokeTurnURLs(session.turns)
-      for (const part of session.attachments) revokeAttachmentURL(part)
       Object.assign(session, {
         id,
         title: prompt.title,
         description: prompt.description,
         settings: { ...defaultSettings(undefined), ...prompt.data.settings },
         turns: rawInlineMarks(prompt.data.turns),
-        draft: '',
-        attachments: [],
         running: false,
         temporary: false,
         promptTokens: null,
@@ -484,6 +557,13 @@ function createSession(temporary = false, links: SessionLinks = {}, initial?: Pa
     saveTimer.value = 0
   }
 
+  // kept 返回要保存的轮次与 token 数：重新运行的回答没有生成完时为原来的对话
+  function kept(): { turns: Turn[]; tokens: number | null } {
+    const { turns, promptTokens: tokens } = session
+    const original = originals.get(turns)
+    return original?.finished === false ? original : { turns, tokens }
+  }
+
   // save 将对话连同对比模式右侧窗格写入对话库（右侧窗格委托主对话保存，临时对话跳过）
   // 写入按序排队，仅由最后一次写入向仍在显示的同一对话回写 saveState
   async function save(): Promise<void> {
@@ -498,17 +578,20 @@ function createSession(temporary = false, links: SessionLinks = {}, initial?: Pa
       return
     session.id ??= newTurnID()
     const id = session.id
+    if (draftOwner === '') draftOwner = id
     const compare = links.compare?.()
+    const { tokens, ...whole } = kept()
+    const turns = answered(whole.turns)
     const prompt: PromptInput<PromptData> = {
       title: session.title,
       model: session.settings.model,
       description: session.description,
-      turns: session.turns.length,
-      ...(session.promptTokens !== null && { tokens: session.promptTokens }),
+      turns: turns.length,
+      ...(tokens !== null && { tokens }),
       data: cloneData({
         settings: session.settings,
-        turns: session.turns,
-        ...(compare && { compare }),
+        turns,
+        ...(compare && { compare: { ...compare, turns: answered(compare.turns) } }),
       }),
     }
     staleTokens = tokenTimer !== 0 || tokenController !== undefined
@@ -529,7 +612,7 @@ function createSession(temporary = false, links: SessionLinks = {}, initial?: Pa
           savingId = nextId
           try {
             const live = session.id === nextId
-            await persistLocalMedia(nextPrompt.data.turns, live ? session.turns : undefined)
+            await persistLocalMedia(nextPrompt.data.turns, live ? kept().turns : undefined)
             if (nextPrompt.data.compare)
               await persistLocalMedia(
                 nextPrompt.data.compare.turns,
@@ -553,6 +636,7 @@ function createSession(temporary = false, links: SessionLinks = {}, initial?: Pa
 
   // cancelSave 丢弃指定对话尚未发出的保存并等待该对话在途写入结束，返回该对话是否已在服务端存在
   async function cancelSave(id: string): Promise<boolean> {
+    drafts.delete(id)
     pendingSaves.delete(id)
     if (savingId === id) await writing
     const existed = persistedIds.has(id)
@@ -574,8 +658,15 @@ function createSession(temporary = false, links: SessionLinks = {}, initial?: Pa
     return saveTimer.value !== 0 || session.running
   }
 
+  // unsent 表示有对话的输入框留有未发送的内容
+  function unsent(): boolean {
+    return session.draft.trim() !== '' || session.attachments.length > 0 || drafts.size > 0
+  }
+
+  // discard 在离开对话前停止生成与统计，重新运行没有生成完时换回原来的对话
   function discard(): void {
-    cancelOpen()
+    settle(originals.get(session.turns)?.finished === false)
+    useConsole().closeNotice(undoNotice)
     clearSave()
     staleTokens = false
     window.clearTimeout(tokenTimer)
@@ -601,6 +692,7 @@ function createSession(temporary = false, links: SessionLinks = {}, initial?: Pa
     hasSystem: boolean,
     signal: AbortSignal,
   ) {
+    source = contextTurns(source)
     const framed = source.flatMap((turn) => turn.parts.filter(framedVideo))
     const turns = source
       .map((turn) => ({ ...turn, parts: turn.parts.filter((part) => !framedVideo(part)) }))
@@ -733,19 +825,27 @@ function createSession(temporary = false, links: SessionLinks = {}, initial?: Pa
     session.turns.push({ id: newTurnID(), role: 'user', parts, created: Date.now() })
     session.draft = ''
     session.attachments = []
+    settle(false)
     scheduleSave()
     return true
   }
 
-  async function submit(): Promise<void> {
-    if (!append() && session.turns.at(-1)?.role !== 'user') return
-    await run()
+  function submit(): void {
+    whenReady([{ session, currentModel }], () => {
+      if (append() || session.turns.at(-1)?.role === 'user') void run()
+    })
   }
 
   async function run(): Promise<void> {
     const model = currentModel.value
     if (model === undefined || session.running) return
-    const input = continuation(session.settings.protocol, session.turns)
+    const target = session.turns.at(-1)
+    const upscale = target?.upscale
+    // protocol 是本次请求的协议，提高分辨率以 Gemini 接口的图片任务发出
+    const protocol = upscale ? 'gemini' : session.settings.protocol
+    const input = upscale
+      ? { previous: undefined, turns: [target!] }
+      : continuation(protocol, contextTurns(session.turns))
     // sent 是本次发送的轮次，不含随后加入的模型轮次
     const sent = [...input.turns]
     const turn = reactive<Turn>({
@@ -763,24 +863,30 @@ function createSession(temporary = false, links: SessionLinks = {}, initial?: Pa
     const active = new AbortController()
     controller = active
     const signal = active.signal
+    let failed = false
+    if (originals.has(owner)) offerUndo('pg.laterTurnsRemoved', 'success')
     if (session.id === null && !session.temporary) void save()
     try {
       const lastUser =
-        session.settings.protocol === 'openai-images'
+        protocol === 'openai-images'
           ? [...sent].reverse().find((item) => item.role === 'user')
           : undefined
       const toSend = lastUser ? [lastUser] : sent
       await renewUploads(toSend, signal)
       const hydrated = await hydrateRequestTurns(toSend, signal)
       if (controller !== active || signal.aborted || session.turns !== owner) return
-      void refreshTokens(input.previous === undefined && !lastUser ? hydrated : undefined)
+      void refreshTokens(
+        input.previous === undefined && !lastUser && !upscale ? hydrated : undefined,
+      )
       await generate({
-        protocol: session.settings.protocol,
+        protocol,
         stream: session.settings.stream,
         model,
         modelID: model.id,
         apiKey: apiKey(),
-        request: buildRequest(session.settings, model, hydrated),
+        request: upscale
+          ? upscaleRequest(hydrated, upscale)
+          : buildRequest(session.settings, model, hydrated),
         images: {
           count: session.settings.imageCount,
           size: session.settings.openAISize,
@@ -847,8 +953,10 @@ function createSession(temporary = false, links: SessionLinks = {}, initial?: Pa
       })
     } catch (error) {
       if (!signal.aborted) {
+        failed = true
         turn.error = failureText(error, useI18n().t('pg.chatUnreachable'))
-        useConsole().showNotice(useI18n().t('pg.generateFailed'), 'error')
+        if (!originals.has(owner))
+          useConsole().showNotice(useI18n().t('pg.generateFailed'), 'error')
       }
     } finally {
       turn.duration = Math.round(performance.now() - session.started)
@@ -862,19 +970,18 @@ function createSession(temporary = false, links: SessionLinks = {}, initial?: Pa
         turn.finishReason === undefined
       )
         session.turns.splice(index, 1)
+      const original = originals.get(owner)
+      if (original && (failed || signal.aborted || !owner.includes(turn)))
+        offerUndo('pg.rerunUnfinished', failed ? 'error' : 'info')
+      else if (original?.notice) original.finished = true
+      else if (original) settle(false)
       if (controller === active) {
         session.running = false
         controller = undefined
       }
       if (!links.save && session.title === '' && session.turns.includes(turn))
         void generateTitle(model.id)
-      if (session.turns === owner) {
-        const hasPendingMedia =
-          (!session.temporary || Boolean(links.canSave?.())) &&
-          turn.parts.some((part) => part.inlineData && !part.inlineData.mediaId)
-        if (hasPendingMedia) void save()
-        else scheduleSave()
-      }
+      if (session.turns === owner) void save()
     }
   }
 
@@ -903,10 +1010,96 @@ function createSession(temporary = false, links: SessionLinks = {}, initial?: Pa
     tokenController = undefined
   }
 
+  // offerUndo 提示可以撤销重新运行，没有生成完时提示保留到用户处理；生成中提示消失后仍可撤销，没有生成完时再次提示
+  function offerUndo(
+    key: 'pg.laterTurnsRemoved' | 'pg.rerunUnfinished',
+    tone: 'success' | 'info' | 'error',
+  ): void {
+    const { turns } = session
+    const { notice, showNotice, closeNotice } = useConsole()
+    const original = originals.get(turns)!
+    closeNotice(original.notice)
+    const removed = original.turns.filter((turn) => !turns.includes(turn))
+    // 只移除一轮的回答时，生成中不提示
+    if (key === 'pg.laterTurnsRemoved' && !removed.some((turn) => turn.role === 'user')) return
+    showNotice(useI18n().t(key).replace('{count}', String(removed.length)), tone, {
+      keep: key === 'pg.rerunUnfinished',
+      undo: () => {
+        stop()
+        settle(true)
+        scheduleSave()
+        scheduleTokens()
+      },
+      done: (closing) => {
+        original.notice = 0
+        if (closing || session.running || originals.get(turns) !== original) return
+        settle(false)
+        if (!original.finished) scheduleSave()
+      },
+    })
+    original.notice = notice.id
+  }
+
+  // settle 结束重新运行的撤销：restore 为真时换回原来的整份对话，否则以页面上的轮次为准
+  function settle(restore: boolean): void {
+    const { turns } = session
+    const original = originals.get(turns)
+    if (original === undefined) return
+    originals.delete(turns)
+    useConsole().closeNotice(original.notice)
+    const left = restore ? turns.splice(0, turns.length, ...original.turns) : original.turns
+    revokeTurnURLs(left.filter((turn) => !turns.includes(turn)))
+    if (restore) session.promptTokens = original.tokens
+  }
+
+  // amend 把一次改动同时作用到页面上的轮次与重新运行之前的轮次，change 返回这份轮次有没有变化
+  function amend(change: (turns: Turn[]) => boolean): void {
+    change(session.turns)
+    const original = originals.get(session.turns)
+    if (original !== undefined && change(original.turns)) original.tokens = null
+    scheduleSave()
+    scheduleTokens()
+  }
+
+  // rerun 重新生成一轮的回答，随之移除的轮次可以撤销
   function rerun(index: number): void {
-    if (session.running) return
-    revokeTurnURLs(session.turns.splice(session.turns[index]!.role === 'model' ? index : index + 1))
-    void run()
+    const turn = session.turns[index]!
+    whenReady([{ session, currentModel }], () => {
+      const { turns } = session
+      if (session.running || !turns.includes(turn)) return
+      const at = turns.indexOf(turn) + (turn.role === 'model' ? 0 : 1)
+      const source = turns[at - 1]
+      if (source?.upscale && source.parts.some((part) => part.deletedMedia !== undefined)) {
+        const { t } = useI18n()
+        useConsole().showNotice(t('pg.upscaleSourceDeleted'), 'error')
+        return
+      }
+      if (originals.get(turns)?.finished) settle(false)
+      const whole = { turns: [...turns], tokens: session.promptTokens, notice: 0, finished: false }
+      const removed = turns.splice(at)
+      const worth = removed.some((item) => item.role === 'user' || item.parts.length > 0)
+      // 上一次没有生成完时，原来的对话仍是最初的那份
+      if (worth && !originals.has(turns)) originals.set(turns, whole)
+      else revokeTurnURLs(removed.filter((item) => !originals.get(turns)?.turns.includes(item)))
+      void run()
+    })
+  }
+
+  // upscale 以只含原图的一轮请求提高图片分辨率，输入框内容不变
+  function upscale(part: Part, size: ImageUpscale): void {
+    whenReady([{ session, currentModel }], () => {
+      if (session.running) return
+      settle(false)
+      const { thoughtSignature: _signature, ...image } = cloneData(part)
+      session.turns.push({
+        id: newTurnID(),
+        role: 'user',
+        parts: [image],
+        created: Date.now(),
+        upscale: size,
+      })
+      void run()
+    })
   }
 
   // respond 以用户填写的函数响应继续生成：响应为 JSON 对象时原样发送，否则作为 result 字段发送
@@ -921,6 +1114,7 @@ function createSession(temporary = false, links: SessionLinks = {}, initial?: Pa
     } catch {
       response = { result: text }
     }
+    settle(false)
     session.turns.push({
       id: newTurnID(),
       role: 'user',
@@ -929,15 +1123,17 @@ function createSession(temporary = false, links: SessionLinks = {}, initial?: Pa
       ],
       created: Date.now(),
     })
-    void run()
+    whenReady([{ session, currentModel }], () => void run())
   }
 
-  // forgetInteractions 去掉从 index 起各模型轮的交互 ID 与缓存命中数：这些交互的上游上下文含有被修改的轮次，之后不从它们续接
-  function forgetInteractions(index: number): void {
-    for (const turn of session.turns.slice(index)) {
-      delete turn.interactionId
-      delete turn.cachedTokens
+  // forgetInteractions 去掉 turn 与其后各模型轮的交互 ID 与缓存命中数：这些交互的上游上下文含有被修改的轮次，之后不从它们续接；turns 中没有 turn 时返回假
+  function forgetInteractions(turns: Turn[], turn: Turn): boolean {
+    if (!turns.includes(turn)) return false
+    for (const item of turns.slice(turns.indexOf(turn))) {
+      delete item.interactionId
+      delete item.cachedTokens
     }
+    return true
   }
 
   // editTurn 用新文本替换某一轮的正文：新文本放在首个正文片段的位置，其他片段保持原有顺序；文本有变化时其后的交互不再用于续接，模型轮次的生成用量失效，重新统计 token
@@ -948,27 +1144,36 @@ function createSession(temporary = false, links: SessionLinks = {}, initial?: Pa
       .filter(body)
       .map((part) => part.text)
       .join('')
-    const changed = text !== current
-    if (changed) {
-      forgetInteractions(index)
-      delete turn.tokens
-      delete turn.thoughtTokens
-    }
     const first = turn.parts.findIndex(body)
     turn.parts = turn.parts.flatMap((part, at) =>
       !body(part) ? [part] : at === first && text !== '' ? [{ text }] : [],
     )
     if (first === -1 && text !== '') turn.parts.push({ text })
-    scheduleSave()
-    if (changed) scheduleTokens()
+    if (text === current) return scheduleSave()
+    delete turn.tokens
+    delete turn.thoughtTokens
+    amend((turns) => forgetInteractions(turns, turn))
   }
 
   function deleteTurn(index: number): void {
-    const [removed] = session.turns.splice(index, 1)
-    if (removed) revokeTurnURLs([removed])
-    forgetInteractions(index)
-    scheduleSave()
-    scheduleTokens()
+    const turn = session.turns[index]!
+    const before = session.turns.slice(0, index)
+    const added = !kept().turns.includes(turn)
+    amend((turns) => forgetInteractions(turns, turn) && turns.splice(index, 1).length > 0)
+    // 没有生成完的新回答不在原来的对话中，删除后仍以撤销重新运行还原
+    if (added) return revokeTurnURLs([turn])
+    const { notice, showNotice } = useConsole()
+    showNotice(useI18n().t('pg.turnDeleted'), 'success', {
+      // 放回到它前面的轮次都还在的那份对话
+      undo: () =>
+        amend((turns) => {
+          const fits = before.every((item) => turns.includes(item))
+          if (fits) turns.splice(index, 0, turn)
+          return fits
+        }),
+      done: () => revokeTurnURLs([turn]),
+    })
+    undoNotice = notice.id
   }
 
   // branch 以当前对话前 index+1 轮与运行设置创建新对话并返回 ID
@@ -1048,6 +1253,7 @@ function createSession(temporary = false, links: SessionLinks = {}, initial?: Pa
   function dispose(): void {
     discard()
     revokeTurnURLs(session.turns)
+    session.turns = []
     for (const part of session.attachments) revokeAttachmentURL(part)
     scope.stop()
   }
@@ -1095,6 +1301,7 @@ function createSession(temporary = false, links: SessionLinks = {}, initial?: Pa
     run,
     stop,
     rerun,
+    upscale,
     respond,
     editTurn,
     deleteTurn,
@@ -1107,6 +1314,9 @@ function createSession(temporary = false, links: SessionLinks = {}, initial?: Pa
     scheduleSave,
     clearSave,
     pending,
+    kept,
+    discard,
+    unsent,
     refreshTokens,
     countAttachment,
     dispose,
@@ -1124,7 +1334,7 @@ function comparePane(): CompareData | undefined {
   return (
     right && {
       settings: right.session.settings,
-      turns: right.session.turns,
+      turns: right.kept().turns,
       sync: syncInstructions.value,
     }
   )
@@ -1138,6 +1348,7 @@ function flush(): void {
 }
 
 function newChat(systemInstruction = ''): void {
+  queued.value = undefined
   flush()
   leaveCompare()
   main.newChat(systemInstruction)
@@ -1148,8 +1359,12 @@ async function open(
   id: string,
   loaded?: SavedPrompt<PromptData>,
 ): Promise<SavedPrompt<PromptData> | undefined> {
+  queued.value = undefined
   if (main.session.id !== id) flush()
-  const prompt = await main.open(id, loaded, leaveCompare)
+  const prompt = await main.open(id, loaded, () => {
+    flush()
+    leaveCompare()
+  })
   const compare = prompt?.data.compare
   if (compare) {
     const pane = addPane({
@@ -1183,12 +1398,8 @@ const comparing = computed(() => panes.length > 1)
 // 关闭桌面窗口时，生成、待写入、写入中或写入失败的对话与未发送的输入保留页面
 keepPage(() =>
   panes.some(
-    ({ session, pending }) =>
-      pending() ||
-      session.saveState === 'saving' ||
-      session.saveState === 'error' ||
-      session.draft.trim() !== '' ||
-      session.attachments.length > 0,
+    ({ session, pending, unsent }) =>
+      pending() || session.saveState === 'saving' || session.saveState === 'error' || unsent(),
   ),
 )
 
@@ -1216,7 +1427,62 @@ function setSync(index: number, value: boolean): void {
   for (const pane of panes.slice(1)) pane.session.settings.systemInstruction = text
 }
 
-const running = computed(() => panes.some((pane) => pane.session.running))
+// queued 是按下运行时模型目录或对话还没载入而等待执行的发送，停止或改动输入框时取消
+const queued = shallowRef<() => void>()
+// queuedNotice 是等待发送的提示，发送或取消后随之关闭
+let queuedNotice = -1
+watch(queued, (send) => {
+  if (send === undefined) useConsole().closeNotice(queuedNotice)
+})
+
+// running 表示有窗格正在生成，或有发送在等模型目录
+const running = computed(
+  () => queued.value !== undefined || panes.some((pane) => pane.session.running),
+)
+
+const loaded = () => useConsole().models.value.length > 0 && !main.session.loading
+
+// whenReady 在各窗格的模型可用时执行 send：模型目录或对话还没载入时等载入后执行，服务没有运行、没有账户或模型不在目录中时说明原因
+// 没有账户时服务无法启动，状态同为 stopped，先说明没有账户
+function whenReady(
+  targets: readonly Pick<ReturnType<typeof createSession>, 'session' | 'currentModel'>[],
+  send: () => void,
+): void {
+  const { accounts, loading, notice, serviceState, showNotice } = useConsole()
+  const { t } = useI18n()
+  if (!loaded()) {
+    const missing =
+      !loading.accounts && accounts.value.length === 0
+        ? 'pg.sendNoAccounts'
+        : serviceState.value === 'stopped'
+          ? 'pg.sendServiceStopped'
+          : undefined
+    if (missing === undefined) queued.value = () => whenReady(targets, send)
+    showNotice(t(missing ?? 'pg.sendQueued'), missing === undefined ? 'info' : 'error')
+    if (missing === undefined) queuedNotice = notice.id
+    return
+  }
+  const missing = targets.find((pane) => pane.currentModel.value === undefined)
+  if (missing === undefined) send()
+  else
+    showNotice(t('pg.sendModelMissing').replace('{model}', missing.session.settings.model), 'error')
+}
+
+watch(
+  loaded,
+  (value) => {
+    const send = queued.value
+    if (!value || send === undefined) return
+    queued.value = undefined
+    send()
+  },
+  // 页面在目录到达后才选定默认模型与地址中的模型，发送排在它们之后
+  { flush: 'post' },
+)
+watch(
+  () => [main.session.draft, main.session.attachments.length],
+  () => (queued.value = undefined),
+)
 
 function addPane(data: PaneData): Playground {
   const pane = page(
@@ -1257,12 +1523,12 @@ function leaveCompare(): void {
 function closePane(index: number): void {
   const right = panes[1]!
   if (index === 0) {
-    main.stop()
-    right.stop()
+    main.discard()
+    right.discard()
     revokeTurnURLs(main.session.turns)
     Object.assign(main.session, {
       settings: right.session.settings,
-      turns: right.session.turns,
+      turns: answered(right.session.turns),
       promptTokens: right.session.promptTokens,
     })
     right.session.turns = []
@@ -1278,9 +1544,11 @@ function shareDraft(): void {
   }
 }
 
-async function submitAll(): Promise<void> {
-  shareDraft()
-  await Promise.all(panes.map((pane) => pane.submit()))
+function submitAll(): void {
+  whenReady(panes, () => {
+    shareDraft()
+    for (const pane of panes) pane.submit()
+  })
 }
 
 function appendAll(): void {
@@ -1289,7 +1557,17 @@ function appendAll(): void {
 }
 
 function stopAll(): void {
+  queued.value = undefined
   for (const pane of panes) pane.stop()
+}
+
+// forgetImage 把打开的对话中模型生成的这张图片换成已删除标记
+export function forgetImage(mediaId: string): void {
+  for (const { session } of panes)
+    for (const turn of [...session.turns, ...(originals.get(session.turns)?.turns ?? [])])
+      if (turn.role === 'model' || turn.upscale !== undefined)
+        for (const part of turn.parts)
+          if (part.inlineData?.mediaId === mediaId) markDeletedMedia(part)
 }
 
 function toggleRaw(): void {

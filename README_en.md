@@ -99,7 +99,10 @@ The three projects connect to AI Studio, the Gemini web app and Antigravity, and
 - **Anti-Fingerprinting**: Each account keeps a stable Firefox fingerprint and network exit, and the official WAA runs in the Firefox page environment of SpiderMonkey or in a Camoufox page
 - **GUI Launcher**: Manage accounts, service controls, live logs, models, requests, usage statistics (broken down by API key once several keys are in use), account pool quota by model and by account, and configuration in the web UI, with dark and light color themes and seven languages: 简体中文, 繁體中文, English, 日本語, 한국어, Français, and Deutsch
 - **Desktop App**: Windows, macOS, and Linux desktop apps show the management UI in a window and keep running in the system tray after the window is closed
-- **Online Update**: The Version page shows the latest release and its notes; the desktop apps and the Linux and macOS command-line builds download and restart into the new version in one click (preferring a version-matched binary delta patch, falling back to the compressed full package when a delta does not match, or the traditional release archive when no update manifest is present), and a Linux deb install asks for administrator authentication; if the new version has not started within a minute, the admin page open in a browser says to reopen the app and where the logs are
+- **Online Update**: The Version page shows the latest release and its notes; the desktop apps and the Linux, macOS, and Android command-line builds download and restart into the new version in one click
+  - A version-matched binary delta patch is preferred, and the full release package is downloaded when none fits
+  - A Linux deb install asks for administrator authentication
+  - If the new version has not started within a minute, the admin page open in a browser says to reopen the app and where the logs are
 - **Modular Architecture**: Go handles protocols, scheduling, APIs, and management; SpiderMonkey or Camoufox hosts WAA, and Camoufox hosts isolated login
 
 ## System Requirements
@@ -111,11 +114,12 @@ The three projects connect to AI Studio, the Gemini web app and Antigravity, and
 - **macOS Desktop App**: macOS 13 or later, universal for Apple silicon and Intel
 - **Linux Desktop App**: GTK 3 and WebKitGTK 4.1, such as Ubuntu 22.04, Debian 12, or later; the deb installs these and the Camoufox libraries, while the AppImage also needs the Camoufox libraries listed on the next line
 - **Linux Release Runtime**: Extract `linux-amd64.tar.gz` and run `./aistudio2api`; Camoufox needs the Firefox system libraries and Xvfb, on Debian/Ubuntu run `sudo apt-get update && sudo apt-get satisfy -y "libgtk-3-0, libasound2t64 | libasound2, libx11-xcb1, xvfb"`
+- **Android Release Runtime**: Android 8.0 or later on 64-bit ARM, running in Termux; see [Method 5](#method-5-android-termux)
 - **Source Build**:
-  - Go 1.27.4+, Node.js 22.18+, 24.11+, or 26+, and its bundled npm
+  - Go 1.27.5+, Node.js 22.18+, 24.11+, or 26+, and its bundled npm
   - A C/C++ compiler: the UCRT clang from [llvm-mingw](https://github.com/mstorsjo/llvm-mingw/releases) on Windows, Xcode Command Line Tools on macOS, [Zig](https://ziglang.org/download/) 0.16 on Linux
   - The SpiderMonkey and libwebp static libraries for the platform, from the Releases of [Mag1cFall/firefox](https://github.com/Mag1cFall/firefox/releases) and [Mag1cFall/libwebp](https://github.com/Mag1cFall/libwebp/releases)
-- **Operating System**: Windows, macOS, Linux
+- **Operating System**: Windows, macOS, Linux, Android (Termux)
 - **Memory**:
   - SpiderMonkey backend (default): one account takes about 100 MB on macOS and about 150 MB on Windows and Linux, plus about 55 MB for each additional resident prewarmed account
   - Camoufox backend: one account takes about 0.5 GB on Windows and macOS and about 0.7 GB on Linux, plus about 0.4 GB for each additional resident prewarmed account
@@ -196,7 +200,7 @@ Run `setup` and other commands with the desktop executable in a terminal, such a
 
 #### 1. Install Dependencies
 
-- Go 1.27.4 or later
+- Go 1.27.5 or later
 - Node.js 22.18+, 24.11+, or 26+, with its bundled npm
 - A C/C++ compiler: Xcode Command Line Tools on macOS, [Zig](https://ziglang.org/download/) 0.16 on Linux
 
@@ -257,6 +261,23 @@ The image supports linux/amd64 and linux/arm64, and the service listens on `0.0.
 - If you only use the default SpiderMonkey backend and do not need in-container browser sign-in or the Camoufox backend, switch the image tag in `docker-compose.yml` to `ghcr.io/mag1cfall/aistudio2api:slim` (or `:<version>-slim`).
   - The slim image is based on Alpine without GTK or Xvfb runtime libraries and is significantly smaller.
   - To build it from source, run `docker build --target slim .`.
+
+### Method 5: Android (Termux)
+
+Run these in the home directory of [Termux](https://github.com/termux/termux-app#installation); programs in the phone's shared storage cannot be executed:
+
+```bash
+version=$(curl -fsSLo /dev/null -w '%{url_effective}' https://github.com/Mag1cFall/AIStudio2API/releases/latest | sed 's#.*/##')
+curl -L https://github.com/Mag1cFall/AIStudio2API/releases/download/$version/aistudio2api-$version-android-arm64.tar.gz | tar -xz
+cd aistudio2api-$version-android-arm64
+./aistudio2api
+```
+
+- Open `http://127.0.0.1:2048` in the phone's browser; run `termux-wake-lock` to keep the service running while the screen is locked
+- After you switch to another app, the phone may pause Termux and the page stops responding; allow Termux to run in the background in the phone's battery or app settings
+- Add accounts with "Paste cookies", or copy `auth/<Google email>/` from a computer into `auth/` in the program folder and restart the program; browser sign-in and the Camoufox backend are not available on Android
+
+For building from source, see [Development and contribution](docs/development.md#1-环境首次配置与启动).
 
 ## Quick Start
 
@@ -696,7 +717,7 @@ Process environment variables override the same keys in `.env`, and those settin
 | `ADMIN_AUTH_ENABLED` | `false` | Enable username/password login for the console |
 | `ADMIN_USERNAME` | `admin` | Administrator username |
 | `ADMIN_PASSWORD` | empty | Administrator password, required when login is enabled |
-| `PROXY` | empty | HTTP, HTTPS, or SOCKS5 proxy used by Chrome import, login, and accounts without an override; separate several proxies with commas to form a proxy pool; the system proxy is used when empty |
+| `PROXY` | empty | HTTP, HTTPS, or SOCKS5 proxy used by Chrome import, login, and accounts without an override; separate several proxies with commas to form a proxy pool; when empty, the system proxy is used and changes to it are picked up automatically |
 | `INIT_TIMEOUT` | `2m` | Per-account WAA initialization timeout |
 | `REQUEST_TIMEOUT` | `30m` | Longest time upstream may send no data, counted from the start of the request until the first data too; requests that upstream is still streaming have no total time limit |
 | `WARM_WORKER_LIMIT` | `10`, `5` with Camoufox | Number of resident prewarmed accounts; `0` starts workers on demand on the first request |
@@ -707,12 +728,13 @@ Process environment variables override the same keys in `.env`, and those settin
 | `ACCOUNT_ORDER` | empty | Accounts `fill-first` uses in order, comma-separated; unlisted accounts follow in ID order. Also adjustable on the Settings page |
 | `MAX_ACCOUNT_SWITCHES` | `3` | How many times a request moves to another account after a non-quota upstream error such as 403 or 5xx; `0` disables switching |
 | `ACCOUNT_SWITCH_INTERVAL` | `off` | Minimum wait in seconds from a failed account attempt before the next account sends any request to Google; `off` disables waiting |
-| `MAX_QUOTA_SWITCHES` | `off` | Maximum account switches for quota exhaustion (429) within one request; `off` tries all remaining accounts, `0` disables quota switching, and a positive integer returns the last 429 once exceeded |
+| `MAX_QUOTA_SWITCHES` | `off` | Maximum account switches for quota exhaustion (429) within one request; `off` tries all remaining accounts, `0` disables quota switching, and a positive integer limits the switches, after which the 429 from the account that recovers first is returned |
 | `MAX_HIGH_DEMAND_SWITCHES` | `shared` | Maximum account switches within one request after Google returns 503 (the model is experiencing high demand): `shared`, `0`, or a positive integer |
 | `UPSTREAM_CHANNELS` | `playground` | Upstream channels for generation requests, `playground` and `build` comma separated; `build` is the legacy channel whose generation upstream has disabled |
 | `MODEL_MAPPING` | empty | Client model names mapped to catalog models, each item `alias:model ID`, comma separated |
 | `MODEL_CHANNELS` | empty | Limit a model to one channel, each item `model ID:playground` or `model ID:build`; also selectable in model details on the Model catalog page |
 | `MODEL_ACCOUNTS` | empty | Accounts a model may use, each item `model ID:account\|account`; models not listed can use every account. Also selectable in model details on the Model catalog page |
+| `MODEL_GROUPS` | empty | Model groups, each item `group:model ID\|model ID`, comma-separated; a request for the group name uses the first available model in order, and group names appear in `/v1/models` |
 | `HIDE_MODELS` | empty | Model IDs not shown in the API, comma-separated; they are left out of `/v1/models` and requests return an error saying the model is hidden in settings. Also switchable per model on the Model catalog page |
 | `GENERATE_CONTENT_ACCOUNTS` | empty | Account IDs, comma-separated, that send models Google moved to the task API via GenerateContent instead; this differs from AI Studio and may trigger Google's risk controls |
 | `BUILD_NATIVE_NONSTREAM` | `true` | With the Build channel enabled, prefer native Build unary calls for non-streaming requests; log any fallback to stream collection |
@@ -727,9 +749,9 @@ Process environment variables override the same keys in `.env`, and those settin
 | `FILE_SHARING_UPLOADS` | `true` | With `FILE_SHARING=true`, also share uploads that do not set `share` |
 | `FILE_SHARING_VIDEOS` | `true` | With `FILE_SHARING=true`, also share the result of video jobs that do not set `share` |
 | `STRIP_THOUGHT_SIGNATURES` | `false` | Remove thought signatures from conversation history before sending upstream |
-| `SEARCH_MODEL_ALIASES` | `true` | Offer `-search` variants of search-capable models; requests using these variants enable Google Search |
+| `SEARCH_MODEL_ALIASES` | `true` | Offer `-search` variants of search-capable models; requests using these variants enable Google Search, and each one counts toward the daily search limit of the account |
 | `DISCOVER_HIDDEN_MODELS` | `false` | When syncing account model catalogs, find models that AI Studio hasn't made public yet and add them to the catalog |
-| `GOOGLE_SEARCH` | `false` | Enable Google Search for OpenAI, Anthropic, Gemini, and Interactions generation requests, including ordinary model IDs and requests with function tools |
+| `GOOGLE_SEARCH` | `false` | Enable Google Search for OpenAI, Anthropic, Gemini, and Interactions generation requests, including ordinary model IDs and requests with function tools; Google limits searches per account per day (commonly 100), and every request counts even when the model does not actually search |
 | `CONTINUATION_REWRITE` | `true` | Rewrite requests ending with an assistant message as continuation requests on models without native continuation; when off, every model receives them unchanged and an upstream rejection is returned as is |
 | `CONTINUATION_PROMPT` | built-in English sentence | Prompt written into the system instruction together with the trailing assistant message when rewriting; when set empty, the trailing assistant message is sent as a user message |
 | `REPLY_TOOL` | `false` | For roleplay only: declare an internal `final` tool so the model delivers the complete reply at once to reduce mid-stream truncation while keeping thinking streamed live |
@@ -745,7 +767,7 @@ Process environment variables override the same keys in `.env`, and those settin
 | `CAMOUFOX_PATH` | empty | Custom Camoufox executable file or installation directory (empty uses the managed directory); takes precedence over `CAMOUFOX_VERSION`, takes effect after stopping and starting the generation service |
 | `CAMOUFOX_VERSION` | empty | Browser release tag from `Mag1cFall/camoufox` to download into `runtime/camoufox-versions/<version>/` (empty uses the built-in version); takes effect after stopping and starting the generation service |
 | `MEDIA_OUTPUT` | `inline` | How Chat Completions and Messages include generated images and audio: `inline` or `url` |
-| `MEDIA_BASE_URL` | empty | Service address used in media URLs, such as `https://ai.example.com`; empty uses the address of each request and follows `X-Forwarded-Proto` behind a reverse proxy |
+| `MEDIA_BASE_URL` | empty | Service address used in media URLs, such as `https://ai.example.com`; empty uses the address of each request and follows `X-Forwarded-Proto` and `X-Forwarded-Prefix` behind a reverse proxy |
 
 Notes:
 
@@ -798,12 +820,35 @@ Public APIs use the separate `PROXY_API_KEY`.
 
 Use an HTTPS reverse proxy that preserves `Host` and sets `X-Forwarded-Proto: https`. Console login settings saved from the Settings page take effect immediately (disabling login is only allowed from loopback). With console login disabled, the console accepts only direct access on the local machine, and forwarded requests carrying `X-Forwarded-For`, `X-Real-IP`, or `Forwarded` are rejected; a reverse proxy that adds none of these headers and rewrites `Host` to a local address (the default nginx `proxy_pass` configuration) cannot be told apart from local access, so enable console login for that setup.
 
+The service can also run under a subpath and share a domain with other sites. For example, with nginx serving it at `https://example.com/ais/`, open the console at that address and include the subpath in client Base URLs (`https://example.com/ais/v1`):
+
+```nginx
+location /ais/ {
+    proxy_pass http://127.0.0.1:2048/;
+    proxy_http_version 1.1;
+    proxy_set_header Host $http_host;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection "upgrade";
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto https;
+    proxy_set_header X-Forwarded-Prefix /ais;
+    proxy_read_timeout 1h;
+    client_max_body_size 0;
+}
+```
+
+- The trailing `/` in `proxy_pass` makes nginx strip the subpath when forwarding
+- `X-Forwarded-Prefix` is the subpath itself. Addresses returned to clients include it, such as Gemini SDK upload URLs, video download URLs, and media URLs
+- `Upgrade` and `Connection` are needed for Live and the in-page sign-in window; `client_max_body_size` lifts the attachment limit (1 MB by default in nginx)
+- Several instances can share one domain, each with its own sign-in and interface settings
+
 HTML previews in the API playground run on a separate origin served at `PREVIEW_LISTEN_ADDR`, and the page opens them at the current host name with that port:
 
 - When the console is opened from another computer, `PREVIEW_LISTEN_ADDR` listens on a reachable address like `LISTEN_ADDR`
 - Behind a reverse proxy, also proxy the same port number on the same host name to `PREVIEW_LISTEN_ADDR`, for example `https://ai.example.com:2050` to local port `2050` when the console is `https://ai.example.com`
 
 - **Management UI and APIs**: Default port `2048`
+- **HTML preview**: Default port `2050`
 - **Camoufox**: Local ports are allocated dynamically
 
 ## Advanced Features
@@ -862,7 +907,8 @@ Account actions depend on state. Click the state in an account row to set the ac
 
 Reading the benefit tier and model catalog:
 
-- Refresh all reads the benefit tier and model catalog of every enabled account immediately; it runs on the server and keeps going after the console is closed or reloaded, and reopening the console shows its progress and the queued accounts; the service also reads them every 24 hours, and when a request names a model missing from the catalog and the last read was more than 10 minutes ago, the service reads them first and then handles the request
+- Refresh all reads the benefit tier and model catalog of every enabled account immediately; it runs on the server and keeps going after the console is closed or reloaded, and reopening the console shows its progress and the queued accounts
+- The service also reads them every 24 hours; when a request names a model missing from the catalog, the service reads one account's catalog first and then handles the request
 - An account whose catalog has never been read shows an unknown tier and the reason for the last failed read; an account with an existing catalog keeps working when a read fails, and its row shows "Model sync failed" with the reason
 - When a read reports that AI Studio does not support the current egress region, accounts with an existing catalog show that reason as well
 - When a generation request reports an unsupported egress region, the account enters the “Region not supported” cooldown and the request moves to another account
@@ -914,7 +960,7 @@ With `WAA_BACKEND=spidermonkey`, WAA runs in SpiderMonkey inside the service pro
 - **Client-Managed History**: Clients submit complete conversation context for Chat, Anthropic, and Gemini requests
 - **AI Studio History**: API requests are not saved to website history
 - **Responses Sessions**: `previous_response_id` and `previous_interaction_id` share up to 256 response nodes stored in `runtime/states.db`, so conversations can continue after a restart
-- **Authentication Expiry**: Chrome imports retain OAuth renewal material and renew on Windows; when a Chrome import on Linux, macOS, or Docker expires, copy it from Windows again. Cookie-import accounts that carry `__Secure-1PSIDTS` without device binding rotate sessions automatically in the background on the SpiderMonkey backend, and browser-login and unbound cookie-import accounts attempt automatic recovery on expiry; device-bound cookie copies expire within about 2 hours. When recovery fails, sign in again on the Accounts page
+- **Authentication Expiry**: Chrome imports retain OAuth renewal material and renew on Windows; when a Chrome import on Linux, macOS, Android, or Docker expires, copy it from Windows again. Cookie-import accounts that carry `__Secure-1PSIDTS` without device binding rotate sessions automatically in the background on the SpiderMonkey backend, and browser-login and unbound cookie-import accounts attempt automatic recovery on expiry; device-bound cookie copies expire within about 2 hours. When recovery fails, sign in again on the Accounts page
 
 ## Contributing
 

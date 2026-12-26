@@ -17,7 +17,10 @@ const total = computed(() => props.report.totals.requests)
 </script>
 
 <template>
-  <section class="min-w-0 rounded-lg border border-line bg-panel" :aria-label="t('usage.keyUsage')">
+  <section
+    class="@container min-w-0 rounded-lg border border-line bg-panel"
+    :aria-label="t('usage.keyUsage')"
+  >
     <header class="flex items-center gap-2 border-b border-line px-4 py-3">
       <h3 class="text-sm font-semibold text-gray-200">{{ t('usage.keyUsage') }}</h3>
       <span class="text-xs text-gray-500 tabular-nums">{{ rows.length }}</span>
@@ -32,13 +35,13 @@ const total = computed(() => props.report.totals.requests)
             </th>
             <th
               scope="col"
-              class="px-2 py-2 text-right font-normal break-keep whitespace-normal max-sm:hidden"
+              class="px-2 py-2 text-right font-normal break-keep whitespace-normal @max-lg:hidden"
             >
               {{ t('usage.successRate') }}
             </th>
             <th
               scope="col"
-              class="px-2 py-2 text-right font-normal break-keep whitespace-normal max-sm:hidden"
+              class="px-2 py-2 text-right font-normal break-keep whitespace-normal @max-lg:hidden"
             >
               {{ t('usage.tokens') }}
             </th>
@@ -63,7 +66,7 @@ const total = computed(() => props.report.totals.requests)
             :key="row.key"
             class="border-t border-line/60 text-gray-300 hover:bg-raised/40"
           >
-            <th scope="row" class="w-full max-w-0 px-4 py-2 font-normal">
+            <th scope="row" class="w-[30%] max-w-0 px-4 py-2 font-normal @max-lg:w-full">
               <span
                 v-tooltip.overflow="dimensionLabel('api_key', row.key)"
                 class="block truncate text-gray-200"
@@ -81,12 +84,12 @@ const total = computed(() => props.report.totals.requests)
               <span class="ml-1 text-gray-500">{{ percent(row.requests / total, 0) }}</span>
             </td>
             <td
-              class="px-2 py-2 text-right tabular-nums max-sm:hidden"
+              class="px-2 py-2 text-right tabular-nums @max-lg:hidden"
               :class="rateTone(successRate(row))"
             >
               {{ percent(successRate(row)) }}
             </td>
-            <td class="px-2 py-2 text-right tabular-nums max-sm:hidden">
+            <td class="px-2 py-2 text-right tabular-nums @max-lg:hidden">
               {{ compact(row.total_tokens) }}
             </td>
             <td class="px-2 py-2 text-right tabular-nums">

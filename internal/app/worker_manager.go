@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -14,6 +15,7 @@ import (
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
 	"github.com/Mag1cFall/AIStudio2API/internal/api"
 	"github.com/Mag1cFall/AIStudio2API/internal/camoufoxnative"
+	"github.com/Mag1cFall/AIStudio2API/internal/chromeauth"
 	"github.com/Mag1cFall/AIStudio2API/internal/egress"
 	"github.com/Mag1cFall/AIStudio2API/internal/waa/prooftime"
 )
@@ -79,6 +81,7 @@ type managedWorker interface {
 	PageLoadedAt() time.Time
 	IsSpiderMonkey() bool
 	RotateSessionCookies(context.Context) (aistudio.RotateCookiesResult, error)
+	TakeReceivedCookies() []aistudio.CookieBatch
 	Reload(context.Context) error
 	State() aistudio.WorkerState
 	Retire()
@@ -110,8 +113,8 @@ type accountWorker struct {
 	busyDelay         time.Duration
 	busyErr           error
 	expandFailedUntil time.Time
-	// closing 表示持有启动锁的调用方正在释放状态锁关闭 Worker
-	closing bool
+	// closing 是持有启动锁的调用方正在释放状态锁关闭的 Worker
+	closing managedWorker
 }
 
 // accountWorkerPreparer 是账户 Worker 的受保护请求 preparer
@@ -143,6 +146,9 @@ var errAccountWorkerOpening = errors.New("WAA worker 正在启动")
 // errAccountWorkerCapacity 表示当前没有可立即使用的 Worker 槽位
 var errAccountWorkerCapacity = errors.New("WAA worker 槽位已满")
 var errAccountWorkerCleanupPending = errors.New("WAA worker 清理未完成")
+
+// errPrewarmRunning 表示已有一轮预热在进行且还没有 Worker 就绪
+var errPrewarmRunning = errors.New("WAA 预热已在进行")
 
 // errAccountRuntimeBusy 表示账户 WAA runtime 租约由其他进程持有
 var errAccountRuntimeBusy = errors.New("WAA runtime 由其他进程占用")
@@ -203,9 +209,9 @@ func accessLogProof(timing *prooftime.Timing) api.ProofTiming {
 	return proof
 }
 
-// BrowserStorageState 返回同一有效账户 Worker 的浏览器 Cookie 状态
+// BrowserStorageState 返回同一有效账户 Worker 的浏览器 Cookie 状态，Worker 正在关闭时仍可读取
 func (preparer *accountWorkerPreparer) BrowserStorageState(ctx context.Context) (aistudio.StorageState, error) {
-	if !preparer.current() {
+	if !preparer.current() && !preparer.closing() {
 		return aistudio.StorageState{}, errAccountWorkerReplaced
 	}
 	state, err := preparer.worker.BrowserStorageState(ctx)
@@ -220,6 +226,13 @@ func (preparer *accountWorkerPreparer) current() bool {
 	preparer.account.mu.Lock()
 	defer preparer.account.mu.Unlock()
 	return preparer.account.worker == preparer.worker
+}
+
+// closing 报告 Worker 正在关闭
+func (preparer *accountWorkerPreparer) closing() bool {
+	preparer.account.mu.Lock()
+	defer preparer.account.mu.Unlock()
+	return preparer.account.closing == preparer.worker
 }
 
 // accountWorkerInitError 表示单账户 WAA Worker 初始化失败
@@ -266,7 +279,7 @@ func newAccountWorkerManager(
 	}
 	go manager.forwardPoolChanges()
 	go manager.reapIdleWorkers()
-	manager.renewals.Go(func() { manager.renewBoundSessions(boundRenewInterval) })
+	manager.renewals.Go(func() { manager.renewSessions(boundRenewInterval) })
 	return manager
 }
 
@@ -589,32 +602,129 @@ func (manager *accountWorkerManager) runtimeAvailable(accountIDs []string) ([]st
 // workerIdleTimeout 为超出热池目标的 Worker 空闲多久后关闭
 const workerIdleTimeout = 5 * time.Minute
 
-// boundRenewInterval 是后台巡检常驻 Worker DBSC 续签与非绑定 RotateCookies 的周期
+// boundRenewInterval 是后台维护账户会话的周期
 // 详见 docs/protocol.md「Windows Chrome DBSC 导入」
 var boundRenewInterval = 30 * time.Second
+
+// agingRenewGap 是开始维护会话后首次提前续签、两次提前续签之间，以及账户最近一次请求到提前续签之间的最短间隔
+const agingRenewGap = 5 * time.Minute
 
 // backgroundRenewTimeout 为后台巡检中单个账户执行一次会话刷新或轮换的超时上限，沿用 oauthClientTimeout
 var backgroundRenewTimeout = 30 * time.Second
 
-// renewBoundSessions 按 interval 后台巡检常驻 Worker 的会话状态
-// 每轮依次执行 DBSC 绑定会话续签与 SpiderMonkey 非绑定页面的到期 RotateCookies
-func (manager *accountWorkerManager) renewBoundSessions(interval time.Duration) {
+// renewSessions 按 interval 在后台维护账户会话
+// 每轮把页面收到的 Cookie 写回账户，再为常驻 Worker 续签 DBSC 会话与轮换非绑定会话，最后提前续签一个签发已久的会话
+func (manager *accountWorkerManager) renewSessions(interval time.Duration) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	rejected := make(map[string]uint64)
+	lastAging, tried := time.Now(), make(map[string]time.Time)
 	for {
 		select {
 		case <-manager.lifecycle.Done():
 			return
 		case <-ticker.C:
+			for _, accountID := range manager.WarmAccountIDs() {
+				if worker := manager.residentWorker(accountID); worker != nil {
+					manager.saveReceivedCookies(accountID, worker)
+				}
+			}
 			manager.renewBoundOnce(rejected)
 			manager.renewUnboundOnce()
+			lastAging = manager.renewAgingOnce(time.Now(), lastAging, tried)
 		}
 	}
 }
 
+// saveReceivedCookies 把 Worker 页面收到的 Cookie 写回账户，失败时记日志
+func (manager *accountWorkerManager) saveReceivedCookies(accountID string, worker managedWorker) {
+	if manager.refresher == nil || manager.pool == nil {
+		return
+	}
+	_, authGen, ok := manager.pool.StorageStateSnapshot(accountID)
+	if !ok {
+		return
+	}
+	if err := manager.refresher.saveCookies(accountID, authGen, worker.TakeReceivedCookies()); err != nil {
+		manager.requests.log(manager.accountLabel(accountID), "WARN", "页面 Cookie 写回失败", "error", err)
+	}
+}
+
+// saveBrowserCookies 把 Camoufox 中变化后的 Cookie 写回账户，认证版本号已不是 authGen 时丢弃
+func (manager *accountWorkerManager) saveBrowserCookies(accountID string, authGen uint64, encoded []byte) {
+	var cookies []aistudio.StateCookie
+	err := json.Unmarshal(encoded, &cookies)
+	if err == nil {
+		err = manager.pool.ReplaceCookiesForGeneration(accountID, authGen, cookies)
+	}
+	if err != nil {
+		manager.requests.log(manager.accountLabel(accountID), "WARN", "页面 Cookie 写回失败", "error", err)
+	}
+}
+
+// recoverSession 为后台发现会话失效的账户恢复一次登录，有 Worker 时先重新载入页面确认，Google 拒绝登录材料时账户转为需要登录
+// 账户没有空闲槽位时返回 cause，由在途请求自行恢复
+func (manager *accountWorkerManager) recoverSession(accountID string, cause error) error {
+	ctx, cancel := context.WithTimeout(manager.lifecycle, manager.currentInitTimeout())
+	defer cancel()
+	lease, _, err := manager.pool.TryAcquireFor(ctx, aistudio.AccountSelection{AccountID: accountID})
+	if err != nil {
+		return errors.Join(cause, err)
+	}
+	if lease == nil {
+		return cause
+	}
+	defer lease.Release()
+	ctx = aistudio.ContextWithAccountLease(ctx, lease)
+	if manager.residentWorker(accountID) != nil {
+		_, err := manager.PageCatalog(ctx, accountID, true)
+		return err
+	}
+	return manager.refresher.Recover(ctx, cause, lease.AuthGeneration())
+}
+
+// renewAgingOnce 在 now 为至多一个签发已久的会话提前重新签发登录，返回这次续签的时间，没有续签时返回 last
+// last 是上一次提前续签或开始维护会话的时间，距它不足 agingRenewGap 时不处理；tried 是各账户上一次提前续签的时间，24 小时内不再尝试
+func (manager *accountWorkerManager) renewAgingOnce(now time.Time, last time.Time, tried map[string]time.Time) time.Time {
+	if manager.refresher == nil || manager.pool == nil || now.Sub(last) < agingRenewGap {
+		return last
+	}
+	for _, accountID := range manager.pool.EnabledAccounts() {
+		if now.Sub(tried[accountID]) < 24*time.Hour || !manager.refresher.sessionAging(accountID, now) {
+			continue
+		}
+		if busy, used := manager.pool.Activity(accountID); busy || now.Sub(used) < agingRenewGap {
+			continue
+		}
+		tried[accountID] = now
+		manager.renewAging(accountID)
+		return now
+	}
+	return last
+}
+
+// renewAging 为账户提前重新签发登录并重建原有的 Worker，续签失败时现有会话继续使用
+func (manager *accountWorkerManager) renewAging(accountID string) {
+	ctx, cancel := context.WithTimeout(manager.lifecycle, manager.currentInitTimeout())
+	defer cancel()
+	lease, _, err := manager.pool.TryAcquireFor(ctx, aistudio.AccountSelection{AccountID: accountID})
+	if err != nil || lease == nil {
+		return
+	}
+	defer lease.Release()
+	ctx = aistudio.ContextWithAccountLease(ctx, lease)
+	resident := manager.residentWorker(accountID) != nil
+	err = manager.refresher.Refresh(ctx, lease.AuthGeneration())
+	if errors.Is(err, chromeauth.ErrCredentialsRejected) {
+		manager.pool.MarkLoginExpiring(accountID)
+	}
+	if err == nil && resident {
+		_, _ = manager.PageCatalog(ctx, accountID, false)
+	}
+}
+
 // renewUnboundOnce 对运行中的 SpiderMonkey 非设备绑定 Worker 在空闲期执行到期 RotateCookies
-// Camoufox 后端由浏览器自行维护，未运行的冷备账户不在 Go 侧后台轮换
+// Camoufox 后端由浏览器自行维护
 func (manager *accountWorkerManager) renewUnboundOnce() {
 	if manager.refresher == nil || manager.pool == nil {
 		return
@@ -641,9 +751,10 @@ func (manager *accountWorkerManager) renewUnboundOnce() {
 		if worker == nil || !worker.IsSpiderMonkey() {
 			continue
 		}
-		rotateCtx, cancel := context.WithTimeout(manager.lifecycle, backgroundRenewTimeout)
-		err := manager.refresher.renewUnboundWorker(rotateCtx, accountID, generation, worker.PageLoadedAt(), worker.RotateSessionCookies)
-		cancel()
+		err := manager.refresher.renewUnboundWorker(manager.lifecycle, accountID, generation, worker.PageLoadedAt(), worker.RotateSessionCookies)
+		if aistudio.DefinitiveAuthenticationFailure(err) {
+			err = manager.recoverSession(accountID, err)
+		}
 		if err != nil {
 			if manager.lifecycle.Err() != nil {
 				return
@@ -685,6 +796,9 @@ func (manager *accountWorkerManager) renewBoundOnce(rejected map[string]uint64) 
 		}
 		if errors.Is(err, camoufoxnative.ErrAuthenticationRequired) {
 			rejected[accountID] = generation
+			if err = manager.recoverSession(accountID, err); err == nil {
+				continue
+			}
 		}
 		manager.requests.log(manager.accountLabel(accountID), "WARN", "后台刷新绑定会话失败", "error", err)
 	}
@@ -740,12 +854,14 @@ func (manager *accountWorkerManager) reapIdleWorker(before time.Time) bool {
 
 // forwardPoolChanges 在账户池租约或状态变化后唤醒排队请求
 func (manager *accountWorkerManager) forwardPoolChanges() {
+	changed := manager.pool.Changed()
 	for {
-		changed := manager.pool.Changed()
 		select {
 		case <-manager.lifecycle.Done():
 			return
 		case <-changed:
+			// 先取下一次变化的通道，唤醒期间的变化才不会漏掉
+			changed = manager.pool.Changed()
 			manager.dispatch.wakeHeads()
 		}
 	}
@@ -1289,9 +1405,7 @@ func (manager *accountWorkerManager) PageCatalog(ctx context.Context, accountID 
 		}
 		recovered, recoverErr := manager.refresher.recoverWorkerFromDisk(ctx, generation, workerGen, hadWorker)
 		if recoverErr != nil {
-			return camoufoxnative.PageCatalog{}, &accountWorkerInitError{
-				err: manager.refresher.markAuthenticationRequired(ctx, errors.Join(err, recoverErr)), authHandled: true,
-			}
+			return camoufoxnative.PageCatalog{}, &accountWorkerInitError{err: fmt.Errorf("%w: %w", aistudio.ErrRenewalUnfinished, recoverErr), authHandled: true}
 		}
 		if !recovered {
 			if err := manager.refresher.Recover(ctx, err, generation); err != nil {
@@ -1416,7 +1530,7 @@ func (manager *accountWorkerManager) loadTemporaryPage(ctx context.Context, acco
 	return catalog, nil
 }
 
-// rememberPageHeaders 记下账户最近一次页面载入的公共协议头，并在后台记下页面得知的 Drive 授权状态
+// rememberPageHeaders 记下账户最近一次页面载入的公共协议头，把载入期间收到的 Cookie 写回账户，并在后台记下页面得知的 Drive 授权状态
 func (manager *accountWorkerManager) rememberPageHeaders(accountID string, worker managedWorker) error {
 	headers, err := worker.ProtocolHeaders(context.Background(), accountID)
 	if err != nil {
@@ -1425,6 +1539,7 @@ func (manager *accountWorkerManager) rememberPageHeaders(accountID string, worke
 	manager.headersMu.Lock()
 	manager.pageHeaders[accountID] = headers
 	manager.headersMu.Unlock()
+	manager.saveReceivedCookies(accountID, worker)
 	if native, ok := worker.(*aistudio.NativeWorker); ok && manager.pool != nil {
 		manager.pool.ObservePageDriveAccess(accountID, native)
 	}
@@ -1470,7 +1585,7 @@ func (manager *accountWorkerManager) readyWorker(accountID string) (aistudio.Pro
 	if !active {
 		return nil, false, fmt.Errorf("账户不存在: %s", accountID)
 	}
-	if account.closing {
+	if account.closing != nil {
 		return nil, false, nil
 	}
 	if accountWorkerCleanupPending(account) {
@@ -1584,6 +1699,10 @@ func (manager *accountWorkerManager) startReservedWorker(
 			return manager.refresher.ensureBoundAccount(refreshCtx, account.id)
 		}
 	}
+	if manager.pool != nil {
+		_, authGen, _ := manager.pool.StorageStateSnapshot(account.id)
+		options.CookiesChanged = func(encoded []byte) { manager.saveBrowserCookies(account.id, authGen, encoded) }
+	}
 	worker, initErr := newWAAWorker(initCtx, account.id, options)
 	if initErr == nil {
 		if initErr = manager.rememberPageHeaders(account.id, worker); initErr != nil {
@@ -1634,7 +1753,7 @@ func activateAccountWorker(preparer *accountWorkerPreparer, replacing bool) erro
 	oldWorker := preparer.account.worker
 	if oldWorker != nil {
 		preparer.account.worker = nil
-		if closeErr := preparer.account.closeUnlocked(oldWorker); closeErr != nil {
+		if closeErr := preparer.manager.closeUnlocked(preparer.account, oldWorker); closeErr != nil {
 			preparer.account.worker = oldWorker
 			label := preparer.account.label
 			preparer.account.mu.Unlock()
@@ -1714,13 +1833,16 @@ func closePendingWorker(preparer *accountWorkerPreparer) error {
 	return cleanupErr
 }
 
-// closeUnlocked 在持有账户启动锁与状态锁时关闭 worker，关闭期间释放状态锁，其他账户的调度与本账户的状态读取不等这次关闭
-func (account *accountWorker) closeUnlocked(worker managedWorker) error {
-	account.closing = true
+// closeUnlocked 在持有账户启动锁与状态锁时等 Cookie 写回账户后关闭 worker，期间释放状态锁，其他账户的调度与本账户的状态读取不等这次关闭
+func (manager *accountWorkerManager) closeUnlocked(account *accountWorker, worker managedWorker) error {
+	account.closing = worker
 	account.mu.Unlock()
+	if manager.pool != nil {
+		manager.pool.WaitCookieSaves(account.id)
+	}
 	err := worker.Close()
 	account.mu.Lock()
-	account.closing = false
+	account.closing = nil
 	return err
 }
 
@@ -2002,7 +2124,8 @@ func (manager *accountWorkerManager) evictForOpening(ctx context.Context, accoun
 	}
 }
 
-// detachStartup 运行已占用启动名额的 Worker 启动，调用方离开后启动继续完成并发布到热池，启动结束前保持 ctx 中的账户租约，ResetAll 或关闭时取消
+// detachStartup 运行已占用启动名额的 Worker 启动，调用方离开后启动继续完成并发布到热池，启动结束前保持 ctx 中的账户租约
+// ResetAll、换用新的系统代理或关闭时取消，返回 errAccountWorkerReplaced
 func (manager *accountWorkerManager) detachStartup(
 	ctx context.Context,
 	start func(context.Context) (*accountWorkerPreparer, error),
@@ -2028,6 +2151,9 @@ func (manager *accountWorkerManager) detachStartup(
 			}
 		}()
 		preparer, err := start(startupCtx)
+		if err != nil && startupCtx.Err() != nil {
+			err = errAccountWorkerReplaced
+		}
 		done <- startResult{preparer: preparer, err: err}
 	}()
 	select {
@@ -2187,7 +2313,7 @@ func (manager *accountWorkerManager) StartPrewarm(ctx context.Context) <-chan er
 		if len(manager.WarmAccountIDs()) > 0 {
 			first <- nil
 		} else {
-			first <- fmt.Errorf("WAA 预热已在进行")
+			first <- errPrewarmRunning
 		}
 		close(first)
 		return first
@@ -2587,7 +2713,7 @@ func (manager *accountWorkerManager) closeAccountWorker(account *accountWorker) 
 	var closeErrors []error
 	if worker := account.worker; worker != nil {
 		account.worker = nil
-		if closeErr := account.closeUnlocked(worker); closeErr != nil {
+		if closeErr := manager.closeUnlocked(account, worker); closeErr != nil {
 			account.worker = worker
 			closeErrors = append(closeErrors, closeErr)
 		} else {
@@ -2595,7 +2721,7 @@ func (manager *accountWorkerManager) closeAccountWorker(account *accountWorker) 
 		}
 	}
 	if worker := account.cleanupWorker; worker != nil {
-		if closeErr := account.closeUnlocked(worker); closeErr != nil {
+		if closeErr := manager.closeUnlocked(account, worker); closeErr != nil {
 			closeErrors = append(closeErrors, closeErr)
 		} else {
 			account.cleanupWorker = nil

@@ -731,6 +731,26 @@ func decodeTGA(data []byte) (image.Image, error) {
 	return img, nil
 }
 
+// nextPNMToken 跳过空白与注释后读出 data 中 pos 处的一个词并前移 pos，没有词时为 false
+func nextPNMToken(data []byte, pos *int) (string, bool) {
+	for *pos < len(data) {
+		if data[*pos] == '#' {
+			for *pos < len(data) && data[*pos] != '\n' {
+				*pos++
+			}
+		} else if isPNMSpace(data[*pos]) {
+			*pos++
+		} else {
+			break
+		}
+	}
+	start := *pos
+	for *pos < len(data) && !isPNMSpace(data[*pos]) && data[*pos] != '#' {
+		*pos++
+	}
+	return string(data[start:*pos]), *pos > start
+}
+
 func isPNMSpace(b byte) bool {
 	return b == ' ' || b == '\t' || b == '\r' || b == '\n'
 }
@@ -742,27 +762,7 @@ func parsePNMHeader(data []byte) (kind byte, width, height, maxVal, pos int, ok 
 	}
 	kind = data[1]
 	pos = 2
-	nextToken := func() (string, bool) {
-		for pos < len(data) {
-			if data[pos] == '#' {
-				for pos < len(data) && data[pos] != '\n' {
-					pos++
-				}
-			} else if isPNMSpace(data[pos]) {
-				pos++
-			} else {
-				break
-			}
-		}
-		start := pos
-		for pos < len(data) && !isPNMSpace(data[pos]) && data[pos] != '#' {
-			pos++
-		}
-		if pos == start {
-			return "", false
-		}
-		return string(data[start:pos]), true
-	}
+	nextToken := func() (string, bool) { return nextPNMToken(data, &pos) }
 	wStr, ok1 := nextToken()
 	hStr, ok2 := nextToken()
 	if !ok1 || !ok2 {
@@ -839,25 +839,11 @@ func decodePNM(data []byte) (image.Image, error) {
 		return uint8(v * 255 / maxVal)
 	}
 	readASCIIInt := func() (int, error) {
-		for pos < len(data) {
-			if data[pos] == '#' {
-				for pos < len(data) && data[pos] != '\n' {
-					pos++
-				}
-			} else if isPNMSpace(data[pos]) {
-				pos++
-			} else {
-				break
-			}
-		}
-		start := pos
-		for pos < len(data) && !isPNMSpace(data[pos]) && data[pos] != '#' {
-			pos++
-		}
-		if pos == start {
+		token, ok := nextPNMToken(data, &pos)
+		if !ok {
 			return 0, errors.New("pnm truncated")
 		}
-		return strconv.Atoi(string(data[start:pos]))
+		return strconv.Atoi(token)
 	}
 	switch kind {
 	case '1':

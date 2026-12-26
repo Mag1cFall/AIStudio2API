@@ -2,11 +2,7 @@
 
 package chromeauth
 
-import (
-	"errors"
-	"fmt"
-	"syscall"
-)
+import "fmt"
 
 // DefaultChromeRoot 在非 Windows 平台恒返回不支持错误（Chrome OAuth 导入仅支持 Windows）
 func DefaultChromeRoot() (string, error) {
@@ -24,8 +20,4 @@ func Discover(string) ([]Account, error) {
 
 func readTokenService(string, string, string) (string, []byte, []byte, error) {
 	return "", nil, nil, fmt.Errorf("Chrome OAuth 导入仅支持 Windows")
-}
-
-func isConnResetError(err error) bool {
-	return errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.ECONNABORTED)
 }

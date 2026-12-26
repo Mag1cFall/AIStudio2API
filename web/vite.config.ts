@@ -46,6 +46,7 @@ function compileHintFirst(): Plugin {
 
 // defineConfig 定义前端构建、本地联调、静态检查与格式化入口
 export default defineConfig({
+  base: './',
   lint: {
     plugins: ['oxc', 'typescript', 'unicorn', 'vue'],
     categories: {

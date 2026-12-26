@@ -20,7 +20,8 @@ interface Entry {
   text: string
 }
 
-const escape = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+// escapeRegExp 把文字转成匹配其原文的正则片段
+export const escapeRegExp = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 
 // codePoints 返回文字的码位数，与 Go 按 rune 计数相同
 const codePoints = (text: string) => text.replace(/[\uD800-\uDBFF][\uDC00-\uDFFF]/g, '_').length
@@ -37,7 +38,7 @@ function compile(template: string, text: string): Entry {
   const flush = () => {
     if (codePoints(literal) > codePoints(anchor)) anchor = literal
     weight += codePoints(literal)
-    pattern += escape(literal)
+    pattern += escapeRegExp(literal)
     literal = ''
   }
   let last = 0

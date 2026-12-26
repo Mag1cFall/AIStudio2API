@@ -467,7 +467,7 @@ func (t *MakerSuiteHTTPTransport) Do(ctx context.Context, rpc RPCRequest) (*RPCR
 		if lease != nil {
 			mergeErr = lease.MergeSetCookieHeaders(setCookies, rpc.URL, t.now())
 		} else {
-			_, mergeErr = t.pool.mergeSetCookieHeadersFor(account, true, flightGen, setCookies, rpc.URL, t.now())
+			_, mergeErr = t.pool.mergeCookiesFor(account, true, flightGen, []CookieBatch{{RequestURL: rpc.URL, Headers: setCookies}}, t.now())
 		}
 		if mergeErr != nil {
 			_ = response.Body.Close()

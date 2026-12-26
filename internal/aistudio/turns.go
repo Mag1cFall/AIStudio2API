@@ -1,6 +1,7 @@
 package aistudio
 
 import (
+	"cmp"
 	"mime"
 	"slices"
 	"strings"
@@ -20,11 +21,7 @@ var nativePrefillModels = map[string]bool{
 	"gemini-2.5-flash-image":      true,
 }
 
-// rewritesAssistantTail 判断末尾 assistant 轮是否改写：ContinuationRewrite 打开且模型不接受以 model 轮结尾的请求
-func (s *PooledService) rewritesAssistantTail(modelID string) bool {
-	return shouldRewriteAssistantTail(modelID, s.requestOptions().ContinuationRewrite)
-}
-
+// shouldRewriteAssistantTail 判断末尾 assistant 轮是否改写：rewrite 打开且模型不接受以 model 轮结尾的请求
 func shouldRewriteAssistantTail(modelID string, rewrite bool) bool {
 	return rewrite && !nativePrefillModels[modelID] && !strings.HasPrefix(modelID, "gemma-")
 }
@@ -289,4 +286,52 @@ func assistantPrefix(contents []Content) string {
 		}
 	}
 	return prefix.String()
+}
+
+// alignTurnImages 按目标模型改写模型轮中的图片，见 docs/protocol.md「模型轮的图片签名」
+// 不输出图片的模型拒绝图片模型给图片的签名，发送前去掉；输出图片的模型要求模型轮的图片带签名，没有签名的移到下一个用户轮开头
+func alignTurnImages(contents []Content, model Model) []Content {
+	turnImage := func(part Part) bool {
+		mimeType := ""
+		if part.InlineData != nil {
+			mimeType = part.InlineData.MIME
+		} else if part.File != nil {
+			mimeType = cmp.Or(part.File.MIME, part.File.inlineMIME)
+		}
+		return !part.Thought && strings.HasPrefix(strings.ToLower(mimeType), "image/")
+	}
+	if !slices.ContainsFunc(contents, func(content Content) bool {
+		return content.Role == RoleAssistant && slices.ContainsFunc(content.Parts, turnImage)
+	}) {
+		return contents
+	}
+	aligned := make([]Content, 0, len(contents))
+	var moved []Part
+	for index, content := range contents {
+		switch content.Role {
+		case RoleAssistant:
+			followed := slices.ContainsFunc(contents[index+1:], func(next Content) bool { return next.Role == RoleUser })
+			parts := make([]Part, 0, len(content.Parts))
+			for _, part := range content.Parts {
+				if turnImage(part) {
+					if !model.Capabilities["image_route"] {
+						part.ThoughtSignature = ""
+					} else if part.ThoughtSignature == "" && followed {
+						moved = append(moved, part)
+						continue
+					}
+				}
+				parts = append(parts, part)
+			}
+			if len(parts) == 0 {
+				continue
+			}
+			content.Parts = parts
+		case RoleUser:
+			content.Parts = append(moved, content.Parts...)
+			moved = nil
+		}
+		aligned = append(aligned, content)
+	}
+	return aligned
 }

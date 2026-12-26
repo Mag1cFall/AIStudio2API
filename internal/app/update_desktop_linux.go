@@ -24,7 +24,7 @@ func platformUpdateMode() string {
 }
 
 // install 下载当前架构的新版本：
-// AppImage 经 resolveUpdateStream 优先取差分或 .zst 整包（缺项时回落整份 AppImage）覆盖 APPIMAGE；
+// AppImage 经 resolveUpdateStream 优先取差分，没有时下载整份 AppImage，覆盖 APPIMAGE；
 // deb 安装由 pkexec 经桌面认证对话框提权后以 apt-get 安装
 func (u *selfUpdater) install(ctx context.Context, release *githubRelease) error {
 	image := os.Getenv("APPIMAGE")

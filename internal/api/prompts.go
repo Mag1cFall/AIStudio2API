@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"image"
 	"io"
 	"mime"
 	"net/http"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
+	"github.com/Mag1cFall/AIStudio2API/internal/imagecodec"
 )
 
 var ErrPromptNotFound = errors.New("prompt not found")
@@ -41,6 +43,18 @@ type Prompt struct {
 	Data json.RawMessage `json:"data"`
 }
 
+// GeneratedImage 是保存的对话中由模型生成的一张图片
+type GeneratedImage struct {
+	ID       string `json:"id"`
+	MIMEType string `json:"mime_type"`
+	// Size 是删除后释放的字节数
+	Size    int64     `json:"size"`
+	Created time.Time `json:"created_at"`
+	// PromptID 与 PromptTitle 是最近更新的一份包含它的对话
+	PromptID    string `json:"prompt_id"`
+	PromptTitle string `json:"prompt_title"`
+}
+
 type SystemInstructionPreset struct {
 	ID    string `json:"id"`
 	Title string `json:"title"`
@@ -57,6 +71,8 @@ type PromptStore interface {
 	DeletePrompt(context.Context, string) error
 	SaveMedia(ctx context.Context, mimeType string, content io.Reader) (string, error)
 	OpenMedia(ctx context.Context, id string) (*os.File, string, error)
+	GeneratedImages(context.Context) ([]GeneratedImage, error)
+	DeleteGeneratedImage(ctx context.Context, id string) error
 	SystemInstructions(context.Context) ([]SystemInstructionPreset, error)
 	SaveSystemInstruction(context.Context, SystemInstructionPreset) error
 	DeleteSystemInstruction(context.Context, string) error
@@ -67,7 +83,9 @@ func (s *server) registerPrompts(mux *http.ServeMux) {
 	mux.HandleFunc("PUT /api/prompts/system-instructions/{id}", s.handleSaveSystemInstruction)
 	mux.HandleFunc("DELETE /api/prompts/system-instructions/{id}", s.handleDeleteSystemInstruction)
 	mux.HandleFunc("POST /api/prompts/media", s.handleUploadPromptMedia)
+	mux.HandleFunc("GET /api/prompts/media", s.handleGeneratedImages)
 	mux.HandleFunc("GET /api/prompts/media/{id}", s.handlePromptMedia)
+	mux.HandleFunc("DELETE /api/prompts/media/{id}", s.handleDeleteGeneratedImage)
 	mux.HandleFunc("GET /api/prompts", s.handlePrompts)
 	mux.HandleFunc("GET /api/prompts/{id}", s.handlePrompt)
 	mux.HandleFunc("PUT /api/prompts/{id}", s.handleSavePrompt)
@@ -239,7 +257,35 @@ func (s *server) handleUploadPromptMedia(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, http.StatusOK, map[string]string{"id": id})
 }
 
-// handlePromptMedia 流式返回已保存的对话附件媒体，支持浏览器 Range 播放与跳转
+// thumbnailSide 是缩略图短边的像素上限
+const thumbnailSide = 480
+
+// thumbnailSlots 限制同时生成的缩略图数，一张 4K 原图解码后占 64 MiB
+var thumbnailSlots = make(chan struct{}, 2)
+
+// promptThumbnail 把图片等比缩小到短边为 thumbnailSide 的 WebP，短边不足时不缩小，无法解码时返回 nil
+func promptThumbnail(file io.Reader) []byte {
+	data, err := io.ReadAll(file)
+	if err != nil {
+		return nil
+	}
+	decoded, err := decodeImage(data)
+	if err != nil {
+		return nil
+	}
+	size := decoded.Bounds().Size()
+	if side := min(size.X, size.Y); side > thumbnailSide {
+		size = image.Pt(size.X*thumbnailSide/side, size.Y*thumbnailSide/side)
+		decoded = imagecodec.Scale(decoded, decoded.Bounds(), size)
+	}
+	encoded, err := encodeImage(decoded, "image/webp", 80)
+	if err != nil {
+		return nil
+	}
+	return encoded
+}
+
+// handlePromptMedia 流式返回已保存的对话附件媒体，支持浏览器 Range 播放与跳转；带 thumbnail 参数时返回缩略图，媒体 ID 由内容得出，缩略图由浏览器长期缓存
 func (s *server) handlePromptMedia(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	file, mimeType, err := s.config.Prompts.OpenMedia(r.Context(), id)
@@ -248,6 +294,25 @@ func (s *server) handlePromptMedia(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer file.Close()
+	if r.URL.Query().Has("thumbnail") {
+		select {
+		case thumbnailSlots <- struct{}{}:
+		case <-r.Context().Done():
+			return
+		}
+		thumbnail := promptThumbnail(file)
+		<-thumbnailSlots
+		if thumbnail != nil {
+			w.Header().Set("Content-Type", "image/webp")
+			w.Header().Set("Cache-Control", "private, max-age=31536000, immutable")
+			_, _ = w.Write(thumbnail)
+			return
+		}
+		if _, err := file.Seek(0, io.SeekStart); err != nil {
+			writeAdminError(w, http.StatusInternalServerError, "prompt_store_failed", err.Error())
+			return
+		}
+	}
 	info, err := file.Stat()
 	if err != nil {
 		writeAdminError(w, http.StatusInternalServerError, "prompt_store_failed", err.Error())
@@ -266,6 +331,25 @@ func (s *server) handlePromptMedia(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	http.ServeContent(w, r, id, info.ModTime(), file)
+}
+
+// handleGeneratedImages 按生成时间倒序列出保存的对话中模型生成的图片
+func (s *server) handleGeneratedImages(w http.ResponseWriter, r *http.Request) {
+	images, err := s.config.Prompts.GeneratedImages(r.Context())
+	if err != nil {
+		writePromptError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string][]GeneratedImage{"images": images})
+}
+
+// handleDeleteGeneratedImage 从全部对话中移除模型生成的一张图片
+func (s *server) handleDeleteGeneratedImage(w http.ResponseWriter, r *http.Request) {
+	if err := s.config.Prompts.DeleteGeneratedImage(r.Context(), r.PathValue("id")); err != nil {
+		writePromptError(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func (s *server) handleSystemInstructions(w http.ResponseWriter, r *http.Request) {

@@ -124,7 +124,7 @@ func (s *server) handleRoboticsStream(w http.ResponseWriter, r *http.Request) {
 	s.serveBidi(w, r, aistudio.BidiModeRobotics)
 }
 
-// serveBidi 升级并驱动一条双向会话：readBidiClientMessages 独占读连接，writeBidiEvents 独占写消息
+// serveBidi 升级并驱动一条双向会话：readBidiClientMessages 独占读连接，streamBidiEvents 独占写消息
 // 读协程遇超限帧走并发安全的 WriteControl 关闭；主协程等写协程结束后统一取消上下文、关闭连接并回收其余协程
 func (s *server) serveBidi(w http.ResponseWriter, r *http.Request, mode aistudio.BidiMode) {
 	service, ok := s.service.(aistudio.BidiService)
@@ -596,20 +596,6 @@ func sendBidiClientMessages(
 			}
 		}
 	}
-}
-
-func (s *server) writeBidiEvents(
-	ctx context.Context,
-	connection *websocket.Conn,
-	r *http.Request,
-	model string,
-	events <-chan aistudio.BidiEvent,
-	startedAt time.Time,
-	meter *liveMeter,
-	done chan<- struct{},
-) {
-	defer close(done)
-	s.streamBidiEvents(ctx, connection, r, model, events, startedAt, meter)
 }
 
 // streamBidiEvents 将上游事件写到 /v1/live 连接，正常结束或收到 go_away(0s) 时发送 1000 关闭帧并返回 true

@@ -14,89 +14,66 @@ concurrency:
 
 env:
   GOTOOLCHAIN: local
+  CGO_ENABLED: '1'
 
 jobs:
   web:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
-      - uses: ./.github/actions/web-build
+      - uses: ./.github/actions/web-install
+      - name: Check And Build
+        working-directory: web
+        run: |
+          pids=()
+          run_bg() {
+            local name=$1; shift
+            ("$@") > "$RUNNER_TEMP/web-$name.log" 2>&1 &
+            pids+=("$!:$name")
+          }
+          run_bg fmt npx vp fmt --check .
+          run_bg oxlint npx vp lint . --max-warnings=0
+          run_bg eslint npx eslint . --max-warnings=0
+          run_bg tsc npx vue-tsc --noEmit
+          run_bg build npx vp build
+          fail=0
+          for item in "${pids[@]}"; do
+            name="${item#*:}"
+            if ! wait "${item%%:*}"; then
+              echo "::error::frontend check failed: $name"
+              cat "$RUNNER_TEMP/web-$name.log"
+              fail=1
+            fi
+          done
+          exit "$fail"
 
   go:
     runs-on: ubuntu-24.04
-    env:
-      CGO_ENABLED: '1'
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-go@v7
-        id: go
+      - uses: ./.github/actions/go-setup
         with:
-          go-version-file: go.mod
-          cache: false
-      - uses: actions/cache/restore@v5
-        with:
-          path: |
-            ~/go/pkg/mod
-            ~/.cache/go-build
-          key: go-checks-linux-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum') }}-${{ github.sha }}
-          restore-keys: |
-            go-checks-linux-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum') }}-
-            go-checks-linux-${{ steps.go.outputs.go-version }}-
-      - uses: ./.github/actions/static-libraries
-        with:
+          cache: checks-linux
           target: linux-amd64-gnu
       - name: Vet And Test
         run: |
           mkdir -p internal/webui/dist && : > internal/webui/dist/index.html
-          go version
           go vet -mod=readonly -trimpath ./...
           go test -mod=readonly -trimpath -vet=off ./cmd/... ./internal/...
-      - uses: actions/cache/save@v5
-        if: github.ref == 'refs/heads/main'
-        with:
-          path: |
-            ~/go/pkg/mod
-            ~/.cache/go-build
-          key: go-checks-linux-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum') }}-${{ github.sha }}
 
   go-windows:
     runs-on: ubuntu-24.04
-    env:
-      CGO_ENABLED: '1'
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-go@v7
-        id: go
+      - uses: ./.github/actions/llvm-mingw
+      - uses: ./.github/actions/go-setup
         with:
-          go-version-file: go.mod
-          cache: false
-      - uses: actions/cache/restore@v5
-        with:
-          path: |
-            ~/go/pkg/mod
-            ~/.cache/go-build
-          key: go-checks-windows-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum') }}-${{ github.sha }}
-          restore-keys: |
-            go-checks-windows-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum') }}-
-            go-checks-windows-${{ steps.go.outputs.go-version }}-
-      - name: Install Windows C Compiler
-        run: |
-          curl -fsSL https://github.com/mstorsjo/llvm-mingw/releases/download/20261020/llvm-mingw-20261020-ucrt-ubuntu-22.04-x86_64.tar.xz | tar -xJ -C "$RUNNER_TEMP"
-          echo "$RUNNER_TEMP/llvm-mingw-20261020-ucrt-ubuntu-22.04-x86_64/bin" >> "$GITHUB_PATH"
-      - uses: ./.github/actions/static-libraries
-        with:
+          cache: checks-windows
           target: windows-amd64
       - name: Vet Windows Build
         run: |
           mkdir -p internal/webui/dist && : > internal/webui/dist/index.html
           CC=x86_64-w64-mingw32-clang CXX=x86_64-w64-mingw32-clang++ GOOS=windows go vet -mod=readonly -trimpath -tags desktop,production ./...
-      - uses: actions/cache/save@v5
-        if: github.ref == 'refs/heads/main'
-        with:
-          path: |
-            ~/go/pkg/mod
-            ~/.cache/go-build
-          key: go-checks-windows-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum') }}-${{ github.sha }}
 
   go-arm64:
     runs-on: ubuntu-24.04-arm

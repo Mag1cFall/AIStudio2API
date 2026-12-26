@@ -162,7 +162,7 @@ func interactionRouting(model Model, defaults GenerationDefaults, channel Channe
 		kind = 1
 	}
 	background := model.Capabilities["interaction_task"] || defaults.InteractionTask
-	// 语音模型通过 GenerateContent 发送音色与朗读风格，并取得带采样率的 PCM。
+	// 语音模型通过 GenerateContent 发送音色与朗读风格，并取得带采样率的 PCM，与官网语音页一致，见 docs/protocol.md「ListModels」
 	if kind == 2 && !background && model.Capabilities["speech_route"] && slices.Contains(model.Methods, "generateContent") {
 		return ResolveInteractionRouting(0, false)
 	}
@@ -179,12 +179,9 @@ func decodeInteractionField79(config json.RawMessage, path string, evidence json
 	if err != nil {
 		return InteractionRouting{}, "", withMethod(err, "ListModels")
 	}
-	background := false
-	if value := rawAt(interaction, 2); !isJSONNull(value) {
-		background, err = rawBool(value, path+"[2]", evidence)
-		if err != nil {
-			return InteractionRouting{}, "", withMethod(err, "ListModels")
-		}
+	background, err := optionalField(interaction, 2, path, evidence, rawBool)
+	if err != nil {
+		return InteractionRouting{}, "", withMethod(err, "ListModels")
 	}
 	kind, err := optionalIntField(interaction, 3, path, evidence)
 	if err != nil {
@@ -222,6 +219,10 @@ type GenerationDefaults struct {
 	DefaultImageSize string
 	// ImageBackground 表示支持指定图片背景（能力码 102）
 	ImageBackground bool
+	// PartMediaResolution 表示可按附件设置输入分辨率（能力码 108）
+	PartMediaResolution bool
+	// AutoMediaProcessing 表示视频处理方式可取 AUTO（能力码 107）
+	AutoMediaProcessing bool
 	// EnhancedCivicAnswers 表示 ListModels 能力码含 18（官网 GenerateContent 在非音频模态下写 config[13]=1）
 	EnhancedCivicAnswers bool
 	// InteractionStream 表示官网经 CreateInteractionStream 生成的模型
@@ -745,6 +746,7 @@ func decodeGenerationDefaults(row []json.RawMessage, path string, evidence json.
 		Thinking: capabilities["thinking"], ThinkingBudget: capabilities["thinking_budget"],
 		ThinkingLevel: capabilities["thinking_level"], DefaultThinkingLevel: 2,
 		ImageRoute: capabilities["image_route"], OutputResolution: capabilities["output_resolution"], ImageBackground: capabilities["capability_code_102"],
+		PartMediaResolution: capabilities["capability_code_108"], AutoMediaProcessing: capabilities["capability_code_107"],
 		EnhancedCivicAnswers: capabilities["capability_code_18"], MaxOutputTokensSupported: capabilities["capability_code_64"],
 		InteractionStream: routing.IsStream(), InteractionTask: routing.IsTask(),
 		InteractionAgent: routing.IsAgent(), InteractionModel: routing.IsModel(),
@@ -907,68 +909,49 @@ func requiredStringField(row []json.RawMessage, index int, path string, evidence
 	return value, nil
 }
 
-func optionalStringField(row []json.RawMessage, index int, path string, evidence json.RawMessage) (string, error) {
+// optionalField 用 read 解码 row 中下标为 index 的字段，字段缺失或为 null 时返回零值，path 为 row 的路径
+func optionalField[T any](row []json.RawMessage, index int, path string, evidence json.RawMessage, read func(json.RawMessage, string, json.RawMessage) (T, error)) (T, error) {
 	raw := rawAt(row, index)
 	if isJSONNull(raw) {
-		return "", nil
+		var zero T
+		return zero, nil
 	}
-	value, err := rawString(raw, fmt.Sprintf("%s[%d]", path, index), evidence)
-	if err != nil {
-		return "", withMethod(err, "ListModels")
-	}
-	return value, nil
+	return read(raw, path+"["+strconv.Itoa(index)+"]", evidence)
+}
+
+func optionalStringField(row []json.RawMessage, index int, path string, evidence json.RawMessage) (string, error) {
+	value, err := optionalField(row, index, path, evidence, rawString)
+	return value, withMethod(err, "ListModels")
 }
 
 func optionalIntField(row []json.RawMessage, index int, path string, evidence json.RawMessage) (int64, error) {
-	raw := rawAt(row, index)
-	if isJSONNull(raw) {
-		return 0, nil
+	value, err := optionalField(row, index, path, evidence, rawInt64)
+	return value, withMethod(err, "ListModels")
+}
+
+// sliceField 用 read 逐项解码 row 中下标为 index 的数组字段，字段缺失或为 null 时返回 nil
+func sliceField[T any](row []json.RawMessage, index int, path string, evidence json.RawMessage, read func(json.RawMessage, string, json.RawMessage) (T, error)) ([]T, error) {
+	items, err := optionalField(row, index, path, evidence, rawArray)
+	if err != nil || items == nil {
+		return nil, withMethod(err, "ListModels")
 	}
-	value, err := rawInt64(raw, fmt.Sprintf("%s[%d]", path, index), evidence)
-	if err != nil {
-		return 0, withMethod(err, "ListModels")
+	values := make([]T, 0, len(items))
+	for itemIndex, item := range items {
+		value, err := read(item, fmt.Sprintf("%s[%d][%d]", path, index, itemIndex), evidence)
+		if err != nil {
+			return nil, withMethod(err, "ListModels")
+		}
+		values = append(values, value)
 	}
-	return value, nil
+	return values, nil
 }
 
 func stringSliceField(row []json.RawMessage, index int, path string, evidence json.RawMessage) ([]string, error) {
-	raw := rawAt(row, index)
-	if isJSONNull(raw) {
-		return nil, nil
-	}
-	items, err := rawArray(raw, fmt.Sprintf("%s[%d]", path, index), evidence)
-	if err != nil {
-		return nil, withMethod(err, "ListModels")
-	}
-	values := make([]string, 0, len(items))
-	for itemIndex, item := range items {
-		value, err := rawString(item, fmt.Sprintf("%s[%d][%d]", path, index, itemIndex), evidence)
-		if err != nil {
-			return nil, withMethod(err, "ListModels")
-		}
-		values = append(values, value)
-	}
-	return values, nil
+	return sliceField(row, index, path, evidence, rawString)
 }
 
 func intSliceField(row []json.RawMessage, index int, path string, evidence json.RawMessage) ([]int64, error) {
-	raw := rawAt(row, index)
-	if isJSONNull(raw) {
-		return nil, nil
-	}
-	items, err := rawArray(raw, fmt.Sprintf("%s[%d]", path, index), evidence)
-	if err != nil {
-		return nil, withMethod(err, "ListModels")
-	}
-	values := make([]int64, 0, len(items))
-	for itemIndex, item := range items {
-		value, err := rawInt64(item, fmt.Sprintf("%s[%d][%d]", path, index, itemIndex), evidence)
-		if err != nil {
-			return nil, withMethod(err, "ListModels")
-		}
-		values = append(values, value)
-	}
-	return values, nil
+	return sliceField(row, index, path, evidence, rawInt64)
 }
 
 func decodeAliases(raw json.RawMessage, path string, evidence json.RawMessage) ([]string, error) {

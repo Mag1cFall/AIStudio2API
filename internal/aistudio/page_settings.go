@@ -18,28 +18,33 @@ const (
 	veModelBadge = 358946
 	veModelInfo  = 274385
 	veModelDocs  = 274386
-	// veGrounding 是工具中的 Grounding with Google Search 开关
+	// veGrounding 是工具中的 Grounding with Google Search 开关，veMaps 与 veBrowse 是 Grounding with Google Maps 与 URL context 开关
 	veGrounding = 242417
+	veMaps      = 329280
+	veBrowse    = 249371
+	// veAdvanced 是运行设置面板中 Advanced settings 的分组标题
+	veAdvanced = 228155
 	// veFunctions 是工具中的 Function calling 开关，veFunctionsEdit 是它的编辑按钮
 	veFunctions     = 233241
 	veFunctionsEdit = 233242
 	// veSystemText 是系统指令面板中的输入框
 	veSystemText = 324611
-	// veModelEnvironment 是模型面板 All 分类中带运行环境的模型一行的环境标记
+	// veModelEnvironment 与 veAgentPricing 是模型面板中带运行环境的模型一行的环境标记与价格链接，veModelPricing 是其余模型行的价格链接
 	veModelEnvironment = 341307
+	veAgentPricing     = 394642
+	veModelPricing     = 394644
+	// veSearchClear 是模型面板搜索框的清除按钮
+	veSearchClear = 394638
 )
 
 // systemPanelElements 是打开系统指令面板时曝光并跟踪可见性的元素
 var systemPanelElements = []int{324606, 324609, 324610, veSystemText}
 
-// modelTab 是模型面板的一个分类页签与它在 ListModels 中的分类编号
-type modelTab struct {
-	name string
-	code int64
-}
+// allTab 是模型面板中列出全部模型的分类
+const allTab = "All"
 
-// modelTabs 是模型面板按官网顺序排列的分类页签，All 列出全部模型
-var modelTabs = []modelTab{{"All", 0}, {"Featured", 10}, {"Gemini", 17}, {"Live", 18}, {"Images", 15}, {"Video", 14}, {"Audio", 13}, {"Music", 16}, {"Agents", 19}, {"Gemma", 3}}
+// modelTabs 是模型面板按官网顺序排列的分类页签
+var modelTabs = []string{"alt_view", allTab, "Featured", "Gemini", "Live", "Images", "Video", "Audio", "Music", "Agents", "Gemma"}
 
 // 官网模型面板 All 分类与运行设置面板的布局，单位为 CSS 像素
 const (
@@ -69,10 +74,16 @@ func (log *pageElements) inView(top, height float64) bool {
 	return min(top+height, log.viewport)-max(top, 0) >= veVisibleSize
 }
 
-// panelRow 是模型面板当前分类列出的一行：model 为 ListModels 中的下标，elements 为该行各元素的曝光序号、VE 与是否跟踪可见性（1 为跟踪）
+// panelRow 是模型面板当前分类列出的一行：model 为 ListModels 中的下标，elements 为该行各元素的曝光序号、VE 与是否还没有进入视口（1 为没有）
 type panelRow struct {
 	model    int
 	elements [][3]int
+}
+
+// rowLinks 是一个模型行第一次渲染时随行曝光的链接与标记：seq 为那次行曝光的序号，children 各带是否还没有进入视口；面板换分类后行内元素保留，进入视口时仍记在那次曝光下
+type rowLinks struct {
+	seq      int
+	children []veElement
 }
 
 // listTops 返回 rows 各行相对列表顶部的上缘与列表总高
@@ -81,7 +92,7 @@ func (log *pageElements) listTops(rows []panelRow) ([]float64, float64) {
 	var offset float64
 	for index, row := range rows {
 		tops[index] = offset
-		offset += log.models[row.model].height + panelGap
+		offset += log.rowHeight(log.models[row.model]) + panelGap
 	}
 	return tops, max(offset-panelGap, 0)
 }
@@ -96,63 +107,204 @@ func (log *pageElements) clampScroll(scroll, total float64) float64 {
 	return max(min(scroll, total-log.listHeight()), 0)
 }
 
-// rowsInView 记录 log.listed 中跟踪可见性、在列表滚到 log.listScroll 后进入视口的元素在 seen 可见，按行与行内元素的顺序；调用方持有 mu
+// rowsInView 记录搜索框按钮、分类页签与 log.listed 中在列表滚到 log.listScroll 后进入视口的元素在 seen 可见，每个元素一次，按行与行内元素的顺序；调用方持有 mu
 func (log *pageElements) rowsInView(seen time.Time) {
+	for _, item := range log.tabs {
+		log.visible(item[0], seen, [2]int{0, item[1]})
+	}
+	log.tabs = nil
 	tops, _ := log.listTops(log.listed)
 	for index, row := range log.listed {
 		model := log.models[row.model]
-		for _, item := range row.elements {
-			offset, height := listedBox(model, item[1])
-			if item[2] == 1 && log.inView(panelTop+tops[index]-log.listScroll+offset, height) {
-				log.visible(item[0], item[1], seen)
+		inView := func(ve int) bool {
+			offset, height := log.listedBox(model, ve)
+			return log.inView(panelTop+tops[index]-log.listScroll+offset, height)
+		}
+		for number, item := range row.elements {
+			var items [][2]int
+			if item[2] == 1 && inView(item[1]) {
+				row.elements[number][2] = 0
+				items = append(items, [2]int{0, item[1]})
+			}
+			// 行进入视口后，行内还没有进入视口的链接与标记随之进入视口：属于这次行曝光时与行合为一条，属于之前分类中的行曝光时另记一条
+			var children [][2]int
+			links := log.links[model.name]
+			if item[1] == veModelRow && row.elements[number][2] == 0 && links != nil {
+				for child, element := range links.children {
+					if element.tracked && inView(element.ve) {
+						links.children[child].tracked = false
+						children = append(children, [2]int{child + 1, element.ve})
+					}
+				}
+			}
+			if links != nil && links.seq == item[0] {
+				items, children = append(items, children...), nil
+			}
+			if len(items) > 0 {
+				log.visible(item[0], seen, items...)
+			}
+			if len(children) > 0 {
+				log.visible(links.seq, seen, children...)
 			}
 		}
 	}
 }
 
+// showRow 在 at 曝光模型面板当前分类中 ListModels 下标为 index 的一行，seen 判断行内元素是否已在视口内；行第一次渲染时带上属于它的链接与标记；调用方持有 mu
+func (log *pageElements) showRow(at time.Time, index int, seen func(ve int) bool) panelRow {
+	model := log.models[index]
+	row := panelRow{model: index}
+	var links *rowLinks
+	if _, rendered := log.rows[model.name]; !rendered {
+		links = &rowLinks{}
+		switch {
+		case model.environment:
+			links.children = []veElement{{ve: veModelEnvironment, detail: append(make([]any, 22), []any{2, model.name})}, {ve: veAgentPricing, detail: rowDetail(log.listing, model.name)}}
+		case model.pricing > 0:
+			links.children = []veElement{{ve: veModelPricing}}
+		}
+		for child := range links.children {
+			links.children[child].tracked = !seen(links.children[child].ve)
+		}
+	}
+	for _, ve := range rowElements(model) {
+		waiting, children := !seen(ve), []veElement(nil)
+		if ve == veModelRow && links != nil {
+			children = links.children
+		}
+		seq := log.expose(at, waiting, veElement{ve: ve, detail: rowElementDetail(ve, log.listing, model.name)}, children...)
+		flag := 0
+		if waiting {
+			flag = 1
+		}
+		row.elements = append(row.elements, [3]int{seq, ve, flag})
+		if ve == veModelRow {
+			log.rows[model.name] = seq
+			if links != nil {
+				links.seq = seq
+				log.links[model.name] = links
+			}
+		}
+	}
+	return row
+}
+
+// rowHeight 返回模型面板中 model 一行的高度（CSS 像素）：深色主题下运行环境标记带上下边框，带运行环境的行随之增高
+func (log *pageElements) rowHeight(model catalogModel) float64 {
+	if model.environment && log.dark {
+		return model.height + 2*agentMarkBorder
+	}
+	return model.height
+}
+
 // listedBox 返回模型面板中 model 一行内 ve 元素相对行上缘的偏移与高度（CSS 像素）
-func listedBox(model catalogModel, ve int) (float64, float64) {
+func (log *pageElements) listedBox(model catalogModel, ve int) (float64, float64) {
 	switch ve {
 	case veModelRow:
-		return 0, model.height
+		return 0, log.rowHeight(model)
 	case veModelEnvironment:
-		return model.height - agentMarkBottom, agentMarkHeight
+		return model.height - agentMarkBottom, agentMarkHeight + log.rowHeight(model) - model.height
+	case veAgentPricing:
+		return log.rowHeight(model) - rowPadding - rowLine, rowLine
+	case veModelPricing:
+		return model.pricing, rowLine
 	}
 	return rowButtonTop, rowButtonSize
 }
 
-// settingsTops 是页面模型卡片高 settingsCardHeight 时运行设置面板中各元素在视口中的上缘与高度
+// settingsTops 是页面模型卡片高 settingsCardHeight、系统指令为空、Grounding with Google Search 打开且列出 Google Maps 与 URL context 开关时运行设置面板中各元素在视口中的上缘与高度
 var settingsTops = map[int][2]float64{
-	veSelector: {60, settingsCardHeight}, veSystem: {167, 81}, veLevel: {308, 24}, 228153: {417, 32}, 228152: {422.1, 21.7}, 228154: {461, 21.7},
-	veFunctionsEdit: {494.7, 32}, veFunctions: {499.8, 21.7}, veGrounding: {547.3, 21.7}, 329280: {589.7, 21.7}, 249371: {631.4, 21.7}, 228155: {694, 36},
+	veSelector: {60, settingsCardHeight}, veSystem: {194, systemCardHeight}, veLevel: {335, 24}, 228153: {444, 32}, 228152: {449.1, 21.7}, 228154: {488, 21.7},
+	veFunctionsEdit: {521.7, 32}, veFunctions: {526.8, 21.7}, veGrounding: {574.3, 21.7}, veMaps: {616.7, 21.7}, veBrowse: {658.3, 21.7}, veAdvanced: {721, 36},
 }
 
-// settingsCardHeight 是两行说明的模型卡片高度
-const settingsCardHeight = 99
+// 官网运行设置面板中随页面模型与设置变化的高度，单位为 CSS 像素
+const (
+	// settingsCardHeight 是两行说明的模型卡片高度，systemCardHeight 是系统指令为空时的系统指令卡片高度
+	settingsCardHeight = 101
+	systemCardHeight   = 81
+	// systemCardBase、systemLine、systemWidth 与 systemLines 是系统指令卡片中正文之外的高度、正文行高、行宽与最多显示的行数
+	systemCardBase = 45
+	systemLine     = 18
+	systemWidth    = 244
+	systemLines    = 4
+	// temperatureRow 是模型带温度滑块时系统指令卡片之后多出的高度
+	temperatureRow = 88
+	// searchSourceAbove 与 searchSource 是 Grounding with Google Search 打开时开关之上与之下多出的来源一行
+	searchSourceAbove = 8.6
+	searchSource      = 17.3
+	// mapsRow 与 browseRow 是 Google Maps 与 URL context 开关各占的高度
+	mapsRow   = 41.6
+	browseRow = 37.7
+)
 
-// settingsInView 判断运行设置面板中的 ve 元素在页面载入时位于视口内，模型卡片按页面模型的说明行数增高，其后各元素随之下移；不在运行设置面板中的元素都在视口内
+// pageCatalogModel 返回页面模型在 ListModels 中的条目，没有时为两行说明、列出全部工具开关的模型；调用方持有 mu
+func (log *pageElements) pageCatalogModel() catalogModel {
+	if index := slices.IndexFunc(log.models, func(item catalogModel) bool { return item.name == log.model }); index >= 0 {
+		return log.models[index]
+	}
+	return catalogModel{card: settingsCardHeight, maps: true, browse: true}
+}
+
+// settingsInView 判断运行设置面板中的 ve 元素在视口内，不在运行设置面板中的元素都在视口内；调用方持有 mu
 func (log *pageElements) settingsInView(ve int) bool {
+	top, height, ok := log.settingsBox(ve)
+	return !ok || log.inView(top, height)
+}
+
+// settingsBox 返回运行设置面板中 ve 元素在视口中的上缘与高度，不在面板中时 ok 为 false：模型卡片与系统指令卡片按说明与正文行数增高，带温度滑块的模型其后下移，Grounding with Google Search 关闭时来源一行收起，没有的工具开关不占位；调用方持有 mu
+func (log *pageElements) settingsBox(ve int) (top, height float64, ok bool) {
 	box, ok := settingsTops[ve]
 	if !ok {
-		return true
+		return 0, 0, false
 	}
-	card := float64(settingsCardHeight)
-	if index := slices.IndexFunc(log.models, func(item catalogModel) bool { return item.name == log.model }); index >= 0 {
-		card = log.models[index].card
-	}
+	model := log.pageCatalogModel()
 	if ve == veSelector {
-		return log.inView(box[0], card)
+		return box[0], model.card, true
 	}
-	return log.inView(box[0]+card-settingsCardHeight, box[1])
+	top = box[0] + model.card - settingsCardHeight
+	system := float64(systemCardHeight)
+	if log.instructions != "" {
+		system = systemCardBase + float64(min(interLines(log.instructions, systemWidth), systemLines)*systemLine)
+	}
+	if ve == veSystem {
+		return top, system, true
+	}
+	top += system - systemCardHeight
+	if model.temperature {
+		top += temperatureRow
+	}
+	order := slices.Index(pageMainElements, ve)
+	if log.groundingOff && !model.searchFixed {
+		switch {
+		case ve == veGrounding:
+			top -= searchSourceAbove
+		case order > slices.Index(pageMainElements, veGrounding):
+			top -= searchSource
+		}
+	}
+	if !model.maps && order > slices.Index(pageMainElements, veMaps) {
+		top -= mapsRow
+	}
+	if !model.browse && order > slices.Index(pageMainElements, veBrowse) {
+		top -= browseRow
+	}
+	return top, box[1], true
 }
 
 // featuredTab 是打开模型面板时选中的分类
 const featuredTab = 10
 
-// renderDelay 返回官网界面元素日志在一次点击后记录新渲染元素的间隔
-func renderDelay() time.Duration {
-	return time.Duration(913+rand.IntN(19)) * time.Millisecond
-}
+// 官网在一次点击后渲染并曝光新元素的间隔：打开模型面板、切换到 All 分类、选中一行后关闭面板、打开系统指令面板
+const (
+	selectorRender = 150 * time.Millisecond
+	allRender      = 340 * time.Millisecond
+	pickedRender   = 380 * time.Millisecond
+	systemRender   = 100 * time.Millisecond
+)
+
+// hoverLead 是指针移到面板中的按钮上、其中元素进入视口到点击它的间隔
+const hoverLead = 170 * time.Millisecond
 
 // rowDetail 返回模型面板中 tab 分类下 model 一行的元素参数
 func rowDetail(tab string, model string) []any {
@@ -204,8 +356,8 @@ func rowElementDetail(ve int, tab string, model string) []any {
 	return rowDetail(tab, model)
 }
 
-// openSelector 记录在 at 点击模型选择卡片，随后曝光各分类页签与 Featured 分类模型行
-// 面板展开中曝光的元素全部跟踪可见性，Featured 列表将当前页面模型行滚到列表中央
+// openSelector 记录在 at 点击模型选择卡片，随后曝光搜索框按钮、各分类页签与 Featured 分类模型行，列表把页面模型所在的行滚到中央
+// 面板展开时元素还没有进入视口；页面保留展开过的面板，再次打开时只重新曝光换过分类的模型行
 func (log *pageElements) openSelector(at time.Time) {
 	log.mu.Lock()
 	defer log.mu.Unlock()
@@ -214,39 +366,40 @@ func (log *pageElements) openSelector(at time.Time) {
 	}
 	log.runPending(at)
 	log.clicked(log.exposed[veSelector], veSelector, nil, at)
-	shown := at.Add(renderDelay())
+	shown := at.Add(selectorRender)
 	log.later(shown, func() {
-		log.tabs = log.tabs[:0]
-		for _, tab := range modelTabs {
-			log.tabs = append(log.tabs, [2]int{log.shown(veModelTab, shown, []any{nil, []any{nil, nil, tab.name}}, true), veModelTab})
-		}
-		log.listing = strconv.Itoa(featuredTab)
-		log.listed = log.listed[:0]
-		for index, model := range log.models {
-			if !slices.Contains(model.categories, featuredTab) {
-				continue
-			}
-			row := panelRow{model: index}
-			for _, ve := range rowElements(model) {
-				seq := log.shown(ve, shown, rowElementDetail(ve, log.listing, model.name), true)
-				row.elements = append(row.elements, [3]int{seq, ve, 1})
-				if ve == veModelRow {
-					log.rows[model.name] = seq
+		if log.listing == "" {
+			log.tabs = append(log.tabs, [2]int{log.shown(veSearchClear, shown, nil, true), veSearchClear})
+			for _, name := range modelTabs {
+				seq := log.shown(veModelTab, shown, []any{nil, []any{nil, nil, name}}, true)
+				log.tabs = append(log.tabs, [2]int{seq, veModelTab})
+				if name == allTab {
+					log.allTab = seq
 				}
 			}
-			log.listed = append(log.listed, row)
+		}
+		if log.listing == "" {
+			log.listing = strconv.Itoa(featuredTab)
+			log.listed = nil
+			for index, model := range log.models {
+				if slices.Contains(model.categories, featuredTab) {
+					log.listed = append(log.listed, log.showRow(shown, index, func(int) bool { return false }))
+				}
+			}
 		}
 		tops, total := log.listTops(log.listed)
 		log.listScroll = 0
 		if selected := slices.IndexFunc(log.listed, func(row panelRow) bool { return log.models[row.model].name == log.model }); selected >= 0 {
-			log.listScroll = log.clampScroll(tops[selected]+log.models[log.listed[selected].model].height/2-log.listHeight()/2, total)
+			log.listScroll = log.clampScroll(tops[selected]+log.rowHeight(log.models[log.listed[selected].model])/2-log.listHeight()/2, total)
+		}
+		if log.levelChanged {
+			log.shown(veLevel, shown, levelDetail(log.level), false)
+			log.levelChanged = false
 		}
 	})
 }
 
-// openAll 记录在 at 点击模型面板 All 页签，随后按 ListModels 顺序曝光全部模型行
-// 带运行环境的模型行另带环境标记，9 ms 后各页签进入视口
-// 按 Firefox 滚动锚定保持原 Featured 首个露出行位置不变，曝光时不在视口内的元素跟踪可见性
+// openAll 记录在 at 点击模型面板 All 页签：已在 All 分类时列表不变，否则列表回到顶部，随后按 ListModels 顺序曝光全部模型行，同一次扫描中打开面板时跟踪的页签进入视口
 func (log *pageElements) openAll(at time.Time) {
 	log.mu.Lock()
 	defer log.mu.Unlock()
@@ -254,67 +407,38 @@ func (log *pageElements) openAll(at time.Time) {
 		return
 	}
 	log.runPending(at)
-	if len(log.tabs) > 0 {
-		log.clicked(log.tabs[0][0], veModelTab, veData{detail: []any{nil, []any{nil, nil, modelTabs[0].name}}}, at)
+	log.clicked(log.allTab, veModelTab, veData{detail: []any{nil, []any{nil, nil, allTab}}}, at)
+	if log.listing == allTab {
+		return
 	}
-	shown := at.Add(renderDelay())
+	shown := at.Add(allRender)
 	log.later(shown, func() {
-		previous, _ := log.listTops(log.listed)
-		anchor := -1
-		for index, row := range log.listed {
-			if panelTop+previous[index]-log.listScroll+log.models[row.model].height > panelTop {
-				anchor = index
-				break
-			}
-		}
-		all := make([]panelRow, len(log.models))
-		for index := range log.models {
-			all[index] = panelRow{model: index}
-		}
-		tops, total := log.listTops(all)
-		if anchor >= 0 {
-			log.listScroll += tops[log.listed[anchor].model] - previous[anchor]
-		}
-		log.listScroll = log.clampScroll(log.listScroll, total)
-		log.listing = modelTabs[0].name
+		log.listing, log.listScroll = allTab, 0
+		top := float64(panelTop)
+		log.listed = nil
 		for index, model := range log.models {
-			for _, ve := range rowElements(model) {
-				offset, height := listedBox(model, ve)
-				tracked := !log.inView(panelTop+tops[index]-log.listScroll+offset, height)
-				detail := veData{shown: shown.UnixMilli(), detail: rowElementDetail(ve, log.listing, model.name)}
-				var seq int
-				if ve == veModelRow && model.environment {
-					mark := veData{shown: shown.UnixMilli(), detail: append(make([]any, 22), []any{2, model.name})}
-					seq = log.record(shown, func(seq int) []any {
-						elements := []any{[]any{ve, nil, nil, []any{1}, nil, 1, detail}, []any{veModelEnvironment, nil, nil, nil, nil, 1, mark}}
-						return []any{log.ref(seq), elements, nil, nil, nil, nil, nil, nil, []any{log.ref(seq)}}
-					})
-					log.exposed[ve], log.exposed[veModelEnvironment] = seq, seq
-					tracked = true
-				} else {
-					seq = log.shown(ve, shown, detail.detail, tracked)
-				}
-				flag := 0
-				if tracked {
-					flag = 1
-				}
-				all[index].elements = append(all[index].elements, [3]int{seq, ve, flag})
-				if ve == veModelRow {
-					log.rows[model.name] = seq
-				}
+			log.listed = append(log.listed, log.showRow(shown, index, func(ve int) bool {
+				offset, height := log.listedBox(model, ve)
+				return log.inView(top+offset, height)
+			}))
+			top += log.rowHeight(model) + panelGap
+		}
+		visible := shown.Add(tabsVisible)
+		log.after(visible, func() {
+			for _, item := range log.tabs {
+				log.visible(item[0], visible, [2]int{0, item[1]})
 			}
-		}
-		log.listed = all
-		tabsSeen := shown.Add(9 * time.Millisecond)
-		for _, item := range log.tabs {
-			log.visible(item[0], item[1], tabsSeen)
-		}
+			log.tabs = nil
+		})
 	})
 }
 
-// pickModel 记录模型行滚入列表后的可见性（seen）与点击（at），目标行越界时滚至列表顶或底
-// Featured 分类下先记录各页签进入视口；点击后切换页面模型与默认思考档位
-// 面板关闭后重新曝光入门卡片（无系列为分类卡片，免费账户选付费模型为付费提示）、Run 与变化的档位框
+// tabsVisible 是模型面板换到 All 分类的扫描曝光新列表到打开面板时跟踪的页签进入视口的间隔
+const tabsVisible = 15 * time.Millisecond
+
+// pickModel 记录模型行滚入列表后的可见性（seen）与点击（at），目标行超出视口时列表把它滚到中央
+// 点击后切换页面模型与默认思考档位
+// 面板关闭后重新曝光入门卡片（无系列为分类卡片，免费账户选付费模型为付费提示与画廊示例卡片）、Run、变化的档位框与新出现的工具开关
 func (log *pageElements) pickModel(seen, at time.Time, model string) {
 	log.mu.Lock()
 	defer log.mu.Unlock()
@@ -322,64 +446,55 @@ func (log *pageElements) pickModel(seen, at time.Time, model string) {
 		return
 	}
 	log.runPending(seen)
-	if log.listing != modelTabs[0].name {
-		for _, item := range log.tabs {
-			log.visible(item[0], item[1], seen)
-		}
-	}
 	if target := slices.IndexFunc(log.listed, func(row panelRow) bool { return log.models[row.model].name == model }); target >= 0 {
-		tops, _ := log.listTops(log.listed)
-		height := log.models[log.listed[target].model].height
-		switch top := panelTop + tops[target] - log.listScroll; {
-		case top < panelTop:
-			log.listScroll = tops[target]
-		case top+height > panelTop+log.listHeight():
-			log.listScroll = tops[target] + height - log.listHeight()
+		tops, total := log.listTops(log.listed)
+		height := log.rowHeight(log.models[log.listed[target].model])
+		if top := panelTop + tops[target] - log.listScroll; top < 0 || top+height > log.viewport {
+			log.listScroll = log.clampScroll(tops[target]+height/2-log.listHeight()/2, total)
 		}
 	}
 	log.rowsInView(seen)
 	log.clicked(log.rows[model], veModelRow, veData{detail: rowDetail(log.listing, model)}, at)
+	before := log.pageCatalogModel()
 	log.model = model
 	previous := log.level
 	log.level = 0
 	if index := slices.IndexFunc(log.models, func(item catalogModel) bool { return item.name == model }); index >= 0 {
 		log.level = log.models[index].level
 	}
-	shown := at.Add(renderDelay())
+	shown := at.Add(pickedRender)
 	log.later(shown, func() {
 		log.series = modelSeries(log.allSeries, model)
 		log.galleryCardsShown = false
-		if log.series == nil || log.paidNotice() {
-			log.showZeroState(shown)
-		} else {
+		switch {
+		case log.series != nil && !log.paidNotice():
 			log.cards = true
-			var previews []string
-			for _, card := range log.series.Cards {
-				if card.Preview != "" {
-					previews = append(previews, card.Preview)
-				}
+			log.renderCards(shown, model)
+		case log.series != nil && log.series.GalleryTag != "":
+			// 付费提示之外照常列出系列引用的画廊示例卡片
+			log.showZeroState(shown)
+			log.cards = true
+			if len(log.galleryApplets) > 0 {
+				log.showGalleryCards(shown)
+			} else {
+				log.ensureGalleryLocked()
 			}
-			if len(previews) > 0 {
-				log.rendered(pageRenderCards, previews)
-			}
-			for _, card := range log.series.Cards {
-				var applet any
-				if card.Applet != "" {
-					applet = []any{card.Applet}
-				}
-				log.shown(veCard, shown, []any{nil, []any{model}, applet, nil, log.series.ID + ":" + card.Title}, false)
-			}
-			if log.series.GalleryTag != "" {
-				if len(log.galleryApplets) > 0 {
-					log.showGalleryCards(shown)
-				} else {
-					log.ensureGalleryLocked()
-				}
-			}
+		default:
+			log.showZeroState(shown)
 		}
 		log.shown(veRun, shown, modelDetail(model), false)
 		if log.level != 0 && log.level != previous {
 			log.shown(veLevel, shown, levelDetail(log.level), false)
+		}
+		// 新模型带有上一个模型没有的工具开关时开关随之渲染
+		after := log.pageCatalogModel()
+		for _, toggle := range []struct {
+			ve       int
+			was, now bool
+		}{{veMaps, before.maps, after.maps}, {veBrowse, before.browse, after.browse}} {
+			if toggle.now && !toggle.was {
+				log.shown(toggle.ve, shown, nil, !log.settingsInView(toggle.ve))
+			}
 		}
 	})
 }
@@ -401,7 +516,7 @@ func (log *pageElements) changeLevel(at time.Time, level int64) {
 	log.levelChanged = true
 }
 
-// openSystem 记录在 at 点击系统指令卡片，系统指令面板随后曝光
+// openSystem 记录在 at 点击系统指令卡片，系统指令面板随后曝光，滑入后各元素进入视口
 func (log *pageElements) openSystem(at time.Time) {
 	log.mu.Lock()
 	defer log.mu.Unlock()
@@ -410,16 +525,22 @@ func (log *pageElements) openSystem(at time.Time) {
 	}
 	log.runPending(at)
 	log.clicked(log.exposed[veSystem], veSystem, veData{detail: systemDetail}, at)
-	shown := at.Add(renderDelay())
+	shown := at.Add(systemRender)
 	log.later(shown, func() {
 		for _, ve := range systemPanelElements {
 			log.shown(ve, shown, nil, true)
 		}
 	})
+	seen := shown.Add(veThrottle + 100*time.Millisecond)
+	log.later(seen, func() {
+		for _, ve := range systemPanelElements {
+			log.visible(log.exposed[ve], seen, [2]int{0, ve})
+		}
+	})
 }
 
-// editSystem 记录在 at 点击系统指令输入框，面板中的元素随后进入视口
-func (log *pageElements) editSystem(at time.Time) {
+// editSystem 记录在 at 点击系统指令输入框并写入 text
+func (log *pageElements) editSystem(at time.Time, text string) {
 	log.mu.Lock()
 	defer log.mu.Unlock()
 	if log.closed {
@@ -427,21 +548,49 @@ func (log *pageElements) editSystem(at time.Time) {
 	}
 	log.runPending(at)
 	log.clicked(log.exposed[veSystemText], veSystemText, nil, at)
-	seen := at.Add(renderDelay())
-	log.later(seen, func() {
-		for _, ve := range systemPanelElements {
-			log.visible(log.exposed[ve], ve, seen)
+	log.instructions = text
+}
+
+// dialogRender 返回官网点击按钮后弹出的对话框渲染并曝光其中元素的间隔
+func dialogRender() time.Duration {
+	return time.Duration(70+rand.IntN(160)) * time.Millisecond
+}
+
+// openDeclarations 记录在 at 点击 Function calling 的编辑按钮，函数声明编辑框随后曝光
+func (log *pageElements) openDeclarations(at time.Time) {
+	log.toggle(at, veFunctionsEdit)
+	log.mu.Lock()
+	defer log.mu.Unlock()
+	if log.closed {
+		return
+	}
+	shown := at.Add(dialogRender())
+	log.later(shown, func() {
+		for _, ve := range declarationsElements {
+			log.shown(ve, shown, nil, false)
 		}
 	})
 }
 
-// toggle 记录在 at 点击工具中 ve 处的开关或按钮
+// editDeclarations 在点击函数声明编辑框后请求其中代码的字体
+func (log *pageElements) editDeclarations(time.Time) {
+	log.mu.Lock()
+	defer log.mu.Unlock()
+	if !log.closed {
+		log.rendered(pageRenderCode, nil)
+	}
+}
+
+// toggle 记录在 at 点击 ve 处的开关或按钮
 func (log *pageElements) toggle(at time.Time, ve int) {
 	log.mu.Lock()
 	defer log.mu.Unlock()
 	if !log.closed {
 		log.runPending(at)
 		log.clicked(log.exposed[ve], ve, nil, at)
+		if ve == veGrounding {
+			log.groundingOff = !log.groundingOff
+		}
 	}
 }
 
@@ -462,16 +611,20 @@ var interSymbols = map[rune]uint16{'•': 405, '—': 720, '–': 360, '’': 18
 func interWidth(text string) float64 {
 	var total int
 	for _, char := range text {
-		switch width, ok := interSymbols[char]; {
-		case char >= 32 && char < 127:
-			total += int(interGlyphs[char-32])
-		case ok:
-			total += int(width)
-		default:
-			total += 420
-		}
+		total += interGlyph(char)
 	}
 	return float64(total) / 60
+}
+
+// interGlyph 返回 char 以 12px Inter 排版的宽度，单位为 Firefox 的 1/60 像素
+func interGlyph(char rune) int {
+	if char >= 32 && char < 127 {
+		return int(interGlyphs[char-32])
+	}
+	if width, ok := interSymbols[char]; ok {
+		return int(width)
+	}
+	return 420
 }
 
 // interLines 返回 text 在宽 width 的行框中以 12px Inter 按空格折行的行数
@@ -500,21 +653,23 @@ const (
 	rowPadding = 12
 	rowItemGap = 8
 	rowLine    = 16
-	rowText    = 454
-	// agentRow 是带运行环境的模型一行在详情列表之后的所选模型与价格两栏，agentMarkBottom 与 agentMarkHeight 是其中环境标记距行下缘的距离与高度
-	agentRow        = 8 + 47 + 8 + 16
-	agentMarkBottom = 58
-	agentMarkHeight = 22
-	// cardBase 是模型卡片中说明之外的高度，cardLine 与 cardText 是说明的行高与行宽
-	cardBase = 63
-	cardLine = 18
-	cardText = 227
+	rowText    = 458
+	// agentRow 是带运行环境的模型一行在详情列表之后的所选模型与价格两栏，agentMarkBottom 与 agentMarkHeight 是浅色主题下其中环境标记距行下缘的距离与高度，agentMarkBorder 是深色主题下标记的边框宽度
+	agentRow        = 8 + 45 + 8 + 16
+	agentMarkBottom = 56
+	agentMarkHeight = 20
+	agentMarkBorder = 1
+	// cardBase 是模型卡片中说明之外的高度，cardLine、cardText 与 cardLines 是说明的行高、行宽与最多显示的行数
+	cardBase  = 65
+	cardLine  = 18
+	cardText  = 227
+	cardLines = 3
 )
 
 // modelLayout 按 ListModels 模型说明字段（0-based 下标 38）计算面板行高与设置卡片高度（CSS 像素）
-// 详情依次取 details[14] 别名、details[9] 说明、details[0] 价格（带链接加 Learn more）与 details[19] 发布日期
-// environment 为真时不列价格，改计所选模型与价格两栏高度（agentRow）
-func modelLayout(details []json.RawMessage, environment bool) (float64, float64) {
+// 详情依次取 details[18] 停用通知、details[14] 别名、details[9] 说明、details[0] 价格（带链接加 Learn more）与 details[19] 发布日期
+// environment 为真时不列价格，改计所选模型与价格两栏高度（agentRow）；第三个返回值是价格说明链接相对行上缘的位置，没有链接时为 0
+func modelLayout(details []json.RawMessage, environment bool) (float64, float64, float64) {
 	field := func(index int) string {
 		var text string
 		if len(details) > index {
@@ -523,6 +678,9 @@ func modelLayout(details []json.RawMessage, environment bool) (float64, float64)
 		return text
 	}
 	var items []int
+	if notice := field(18); notice != "" {
+		items = append(items, interLines(notice, rowText))
+	}
 	if alias := field(14); alias != "" {
 		items = append(items, interLines(alias, rowText))
 	}
@@ -530,12 +688,14 @@ func modelLayout(details []json.RawMessage, environment bool) (float64, float64)
 	if description != "" {
 		items = append(items, interLines(description, rowText))
 	}
+	priced := -1
 	var pricing []json.RawMessage
 	if !environment && len(details) > 0 && json.Unmarshal(details[0], &pricing) == nil {
 		var note, link string
 		if len(pricing) > 4 && json.Unmarshal(pricing[3], &note) == nil && note != "" {
 			if json.Unmarshal(pricing[4], &link) == nil && link != "" {
 				note += " Learn more"
+				priced = len(items)
 			}
 			items = append(items, interLines(note, rowText))
 		} else {
@@ -555,19 +715,22 @@ func modelLayout(details []json.RawMessage, environment bool) (float64, float64)
 	if len(details) > 19 && json.Unmarshal(details[19], &released) == nil && len(released) > 0 {
 		items = append(items, 1)
 	}
-	height := float64(rowHeader + rowPadding)
+	height, link := float64(rowHeader+rowPadding), 0.0
 	for index, lines := range items {
-		height += float64(lines * rowLine)
 		if index > 0 {
 			height += rowItemGap
 		}
+		if index == priced {
+			link = height - rowPadding
+		}
+		height += float64(lines * rowLine)
 	}
 	if environment {
 		height += agentRow
 	}
 	card := float64(cardBase)
 	if description != "" {
-		card += float64(interLines(description, cardText) * cardLine)
+		card += float64(min(interLines(description, cardText), cardLines) * cardLine)
 	}
-	return height, card
+	return height, card, link
 }

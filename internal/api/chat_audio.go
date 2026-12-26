@@ -35,17 +35,26 @@ func (request chatRequest) audioOutput() (string, string, error) {
 	if !ok {
 		return "", "", fmt.Errorf("audio.format must be wav, mp3, flac, opus, aac or pcm16")
 	}
-	var voice string
-	if rawJSONConfigured(request.Audio.Voice) && json.Unmarshal(request.Audio.Voice, &voice) != nil {
-		var custom struct {
-			ID string `json:"id"`
-		}
-		if err := json.Unmarshal(request.Audio.Voice, &custom); err != nil {
-			return "", "", fmt.Errorf("audio.voice must be a voice name or an object with id")
-		}
-		voice = custom.ID
+	voice, err := openAIVoice(request.Audio.Voice)
+	if err != nil {
+		return "", "", fmt.Errorf("audio.%w", err)
 	}
 	return format, voice, nil
+}
+
+// openAIVoice 解码 OpenAI 的 voice：音色名，或自定义声音对象 {"id"}，省略时为空
+func openAIVoice(raw json.RawMessage) (string, error) {
+	var voice string
+	if !rawJSONConfigured(raw) || json.Unmarshal(raw, &voice) == nil {
+		return voice, nil
+	}
+	var custom struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(raw, &custom); err != nil {
+		return "", fmt.Errorf("voice must be a voice name or an object with id")
+	}
+	return custom.ID, nil
 }
 
 // chatAudioMessage 编码 message.audio：音频按 format 编码，正文作为 transcript

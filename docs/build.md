@@ -913,7 +913,7 @@ Build 目录只保存在账户内存中，每次同步重新读取。读取失�
 - 带 Drive 文件引用的生成
 - 带多说话人 `mode` 的 TTS
 
-Playground 目录中模型的 CountTokens 使用 Playground。各 Part 的 `mediaResolution` 不同时经 Build 计数；Build 未启用时与生成一样经 Playground 发送，各 Part 按模型默认分辨率计数。
+Playground 目录中模型的 CountTokens 使用 Playground。
 
 带 File Search 工具的生成只经 Build 通道，没有可用的 Build 账户或 Build 拒绝请求时返回对应错误。
 
@@ -964,7 +964,10 @@ Build 独有、且至少一个启用账户可经 Build 调用的模型加入公�
 | YouTube 链接 | `fileData` | external media Part |
 | Drive 文件引用 | 不接受 | 使用文件所属账户 |
 
-Playground 上同一账户相同内容的内联附件复用已上传的文件。带 Drive 文件引用的生成固定走 Playground。文件所属账户没有可调度的 Playground 候选，或其冷却在 1 分钟后才恢复时，文件临时复制到其他账户，由该账户的 Playground 生成，请求结束后回收副本。
+Playground 上同一账户相同内容的内联附件复用已上传的文件。带 Drive 文件引用的生成固定走 Playground：
+
+- 文件所属账户没有可调度的 Playground 候选或正在冷却时，由其他可用账户的 Playground 生成，文件临时复制过去，请求结束后回收副本
+- 其他账户也都在冷却时按最早恢复的账户排队；轮到文件所属账户时不复制，它的 Drive 不可用时也能使用
 
 ### 9.4 Gemini API 请求映射
 

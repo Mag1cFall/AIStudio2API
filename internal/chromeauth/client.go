@@ -4,7 +4,9 @@ import (
 	"context"
 	"crypto/x509"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"log/slog"
 	"math/rand/v2"
 	"net"
 	"net/url"
@@ -21,7 +23,12 @@ import (
 
 const (
 	// oauthClientTimeout 是单次 OAuthMultilogin 与 DBSC 刷新请求的超时上限
-	oauthClientTimeout    = 30 * time.Second
+	oauthClientTimeout = 30 * time.Second
+	// quickDialLimit 是还可以重发时建立连接的上限
+	quickDialLimit = 5 * time.Second
+	// quickPingDelay 是还可以重发时没有收到数据多久后发送 PING，quickPingTimeout 是等待应答的上限
+	quickPingDelay        = 3 * time.Second
+	quickPingTimeout      = 2 * time.Second
 	chromeIdleConnTimeout = 90 * time.Second
 	// chromeConnectionFlow 是 Chrome 157 在 HTTP/2 SETTINGS 后发送的连接级 WINDOW_UPDATE 增量
 	chromeConnectionFlow uint32 = 15663105
@@ -151,6 +158,8 @@ type chromeRoundTripper struct {
 	dialer   proxydial.ContextDialer
 	priority chromePriority
 	rootCAs  *x509.CertPool
+	// quick 表示请求还可以重发，建立连接与等待数据都改用较短的上限
+	quick bool
 
 	transportsMu sync.Mutex
 	transports   map[string]http.RoundTripper
@@ -201,6 +210,36 @@ func newOAuthClient(proxyURL string, priority chromePriority) (*http.Client, err
 			return http.ErrUseLastResponse
 		},
 	}, nil
+}
+
+// openOAuthClient 创建续签请求的客户端，测试换成连到内存上游的客户端
+var openOAuthClient = newOAuthClient
+
+// withReconnect 以新客户端执行 attempt，连接断开、没有回应或建得太慢时换新客户端再执行一次
+// Chrome 对这两种请求也在网络出错后重发：OAuthMultilogin 见 OAuthMultiloginHelper，DBSC 刷新见 RegistrationFetcherImpl
+func withReconnect(ctx context.Context, proxyURL string, priority chromePriority, attempt func(*http.Client) error) error {
+	run := func(quick bool) error {
+		client, err := openOAuthClient(proxyURL, priority)
+		if err != nil {
+			return err
+		}
+		defer client.CloseIdleConnections()
+		client.Transport.(*chromeRoundTripper).quick = quick
+		return attempt(client)
+	}
+	err := run(true)
+	if ctx.Err() != nil || !connectionLost(err) {
+		return err
+	}
+	slog.Warn("与上游的连接不通，换一条连接重发", "error", err)
+	return run(false)
+}
+
+// connectionLost 判断请求是否因连接断开、没有回应或建得太慢而失败，连不上代理或目标主机与上游响应超时时返回 false
+func connectionLost(err error) bool {
+	var request *url.Error
+	var operation *net.OpError
+	return errors.As(err, &request) && !request.Timeout() && !(errors.As(err, &operation) && operation.Op == "dial")
 }
 
 func (rt *chromeRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -254,7 +293,7 @@ func (rt *chromeRoundTripper) transportFor(req *http.Request, addr string) (http
 	}
 	var tr http.RoundTripper
 	if conn.ConnectionState().NegotiatedProtocol == http2.NextProtoTLS {
-		tr = &http2.Transport{
+		http2Transport := &http2.Transport{
 			DialTLS:           rt.dialTLSHTTP2,
 			TLSClientConfig:   &tls.Config{RootCAs: rt.rootCAs, OmitEmptyPsk: true},
 			ConnectionFlow:    chromeConnectionFlow,
@@ -265,6 +304,10 @@ func (rt *chromeRoundTripper) transportFor(req *http.Request, addr string) (http
 			Settings:          chromeHTTP2Settings,
 			SettingsOrder:     chromeHTTP2SettingsOrder,
 		}
+		if rt.quick {
+			http2Transport.ReadIdleTimeout, http2Transport.PingTimeout = quickPingDelay, quickPingTimeout
+		}
+		tr = http2Transport
 	} else {
 		tr = rt.buildHTTP1Transport()
 	}
@@ -321,7 +364,21 @@ func (rt *chromeRoundTripper) dialTLSHTTP2(network, addr string, _ *tls.Config) 
 	return conn, err
 }
 
+// dialFreshTLS 建立一条 TLS 连接，quick 时超过 quickDialLimit 返回写明时长的错误
 func (rt *chromeRoundTripper) dialFreshTLS(ctx context.Context, network, addr string) (*tls.UConn, error) {
+	if !rt.quick {
+		return rt.dialChrome(ctx, network, addr)
+	}
+	limited, cancel := context.WithTimeout(ctx, quickDialLimit)
+	defer cancel()
+	conn, err := rt.dialChrome(limited, network, addr)
+	if err != nil && limited.Err() != nil && ctx.Err() == nil {
+		return nil, fmt.Errorf("建立到 %s 的连接超过 %s", addr, quickDialLimit)
+	}
+	return conn, err
+}
+
+func (rt *chromeRoundTripper) dialChrome(ctx context.Context, network, addr string) (*tls.UConn, error) {
 	rawConn, err := rt.dialer.DialContext(ctx, network, addr)
 	if err != nil {
 		return nil, err

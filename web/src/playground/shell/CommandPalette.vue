@@ -86,7 +86,7 @@ async function sendPrompt(model: Model, text: string): Promise<void> {
   playground.newChat()
   await router.push(`/prompts/new_chat?model=${encodeURIComponent(model.id)}`)
   playground.session.draft = text
-  if (text.trim() !== '') await playground.submit()
+  if (text.trim() !== '') playground.submit()
 }
 
 function modelItem(model: Model): PaletteItem {

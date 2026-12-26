@@ -20,7 +20,7 @@ func platformUpdateMode() string {
 }
 
 // install 经 resolveUpdateStream 取得目标可执行文件并原地替换
-// 清单可用时优先差分补丁或 .zst 整包，清单缺项时回落传统压缩包
+// 有来自当前版本的差分补丁时只下载补丁，没有时下载完整发行包
 func (u *selfUpdater) install(ctx context.Context, release *githubRelease) error {
 	name, binary := releasePackage(release.TagName)
 	targetKey := runtime.GOOS + "-" + runtime.GOARCH

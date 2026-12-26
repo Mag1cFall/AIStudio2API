@@ -8,6 +8,9 @@ let timer = 0
 let shown: HTMLElement | null = null
 let pending: HTMLElement | null = null
 let hovered: HTMLElement | null = null
+// touched 表示最近一次按下来自触屏，dismissed 是这次按下关闭的提示所属的元素
+let touched = false
+let dismissed: HTMLElement | null = null
 // warmUntil 是上一个提示经指针移开关闭后的热身截止时刻，期间悬停相邻目标免等待
 let warmUntil = 0
 let delegated = false
@@ -48,7 +51,15 @@ function ensureDelegation(): void {
     const target = event.target
     if (target === shown || target === pending) hideTooltip()
   })
-  document.addEventListener('pointerdown', () => hideTooltip(), true)
+  document.addEventListener(
+    'pointerdown',
+    (event) => {
+      touched = event.pointerType === 'touch'
+      dismissed = shown
+      hideTooltip()
+    },
+    true,
+  )
   document.addEventListener(
     'scroll',
     (event) => {
@@ -185,6 +196,15 @@ function hideTooltip(keepWarm = false): void {
   warmUntil = keepWarm ? Date.now() + 400 : 0
   tip?.classList.remove('visible')
   shown = null
+}
+
+// tapTooltip 在触屏点按带说明的标签时显示提示，再点一次关闭，所在的行或选项不响应这次点按；鼠标点击不处理
+export function tapTooltip(event: MouseEvent): void {
+  if (!touched) return
+  event.preventDefault()
+  event.stopPropagation()
+  const target = event.currentTarget as HTMLElement
+  if (target !== dismissed) display(target)
 }
 
 // vTooltip 显示悬停与键盘聚焦提示，值为空时不显示

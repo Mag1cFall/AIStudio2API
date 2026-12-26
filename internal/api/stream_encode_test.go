@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
@@ -255,12 +256,24 @@ func TestDecodeGeminiJSONLargeBase64PreExtract(t *testing.T) {
 		if blob == nil || string(blob.RawBase64()) != b64 || !bytes.Equal(blob.Bytes(), pngRaw) {
 			t.Fatalf("inline blob corrupted after fallback: blob=%v", blob)
 		}
-		encoded, _, err := aistudio.EncodeGenerateContentRequest(genReq, aistudio.GenerationDefaults{}, aistudio.RequestContext{})
-		if err != nil {
-			t.Fatalf("EncodeGenerateContentRequest: %v", err)
-		}
-		if !json.Valid(encoded) {
-			t.Fatal("encoded upstream GenerateContent body is invalid JSON")
-		}
 	})
+}
+
+// TestLongStringMatchesStdJSON 核对流式直写的长字符串与 encoding/json 相同，多字节字符、无效字节与需要转义的字符落在分段处时也相同
+func TestLongStringMatchesStdJSON(t *testing.T) {
+	for _, unit := range []string{"中", "😀", "é", "\xff", "\xe4\xb8", "\u2028", "<", "a"} {
+		for offset := range 5 {
+			text := strings.Repeat("x", offset) + strings.Repeat(unit, 3*orderedStringChunk/len(unit))
+			var got, want bytes.Buffer
+			if err := officialOrder("openai", map[string]any{"content": text}).WriteJSONTo(&got); err != nil {
+				t.Fatal(err)
+			}
+			if err := json.NewEncoder(&want).Encode(map[string]any{"content": text}); err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(got.Bytes(), want.Bytes()) {
+				t.Fatalf("%q 偏移 %d 的输出与 encoding/json 不同", unit, offset)
+			}
+		}
+	}
 }

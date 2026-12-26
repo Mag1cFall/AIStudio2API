@@ -120,7 +120,14 @@ type chatTab struct {
 }
 
 // extraTabIdleDelay 为并发多出的非主标签页空闲后关闭回收的等待时长
-var extraTabIdleDelay = 60 * time.Second
+var extraTabIdleDelay = 5 * time.Minute
+
+// resetYield 是后台新开对话最多推迟的时长，其间到达的请求先在空白标签页上操作界面
+// resetYieldTaken 是空白标签页被取走、请求的界面操作结束后再等的时长
+const (
+	resetYield      = 3 * time.Second
+	resetYieldTaken = 100 * time.Millisecond
+)
 
 // stopExtraTabTimer 停止非主标签页尚未触发的空闲回收定时器；调用方持有 worker.mu
 func stopExtraTabTimer(tab *chatTab) {
@@ -433,6 +440,7 @@ const generateArmFunction = `(page, id, digest, emit) => {
 //     未登记或已取消的 GenerateContent 以 NS_BINDING_ABORTED 中止
 //   - 响应转发（http-on-examine-*response）：经 nsIStreamListenerTee 与 nsIStreamConverterService 解压，
 //     按 "streamId|payload" 流式推回 BiDi 通道
+//   - 登录 Cookie（cookie-changed）：同一批变化合并为一次 "cookies|" 通知，每次响应都变的 SIDCC 除外
 const chromeStreamBridgeFunction = `(emit, filterUcid) => {
   if (window.__aistudioBridge) return;
   const targetUcid = Number(filterUcid) || 0;
@@ -1017,6 +1025,20 @@ const chromeStreamBridgeFunction = `(emit, filterUcid) => {
     "http-on-stop-request",
   ];
   for (const t of bridgeTopics) Services.obs.addObserver(observer, t);
+  let cookiesQueued = false;
+  const cookieObserver = {
+    observe(subject) {
+      const cookie = subject?.QueryInterface(Ci.nsICookieNotification).cookie;
+      if (!cookie || cookiesQueued || (cookie.originAttributes.userContextId || 0) !== targetUcid) return;
+      if (!cookie.name.includes("SID") || cookie.name.endsWith("SIDCC")) return;
+      cookiesQueued = true;
+      Services.tm.dispatchToMainThread(() => {
+        cookiesQueued = false;
+        if (!destroyed) emit("cookies|");
+      });
+    },
+  };
+  Services.obs.addObserver(cookieObserver, "cookie-changed");
   let destroyed = false;
   const destroy = () => {
     if (destroyed) return;
@@ -1024,6 +1046,7 @@ const chromeStreamBridgeFunction = `(emit, filterUcid) => {
     for (const t of bridgeTopics) {
       try { Services.obs.removeObserver(observer, t); } catch (_) {}
     }
+    try { Services.obs.removeObserver(cookieObserver, "cookie-changed"); } catch (_) {}
     lastTailByContext.clear();
     delete window.__aistudioBridge;
   };
@@ -1144,7 +1167,7 @@ func (worker *Worker) ensureChromeStreamBridge(ctx context.Context) error {
 		worker.client.closeChannel(bridgeChID)
 		return fmt.Errorf("安装主窗口流式响应桥: %w", err)
 	}
-	bridgeCtx, cancel := context.WithCancel(context.Background())
+	bridgeCtx, cancel := context.WithCancelCause(context.Background())
 	worker.bridgeMu.Lock()
 	if worker.bridgeStreams == nil {
 		worker.bridgeStreams = make(map[string]*bridgeStream)
@@ -1159,6 +1182,9 @@ func (worker *Worker) ensureChromeStreamBridge(ctx context.Context) error {
 		for {
 			raw, err := bridgeCh.next(bridgeCtx)
 			if err != nil {
+				if bridgeCtx.Err() != nil {
+					err = context.Cause(bridgeCtx)
+				}
 				worker.bridgeMu.Lock()
 				for _, entry := range worker.bridgeStreams {
 					select {
@@ -1172,6 +1198,10 @@ func (worker *Worker) ensureChromeStreamBridge(ctx context.Context) error {
 			}
 			sid, payload, ok := strings.Cut(raw, "|")
 			if !ok {
+				continue
+			}
+			if sid == "cookies" {
+				worker.reportCookies()
 				continue
 			}
 			if sid == "load" {
@@ -1213,8 +1243,11 @@ func (worker *Worker) stopChromeStreamBridge() {
 	cancel := worker.bridgeCancel
 	worker.bridgeCancel = nil
 	worker.bridgeMu.Unlock()
+	worker.mu.Lock()
+	reason := worker.closedReason
+	worker.mu.Unlock()
 	if cancel != nil {
-		cancel()
+		cancel(reason)
 	}
 	worker.mu.Lock()
 	chID := worker.chromeBridgeChID
@@ -1488,15 +1521,11 @@ type generateResponseBody struct {
 	session *generateSession
 	stop    func() error
 	release func(completed, call bool)
-	call    bool
-	tail    []byte
 
-	// mu 保护 call、tail 与其后各字段
-	mu        sync.Mutex
-	buffer    []byte
-	done      bool
-	completed bool
-	closed    bool
+	// mu 保护其后各字段
+	mu sync.Mutex
+	responseChunks
+	closed bool
 }
 
 func (body *generateResponseBody) Read(target []byte) (int, error) {
@@ -1517,40 +1546,20 @@ func (body *generateResponseBody) Read(target []byte) (int, error) {
 			return 0, err
 		}
 		if !strings.HasPrefix(value, "{") {
-			start := len(body.buffer)
-			body.buffer, err = base64.StdEncoding.AppendDecode(body.buffer, []byte(value))
-			if err != nil {
-				return 0, fmt.Errorf("解码浏览器响应块: %w", err)
-			}
-			if !body.call {
-				window := append(body.tail, body.buffer[start:]...)
-				body.call = bytes.Contains(window, FunctionCallMarker)
-				body.tail = window[max(len(window)-len(FunctionCallMarker)+1, 0):]
+			if err := body.decode(value); err != nil {
+				return 0, err
 			}
 			continue
 		}
-		var message protectedMessage
-		if err := json.Unmarshal([]byte(value), &message); err != nil {
-			return 0, fmt.Errorf("解析浏览器响应消息: %w", err)
-		}
-		if message.Error != "" || message.Done {
-			body.done = true
-			body.completed = message.Done && message.Error == ""
+		err = body.control(value)
+		if body.done {
 			body.session.worker.closeBridgeStream(body.session.streamChannelID)
 		}
-		if message.Error != "" {
-			return 0, errors.New(message.Error)
+		if err != nil {
+			return 0, err
 		}
 	}
-	if len(body.buffer) == 0 {
-		return 0, io.EOF
-	}
-	n := copy(target, body.buffer)
-	body.buffer = body.buffer[n:]
-	if len(body.buffer) == 0 {
-		body.buffer = nil
-	}
-	return n, nil
+	return body.take(target)
 }
 
 func (body *generateResponseBody) Close() error {
@@ -1584,8 +1593,9 @@ const generateCancelFunction = `(page, id) => page.requests?.get(id)?.cancel()`
 // 最后一个 user 轮次是函数结果时，在最后一轮是其所回应函数调用的标签页中运行
 // 一轮成功完成后在后台新开对话，回答为函数调用时留在当前对话；上游返回错误时下一轮在当前对话中继续
 // 全部标签页都在运行对话时在新标签页中载入官网页面
-func (worker *Worker) Generate(ctx context.Context, turn GenerateTurn) (*ProtectedResponse, error) {
-	var err error
+func (worker *Worker) Generate(ctx context.Context, turn GenerateTurn) (response *ProtectedResponse, err error) {
+	shown := worker.showRequest(ctx, generatingText(generateModel(turn.Body)))
+	defer func() { shown(response, err) }()
 	contents := turn.Contents
 	if len(contents) == 0 {
 		contents, err = generateContents(turn.Body)
@@ -1602,6 +1612,9 @@ func (worker *Worker) Generate(ctx context.Context, turn GenerateTurn) (*Protect
 	}
 	lockStarted := time.Now()
 	turn.report(StepAcquireTab)
+	if err := worker.checkResponding(ctx); err != nil {
+		return nil, err
+	}
 	acquireCtx, cancel := context.WithTimeout(ctx, chatAcquireTimeout)
 	defer cancel()
 	var tab *chatTab
@@ -1624,7 +1637,7 @@ func (worker *Worker) Generate(ctx context.Context, turn GenerateTurn) (*Protect
 		return nil, err
 	}
 	prooftime.Observe(ctx, prooftime.Lock, time.Since(lockStarted))
-	response, err := worker.generate(ctx, tab, unboost, turn, contents, prompt)
+	response, err = worker.generate(ctx, tab, unboost, turn, contents, prompt)
 	if err != nil {
 		worker.releaseChat(tab, false)
 	}
@@ -2286,8 +2299,9 @@ func (worker *Worker) waitSent(ctx context.Context, tab *chatTab, turn GenerateT
 }
 
 // waitStarted 在界面输入结束后轮询页面状态并等待发出标记
-// 页面进入运行态后最多再等 pageSendTimeout；若弹出对话框或连续 runSettleChecks 次仍未运行则以页面原因失败
+// 页面进入运行态后最多再等 pageSendTimeout；弹出已知弹层时关闭后继续等待，弹出其他对话框或连续 runSettleChecks 次仍未运行则以页面原因失败
 func (worker *Worker) waitStarted(ctx context.Context, tab *chatTab, requestID string, sentCh <-chan protectedMessage) (protectedMessage, error) {
+	dismissed := false
 	for checks := 1; ; checks++ {
 		timer := time.NewTimer(pagePollInterval)
 		select {
@@ -2316,10 +2330,35 @@ func (worker *Worker) waitStarted(ctx context.Context, tab *chatTab, requestID s
 				return protectedMessage{}, fmt.Errorf("%w: 页面已开始运行，官网取 proof 的函数已调用=%t", stepTimeout(StepWaitSent, pageSendTimeout), state.Started)
 			}
 		}
+		if len(state.Dialogs) > 0 && !dismissed {
+			dismissed = true
+			clicked, err := worker.dismissRunDialog(ctx, tab)
+			if err != nil {
+				return protectedMessage{}, err
+			}
+			if clicked > 0 {
+				checks = 0
+				continue
+			}
+		}
 		if len(state.Dialogs) > 0 || checks == runSettleChecks {
 			return protectedMessage{}, fmt.Errorf("点击 Run 后页面没有开始运行: %s", state.reason())
 		}
 	}
+}
+
+// dismissRunDialog 取得界面输入锁并选中标签页后关闭点击 Run 后弹出的已知弹层并等对话框移除，返回点击的按钮数；官网在首次使用确认框点 Acknowledge 后继续本次运行
+func (worker *Worker) dismissRunDialog(ctx context.Context, tab *chatTab) (int, error) {
+	worker.lockInput()
+	defer worker.unlockInput()
+	if err := worker.selectChat(ctx, tab); err != nil {
+		return 0, err
+	}
+	clicked, err := dismissKnownOverlays(ctx, worker.client, tab.contextID)
+	if err != nil || clicked == 0 {
+		return clicked, err
+	}
+	return clicked, worker.client.waitFor(ctx, tab.contextID, `!document.querySelector('mat-dialog-container')`, 5*time.Second)
 }
 
 func sentProof(message protectedMessage) (protectedMessage, error) {
@@ -2411,7 +2450,7 @@ func (worker *Worker) acquireChat(ctx context.Context, model string) (*chatTab, 
 	waited := false
 	for {
 		if worker.closed {
-			return nil, errors.New("Camoufox runtime 已关闭")
+			return nil, worker.closedErrorLocked()
 		}
 		now := time.Now()
 		resetting := false
@@ -2465,7 +2504,7 @@ func (worker *Worker) acquireChat(ctx context.Context, model string) (*chatTab, 
 				tab.idlePrepCancel = nil
 			}
 		}
-		if !resetting && !worker.chatOpening {
+		if !resetting && !worker.chatOpening.Load() {
 			if waited && worker.chatOpenErr != nil {
 				return nil, worker.chatOpenErr
 			}
@@ -2498,7 +2537,8 @@ func (worker *Worker) notifyChats() {
 // openChat 在后台新建标签页并按请求的 model 载入官网页面（与 ?temporary=true&model=<模型> 一致，不改写偏好）
 // 结束后将其作为空闲标签页加入或记下失败原因并唤醒等待请求；期间发生重新载入时关闭该旧标签页；调用方持有 mu
 func (worker *Worker) openChat(model string) {
-	worker.chatOpening, worker.chatOpenErr = true, nil
+	worker.chatOpenErr = nil
+	worker.chatOpening.Store(true)
 	generation := worker.reloads
 	options := worker.options
 	options.StartupProgress = nil
@@ -2514,7 +2554,7 @@ func (worker *Worker) openChat(model string) {
 		} else {
 			worker.chatOpenErr = err
 		}
-		worker.chatOpening = false
+		worker.chatOpening.Store(false)
 		if err == nil && !closed && !stale {
 			worker.chats = append(worker.chats, tab)
 			worker.scheduleExtraTabReclaim(tab)
@@ -2530,6 +2570,16 @@ func (worker *Worker) openChat(model string) {
 			}
 		}
 	}()
+}
+
+// PreparePage 在界面对话标签页少于 want 与 limit 且没有标签页正在新开时，于后台按 model 新开一个留给之后的请求
+func (worker *Worker) PreparePage(model string, want int, limit int) {
+	worker.mu.Lock()
+	defer worker.mu.Unlock()
+	if worker.closed || worker.chatOpening.Load() || len(worker.chats) >= min(want, limit) {
+		return
+	}
+	worker.openChat(model)
 }
 
 func (worker *Worker) loadChat(ctx context.Context, options Options) (*chatTab, error) {
@@ -2708,6 +2758,7 @@ func (worker *Worker) scheduleIdlePrepare(tab *chatTab) {
 
 // resetChat 像官网用户开始新话题一样在标签页上点 New chat 并丢弃当前对话，结束后标签页变为空闲；若期望模型与页面模型尚不一致则再安排可中断的空闲切模型
 func (worker *Worker) resetChat(tab *chatTab) {
+	worker.yieldReset()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	err := worker.clearChat(ctx, tab)
 	cancel()
@@ -2730,6 +2781,26 @@ func (worker *Worker) resetChat(tab *chatTab) {
 	worker.finishRequest(tab.contextID)
 	if err != nil && !closed {
 		slog.Warn("Camoufox 标签页新开对话失败", "context", tab.contextID, "error", err)
+	}
+}
+
+// yieldReset 在另有空白标签页或请求正在其他标签页操作界面时推迟后台新开对话，最多推迟 resetYield
+// 最近一次看到这两种情况后再等 resetYieldTaken，让取消后紧接着的请求先取得界面输入
+func (worker *Worker) yieldReset() {
+	var seen time.Time
+	for deadline := time.Now().Add(resetYield); time.Now().Before(deadline); time.Sleep(resetYieldTaken / 5) {
+		worker.mu.Lock()
+		closed := worker.closed
+		yield := slices.ContainsFunc(worker.chats, func(tab *chatTab) bool {
+			return tab.activeGen.Load() != nil || !tab.busy && tab.contents == nil && !tab.unsent
+		})
+		worker.mu.Unlock()
+		if yield {
+			seen = time.Now()
+		}
+		if closed || time.Since(seen) >= resetYieldTaken {
+			return
+		}
 	}
 }
 

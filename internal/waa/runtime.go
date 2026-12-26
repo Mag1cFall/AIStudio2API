@@ -1,6 +1,7 @@
 package waa
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -368,9 +369,6 @@ const pageControlsFactoryScript = `(() => {
     };
   };
 })()`
-
-// pointerScript 供测试直接调用页面鼠标布局计算函数
-const pointerScript = `(` + pageControlsFactoryScript + `)(globalThis).mouse`
 
 // pointerStep 是一次可信指针操作与它之前的间隔
 // move 把指针移到 to，press 按下并把焦点移到指针下的按钮，release 抬起并点击
@@ -855,6 +853,27 @@ func experimentSignals(cx *mozjs.Context, global mozjs.Handle, blob string) (moz
 	return signals, state, err
 }
 
+var errClosed = errors.New("WAA runtime 已关闭")
+
+// await 等待事件循环送出的结果，VM 关闭或 ctx 结束时提前返回
+func await[T any](ctx context.Context, runtime *Runtime, result <-chan T) (T, error) {
+	var zero T
+	select {
+	case value := <-result:
+		return value, nil
+	case <-runtime.loop.done:
+		return zero, errClosed
+	case <-ctx.Done():
+		return zero, ctx.Err()
+	}
+}
+
+// awaitError 等待事件循环中的操作结束并返回其错误
+func (runtime *Runtime) awaitError(ctx context.Context, result <-chan error) error {
+	err, waitErr := await(ctx, runtime, result)
+	return cmp.Or(waitErr, err)
+}
+
 // Settle 等待 VM 发出的页面资源请求完成，请求完成回调中发出的新请求一并等待
 func (runtime *Runtime) Settle(ctx context.Context) error {
 	done := make(chan struct{})
@@ -865,16 +884,10 @@ func (runtime *Runtime) Settle(ctx context.Context) error {
 		}
 		runtime.agent.settled = append(runtime.agent.settled, done)
 	}) {
-		return errors.New("WAA runtime 已关闭")
+		return errClosed
 	}
-	select {
-	case <-done:
-		return nil
-	case <-runtime.loop.done:
-		return errors.New("WAA runtime 已关闭")
-	case <-ctx.Done():
-		return ctx.Err()
-	}
+	_, err := await(ctx, runtime, done)
+	return err
 }
 
 // action 是一次界面操作中的单步动作
@@ -984,13 +997,13 @@ func (runtime *Runtime) performFitted(ctx context.Context, build func(idle float
 		}
 		return jobs
 	}) {
-		return errors.New("WAA runtime 已关闭")
+		return errClosed
 	}
 	select {
 	case err := <-result:
 		return err
 	case <-runtime.loop.done:
-		return errors.New("WAA runtime 已关闭")
+		return errClosed
 	case <-ctx.Done():
 		// 停止其余各步与抬起按下的指针与按键都排在取消时刻，此后排进事件循环的操作都在它们之后
 		at := mozjs.Now()
@@ -1069,9 +1082,9 @@ type SettingStep struct {
 // RunProofAfter 做完运行设置操作后粘贴文本并点击 Run，为 SHA-256 digest 生成 fresh proof
 // groups 按顺序做，放不下的一组与其后各组这次不做，步数计入 prooftime 的跳过步数
 // newChat 不为 nil 且连同运行设置与粘贴都放得下时先点顶栏 New chat 并在确认框点 Discard and continue
-// 放不下时这次不点 New chat，两次点击计入跳过步数；点击确认后以 click 事件发生时的 VM 墙上时刻调用 newChat
+// 放不下时这次不点 New chat，两次点击计入跳过步数；点击确认后以两次 click 事件发生时的 VM 墙上时刻调用 newChat
 // 做过运行设置时隔 back 以可信指针点击提示词输入框；各步按 VM 时钟排进空闲区间，不足时仅真实等待差额
-func (runtime *Runtime) RunProofAfter(ctx context.Context, digest string, prompt string, newChat func(at time.Time), groups [][]SettingStep, back time.Duration) (string, error) {
+func (runtime *Runtime) RunProofAfter(ctx context.Context, digest string, prompt string, newChat func(opened, confirmed time.Time), groups [][]SettingStep, back time.Duration) (string, error) {
 	return runtime.proof(ctx, digest, prompt, func(text string, idle float64) []action {
 		click := runtime.click("prompt")
 		click[0].delay = back
@@ -1155,14 +1168,16 @@ func afterAction(a *action, fn func()) {
 }
 
 // newChatActions 返回点击 New chat 并通过确认框开启新对话的完整交互步骤
-// 含焦点移入确认框、遮罩覆盖、点 Discard and continue、新对话输入框获焦与遮罩移除；确认点击后以 VM 墙上时刻调用 discarded
-func (runtime *Runtime) newChatActions(discarded func(at time.Time)) []action {
+// 含焦点移入确认框、遮罩覆盖、点 Discard and continue、新对话输入框获焦与遮罩移除；确认点击后以两次点击的 VM 墙上时刻调用 discarded
+func (runtime *Runtime) newChatActions(discarded func(opened, confirmed time.Time)) []action {
 	actions := runtime.pointerActions(runtime.click("newchat"))
+	var opened time.Time
+	afterAction(&actions[len(actions)-1], func() { opened = runtime.pointer.Clicked() })
 	confirm := runtime.click("discard")
 	confirm[0].delay = newChatDiscardMove
 	actions = append(actions, runtime.pointerActions([]pointerStep{{newChatDialogFocus, "focus", "dialog"}, {newChatBackdrop, "cover", "backdrop"}})...)
 	confirmed := runtime.pointerActions(confirm)
-	afterAction(&confirmed[len(confirmed)-1], func() { discarded(runtime.pointer.Clicked()) })
+	afterAction(&confirmed[len(confirmed)-1], func() { discarded(opened, runtime.pointer.Clicked()) })
 	actions = append(actions, confirmed...)
 	return append(actions, runtime.pointerActions([]pointerStep{{newChatPromptFocus, "refocus", "prompt"}, {newChatUncover, "uncover", "category"}})...)
 }
@@ -1333,16 +1348,13 @@ func (runtime *Runtime) proof(ctx context.Context, digest string, prompt string,
 	}); err != nil {
 		return "", err
 	}
-	select {
-	case output := <-result:
-		prooftime.Observe(ctx, prooftime.Interaction, computeStarted.Sub(locked))
-		prooftime.Observe(ctx, prooftime.Compute, time.Since(computeStarted))
-		return output.value, output.err
-	case <-runtime.loop.done:
-		return "", errors.New("WAA runtime 已关闭")
-	case <-ctx.Done():
-		return "", ctx.Err()
+	output, err := await(ctx, runtime, result)
+	if err != nil {
+		return "", err
 	}
+	prooftime.Observe(ctx, prooftime.Interaction, computeStarted.Sub(locked))
+	prooftime.Observe(ctx, prooftime.Compute, time.Since(computeStarted))
+	return output.value, output.err
 }
 
 // pointerActions 返回按 steps 的顺序与间隔以可信鼠标操作的各步，并为 press/release 配对标记 holds/frees 供取消时抬起
@@ -1371,16 +1383,9 @@ func (runtime *Runtime) pointerActions(steps []pointerStep) []action {
 func (runtime *Runtime) Replaced(ctx context.Context) error {
 	result := make(chan error, 1)
 	if !runtime.loop.post(func() { result <- runtime.pointerInput(pointerStep{action: "replace"}) }) {
-		return errors.New("WAA runtime 已关闭")
+		return errClosed
 	}
-	select {
-	case err := <-result:
-		return err
-	case <-runtime.loop.done:
-		return errors.New("WAA runtime 已关闭")
-	case <-ctx.Done():
-		return ctx.Err()
-	}
+	return runtime.awaitError(ctx, result)
 }
 
 // Streamed 在流式渲染使对话区内容于静止指针下移动时异步排入 pointerout/pointerover/mouseout/mouseover
@@ -1437,16 +1442,9 @@ func (runtime *Runtime) Activate(ctx context.Context) error {
 		runtime.agent.cx.ReleaseValue(value)
 		result <- nil
 	}) {
-		return errors.New("WAA runtime 已关闭")
+		return errClosed
 	}
-	select {
-	case err := <-result:
-		return err
-	case <-runtime.loop.done:
-		return errors.New("WAA runtime 已关闭")
-	case <-ctx.Done():
-		return ctx.Err()
-	}
+	return runtime.awaitError(ctx, result)
 }
 
 // SetLocalStorage 把页面外部写入的 localStorage 键值同步到当前活跃 VM 的顶层 Realm
@@ -1462,16 +1460,9 @@ func (runtime *Runtime) SetLocalStorage(ctx context.Context, key, value string) 
 		runtime.agent.cx.ReleaseValue(res)
 		done <- nil
 	}) {
-		return errors.New("WAA runtime 已关闭")
+		return errClosed
 	}
-	select {
-	case err := <-done:
-		return err
-	case <-runtime.loop.done:
-		return errors.New("WAA runtime 已关闭")
-	case <-ctx.Done():
-		return ctx.Err()
-	}
+	return runtime.awaitError(ctx, done)
 }
 
 // RefreshSnapshot 生成官网刷新 Waa/Create 时携带的无绑定 snapshot
@@ -1486,14 +1477,11 @@ func (runtime *Runtime) RefreshSnapshot(ctx context.Context) (string, error) {
 	}}}); err != nil {
 		return "", err
 	}
-	select {
-	case output := <-result:
-		return output.value, output.err
-	case <-runtime.loop.done:
-		return "", errors.New("WAA runtime 已关闭")
-	case <-ctx.Done():
-		return "", ctx.Err()
+	output, err := await(ctx, runtime, result)
+	if err != nil {
+		return "", err
 	}
+	return output.value, output.err
 }
 
 type snapshotResult struct {
@@ -1558,7 +1546,7 @@ func (runtime *Runtime) runSnapshotTimed(started, pace, limit float64, digest st
 func (runtime *Runtime) TakeMetrics(ctx context.Context) ([]BotGuardMetric, error) {
 	if !runtime.hasMetrics.Load() && runtime.pendingResults.Load() == 0 {
 		if idle, closed := runtime.loop.idle(); closed {
-			return nil, errors.New("WAA runtime 已关闭")
+			return nil, errClosed
 		} else if idle && !runtime.hasMetrics.Load() && runtime.pendingResults.Load() == 0 {
 			if err := ctx.Err(); err != nil {
 				return nil, err
@@ -1573,16 +1561,9 @@ func (runtime *Runtime) TakeMetrics(ctx context.Context) ([]BotGuardMetric, erro
 		runtime.hasMetrics.Store(false)
 		result <- taken
 	}) {
-		return nil, errors.New("WAA runtime 已关闭")
+		return nil, errClosed
 	}
-	select {
-	case metrics := <-result:
-		return metrics, nil
-	case <-runtime.loop.done:
-		return nil, errors.New("WAA runtime 已关闭")
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	}
+	return await(ctx, runtime, result)
 }
 
 // cleanupOnThread 仅在分片线程调用，释放本 VM 全部根表句柄与原生回调，保留同分片共享资产与兄弟 VM

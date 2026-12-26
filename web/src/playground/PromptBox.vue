@@ -22,11 +22,10 @@ import {
   attachmentName,
   attachmentText,
   attachmentURL,
-  downloadAttachment,
   localAttachment,
   revokeAttachmentURL,
   uploadAttachment,
-  useAttachmentPreview,
+  viewAttachment,
 } from './attachment'
 import ApiKeyButton from './ApiKeyButton.vue'
 import CameraDialog from './CameraDialog.vue'
@@ -36,7 +35,6 @@ import TokenCapDialog from './TokenCapDialog.vue'
 import { Capability, hasCode, isAgent, isOmniModel } from './catalog'
 import { driveNames, uploadDriveFile, type DriveFile } from './drive'
 import { fileMIME } from './file-types'
-import MediaViewDialog from './media/MediaViewDialog.vue'
 import VideoSettingsDialog from './media/VideoSettingsDialog.vue'
 import { useCompare, usePlayground } from './session'
 import { useAudioRecording } from './recording'
@@ -188,9 +186,9 @@ const disclaimer = computed(
 )
 // inputs 是模型可接受的附件类型，目录能力码 3、4、5 分别表示图片、视频与音频
 const inputs = computed(() => ({
-  image: hasCode(currentModel.value, 3),
+  image: hasCode(currentModel.value, Capability.ImageInput),
   video: hasCode(currentModel.value, 4),
-  audio: hasCode(currentModel.value, 5),
+  audio: hasCode(currentModel.value, Capability.AudioInput),
 }))
 const insertLabel = computed(() => {
   const types = [
@@ -266,7 +264,7 @@ function submit(): void {
     stopAll()
     return
   }
-  if (canRun.value) void submitAll()
+  if (canRun.value) submitAll()
 }
 
 const runTooltip = useRunTooltip(() => running.value)
@@ -280,7 +278,7 @@ function onKeydown(event: KeyboardEvent): void {
   if (running.value || !canRun.value) return
   if (submits(event)) {
     event.preventDefault()
-    void submitAll()
+    submitAll()
   } else if (appends(event)) {
     event.preventDefault()
     appendAll()
@@ -367,7 +365,13 @@ async function inlineAttachment(index: number): Promise<void> {
   session.draft = [session.draft, text].filter(Boolean).join('\n\n')
 }
 
-const { preview, show: showAttachment, release: releasePreview } = useAttachmentPreview()
+// preview 打开附件的大图查看，可翻看同类附件
+function preview(part: Part): void {
+  const items = session.attachments
+    .filter((item) => attachmentKind(item) === attachmentKind(part))
+    .map((item) => ({ part: item, name: attachmentName(item) }))
+  void viewAttachment(items, part)
+}
 
 // videoSettings 是视频附件的 Video settings 对话框：与官网一样 Gemini API 协议下的视频附件可设置截取、帧率与 Agentic 模式
 const videoSettings = ref<{ open: boolean; part?: Part }>({ open: false })
@@ -446,7 +450,6 @@ function addYouTube(): void {
 
 onUnmounted(() => {
   player.pause()
-  releasePreview()
   window.clearInterval(timer)
   widthObserver.disconnect()
   document.fonts.removeEventListener('loadingdone', onFontsLoaded)
@@ -503,7 +506,7 @@ defineExpose({ focus })
               :src="attachmentURL(part)"
               :alt="attachmentName(part)"
               class="attachment-image"
-              @click="showAttachment(part)"
+              @click="preview(part)"
               @error="markImagePreviewFailed(part)"
             />
             <UiIcon
@@ -518,7 +521,7 @@ defineExpose({ focus })
               :aria-label="t('pg.preview')"
               preload="metadata"
               muted
-              @click="showAttachment(part)"
+              @click="preview(part)"
             ></video>
             <button
               v-else-if="attachmentKind(part) === 'audio'"
@@ -534,7 +537,7 @@ defineExpose({ focus })
               type="button"
               class="thumbnail-icon interactive"
               :aria-label="t('pg.preview')"
-              @click="showAttachment(part)"
+              @click="preview(part)"
             >
               <UiIcon name="document" :size="24" />
             </button>
@@ -823,14 +826,6 @@ defineExpose({ focus })
         </button>
       </template>
     </UiDialog>
-    <MediaViewDialog
-      v-model:open="preview.open"
-      :title="preview.part ? attachmentName(preview.part) : ''"
-      :kind="preview.kind"
-      :src="preview.src"
-      :text="preview.text"
-      @download="preview.part && downloadAttachment(preview.part)"
-    />
     <VideoSettingsDialog
       v-if="videoSettings.part"
       v-model:open="videoSettings.open"
@@ -853,6 +848,7 @@ defineExpose({ focus })
 
 <style scoped>
 .ms-prompt-box {
+  container: prompt-box / inline-size;
   position: relative;
   z-index: 1;
   display: block;
@@ -1082,6 +1078,12 @@ defineExpose({ focus })
   display: flex;
   align-items: center;
   min-width: 0;
+}
+
+@container prompt-box (max-width: 560px) {
+  .enabled-tool-scroll {
+    display: none;
+  }
 }
 
 .enabled-tool-container {

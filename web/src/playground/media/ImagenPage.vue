@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
+import { serviceURL } from '@/base'
 import { useConsole } from '@/console'
 import { useI18n } from '@/i18n'
 import { truncateCodePoints } from '@/text'
@@ -70,7 +71,7 @@ function save(source: string, index: number): void {
 }
 
 function code(language: ImagenLanguage): string {
-  return imagenCode(language, window.location.origin)
+  return imagenCode(language, serviceURL)
 }
 
 function generate(): void {

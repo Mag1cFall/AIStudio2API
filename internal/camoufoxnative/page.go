@@ -493,16 +493,17 @@ func (client *bidiClient) pointerToRect(ctx context.Context, contextID string, t
 	return err
 }
 
-// knownOverlaySelectorsJS 是官网已知启动弹层按钮的 JS 选择器数组字面量
+// knownOverlaySelectorsJS 是官网已知弹层按钮的 JS 选择器数组字面量
 const knownOverlaySelectorsJS = `[
     'ms-g1-welcome-dialog button',
+    'ms-copyright-acknowledgement-dialog button[cdkfocusinitial]',
     'button.xap-tour-exit-button',
     '#glue-cookie-notification-bar-1 .glue-cookie-notification-bar__reject',
     '#glue-cookie-notification-bar-1:not(:has(.glue-cookie-notification-bar__reject)) .glue-cookie-notification-bar__accept'
   ]`
 
-// dismissOverlaysExpression 返回当前可见且可交互的官网已知启动弹层按钮选择器列表
-// 覆盖 G1 欢迎对话框、引导浏览浮层与 Cookie 提示条（有拒绝按钮时优先拒绝，只有确认按钮时确认）
+// dismissOverlaysExpression 返回当前可见且可交互的官网已知弹层按钮选择器列表
+// 覆盖 G1 欢迎对话框、Robotics 模型的首次使用确认框（点 Acknowledge）、引导浏览浮层与 Cookie 提示条（有拒绝按钮时优先拒绝，只有确认按钮时确认）
 const dismissOverlaysExpression = `(() => {` + pageDOMHelpers + `
   const selectors = ` + knownOverlaySelectorsJS + `;
   const targets = [];

@@ -781,24 +781,7 @@ func liveInteractionInputParts(raw json.RawMessage) ([]aistudio.Part, error) {
 	return parts, nil
 }
 
-// writeLiveInteractionEvents 把会话事件写成 Live Interactions 服务端事件：音频为 output.audio.*，转写为 output.transcript.*，函数调用为 function_call
-func (s *server) writeLiveInteractionEvents(
-	ctx context.Context,
-	connection *websocket.Conn,
-	r *http.Request,
-	entry *liveInteraction,
-	created bool,
-	events <-chan aistudio.BidiEvent,
-	ending <-chan string,
-	notices <-chan error,
-	meter *liveMeter,
-	done chan<- struct{},
-) {
-	defer close(done)
-	s.streamLiveInteractionEvents(ctx, connection, r, entry, created, events, ending, notices, meter)
-}
-
-// streamLiveInteractionEvents 将会话事件写成 Live Interactions 服务端事件，正常关闭发送 1000 控制帧并返回 true
+// streamLiveInteractionEvents 将会话事件写成 Live Interactions 服务端事件：音频为 output.audio.*，转写为 output.transcript.*，函数调用为 function_call；正常关闭发送 1000 控制帧并返回 true
 func (s *server) streamLiveInteractionEvents(
 	ctx context.Context,
 	connection *websocket.Conn,

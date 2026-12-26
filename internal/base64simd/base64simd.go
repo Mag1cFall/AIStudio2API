@@ -3,21 +3,15 @@ package base64simd
 
 import (
 	"encoding/base64"
-	"slices"
 	"unsafe"
 )
-
-// EncodedLen 返回长度为 n 的字节编码为标准 Base64 后的字节数
-func EncodedLen(n int) int {
-	return base64.StdEncoding.EncodedLen(n)
-}
 
 // DecodedLen 返回长度为 n 的标准 Base64 解码后的最大字节数
 func DecodedLen(n int) int {
 	return base64.StdEncoding.DecodedLen(n)
 }
 
-// Encode 把 src 按标准 Base64 编码写入 dst，调用方保证 len(dst) >= EncodedLen(len(src))
+// Encode 把 src 按标准 Base64 编码写入 dst，调用方保证 len(dst) >= base64.StdEncoding.EncodedLen(len(src))
 func Encode(dst, src []byte) {
 	if len(src) == 0 {
 		return
@@ -38,18 +32,6 @@ func EncodeToString(src []byte) string {
 	return unsafe.String(unsafe.SliceData(buf), len(buf))
 }
 
-// AppendEncode 把 src 的标准 Base64 编码追加到 dst 末尾并返回新切片
-func AppendEncode(dst, src []byte) []byte {
-	if len(src) == 0 {
-		return dst
-	}
-	need := base64.StdEncoding.EncodedLen(len(src))
-	start := len(dst)
-	dst = slices.Grow(dst, need)[:start+need]
-	Encode(dst[start:], src)
-	return dst
-}
-
 // Decode 把标准 Base64 字节 src 解码写入 dst，返回写入字节数；行为与 base64.StdEncoding.Decode 逐字节一致
 func Decode(dst, src []byte) (int, error) {
 	if len(src) == 0 {
@@ -68,17 +50,6 @@ func Decode(dst, src []byte) (int, error) {
 		return written + n, err
 	}
 	return written + n, nil
-}
-
-// DecodeString 解码标准 Base64 字符串
-func DecodeString(s string) ([]byte, error) {
-	if len(s) == 0 {
-		return []byte{}, nil
-	}
-	src := unsafe.Slice(unsafe.StringData(s), len(s))
-	dst := make([]byte, base64.StdEncoding.DecodedLen(len(src)))
-	n, err := Decode(dst, src)
-	return dst[:n], err
 }
 
 // Validate 校验 src 是否为不含空白与转义的合法标准 Base64（长度须为 4 的倍数，末尾允许至多两个 = 且补位零位为 0）

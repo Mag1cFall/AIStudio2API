@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed } from 'vue'
+import { serviceURL } from '@/base'
 import { useI18n } from '@/i18n'
 import CodeDialog from './CodeDialog.vue'
 import { codeOptions, generateCode, type CodeLanguage } from './code'
@@ -57,7 +58,7 @@ function code(language: CodeLanguage): string {
   return generateCode(language, {
     model: currentModel.value,
     modelID: currentModel.value?.id ?? session.settings.model,
-    baseURL: window.location.origin,
+    baseURL: serviceURL,
     request: buildRequest(session.settings, currentModel.value, codeTurns),
     protocol: session.settings.protocol,
     stream: session.settings.stream,

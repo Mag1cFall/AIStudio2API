@@ -6,10 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"mime"
 	"net/http"
-	"strconv"
 	"strings"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
@@ -65,11 +63,11 @@ type geminiVideoFileData struct {
 }
 
 type openAIVideoRequest struct {
-	Model          string `json:"model"`
-	Prompt         string `json:"prompt"`
-	Seconds        string `json:"seconds"`
-	Size           string `json:"size"`
-	InputReference string `json:"input_reference"`
+	Model          string          `json:"model"`
+	Prompt         string          `json:"prompt"`
+	Seconds        json.RawMessage `json:"seconds"`
+	Size           string          `json:"size"`
+	InputReference string          `json:"input_reference"`
 	// Share 覆盖设置里是否分享结果视频
 	Share *bool `json:"share"`
 }
@@ -141,7 +139,7 @@ func (request geminiVideoRequest) toVideoRequests(model string) ([]aistudio.Vide
 	if count < 1 || count > maxVideoCount {
 		return nil, 0, fmt.Errorf("numberOfVideos must be between 1 and %d", maxVideoCount)
 	}
-	duration, err := videoDuration(request.Parameters.Duration)
+	duration, err := videoDuration(request.Parameters.Duration, "durationSeconds")
 	if err != nil {
 		return nil, 0, err
 	}
@@ -227,23 +225,16 @@ func geminiVideoImage(input *geminiVideoImageInput) (*aistudio.VideoImage, error
 	return nil, fmt.Errorf("image requires bytesBase64Encoded, inlineData or fileData")
 }
 
-func videoDuration(raw json.RawMessage) (int, error) {
+// videoDuration 读取视频请求的时长字段 field 的秒数，接受数字与字符串
+func videoDuration(raw json.RawMessage, field string) (float64, error) {
 	if !rawJSONConfigured(raw) {
 		return 0, nil
 	}
-	var value string
-	if err := json.Unmarshal(raw, &value); err == nil {
-		duration, err := strconv.Atoi(value)
-		if err != nil {
-			return 0, fmt.Errorf("durationSeconds must be an integer")
-		}
-		return duration, nil
+	seconds, err := videoDurationSeconds(strings.Trim(string(raw), `"`))
+	if err != nil {
+		return 0, fmt.Errorf("%s: %w", field, err)
 	}
-	var duration int
-	if err := json.Unmarshal(raw, &duration); err != nil {
-		return 0, fmt.Errorf("durationSeconds must be an integer")
-	}
-	return duration, nil
+	return seconds, nil
 }
 
 func (s *server) handleGeminiVideoOperation(w http.ResponseWriter, r *http.Request) {
@@ -384,32 +375,24 @@ func parseOpenAIVideoRequest(r *http.Request) (openAIVideoRequest, *aistudio.Vid
 			image = &aistudio.VideoImage{InlineData: part.InlineData, File: part.File}
 		}
 	case "multipart/form-data":
-		if err := r.ParseMultipartForm(32 << 20); err != nil {
+		files, err := readFormFiles(r)
+		if err != nil {
 			return request, nil, err
 		}
-		defer r.MultipartForm.RemoveAll()
 		request.Model = r.FormValue("model")
 		request.Prompt = r.FormValue("prompt")
-		request.Seconds = r.FormValue("seconds")
+		request.Seconds = json.RawMessage(r.FormValue("seconds"))
 		request.Size = r.FormValue("size")
 		if request.Share, err = uploadShare(r.FormValue("share")); err != nil {
 			return request, nil, err
 		}
-		file, header, err := r.FormFile("input_reference")
-		if err == nil {
-			defer file.Close()
-			data, readErr := io.ReadAll(file)
-			if readErr != nil {
-				return request, nil, readErr
-			}
-			mimeType := declaredMediaType(header.Header.Get("Content-Type"))
+		if references := files["input_reference"]; len(references) > 0 {
+			mimeType, data := declaredMediaType(references[0].mime), references[0].data
 			if mimeType == "" {
 				mimeType = http.DetectContentType(data)
 			}
 			mimeType, data = normalizeImagePayload(mimeType, data)
 			image = &aistudio.VideoImage{InlineData: &aistudio.Blob{MIME: mimeType, Data: data}}
-		} else if err != http.ErrMissingFile {
-			return request, nil, err
 		}
 	default:
 		return request, nil, fmt.Errorf("Content-Type must be application/json or multipart/form-data")
@@ -424,13 +407,9 @@ func (request openAIVideoRequest) toVideoRequest(image *aistudio.VideoImage) (ai
 	if strings.TrimSpace(request.Model) == "" {
 		return aistudio.VideoRequest{}, fmt.Errorf("model is required")
 	}
-	duration := 0
-	if request.Seconds != "" {
-		var err error
-		duration, err = strconv.Atoi(request.Seconds)
-		if err != nil {
-			return aistudio.VideoRequest{}, fmt.Errorf("seconds must be an integer")
-		}
+	duration, err := videoDuration(request.Seconds, "seconds")
+	if err != nil {
+		return aistudio.VideoRequest{}, err
 	}
 	aspectRatio, resolution, err := openAIVideoSize(request.Size)
 	if err != nil {

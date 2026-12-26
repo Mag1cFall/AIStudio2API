@@ -161,8 +161,19 @@ function onScroll(): void {
   scrollingTimer = window.setTimeout(() => (userScrolling.value = false), 200)
 }
 
+// edge 是滚动区上沿在页面中的位置
+let edge = 0
+// keepPlace 在滚动区上沿移动时同样移动滚动位置，正在看的内容留在原处；停在对话开头时不移动，第一条保持完整
+function keepPlace(): void {
+  const element = scroller.value!
+  const { top } = element.getBoundingClientRect()
+  if (lastTop > 0 && top !== edge) element.scrollTop = lastTop = Math.max(0, lastTop + top - edge)
+  edge = top
+}
+
 // resize 在内容或容器尺寸变化时跟随到底部，编辑轮次时不跳转滚动位置
 const resize = new ResizeObserver(() => {
+  keepPlace()
   if (!content.value?.querySelector('.edit-textarea')) follow()
   measure()
 })

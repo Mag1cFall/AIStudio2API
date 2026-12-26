@@ -205,16 +205,16 @@ func TestParseGenerateBodyMeta(t *testing.T) {
 func TestInlineMediaFallbackBound(t *testing.T) {
 	for _, tc := range []struct {
 		pending   int64
-		keepImage bool
+		driveOnly string
 		want      bool
 	}{
-		{8<<20 + 1, false, true},
-		{maxInlineMediaFallbackBytes, false, true},
-		{maxInlineMediaFallbackBytes + 1, false, false},
-		{1, true, false},
+		{8<<20 + 1, "", true},
+		{maxInlineMediaFallbackBytes, "", true},
+		{maxInlineMediaFallbackBytes + 1, "", false},
+		{1, "application/zip", false},
 	} {
-		if got := inlineFallbackAllowed(tc.pending, tc.keepImage); got != tc.want {
-			t.Fatalf("inlineFallbackAllowed(%d,%v)=%v want %v", tc.pending, tc.keepImage, got, tc.want)
+		if got := driveRequirement(tc.pending, tc.driveOnly) == nil; got != tc.want {
+			t.Fatalf("driveRequirement(%d,%q)==nil is %v want %v", tc.pending, tc.driveOnly, got, tc.want)
 		}
 	}
 	payload := bytes.Repeat([]byte("a"), 16)
@@ -572,7 +572,8 @@ func TestInlineMediaAsyncUploadGateDefersAndAborts(t *testing.T) {
 	}
 }
 
-func TestKeepImagesNonImageWithoutDriveReportsRealReason(t *testing.T) {
+// TestInteractionAttachmentWithoutDrive 验证账户没有 Drive 或空间已满时，Interaction 请求的 PDF 保持内联发送，上游不接受内联的压缩包返回写明类型与 Drive 原因的 400，两者都不影响账户状态
+func TestInteractionAttachmentWithoutDrive(t *testing.T) {
 	cases := []struct {
 		name              string
 		transport         *asyncDriveStubTransport
@@ -600,8 +601,8 @@ func TestKeepImagesNonImageWithoutDriveReportsRealReason(t *testing.T) {
 			wantMsgPart:       "Google Drive storage quota is full",
 		},
 	}
-	pdf := bytes.Repeat([]byte("%PDF"), 256*1024) // 1 MiB
-	contents := []Content{{Role: RoleUser, Parts: []Part{{InlineData: NewBlob("application/pdf", pdf), DisplayName: "doc.pdf"}}}}
+	pdf := []Content{{Role: RoleUser, Parts: []Part{{InlineData: NewBlob("application/pdf", bytes.Repeat([]byte("%PDF"), 256*1024)), DisplayName: "doc.pdf"}}}}
+	contents := []Content{{Role: RoleUser, Parts: []Part{{InlineData: NewBlob("application/zip", []byte("PK")), DisplayName: "doc.zip"}}}}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			acct := &Account{ID: "nodrive-" + tc.name + "@example.com", Config: AccountConfig{Label: tc.name, Enabled: true}, State: AccountReady}
@@ -613,6 +614,11 @@ func TestKeepImagesNonImageWithoutDriveReportsRealReason(t *testing.T) {
 			}
 			defer lease.Release()
 
+			inlined, inlineCopies, err := svc.UploadInlineMediaToLease(context.Background(), lease, pdf, nil, true)
+			if err != nil || inlined[0].Parts[0].InlineData == nil || inlined[0].Parts[0].File != nil {
+				t.Fatalf("pdf must stay inline: err=%v contents=%+v", err, inlined)
+			}
+			_ = inlineCopies.Cleanup()
 			rewritten, copies, err := svc.UploadInlineMediaToLease(context.Background(), lease, contents, nil, true)
 			if rewritten != nil || copies != nil {
 				t.Fatalf("want nil rewritten/copies, got rewritten=%v copies=%v", rewritten, copies)
@@ -621,10 +627,10 @@ func TestKeepImagesNonImageWithoutDriveReportsRealReason(t *testing.T) {
 			if !errors.As(err, &driveErr) {
 				t.Fatalf("want InlineMediaDriveRequiredError, got %T %v", err, err)
 			}
-			if !driveErr.InlineUnsupported || driveErr.QuotaExceeded != tc.wantQuotaExceeded || driveErr.HTTPStatus() != http.StatusBadRequest || driveErr.ErrorCode() != "invalid_request" {
+			if driveErr.DriveOnlyMIME != "application/zip" || driveErr.QuotaExceeded != tc.wantQuotaExceeded || driveErr.HTTPStatus() != http.StatusBadRequest || driveErr.ErrorCode() != "invalid_request" {
 				t.Fatalf("unexpected driveErr: %+v status=%d code=%q", driveErr, driveErr.HTTPStatus(), driveErr.ErrorCode())
 			}
-			if msg := driveErr.Error(); strings.Contains(msg, "exceeds inline limit") || !strings.Contains(msg, "non-image attachment (1 MiB)") || !strings.Contains(msg, tc.wantMsgPart) {
+			if msg := driveErr.Error(); strings.Contains(msg, "exceeds inline limit") || !strings.Contains(msg, "application/zip") || !strings.Contains(msg, tc.wantMsgPart) {
 				t.Fatalf("unexpected error message: %q", msg)
 			}
 			// 确认不会把账户当成登录失效或被拒而冷却
@@ -1096,6 +1102,44 @@ func TestCountTokensBodyExcludesHashPlaceholder(t *testing.T) {
 	}
 }
 
+// TestLargeAttachmentAndFunctionResultBody 核对请求同时带大附件与含大段 Base64 的函数结果时，发往上游的正文是合法 JSON，两份数据各保持原值
+func TestLargeAttachmentAndFunctionResultBody(t *testing.T) {
+	picture := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte("PNG<&>data"), 9000))
+	result := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte("tool image"), 9000))
+	body, proofAt, parts, proofPart, _, err := encodeGenerateContentPrepared(GenerateRequest{
+		Model: "gemini-flash-latest",
+		Contents: []Content{
+			{Role: RoleUser, Parts: []Part{{Text: "check"}, {InlineData: NewLazyBlob("image/png", []byte(picture))}}},
+			{Role: RoleAssistant, Parts: []Part{{FunctionCall: &FunctionCall{ID: "c1", Name: "fetch_img", Arguments: json.RawMessage(`{}`)}}}},
+			{Role: RoleUser, Parts: []Part{{FunctionResult: &FunctionResult{ID: "c1", Name: "fetch_img", Content: json.RawMessage(`{"data":"` + result + `"}`)}}}},
+		},
+	}, GenerationDefaults{}, RequestContext{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	full, _ := materializeProtectedBody(ProtectedRequest{Body: body, BodyParts: parts, ProofAt: proofAt, ProofPart: proofPart})
+	var wire any
+	if err := json.Unmarshal(full, &wire); err != nil {
+		t.Fatalf("正文不是合法 JSON：%v", err)
+	}
+	found := map[string]int{}
+	var walk func(value any)
+	walk = func(value any) {
+		switch value := value.(type) {
+		case string:
+			found[value]++
+		case []any:
+			for _, item := range value {
+				walk(item)
+			}
+		}
+	}
+	walk(wire)
+	if found[picture] != 1 || found[result] != 1 {
+		t.Fatalf("附件出现 %d 次、函数结果出现 %d 次，应各 1 次", found[picture], found[result])
+	}
+}
+
 type stubPageGeneratorOnlyBytes struct {
 	workerRuntime
 	seenBody []byte
@@ -1247,17 +1291,26 @@ func TestUploadInlineMediaCachedQuotaExceededSkipsUploadAndCallsInlineOnPage(t *
 		t.Fatalf("cached quota page hooks: inlined=%d uploaded=%d want 3/0", up.inlinedCalls.Load(), up.uploadedCalls.Load())
 	}
 
-	// 3. 已缓存满配额 + keepImages=true 非图片：不发上传，直接返回同形 400 QuotaExceeded 错误
-	pdf := []byte("%PDF-1.4 sample")
+	// 3. 已缓存满配额的 Interaction 请求：PDF 直接内联，上游不接受内联的压缩包返回 400 QuotaExceeded，都不发上传
+	rew4, c4, err := svc.UploadInlineMediaToLease(ContextWithAccountLease(context.Background(), lease), lease, []Content{{
+		Role: RoleUser, Parts: []Part{{InlineData: NewBlob("application/pdf", []byte("%PDF-1.4 sample")), DisplayName: "doc.pdf"}},
+	}}, nil, true)
+	if err != nil || rew4[0].Parts[0].InlineData == nil {
+		t.Fatalf("cached quota interaction pdf fallback failed: err=%v", err)
+	}
+	_ = c4.Cleanup()
 	_, _, err = svc.UploadInlineMediaToLease(ContextWithAccountLease(context.Background(), lease), lease, []Content{{
-		Role: RoleUser, Parts: []Part{{InlineData: NewBlob("application/pdf", pdf), DisplayName: "doc.pdf"}},
+		Role: RoleUser, Parts: []Part{{InlineData: NewBlob("application/zip", []byte("PK")), DisplayName: "doc.zip"}},
 	}}, nil, true)
 	var driveErr *InlineMediaDriveRequiredError
-	if !errors.As(err, &driveErr) || !driveErr.QuotaExceeded || !driveErr.InlineUnsupported || driveErr.HTTPStatus() != http.StatusBadRequest {
-		t.Fatalf("cached quota keepImages non-image err=%v want QuotaExceeded+InlineUnsupported 400", err)
+	if !errors.As(err, &driveErr) || !driveErr.QuotaExceeded || driveErr.DriveOnlyMIME != "application/zip" || driveErr.HTTPStatus() != http.StatusBadRequest {
+		t.Fatalf("cached quota interaction zip err=%v want QuotaExceeded+DriveOnlyMIME 400", err)
 	}
 	if tr.uploads.Load() != uploadsAfterFirst {
-		t.Fatalf("cached quota keepImages non-image still uploaded to Drive")
+		t.Fatalf("cached quota interaction attachments still uploaded to Drive")
+	}
+	if !pool.DriveFull() {
+		t.Fatal("DriveFull must report the account whose Drive storage is full")
 	}
 }
 

@@ -23,7 +23,7 @@ import RecordsTable from './usage/RecordsTable.vue'
 import RefreshButton from './usage/RefreshButton.vue'
 import UsageCharts from './usage/UsageCharts.vue'
 import { usageClock, useUsageFormat } from './usage/format'
-import { readPreference, writePreference } from '@/preference'
+import { preference } from '@/preference'
 import {
   dimensions,
   liveRange,
@@ -57,12 +57,9 @@ const now = ref(Date.now())
 provide(usageClock, now)
 const recordsRefresh = ref(0)
 const refreshChoices = [0, 15, 30, 60] as const
-const autoRefresh = ref<number>(
-  readPreference('usage.autoRefresh', 30, (value) =>
-    refreshChoices.includes(value as (typeof refreshChoices)[number]),
-  ),
+const autoRefresh = preference<number>('usage.autoRefresh', 30, (value) =>
+  refreshChoices.includes(value as (typeof refreshChoices)[number]),
 )
-watch(autoRefresh, (value) => writePreference('usage.autoRefresh', value))
 const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone
 let controller: AbortController | undefined
 let clockTimer: number | undefined
@@ -560,22 +557,19 @@ const statusOptions = computed(() =>
               @update:stack="state.stack = $event"
             />
           </template>
-          <div class="grid grid-cols-1 gap-4 xl:grid-cols-2">
-            <QuotaOverview
-              :class="{ 'xl:col-span-2': !apiKeys || report.totals.requests === 0 }"
-              :accounts="accounts"
-              :cooldowns="cooldowns"
-              :models="models"
-              :refresh-key="recordsRefresh"
-              :quota-day="state.range === 'quotaDay'"
-              @quota-day="applyRange('quotaDay', '', '')"
-            />
-            <ApiKeyUsage
-              v-if="apiKeys && report.totals.requests > 0"
-              :report="report"
-              @filter="addFilter('api_key', $event)"
-            />
-          </div>
+          <QuotaOverview
+            :accounts="accounts"
+            :cooldowns="cooldowns"
+            :models="models"
+            :refresh-key="recordsRefresh"
+            :quota-day="state.range === 'quotaDay'"
+            @quota-day="applyRange('quotaDay', '', '')"
+          />
+          <ApiKeyUsage
+            v-if="apiKeys && report.totals.requests > 0"
+            :report="report"
+            @filter="addFilter('api_key', $event)"
+          />
           <template v-if="report.totals.requests > 0">
             <RankingTable
               :report="report"

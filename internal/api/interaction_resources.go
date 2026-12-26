@@ -60,7 +60,7 @@ func (s *server) storeInteraction(request interactionRequest, previous responseH
 		}
 		stored["steps"] = steps
 	}
-	encoded, err := json.Marshal(officialOrder("interactions", stored))
+	encoded, err := officialOrder("interactions", stored).MarshalJSON()
 	if err != nil {
 		return
 	}

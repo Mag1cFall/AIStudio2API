@@ -1,6 +1,7 @@
 import { reactive } from 'vue'
 import { newTurnID } from '../session'
 import { openLiveSocket, type LiveServerMessage } from './live-socket'
+import { base64Bytes } from '../bytes'
 import { createPcmPlayer } from './pcm-player'
 
 interface WeightedPrompt {
@@ -94,7 +95,7 @@ let ready = false
 let promptTimer = 0
 let configTimer = 0
 let sentConfig = ''
-const player = createPcmPlayer(1)
+const player = createPcmPlayer(48000, 1)
 
 function send(frame: Record<string, unknown>): void {
   if (ready && socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify(frame))
@@ -152,7 +153,7 @@ function onMessage(message: LiveServerMessage): void {
     state.status = 'loading'
   } else if (message.type === 'media' && message.data && message.mime_type) {
     if (state.status === 'paused') return
-    player.enqueue(message.data, message.mime_type)
+    player.enqueue(base64Bytes(message.data), message.mime_type)
     state.status = 'playing'
   } else if (message.type === 'error') {
     state.error = message.error ?? message.code ?? 'error'

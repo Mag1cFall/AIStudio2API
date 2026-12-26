@@ -12,6 +12,9 @@ import (
 // disconnectWindow 是判断成片断连时回看其他请求终态的时长
 const disconnectWindow = 30 * time.Second
 
+// protectedReplayLimit 是受保护请求在收到响应头前断开时仍在原账户重放的等待时长上限，等满后断开的尝试与首字超时一样换号并计入换号上限
+const protectedReplayLimit = 5 * time.Second
+
 // disconnectTracker 记录每个模型在各通道上最近两个请求的终态（收到首个事件或连接断开）
 // mu 保护 recent；二元数组按时间顺序存放，[0] 为较早终态，[1] 为最新终态
 type disconnectTracker struct {

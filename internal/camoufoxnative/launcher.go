@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"maps"
 	"net/url"
 	"os"
@@ -29,8 +30,16 @@ var bidiEndpointPattern = regexp.MustCompile(`ws://[^\s]+`)
 
 const browserProcessCloseTimeout = 5 * time.Second
 
+// terminatedExitWait 是进程树被结束后等主进程写完未完成的磁盘读写并退出的时长，到期后转到后台等
+const terminatedExitWait = 500 * time.Millisecond
+
+// terminatedCleanupWait 是后台等被结束的主进程退出后再删除其 profile 的上限
+const terminatedCleanupWait = 10 * time.Second
+
 type browserProcess struct {
 	command *exec.Cmd
+	// headed 表示浏览器以可见窗口运行
+	headed  bool
 	done    chan struct{}
 	profile string
 	lock    *flock.Flock
@@ -59,14 +68,18 @@ type browserProcess struct {
 // browserExitWait 是 BiDi 连接断开后等待 Camoufox 进程退出的最长时间
 const browserExitWait = 5 * time.Second
 
-// browserExited 是 Camoufox 进程退出导致 BiDi 连接断开的错误：code 为退出码，clean 表示退出码为 0，output 为 Camoufox 最近的输出
+// browserExited 是 Camoufox 进程退出导致 BiDi 连接断开的错误：code 为退出码，clean 表示退出码为 0，headed 表示浏览器有可见窗口，output 为 Camoufox 最近的输出
 type browserExited struct {
 	code   string
 	clean  bool
+	headed bool
 	output string
 }
 
 func (exited *browserExited) Error() string {
+	if exited.clean && exited.headed {
+		return errWindowClosed.Error()
+	}
 	if exited.output == "" {
 		return fmt.Sprintf("Camoufox 已退出，退出码 %s", exited.code)
 	}
@@ -96,7 +109,7 @@ func (process *browserProcess) exitFailure(wait time.Duration) error {
 	case <-process.drained:
 	case <-timer.C:
 	}
-	return &browserExited{code: exitCodeText(state), clean: state.ExitCode() == 0, output: process.output.text()}
+	return &browserExited{code: exitCodeText(state), clean: state.ExitCode() == 0, headed: process.headed, output: process.output.text()}
 }
 
 // exitCodeText 返回进程的退出码：Windows 上为十六进制，其他系统为十进制，进程被信号结束时为信号名
@@ -191,6 +204,7 @@ func launchBrowser(ctx context.Context, options Options, config map[string]any) 
 		restoreStartupCacheFor(options.CacheDirectory, profile, startupVersion, startupLocale)
 		restoreAccountProfileState(options.CacheDirectory, profile)
 	}
+	environment = append(environment, deferStartupCacheWrite(profile)...)
 
 	arguments := []string{"--remote-debugging-port=0"}
 	if options.Headless {
@@ -227,15 +241,20 @@ func launchBrowser(ctx context.Context, options Options, config map[string]any) 
 	}
 	tree, err := attachBrowserProcess(command)
 	if err != nil {
-		_ = command.Process.Kill()
+		// exited 表示进程在绑定前已经结束，此时 Kill 失败，绑定的错误只是它的结果
+		exited := command.Process.Kill() != nil
 		_ = command.Wait()
 		_ = stdout.Close()
 		_ = stderr.Close()
 		_ = removeProfile(profile, profileLock)
+		if exited {
+			return nil, "", (&browserOutput{}).exitError(exitCodeText(command.ProcessState), options.ExecutablePath)
+		}
 		return nil, "", fmt.Errorf("绑定 Camoufox 进程: %w", err)
 	}
 	process := &browserProcess{
 		command:        command,
+		headed:         !options.Headless,
 		done:           make(chan struct{}),
 		profile:        profile,
 		lock:           profileLock,
@@ -337,17 +356,20 @@ func (process *browserProcess) Close() error {
 	process.mu.Unlock()
 	termCtx, cancelTerm := context.WithTimeout(context.Background(), browserProcessCloseTimeout)
 	var termErr error
+	exitWait := browserProcessCloseTimeout
 	select {
 	case <-process.done:
 		waitTreeCtx, cancelTree := context.WithTimeout(context.Background(), 2*time.Second)
 		termErr = waitBrowserTreeExited(waitTreeCtx, process)
 		cancelTree()
 	default:
-		termErr = terminateBrowserProcess(termCtx, process)
+		if termErr = terminateBrowserProcess(termCtx, process); termErr == nil {
+			exitWait = terminatedExitWait
+		}
 	}
 	cancelTerm()
 	exited := termErr == nil
-	waitCtx, cancelWait := context.WithTimeout(context.Background(), browserProcessCloseTimeout)
+	waitCtx, cancelWait := context.WithTimeout(context.Background(), exitWait)
 	var closeErr error
 	if termErr != nil {
 		closeErr = termErr
@@ -356,6 +378,14 @@ func (process *browserProcess) Close() error {
 	case <-process.done:
 		exited = true
 	case <-waitCtx.Done():
+		if exited {
+			cancelWait()
+			process.mu.Lock()
+			process.exited, process.closed = true, true
+			process.mu.Unlock()
+			retiring.Go(process.cleanupTerminated)
+			return nil
+		}
 		closeErr = errors.Join(closeErr, fmt.Errorf("等待 Camoufox 进程退出: %w", waitCtx.Err()))
 	}
 	cancelWait()
@@ -378,6 +408,20 @@ func (process *browserProcess) Close() error {
 		releaseBrowserTree(process.tree)
 	}
 	return closeErr
+}
+
+// cleanupTerminated 等已被结束的主进程退出后删除它的 profile，超过 terminatedCleanupWait 时删除能删的部分
+func (process *browserProcess) cleanupTerminated() {
+	timer := time.NewTimer(terminatedCleanupWait)
+	defer timer.Stop()
+	select {
+	case <-process.done:
+	case <-timer.C:
+	}
+	if err := removeProfile(process.profile, process.lock); err != nil {
+		slog.Warn("Camoufox Worker 后台关闭失败", "error", err)
+	}
+	releaseBrowserTree(process.tree)
 }
 
 // browserOutput 保存 Camoufox 或 Xvfb 最近输出的行，进程在报告 BiDi 端点或显示号前退出、运行中退出时写入错误

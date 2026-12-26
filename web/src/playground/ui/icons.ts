@@ -18,6 +18,7 @@ import symbol_cable from '@material-symbols/svg-300/outlined/cable.svg?raw'
 import symbol_casino from '@material-symbols/svg-300/outlined/casino.svg?raw'
 import symbol_chat from '@material-symbols/svg-300/outlined/chat.svg?raw'
 import symbol_chat_bubble from '@material-symbols/svg-300/outlined/chat_bubble.svg?raw'
+import symbol_check_circle from '@material-symbols/svg-300/outlined/check_circle.svg?raw'
 import symbol_check from '@material-symbols/svg-300/outlined/check.svg?raw'
 import symbol_chevron_left from '@material-symbols/svg-300/outlined/chevron_left.svg?raw'
 import symbol_chevron_right from '@material-symbols/svg-300/outlined/chevron_right.svg?raw'
@@ -26,6 +27,7 @@ import symbol_code from '@material-symbols/svg-300/outlined/code.svg?raw'
 import symbol_comment from '@material-symbols/svg-300/outlined/comment.svg?raw'
 import symbol_compare_arrows from '@material-symbols/svg-300/outlined/compare_arrows.svg?raw'
 import symbol_content_copy from '@material-symbols/svg-300/outlined/content_copy.svg?raw'
+import symbol_crop_square from '@material-symbols/svg-300/outlined/crop_square.svg?raw'
 import symbol_data_array from '@material-symbols/svg-300/outlined/data_array.svg?raw'
 import symbol_delete from '@material-symbols/svg-300/outlined/delete.svg?raw'
 import symbol_deployed_code from '@material-symbols/svg-300/outlined/deployed_code.svg?raw'
@@ -46,6 +48,7 @@ import symbol_hub from '@material-symbols/svg-300/outlined/hub.svg?raw'
 import symbol_function from '@material-symbols/svg-300/outlined/function.svg?raw'
 import symbol_graphic_eq from '@material-symbols/svg-300/outlined/graphic_eq.svg?raw'
 import symbol_help from '@material-symbols/svg-300/outlined/help.svg?raw'
+import symbol_high_res from '@material-symbols/svg-300/outlined/high_res.svg?raw'
 import symbol_history from '@material-symbols/svg-300/outlined/history.svg?raw'
 import symbol_image from '@material-symbols/svg-300/outlined/image.svg?raw'
 import symbol_full_coverage from '@material-symbols/svg-300/outlined/full_coverage.svg?raw'
@@ -54,6 +57,7 @@ import symbol_info from '@material-symbols/svg-300/outlined/info.svg?raw'
 import symbol_key from '@material-symbols/svg-300/outlined/key.svg?raw'
 import symbol_key_off from '@material-symbols/svg-300/outlined/key_off.svg?raw'
 import symbol_keyboard_arrow_down from '@material-symbols/svg-300/outlined/keyboard_arrow_down.svg?raw'
+import symbol_keyboard_arrow_up from '@material-symbols/svg-300/outlined/keyboard_arrow_up.svg?raw'
 import symbol_keyboard_command_key from '@material-symbols/svg-300/outlined/keyboard_command_key.svg?raw'
 import symbol_keyboard_return from '@material-symbols/svg-300/outlined/keyboard_return.svg?raw'
 import symbol_link from '@material-symbols/svg-300/outlined/link.svg?raw'
@@ -69,6 +73,7 @@ import symbol_movie_edit from '@material-symbols/svg-300/outlined/movie_edit.svg
 import symbol_music_note from '@material-symbols/svg-300/outlined/music_note.svg?raw'
 import symbol_network_intelligence_history from '@material-symbols/svg-300/outlined/network_intelligence_history.svg?raw'
 import symbol_notifications from '@material-symbols/svg-300/outlined/notifications.svg?raw'
+import symbol_pattern from '@material-symbols/svg-300/outlined/pattern.svg?raw'
 import symbol_pause from '@material-symbols/svg-300/outlined/pause.svg?raw'
 import symbol_pause_circle from '@material-symbols/svg-300/outlined/pause_circle.svg?raw'
 import symbol_photo_camera from '@material-symbols/svg-300/outlined/photo_camera.svg?raw'
@@ -123,6 +128,10 @@ import symbol_lightbulb from '@material-symbols/svg-300/outlined/lightbulb.svg?r
 import symbol_collapse_content from '@material-symbols/svg-300/outlined/collapse_content.svg?raw'
 import symbol_video_audio_call from './video_audio_call.svg?raw'
 
+// auto_awesome 是官网“自动”选项的星光图标，图标包不含它
+const auto_awesome =
+  '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="m19 9 1.25-2.75L23 5l-2.75-1.25L19 1l-1.25 2.75L15 5l2.75 1.25L19 9zm-7.5.5L9 4 6.5 9.5 1 12l5.5 2.5L9 20l2.5-5.5L17 12l-5.5-2.5zm-1.51 3.49L9 15.17l-.99-2.18L5.83 12l2.18-.99L9 8.83l.99 2.18 2.18.99-2.18.99zM19 15l-1.25 2.75L15 19l2.75 1.25L19 23l1.25-2.75L23 19l-2.75-1.25L19 15z"/></svg>'
+
 // icons 将界面语义名映射到 Material Symbols Outlined 300 字重图标的 SVG 文本
 export const icons = {
   logs: symbol_terminal,
@@ -135,6 +144,7 @@ export const icons = {
   playground: symbol_chat,
   version: symbol_deployed_code_history,
   chevronDown: symbol_keyboard_arrow_down,
+  chevronUp: symbol_keyboard_arrow_up,
   chevronRight: symbol_chevron_right,
   chevronLeft: symbol_chevron_left,
   close: symbol_close,
@@ -161,6 +171,11 @@ export const icons = {
   newChat: symbol_add,
   modeImage: symbol_image,
   imagesAndText: symbol_full_coverage,
+  upscale: symbol_high_res,
+  sparkle: auto_awesome,
+  opaque: symbol_crop_square,
+  transparent: symbol_pattern,
+  checkCircle: symbol_check_circle,
   modeSpeech: symbol_graphic_eq,
   modeMusic: symbol_music_note,
   menu: symbol_menu,

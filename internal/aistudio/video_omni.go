@@ -66,7 +66,7 @@ func (s *PooledService) generateOmniVideo(ctx context.Context, request VideoRequ
 	video := generate.Config.VideoConfig
 	binding, err := lease.BindVideoOperation(ctx, operationID, VideoResourceMetadata{
 		Model:   request.Model,
-		Seconds: strconv.FormatInt(video.DurationSeconds, 10),
+		Seconds: strconv.FormatFloat(video.DurationSeconds, 'f', -1, 64),
 		Size:    videoOutputSize(VideoRequest{AspectRatio: video.AspectRatio, Resolution: video.Resolution}),
 		Prompt:  request.Prompt,
 		Shared:  share,
@@ -127,7 +127,7 @@ func omniVideoGenerateRequest(request VideoRequest, model Model) (GenerateReques
 		Contents: []Content{{Role: RoleUser, Parts: parts}},
 		Config: GenerationConfig{
 			VideoConfig: &VideoConfig{
-				AspectRatio: request.AspectRatio, DurationSeconds: int64(request.DurationSeconds),
+				AspectRatio: request.AspectRatio, DurationSeconds: request.DurationSeconds,
 				Resolution: request.Resolution, Task: task,
 			},
 			HideThinking: true,

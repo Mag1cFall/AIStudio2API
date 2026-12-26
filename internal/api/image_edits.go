@@ -4,12 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"image"
 	"image/color"
 	"image/png"
 	"io"
-	"mime/multipart"
 	"net/http"
 	"slices"
 	"strconv"
@@ -18,21 +18,15 @@ import (
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
 )
 
-// imageEditMultipartMemory 是图片编辑表单在内存中保留的字节数，超出部分写入临时文件
-const imageEditMultipartMemory = 32 << 20
-
 const imageEditMaskInstruction = "The previous image is an edit mask for the first image: white pixels mark the area to edit and black pixels mark the area to keep. Apply the following edit only inside the white area and keep everything else unchanged."
 
 // handleOpenAIImageEdits 将 multipart 的 image 或 image[] 与 mask 作为参考图片，随提示词按 OpenAI Images 参数生成编辑结果
 func (s *server) handleOpenAIImageEdits(w http.ResponseWriter, r *http.Request) {
-	if err := r.ParseMultipartForm(imageEditMultipartMemory); err != nil {
-		if r.MultipartForm != nil {
-			_ = r.MultipartForm.RemoveAll()
-		}
+	files, err := readFormFiles(r)
+	if err != nil {
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", err.Error())
 		return
 	}
-	defer r.MultipartForm.RemoveAll()
 	request := openAIImageRequest{
 		Model: r.FormValue("model"), Prompt: r.FormValue("prompt"), Size: r.FormValue("size"),
 		Quality: r.FormValue("quality"), Background: r.FormValue("background"), Complexity: r.FormValue("complexity"),
@@ -73,28 +67,20 @@ func (s *server) handleOpenAIImageEdits(w http.ResponseWriter, r *http.Request) 
 		request.N = count
 	}
 	var inputs []aistudio.Part
-	for _, header := range append(r.MultipartForm.File["image"], r.MultipartForm.File["image[]"]...) {
-		data, err := readMultipartFile(header)
-		if err != nil {
-			writeOpenAIError(w, http.StatusBadRequest, "invalid_request", err.Error())
-			return
-		}
-		if len(data) == 0 {
+	for _, file := range append(files["image"], files["image[]"]...) {
+		if len(file.data) == 0 {
 			writeOpenAIError(w, http.StatusBadRequest, "invalid_request", "image must not be empty")
 			return
 		}
-		mimeType, data := normalizeImagePayload(attachmentMIME(header.Header.Get("Content-Type"), header.Filename, data), data)
+		mimeType, data := normalizeImagePayload(attachmentMIME(file.mime, file.name, file.data), file.data)
 		inputs = append(inputs, aistudio.Part{InlineData: &aistudio.Blob{MIME: mimeType, Data: data}})
 	}
 	if len(inputs) == 0 {
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", "image is required")
 		return
 	}
-	if masks := r.MultipartForm.File["mask"]; len(masks) > 0 {
-		data, err := readMultipartFile(masks[0])
-		if err == nil {
-			data, err = imageEditMask(data)
-		}
+	if masks := files["mask"]; len(masks) > 0 {
+		data, err := imageEditMask(masks[0].data)
 		if err != nil {
 			writeOpenAIError(w, http.StatusBadRequest, "invalid_request", err.Error())
 			return
@@ -104,13 +90,40 @@ func (s *server) handleOpenAIImageEdits(w http.ResponseWriter, r *http.Request) 
 	s.writeOpenAIImages(w, r, request, inputs, "image_edit")
 }
 
-func readMultipartFile(header *multipart.FileHeader) ([]byte, error) {
-	file, err := header.Open()
+// formFile 是 multipart 表单中的一个文件
+type formFile struct {
+	name, mime string
+	data       []byte
+}
+
+// readFormFiles 边收边把 multipart 表单的文件读入内存并按字段名返回，其余字段写入 r.Form
+func readFormFiles(r *http.Request) (map[string][]formFile, error) {
+	reader, err := r.MultipartReader()
 	if err != nil {
 		return nil, err
 	}
-	defer file.Close()
-	return io.ReadAll(file)
+	if err := r.ParseForm(); err != nil {
+		return nil, err
+	}
+	files := map[string][]formFile{}
+	for {
+		part, err := reader.NextPart()
+		if errors.Is(err, io.EOF) {
+			return files, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		data, err := io.ReadAll(part)
+		if err != nil {
+			return nil, err
+		}
+		if field := part.FormName(); part.FileName() != "" {
+			files[field] = append(files[field], formFile{name: part.FileName(), mime: part.Header.Get("Content-Type"), data: data})
+		} else {
+			r.Form.Add(field, string(data))
+		}
+	}
 }
 
 // responsesImageMask 是 image_generation 工具的编辑遮罩，image_url 为 data URL 或 http(s) URL

@@ -6,8 +6,8 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -143,7 +143,7 @@ func TestPageStorageUpdateAsyncPreservesConcurrentPickedModel(t *testing.T) {
 	}
 }
 
-func TestLockupImageAndStarterFollowupURL(t *testing.T) {
+func TestLockupImageFollowsColorScheme(t *testing.T) {
 	lightRT := &goWAARuntime{profile: waa.Profile{ColorScheme: "light"}}
 	if got := lightRT.lockupImageURL(); got != lockupImage {
 		t.Fatalf("light color_scheme got %q, want %q", got, lockupImage)
@@ -151,11 +151,6 @@ func TestLockupImageAndStarterFollowupURL(t *testing.T) {
 	darkRT := &goWAARuntime{profile: waa.Profile{ColorScheme: "dark"}}
 	if got := darkRT.lockupImageURL(); got != lockupDarkImage {
 		t.Fatalf("dark color_scheme got %q, want %q", got, lockupDarkImage)
-	}
-	const module = "https://www.gstatic.com/_/mss/boq-makersuite/_/js/k=boq-makersuite.MakerSuite.en_US.-Akah-oyIF8.2018.O/ck=boq-makersuite.MakerSuite.vq6hWqnsFA8.L.F4.O/am=CViuwAEa8BE/d=1/exm=XVDWwe,_b/excm=_b/ed=1/br=1/wt=2/ujg=1/rs=AMOXD2-v2kJQWg4WaYqcHvo6Ha2uJPUBwA/dti=1/m=AgQvWc"
-	const want = "https://www.gstatic.com/_/mss/boq-makersuite/_/js/k=boq-makersuite.MakerSuite.en_US.-Akah-oyIF8.2018.O/ck=boq-makersuite.MakerSuite.vq6hWqnsFA8.L.F4.O/am=CViuwAEa8BE/d=1/exm=AgQvWc,XVDWwe,_b/excm=_b/ed=1/br=1/wt=2/ujg=1/rs=AMOXD2-v2kJQWg4WaYqcHvo6Ha2uJPUBwA/dti=1/m=QrZRi"
-	if got := starterFollowupURL(module); got != want {
-		t.Fatalf("starterFollowupURL got %q, want %q", got, want)
 	}
 }
 
@@ -165,129 +160,84 @@ func (f pageModelRoundTripFunc) RoundTrip(req *http.Request) (*http.Response, er
 	return f(req)
 }
 
-// TestPageCacheStartersGalleryRefreshUpdatesCacheAndTriggersGallery 验证缺少画廊标记的同 ETag 入门卡片缓存首次载入即更新并触发画廊，后续命中缓存不再重下
-func TestPageCacheStartersGalleryRefreshUpdatesCacheAndTriggersGallery(t *testing.T) {
+// TestPageCacheFillsMissingModules 验证没有模块列表的旧缓存条目在官网脚本未变时只重新下载一次，之后启动直接使用缓存，两次启动都由入门卡片触发画廊请求
+func TestPageCacheFillsMissingModules(t *testing.T) {
 	const (
-		depURL    = "https://www.gstatic.com/_/mss/boq-makersuite/_/js/k=test/exm=_b/m=XVDWwe"
-		moduleURL = "https://www.gstatic.com/_/mss/boq-makersuite/_/js/k=test/exm=XVDWwe,_b/m=AgQvWc"
-		etag      = `"ag-same-etag"`
-		lastMod   = "Mon, 01 Dec 2026 00:00:00 GMT"
+		etag    = `"same-etag"`
+		lastMod = "Fri, 18 Dec 2026 01:25:14 GMT"
+		control = "public, immutable, max-age=31536000"
+		series  = `var mList=["models/gemini-4-hydrogen"];var S=[{id:"gemini-4-series",type:"chat",match:a=>mList.includes(a.getName()),prompts:[{title:"Prompt 1"}],examples:_.gSa("gemini-4-carousel-tag"),layout:"carousel"}];`
 	)
-	dir := t.TempDir()
-	storagePath := filepath.Join(dir, StorageStateName)
-	cachePath := filepath.Join(dir, pageCacheFile)
-	now := time.Now().UTC()
-	legacyCache := map[string]any{
-		depURL: map[string]any{
-			"received":     now.Format(time.RFC3339Nano),
-			"cacheControl": "public, immutable, max-age=31536000",
-			"etag":         `"dep-etag"`,
-		},
-		moduleURL: map[string]any{
-			"received":     now.Format(time.RFC3339Nano),
-			"cacheControl": "public, immutable, max-age=31536000",
-			"etag":         etag,
-			"lastModified": lastMod,
-			"starters": []map[string]any{
-				{
-					"id":     "gemini-4-series",
-					"models": []string{"models/gemini-4-hydrogen"},
-					"cards":  []map[string]any{{"title": "Prompt 1"}},
-				},
-			},
-		},
-	}
-	rawCache, err := json.Marshal(legacyCache)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(cachePath, rawCache, 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	const agScript = `var mList=["models/gemini-4-hydrogen"];var S=[{id:"gemini-4-series",type:"chat",match:a=>mList.includes(a.getName()),prompts:[{title:"Prompt 1"}],examples:_.gSa("gemini-4-carousel-tag"),layout:"carousel"}];`
-	var agDownloads atomic.Int32
-	client := &http.Client{Transport: pageModelRoundTripFunc(func(req *http.Request) (*http.Response, error) {
-		hdr := http.Header{
-			"Cache-Control": []string{"public, immutable, max-age=31536000"},
-			"Date":          []string{time.Now().UTC().Format(http.TimeFormat)},
-		}
-		body := ""
-		if req.URL.String() == moduleURL {
-			agDownloads.Add(1)
-			hdr.Set("ETag", etag)
-			hdr.Set("Last-Modified", lastMod)
-			body = agScript
-		}
-		return &http.Response{
-			StatusCode: http.StatusOK,
-			Header:     hdr,
-			Body:       io.NopCloser(strings.NewReader(body)),
-			Request:    req,
-		}, nil
-	})}
-
-	runStartup := func() int32 {
-		cache, err := loadPageCache(storagePath)
-		if err != nil {
-			t.Fatal(err)
-		}
-		var galleryCalls atomic.Int32
-		galleryCalled := make(chan struct{})
-		var galleryOnce sync.Once
-		elems := newPageElements(func(clearcutShape, []byte) {}, "en-US", time.UTC, nil, "win-1", "en-US", "models/gemini-4-hydrogen")
-		elems.needGallery = func() {
-			galleryCalls.Add(1)
-			galleryOnce.Do(func() { close(galleryCalled) })
-		}
-		elems.mu.Lock()
-		elems.mainShown = true
-		elems.mu.Unlock()
-		defer elems.close()
-
-		rt := &goWAARuntime{
-			client:    client,
-			session:   &sessionCookies{},
-			pageCache: cache,
-			elements:  elems,
-		}
-		rt.loadStarters(t.Context(), depURL, moduleURL)
-		elems.mu.Lock()
-		requested := elems.galleryRequested
-		elems.mu.Unlock()
-		if requested {
-			select {
-			case <-galleryCalled:
-			case <-t.Context().Done():
+	for name, test := range map[string]struct {
+		script string
+		want   []string
+	}{
+		"模块载入函数为 dq": {series + `a=()=>[(0,_.dq)("ZgM5id").then(()=>_.Xr)];b=()=>[(0,_.dq)("QrZRi").then(()=>_.Wr)];`, []string{"QrZRi", "ZgM5id"}},
+		"模块载入函数为 $o": {series + `a=()=>[(0,_.$o)("ZgM5id").then(()=>_.Xr)];`, []string{"ZgM5id"}},
+		"没有模块载入调用":   {series, []string{}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			prefix := "https://www.gstatic.com/_/mss/boq-makersuite/_/js/k=" + strings.ReplaceAll(t.Name(), "/", "-")
+			dependency, target := prefix+"/exm=_b/m="+starterDependency, prefix+"/exm=XVDWwe,_b/m="+starterModule
+			storage := filepath.Join(t.TempDir(), StorageStateName)
+			old, err := json.Marshal(map[string]any{target: map[string]any{
+				"received": time.Now(), "cacheControl": control, "etag": etag, "lastModified": lastMod,
+				"starters": []map[string]any{{"id": "gemini-4-series", "models": []string{"models/gemini-4-hydrogen"}, "cards": []map[string]any{{"title": "Prompt 1"}}, "gallery_tag": "gemini-4-carousel-tag", "carousel": true}},
+			}})
+			if err != nil {
+				t.Fatal(err)
 			}
-		}
-		return galleryCalls.Load()
+			if err := os.WriteFile(filepath.Join(filepath.Dir(storage), pageCacheFile), old, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			var downloads atomic.Int32
+			client := &http.Client{Transport: pageModelRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+				downloads.Add(1)
+				header, body := http.Header{"Cache-Control": {control}, "Etag": {etag}, "Last-Modified": {lastMod}}, ""
+				if strings.HasSuffix(req.URL.Path, "/m="+starterModule) {
+					body = test.script
+				}
+				return &http.Response{StatusCode: http.StatusOK, Header: header, Body: io.NopCloser(strings.NewReader(body)), Request: req}, nil
+			})}
+			for start := 1; start <= 2; start++ {
+				cache, err := loadPageCache(storage)
+				if err != nil {
+					t.Fatal(err)
+				}
+				elements := newPageElements(func(clearcutShape, []byte) {}, "en-US", time.UTC, nil, "window", "en-US", "models/gemini-4-hydrogen")
+				gallery := make(chan struct{}, 1)
+				elements.needGallery = func() { gallery <- struct{}{} }
+				elements.mainShown = true
+				runtime := &goWAARuntime{client: client, session: &sessionCookies{}, pageCache: cache, elements: elements}
+				if !runtime.loadStarters(t.Context(), dependency, target) || !elements.galleryRequested {
+					t.Fatalf("第 %d 次启动没有载入入门卡片并触发画廊请求", start)
+				}
+				<-gallery
+				elements.close()
+				if modules := cache.notes(target).Modules; downloads.Load() != 2 || modules == nil || !slices.Equal(modules, test.want) {
+					t.Fatalf("第 %d 次启动后共下载 %d 次、模块列表 %#v，应为两个模块各 1 次、%#v", start, downloads.Load(), modules, test.want)
+				}
+			}
+		})
 	}
+}
 
-	firstGallery := runStartup()
-	firstDownloads := agDownloads.Load()
-	secondGallery := runStartup()
-	secondDownloads := agDownloads.Load()
-	if firstGallery != 1 || firstDownloads != 1 || secondGallery != 1 || secondDownloads != 1 {
-		t.Fatalf("入门卡片缓存更新失败: startup1=(downloads=%d gallery=%d) startup2=(downloads=%d gallery=%d), want startup1=(1,1) startup2=(1,1)",
-			firstDownloads, firstGallery, secondDownloads, secondGallery)
-	}
-
-	// 顺带验证 pageCacheNotesMatch 覆盖所有结构字段，不会将不同内容误判为相同
+// TestPageCacheNotesMatchComparesEveryField 验证内容不同的缓存解析结果不会被判为相同
+func TestPageCacheNotesMatchComparesEveryField(t *testing.T) {
 	base := pageCacheNotes{
-		Loader:          &sourcePosition{Line: 10, Column: 20},
-		Starters:        []starterSeries{{ID: "s1", Models: []string{"m1"}, Cards: []starterCard{{Title: "t1"}}, GalleryTag: "tag1", Carousel: true}},
-		StartersGallery: true,
-		Fonts:           map[string]string{"Inter": "https://fonts.gstatic.com/a.woff2"},
-		Tags:            &tagScript{Build: "b1", Version: "v1", Experiments: []string{"1"}, Studies: []tagStudy{{ID: 1, Probability: 0.5}}},
+		Loader:   &sourcePosition{Line: 10, Column: 20},
+		Starters: []starterSeries{{ID: "s1", Models: []string{"m1"}, Cards: []starterCard{{Title: "t1"}}, GalleryTag: "tag1", Carousel: true}},
+		Modules:  []string{"m1"},
+		Fonts:    map[string]string{"Inter": "https://fonts.gstatic.com/a.woff2"},
+		Tags:     &tagScript{Build: "b1", Version: "v1", Experiments: []string{"1"}, Studies: []tagStudy{{ID: 1, Probability: 0.5}}},
 	}
 	if !pageCacheNotesMatch(base, base) {
 		t.Fatal("相同 pageCacheNotes 应判为匹配")
 	}
-	diffGallery := base
-	diffGallery.StartersGallery = false
-	if pageCacheNotesMatch(base, diffGallery) {
-		t.Fatal("StartersGallery 不同时不得判为匹配")
+	diffModules := base
+	diffModules.Modules = []string{"m2"}
+	if pageCacheNotesMatch(base, diffModules) {
+		t.Fatal("Modules 不同时不得判为匹配")
 	}
 	diffTag := base
 	diffTag.Starters = []starterSeries{{ID: "s1", Models: []string{"m1"}, Cards: []starterCard{{Title: "t1"}}, GalleryTag: "tag2", Carousel: true}}

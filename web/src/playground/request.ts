@@ -1,9 +1,17 @@
+import { serviceFetch } from '@/base'
 import { useConsole } from '@/console'
 import type { Model } from '@/types'
-import { blobToBase64, hasCachedAttachmentBlob, loadAttachmentBlob } from './media-store'
+import {
+  blobToBase64,
+  hasCachedAttachmentBlob,
+  loadAttachmentBlob,
+  markDeletedMedia,
+  MissingMedia,
+} from './media-store'
 import { Capability, hasCode, isAgent, isOmniModel, toolCodes, type Tool } from './catalog'
 import type { Protocol } from './protocols'
 import type { AgentEnvironment, Part, RunSettings, Source, Support, Turn } from './types'
+import type { ImageUpscale } from './upscale'
 
 export interface GenerateRequest {
   contents: { role: 'user' | 'model'; parts: Part[] }[]
@@ -30,13 +38,17 @@ function parseJSON(text: string): unknown {
   }
 }
 
-// requestContents 把对话轮次写为 contents：去掉思考正文、出错的空轮次与附件的显示字段，Omni 与官网一样不发送视频设置
+// requestContents 把对话轮次写为 contents：去掉思考正文、已删除的图片、出错的空轮次与附件的显示字段，Omni 与官网一样不发送视频设置
 function requestContents(turns: readonly Turn[], omni: boolean): GenerateRequest['contents'] {
   return turns
     .map((turn) => ({
       role: turn.role,
       parts: turn.parts
-        .filter((part) => !(part.thought && part.text !== undefined && !part.thoughtSignature))
+        .filter(
+          (part) =>
+            part.deletedMedia === undefined &&
+            !(part.thought && part.text !== undefined && !part.thoughtSignature),
+        )
         .map((part) => (omni ? omitVideoSettings(apiPart(part)) : apiPart(part))),
     }))
     .filter((turn) => turn.parts.length > 0)
@@ -85,6 +97,7 @@ export async function hydratePart(part: Part, signal: AbortSignal | null = null)
   return { ...part, inlineData: { ...part.inlineData!, data } }
 }
 
+// hydrateRequestTurns 读入各轮次的内联媒体；模型生成的图片已在别处删除时标记为已删除，不中断生成
 export function hydrateRequestTurns(
   turns: readonly Turn[],
   signal: AbortSignal | null = null,
@@ -94,10 +107,35 @@ export function hydrateRequestTurns(
       if (!turn.parts.some(needsInlineHydration)) return turn
       return {
         ...turn,
-        parts: await Promise.all(turn.parts.map((part) => hydratePart(part, signal))),
+        parts: await Promise.all(
+          turn.parts.map((part) =>
+            hydratePart(part, signal).catch((error: unknown) => {
+              if (turn.role !== 'model' || !(error instanceof MissingMedia)) throw error
+              markDeletedMedia(part)
+              return part
+            }),
+          ),
+        ),
       }
     }),
   )
+}
+
+// contextTurns 与官网一样去掉提高分辨率的用户轮次与其后的图片，它们不进入之后请求的上下文
+export function contextTurns(turns: readonly Turn[]): Turn[] {
+  return turns.filter(
+    (turn, index) =>
+      turn.upscale === undefined &&
+      !(turn.role === 'model' && turns[index - 1]?.upscale !== undefined),
+  )
+}
+
+// upscaleRequest 返回把一张图片提高到指定分辨率的请求
+export function upscaleRequest(turns: readonly Turn[], size: ImageUpscale): GenerateRequest {
+  return {
+    contents: requestContents(turns, false),
+    generationConfig: { imageConfig: { task: 'UPSCALE', imageSize: size } },
+  }
 }
 
 // buildRequest 按模型能力把运行设置写为 Gemini API 请求，模型不支持的设置不发送，采样参数按所设值发送
@@ -136,6 +174,8 @@ export function buildRequest(
       imageConfig.aspectRatio = settings.aspectRatio
     if (model?.capabilities?.output_resolution && settings.imageSize !== '')
       imageConfig.imageSize = settings.imageSize
+    if (hasCode(model, Capability.ImageBackground) && settings.imageBackground !== '')
+      imageConfig.background = settings.imageBackground
     if (Object.keys(imageConfig).length > 0) config.imageConfig = imageConfig
   }
   if (model?.capability_options?.video_tasks) {
@@ -418,7 +458,7 @@ export async function countTokensDetailed(
 ): Promise<TokenCountResult> {
   const headers = new Headers({ 'Content-Type': 'application/json' })
   if (apiKey !== '') headers.set('x-goog-api-key', apiKey)
-  const response = await fetch(`/v1beta/models/${encodeURIComponent(modelID)}:countTokens`, {
+  const response = await serviceFetch(`/v1beta/models/${encodeURIComponent(modelID)}:countTokens`, {
     method: 'POST',
     headers,
     signal,

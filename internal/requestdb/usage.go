@@ -13,6 +13,8 @@ import (
 	"strings"
 	"time"
 
+	"golang.org/x/sync/errgroup"
+
 	"github.com/Mag1cFall/AIStudio2API/internal/api"
 	"github.com/Mag1cFall/AIStudio2API/internal/pricing"
 )
@@ -470,6 +472,16 @@ func (store *Store) scan(ctx context.Context, part segment, filters api.UsageFil
 	return errors.Join(rows.Err(), rows.Close())
 }
 
+// scanAll 依次读取各时间段内符合筛选的条目
+func (store *Store) scanAll(ctx context.Context, segments []segment, filters api.UsageFilters, visit func(*entry)) error {
+	for _, part := range segments {
+		if err := store.scan(ctx, part, filters, visit); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // cost 是一段时间内按 API 单价估算的美元费用、各分桶与各 API key 的费用，以及有 token 但没有单价的模型
 type cost struct {
 	total    float64
@@ -587,28 +599,27 @@ func (store *Store) Usage(ctx context.Context, query api.UsageQuery) (api.UsageR
 		series[index][0] += value.requests
 		series[index][1] += value.totalTokens
 	}
+	// 本期、上一周期、当前吞吐与上游调用各自累计，互不共用变量，并行读取
 	segments := plan(from, to, starts, priceCuts(from, to))
-	for _, part := range segments {
-		if err := store.scan(ctx, part, query.Filters, visit); err != nil {
-			return api.UsageReport{}, err
-		}
-	}
-	previous := &aggregate{}
+	previous, recent := &aggregate{}, &aggregate{}
 	before := cost{unpriced: map[string]bool{}}
-	for _, part := range plan(from-(to-from), from, nil, priceCuts(from-(to-from), from)) {
-		if err := store.scan(ctx, part, query.Filters, func(value *entry) {
+	var attempts []api.UsagePair
+	reads, readCtx := errgroup.WithContext(ctx)
+	reads.Go(func() error { return store.scanAll(readCtx, segments, query.Filters, visit) })
+	reads.Go(func() error {
+		return store.scanAll(readCtx, plan(from-(to-from), from, nil, priceCuts(from-(to-from), from)), query.Filters, func(value *entry) {
 			previous.add(value)
 			before.add(value, -1)
-		}); err != nil {
-			return api.UsageReport{}, err
-		}
-	}
-	recent := &aggregate{}
-	if err := store.scan(ctx, segment{from: now.Add(-recentWindow).UnixMilli(), to: now.UnixMilli() + 1}, query.Filters, recent.add); err != nil {
-		return api.UsageReport{}, err
-	}
-	attempts, err := store.usagePairAttempts(ctx, query)
-	if err != nil {
+		})
+	})
+	reads.Go(func() error {
+		return store.scan(readCtx, segment{from: now.Add(-recentWindow).UnixMilli(), to: now.UnixMilli() + 1}, query.Filters, recent.add)
+	})
+	reads.Go(func() (err error) {
+		attempts, err = store.usagePairAttempts(readCtx, query)
+		return err
+	})
+	if err := reads.Wait(); err != nil {
 		return api.UsageReport{}, err
 	}
 	upstream := map[string]map[string]*api.UsageUpstream{"account": {}, "model": {}}
@@ -702,10 +713,8 @@ func (store *Store) UsagePairs(ctx context.Context, query api.UsageQuery) ([]api
 		}
 		totals[key].add(value)
 	}
-	for _, part := range plan(query.From.UnixMilli(), query.To.UnixMilli(), nil, nil) {
-		if err := store.scan(ctx, part, query.Filters, visit); err != nil {
-			return nil, err
-		}
+	if err := store.scanAll(ctx, plan(query.From.UnixMilli(), query.To.UnixMilli(), nil, nil), query.Filters, visit); err != nil {
+		return nil, err
 	}
 	return sortUsagePairs(totals), nil
 }

@@ -154,11 +154,11 @@ func isGoogleChromeExecutable(path string) bool {
 	return false
 }
 
-// versionTranslations 解析 PE 翻译表 (lang, codePage) 对，缺失时回退到 040904b0（en-US / Unicode）
-func versionTranslations(block []byte) []string {
-	subBlock, err := windows.UTF16PtrFromString(`\VarFileInfo\Translation`)
+// versionValue 返回版本信息中 path 一项的原始字节，unit 为系统返回长度的单位字节数，没有该项时返回空
+func versionValue(block []byte, path string, unit int) []byte {
+	subBlock, err := windows.UTF16PtrFromString(path)
 	if err != nil {
-		return []string{"040904b0"}
+		return nil
 	}
 	var ptr uintptr
 	var length uint32
@@ -170,16 +170,20 @@ func versionTranslations(block []byte) []string {
 	)
 	defer runtime.KeepAlive(block)
 	base := uintptr(unsafe.Pointer(&block[0]))
-	if ok == 0 || ptr < base || length < 4 {
+	size := int(length) * unit
+	if ok == 0 || ptr < base || int(ptr-base)+size > len(block) {
+		return nil
+	}
+	return block[ptr-base:][:size]
+}
+
+// versionTranslations 解析 PE 翻译表 (lang, codePage) 对，缺失时回退到 040904b0（en-US / Unicode）
+func versionTranslations(block []byte) []string {
+	raw := versionValue(block, `\VarFileInfo\Translation`, 1)
+	count := len(raw) / 4
+	if count == 0 {
 		return []string{"040904b0"}
 	}
-	offset := int(ptr - base)
-	size := int(length)
-	if offset < 0 || offset+size > len(block) {
-		return []string{"040904b0"}
-	}
-	count := size / 4
-	raw := block[offset : offset+count*4]
 	translations := make([]string, 0, count)
 	for i := 0; i < count; i++ {
 		lang := binary.LittleEndian.Uint16(raw[i*4 : i*4+2])
@@ -191,30 +195,8 @@ func versionTranslations(block []byte) []string {
 
 // versionStringValue 读取 PE 版本字符串；VerQueryValueW 对字符串项返回的 length 为 UTF-16 码元数而非字节数
 func versionStringValue(block []byte, path string) string {
-	subBlock, err := windows.UTF16PtrFromString(path)
-	if err != nil {
-		return ""
-	}
-	var ptr uintptr
-	var length uint32
-	ok, _, _ := procVerQueryValue.Call(
-		uintptr(unsafe.Pointer(&block[0])),
-		uintptr(unsafe.Pointer(subBlock)),
-		uintptr(unsafe.Pointer(&ptr)),
-		uintptr(unsafe.Pointer(&length)),
-	)
-	defer runtime.KeepAlive(block)
-	base := uintptr(unsafe.Pointer(&block[0]))
-	if ok == 0 || ptr < base || length == 0 {
-		return ""
-	}
-	offset := int(ptr - base)
-	byteLen := int(length) * 2
-	if offset < 0 || offset+byteLen > len(block) {
-		return ""
-	}
-	units := make([]uint16, int(length))
-	raw := block[offset : offset+byteLen]
+	raw := versionValue(block, path, 2)
+	units := make([]uint16, len(raw)/2)
 	for i := range units {
 		units[i] = binary.LittleEndian.Uint16(raw[i*2 : i*2+2])
 	}
@@ -323,6 +305,10 @@ func createKillOnCloseJob(process windows.Handle) (windows.Handle, error) {
 	}
 	info := windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION{}
 	info.BasicLimitInformation.LimitFlags = windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+	// 以 uintptr 传入的地址在调用途中须保持不变
+	var pinner runtime.Pinner
+	defer pinner.Unpin()
+	pinner.Pin(&info)
 	if _, err := windows.SetInformationJobObject(
 		job,
 		windows.JobObjectExtendedLimitInformation,

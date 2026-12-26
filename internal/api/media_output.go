@@ -1,10 +1,8 @@
 package api
 
 import (
-	"encoding/base64"
 	"encoding/hex"
 	"errors"
-	"fmt"
 	"io/fs"
 	"log/slog"
 	"net/http"
@@ -15,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unsafe"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
 )
@@ -163,22 +162,27 @@ func (output mediaOutput) markdown(part aistudio.Part) string {
 	var mimeType, url string
 	switch {
 	case part.InlineData != nil:
+		mimeType = part.InlineData.MIME
 		if output.base != "" {
-			mimeType, url = part.InlineData.MIME, output.base+"/media/"+mediaFileName(*part.InlineData)
-		} else if raw := part.InlineData.RawBase64(); raw != nil {
-			mimeType, url = part.InlineData.MIME, "data:"+part.InlineData.MIME+";base64,"+string(raw)
-		} else {
-			mimeType, url = part.InlineData.MIME, "data:"+part.InlineData.MIME+";base64,"+base64.StdEncoding.EncodeToString(part.InlineData.Bytes())
+			url = output.base + "/media/" + mediaFileName(*part.InlineData)
 		}
 	case part.ExternalMedia != nil:
 		mimeType, url = part.ExternalMedia.MIME, part.ExternalMedia.URL
 	default:
 		return ""
 	}
+	prefix := "[media]("
 	if strings.HasPrefix(mimeType, "image/") {
-		return fmt.Sprintf("![media](%s)", url)
+		prefix = "![media]("
 	}
-	return fmt.Sprintf("[media](%s)", url)
+	if url != "" || part.InlineData == nil {
+		return prefix + url + ")"
+	}
+	// Base64 直接写入结果，它自带的首尾引号换成逗号与右括号
+	head := prefix + "data:" + mimeType + ";base64"
+	text := aistudio.Base64JSON(part.InlineData).AppendJSON([]byte(head))
+	text[len(head)], text[len(text)-1] = ',', ')'
+	return unsafe.String(unsafe.SliceData(text), len(text))
 }
 
 // mediaFileName 生成 "<sha256><扩展名>" 文件名，未知 MIME 使用 .bin
@@ -199,31 +203,28 @@ func (s *server) handleMedia(w http.ResponseWriter, r *http.Request) {
 	s.media.touch(r.PathValue("file"))
 }
 
-// mediaLinkPattern 匹配正文中指向本服务 /media/ 的 64 位十六进制 jpg/png/webp Markdown 图片
-var mediaLinkPattern = regexp.MustCompile(`!\[[^\]]*\]\(https?://[^\s)]+/media/([0-9a-f]{64}(\.(?:jpg|png|webp)))\)`)
+// assistantImagePattern 匹配正文中的 Markdown 图片：data URL 到 Base64 之前为止，本服务 /media/ 的 64 位十六进制 jpg/png/webp 为整个图片
+var assistantImagePattern = regexp.MustCompile(`!\[[^\]]*\]\((?:data:image/[A-Za-z0-9.+-]+;base64,|https?://[^\s)]+/media/([0-9a-f]{64}(\.(?:jpg|png|webp)))\))`)
 
-// restoreMediaLinks 把 assistant 正文中指向本服务媒体目录的图片恢复为图片输入
-func (s *server) restoreMediaLinks(contents []aistudio.Content) error {
-	if s.config.MediaDir == "" {
-		return nil
+// base64Characters 是标准与 URL-safe Base64 及换行的全部字符
+const base64Characters = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/-_=\r\n"
+
+// restoreAssistantImages 把 assistant 正文中的 data URL 图片与指向本服务媒体目录的图片恢复为图片输入
+func (s *server) restoreAssistantImages(contents []aistudio.Content) error {
+	candidate := func(part aistudio.Part) bool {
+		return !part.Thought && (strings.Contains(part.Text, "data:image/") || strings.Contains(part.Text, "/media/"))
 	}
 	for index := range contents {
-		if contents[index].Role != aistudio.RoleAssistant {
-			continue
-		}
-		hasCandidate := false
-		for _, part := range contents[index].Parts {
-			if !part.Thought && strings.Contains(part.Text, "/media/") {
-				hasCandidate = true
-				break
-			}
-		}
-		if !hasCandidate {
+		if contents[index].Role != aistudio.RoleAssistant || !slices.ContainsFunc(contents[index].Parts, candidate) {
 			continue
 		}
 		parts := make([]aistudio.Part, 0, len(contents[index].Parts))
 		for _, part := range contents[index].Parts {
-			restored, err := s.mediaLinkParts(part)
+			if !candidate(part) {
+				parts = append(parts, part)
+				continue
+			}
+			restored, err := s.assistantImageParts(part)
 			if err != nil {
 				return err
 			}
@@ -234,29 +235,139 @@ func (s *server) restoreMediaLinks(contents []aistudio.Content) error {
 	return nil
 }
 
-// mediaLinkParts 将非思考文本中的本地已存媒体链接拆为文本与内联图片，已回收的链接保持原文本
-func (s *server) mediaLinkParts(part aistudio.Part) ([]aistudio.Part, error) {
-	if part.Text == "" || part.Thought || !strings.Contains(part.Text, "/media/") {
-		return []aistudio.Part{part}, nil
+// markdownContainer 匹配行首的缩进、引用与列表标记
+var markdownContainer = regexp.MustCompile(`^(?:[ \t>]|(?:[-*+]|\d{1,9}[.)])[ \t])*`)
+
+// markdownCode 返回 Markdown 正文中围栏代码块与行内代码的起止位置，按先后排列；没有闭合的围栏与反引号不算代码
+func markdownCode(text string) [][2]int {
+	if !strings.Contains(text, "`") && !strings.Contains(text, "~~~") {
+		return nil
 	}
+	var spans [][2]int
+	// inline 在一个段落中按等长的反引号配对行内代码
+	inline := func(start, end int) {
+		for start < end {
+			open := strings.IndexByte(text[start:end], '`')
+			if open < 0 {
+				return
+			}
+			open += start
+			width := leadingRun(text[open:end], '`')
+			start = open + width
+			for next := start; next < end; {
+				offset := strings.IndexByte(text[next:end], '`')
+				if offset < 0 {
+					break
+				}
+				next += offset
+				run := leadingRun(text[next:end], '`')
+				next += run
+				if run == width {
+					spans = append(spans, [2]int{open, next})
+					start = next
+					break
+				}
+			}
+		}
+	}
+	paragraph, fence, width, opened := 0, byte(0), 0, 0
+	for start := 0; start < len(text); {
+		end := len(text)
+		if offset := strings.IndexByte(text[start:], '\n'); offset >= 0 {
+			end = start + offset + 1
+		}
+		line := text[start:min(end, start+256)]
+		if fence == 0 {
+			line = line[len(markdownContainer.FindString(line)):]
+		} else {
+			line = strings.TrimLeft(line, " \t>")
+		}
+		switch run := fenceRun(line); {
+		case fence != 0:
+			if run >= width && line[0] == fence && strings.TrimSpace(line[run:]) == "" {
+				spans = append(spans, [2]int{opened, end})
+				fence, paragraph = 0, end
+			}
+		case run > 0 && !(line[0] == '`' && strings.Contains(line[run:], "`")):
+			inline(paragraph, start)
+			fence, width, opened = line[0], run, start
+		case strings.TrimSpace(line) == "":
+			inline(paragraph, start)
+			paragraph = end
+		}
+		start = end
+	}
+	if fence != 0 {
+		paragraph = opened
+	}
+	inline(paragraph, len(text))
+	return spans
+}
+
+// fenceRun 返回行首围栏标记的长度，不是围栏时为 0
+func fenceRun(line string) int {
+	if line == "" || line[0] != '`' && line[0] != '~' {
+		return 0
+	}
+	if run := leadingRun(line, line[0]); run >= 3 {
+		return run
+	}
+	return 0
+}
+
+// leadingRun 返回 text 开头连续的 character 个数
+func leadingRun(text string, character byte) int {
+	count := 0
+	for count < len(text) && text[count] == character {
+		count++
+	}
+	return count
+}
+
+// assistantImageParts 把正文拆为文本与内联图片并保持原顺序，代码中的写法、已回收的媒体链接与不能解码为图片的 data URL 保持原文本
+func (s *server) assistantImageParts(part aistudio.Part) ([]aistudio.Part, error) {
 	text := part.Text
 	parts := make([]aistudio.Part, 0)
 	position := 0
-	for _, match := range mediaLinkPattern.FindAllStringSubmatchIndex(text, -1) {
-		name := text[match[2]:match[3]]
-		data, err := os.ReadFile(filepath.Join(s.config.MediaDir, name))
-		if errors.Is(err, fs.ErrNotExist) {
+	code := markdownCode(text)
+	for _, match := range assistantImagePattern.FindAllStringSubmatchIndex(text, -1) {
+		if slices.ContainsFunc(code, func(span [2]int) bool { return match[0] >= span[0] && match[0] < span[1] }) {
 			continue
 		}
-		if err != nil {
-			return nil, err
+		end := match[1]
+		var image aistudio.Part
+		if match[2] < 0 {
+			size := strings.IndexByte(text[end:], ')')
+			if size <= 0 || strings.TrimLeft(text[end:end+size], base64Characters) != "" {
+				continue
+			}
+			end += size
+			url := match[0] + strings.IndexByte(text[match[0]:], ']') + len("](")
+			var err error
+			if image, err = fileOrInlinePart(text[url:end], ""); err != nil {
+				continue
+			}
+			if config, err := imageConfig(image.InlineData.Bytes()); err != nil || config.Width <= 0 || config.Height <= 0 {
+				continue
+			}
+			end++
+		} else {
+			name := text[match[2]:match[3]]
+			data, err := os.ReadFile(filepath.Join(s.config.MediaDir, name))
+			if s.config.MediaDir == "" || errors.Is(err, fs.ErrNotExist) {
+				continue
+			}
+			if err != nil {
+				return nil, err
+			}
+			s.media.touch(name)
+			image = aistudio.Part{InlineData: &aistudio.Blob{MIME: mediaTypes[text[match[4]:match[5]]], Data: data}}
 		}
-		s.media.touch(name)
 		if match[0] > position {
 			parts = append(parts, aistudio.Part{Text: text[position:match[0]]})
 		}
-		parts = append(parts, aistudio.Part{InlineData: &aistudio.Blob{MIME: mediaTypes[text[match[4]:match[5]]], Data: data}})
-		position = match[1]
+		parts = append(parts, image)
+		position = end
 	}
 	if position == 0 {
 		return []aistudio.Part{part}, nil

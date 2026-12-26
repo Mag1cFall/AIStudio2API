@@ -154,8 +154,8 @@ func (s *PooledService) Transcribe(ctx context.Context, request TranscriptionReq
 			stateErr = s.markRetryableFailure(ctx, lease, modelID, requestErr)
 		} else if errors.As(requestErr, &driveRequired) {
 			// 无 Drive 授权或空间满且音频超出内联上限时只换到 Drive 可用的账户，不冷却原账户
-		} else if DefinitiveAuthenticationFailure(requestErr) {
-			stateErr = lease.ConfirmAuthenticationFailure(ctx, requestErr)
+		} else if DefinitiveAuthenticationFailure(requestErr) || errors.Is(requestErr, ErrRenewalUnfinished) {
+			stateErr = s.markRetryableFailure(ctx, lease, modelID, requestErr)
 		} else {
 			stateErr = s.pool.MarkCooldownIfGeneration(
 				accountID, "", accessGeneration, checkedAt,

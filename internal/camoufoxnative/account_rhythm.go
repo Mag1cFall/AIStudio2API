@@ -21,6 +21,8 @@ func AccountRhythm(options Options) (rhythm.Rhythm, error) {
 }
 
 func loadAccountRhythm(storageStatePath string) (rhythm.Rhythm, error) {
+	fingerprintMu.Lock()
+	defer fingerprintMu.Unlock()
 	data, err := os.ReadFile(filepath.Join(filepath.Dir(storageStatePath), "camoufox-fingerprint.json"))
 	if err != nil {
 		return rhythm.Rhythm{}, fmt.Errorf("读取账户 Camoufox 指纹: %w", err)

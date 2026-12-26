@@ -1,4 +1,5 @@
 import { readonly, ref } from 'vue'
+import { storageKey } from '@/base'
 import { desktopPlatform } from './desktop'
 
 type Theme = 'dark' | 'light'
@@ -13,7 +14,7 @@ const theme = ref<Theme>(document.documentElement.dataset.theme === 'light' ? 'l
 
 // readStoredTheme 读取保存的配色选项，没有保存时跟随系统
 function readStoredTheme(): ThemePreference {
-  const stored = window.localStorage.getItem('user_theme')
+  const stored = window.localStorage.getItem(storageKey('user_theme'))
   return stored === 'light' || stored === 'dark' ? stored : 'system'
 }
 
@@ -79,7 +80,7 @@ function switchTheme(next: Theme, origin?: { x: number; y: number }): void {
 // selectTheme 保存配色选项并切换到对应的配色模式
 function selectTheme(next: ThemePreference, origin?: { x: number; y: number }): void {
   preference.value = next
-  window.localStorage.setItem('user_theme', next)
+  window.localStorage.setItem(storageKey('user_theme'), next)
   switchTheme(next === 'system' ? systemTheme() : next, origin)
 }
 

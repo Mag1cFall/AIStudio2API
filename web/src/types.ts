@@ -54,6 +54,8 @@ export interface Account {
   // device_bound_session 表示账户为设备绑定会话且缺少续签材料，约 2 小时内失效
   // 判定依据含 __Secure-1PSIDRTS、DBSC 载荷长度的 1PSIDTS/3PSIDTS 或绑定标记
   device_bound_session?: boolean
+  // login_expiring 表示账户仍可使用，但 Google 已拒绝续签材料，当前登录到期后需要重新登录
+  login_expiring?: boolean
   // migrated_models 是账户目录中被 Google 迁移到任务接口的模型 ID
   migrated_models?: string[]
   // callable_models 是账户按选号的同一判定可以调用的模型 ID，不看账户的启用、状态与冷却
@@ -212,6 +214,7 @@ export interface ServiceStatus {
   accounts: AccountCounters
   camoufox: PreparationStatus
   chrome_import: boolean
+  android: boolean
   transition?: ServiceTransition
   transition_since?: string
   time: string
@@ -638,66 +641,28 @@ export interface UsagePair extends UsageStats {
   model: string
 }
 
-export interface QuotaDailyModel {
-  qday: string
-  model: string
-  ok: number
-  reqs: number
-  zero_tok_ok: number
-  in_tokens: number
-  uncached_tokens: number
-  cached_tokens: number
-  out_tokens: number
-  accts_used: number
-  tpd_accts: number
-  rpd_accts: number
-  tpd_med_in: number
-  tpd_min_in: number
-  tpd_max_in: number
-  tpd_med_ok: number
-  tpd_min_ok: number
-  tpd_max_ok: number
-  vs_base_pct?: number
-  status_flag: string
-}
-
 export interface QuotaModelSummary {
   id: string
-  active_days: number
-  tpd_days: number
-  total_ok: number
-  total_in_tokens: number
   avg_day_ok: number
   avg_day_in_tokens: number
-  baseline_tpd_in: number
-  baseline_ok_med: number
-  observed_rpd_limit: number
-  latest_tpd_in: number
-  latest_tpd_qday: string
-  latest_tpd_accts: number
-  latest_tpd_med_ok: number
-  latest_tpd_min_ok: number
-  latest_tpd_max_ok: number
-  delta_pct?: number
-  verdict: string
   recent_hour_ok: number
-  recent_hour_in: number
-  today: QuotaDailyModel
+  today_ok: number
+  today_in_tokens: number
 }
 
-export interface QuotaAccountUsage {
+// QuotaLimit 是一个账户撞到一个模型每日限额的观测，同一账户每个配额日一条
+export interface QuotaLimit {
   account: string
   model: string
-  requests: number
-  input_tokens: number
-  cached_tokens: number
-  output_tokens: number
-  tpd_hits: number
-  rpd_hits: number
-  // rpd_limit 是该账户历史与当日观测到的每日次数上限，0 表示未观测到
-  rpd_limit: number
-  // observed_tpd_in 是该账户观测到的每日输入 Token 上限
-  observed_tpd_in?: number
+  time: string
+  // tier 是撞限时账户的权益档位，没有记录档位的请求没有此项
+  tier?: string
+  // requests 是报文写明的每日次数上限
+  requests?: number
+  // input_tokens 是撞到每日 Token 上限当日的输入 Token 用量
+  input_tokens?: number
+  // old 表示这是估算窗口之外、该账户自己最近一次的记录
+  old?: boolean
 }
 
 export interface QuotaReport {
@@ -705,7 +670,15 @@ export interface QuotaReport {
   quota_start: string
   next_reset: string
   models: QuotaModelSummary[]
-  accounts: QuotaAccountUsage[]
+  limits: QuotaLimit[]
+  searches: QuotaSearchUsage[]
+}
+
+// QuotaSearchUsage 是一个账户今日声明了 Google 搜索的成功次数，limit 是上游报出的每日上限，没有撞过时为 0
+interface QuotaSearchUsage {
+  account: string
+  requests: number
+  limit: number
 }
 
 interface UsageSeries {
@@ -819,6 +792,16 @@ export interface PromptSummary {
   turns?: number
   // tokens 是保存时整段对话的 token 数，没有记录时缺省
   tokens?: number
+}
+
+// GeneratedImage 是保存的对话中由模型生成的一张图片，size 为删除后释放的字节数
+export interface GeneratedImage {
+  id: string
+  mime_type: string
+  size: number
+  created_at: string
+  prompt_id: string
+  prompt_title: string
 }
 
 export interface PromptInput<T> {

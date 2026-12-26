@@ -28,6 +28,13 @@ const (
 // ErrSessionSignedOut 表示 Google 会话或 accounts.google.com 的 LSID 已失效，需重新登录
 var ErrSessionSignedOut = errors.New("Google 会话已失效")
 
+// ErrSignInUnavailable 表示 Google 登录服务以 429 或 5xx 回应续签，登录材料是否有效仍未知
+var ErrSignInUnavailable = errors.New("Google 登录服务暂时不可用")
+
+// ErrRenewalUnfinished 表示账户登录已过期而续签没有完成，原因是网络、代理、Google 登录服务或账户正忙，登录材料是否有效仍未知
+// 请求可换用其他账户，这个账户的状态不变、下一个请求再次续签
+var ErrRenewalUnfinished = errors.New("登录已过期，续签没有完成")
+
 // ErrSessionCaptcha 表示 Google 会话刷新或恢复触发了人机验证页
 var ErrSessionCaptcha = errors.New("Google 会话刷新触发人机验证")
 
@@ -45,12 +52,10 @@ type CookieBatch struct {
 	Headers    []string
 }
 
-// RotateCookiesResult 保存一次非绑定会话 RotateCookies 的下发 Cookie、下次轮换间隔与状态
+// RotateCookiesResult 保存一次非绑定会话 RotateCookies 后待写回账户的 Cookie 与下次轮换间隔
 type RotateCookiesResult struct {
-	Batches     []CookieBatch
-	Interval    time.Duration
-	IssuedSIDTS bool
-	RateLimited bool
+	Batches  []CookieBatch
+	Interval time.Duration
 }
 
 // BootstrapResult 保存一次经 accounts.google.com LSID 重签 .google.com 会话 Cookie 的结果
@@ -90,7 +95,6 @@ func bootstrapStartURL(authUser int) string {
 // 请求头集合与顺序对齐 Firefox 159 现场；runtime.session.mu 仅保护缓存的 rotateBody，网络请求均在锁外执行
 // 发生非 429 失败时清空 rotateBody，下次重新拉取轮换页
 func (runtime *goWAARuntime) rotateSessionCookies(ctx context.Context) (RotateCookiesResult, error) {
-	var batches []CookieBatch
 	interval := defaultRotateInterval
 
 	runtime.session.mu.Lock()
@@ -120,9 +124,6 @@ func (runtime *goWAARuntime) rotateSessionCookies(ctx context.Context) (RotateCo
 		pageResp.Body.Close()
 		if readErr != nil {
 			return RotateCookiesResult{}, fmt.Errorf("读取 Cookie 轮换页: %w", readErr)
-		}
-		if pageCookies := pageResp.Header.Values("Set-Cookie"); len(pageCookies) > 0 {
-			batches = append(batches, CookieBatch{RequestURL: rotateCookiesPageURL, Headers: pageCookies})
 		}
 		if err := classifySessionStatus(pageResp.StatusCode, pageResp.Header.Get("Location"), "Cookie 轮换页"); err != nil {
 			return RotateCookiesResult{}, err
@@ -166,21 +167,11 @@ func (runtime *goWAARuntime) rotateSessionCookies(ctx context.Context) (RotateCo
 	if readErr != nil {
 		return RotateCookiesResult{}, fmt.Errorf("读取 RotateCookies 响应: %w", readErr)
 	}
-	rotCookies := rotResp.Header.Values("Set-Cookie")
-	if len(rotCookies) > 0 {
-		batches = append(batches, CookieBatch{RequestURL: rotateCookiesURL, Headers: rotCookies})
-	}
 	if parsedInterval, ok := parseRotateInterval(rotBody); ok && parsedInterval >= minRotateInterval {
 		interval = parsedInterval
 	}
-	issuedSIDTS := headersContainCookie(rotCookies, "__Secure-1PSIDTS")
 	if rotResp.StatusCode == http.StatusTooManyRequests && !isSorryTargetURL(rotResp.Header.Get("Location")) {
-		return RotateCookiesResult{
-			Batches:     batches,
-			Interval:    interval,
-			IssuedSIDTS: issuedSIDTS,
-			RateLimited: true,
-		}, nil
+		return RotateCookiesResult{Batches: runtime.session.takeReceived(), Interval: interval}, nil
 	}
 	if err := classifySessionStatus(rotResp.StatusCode, rotResp.Header.Get("Location"), "RotateCookies"); err != nil {
 		runtime.session.mu.Lock()
@@ -188,16 +179,14 @@ func (runtime *goWAARuntime) rotateSessionCookies(ctx context.Context) (RotateCo
 		runtime.session.mu.Unlock()
 		return RotateCookiesResult{}, err
 	}
-	return RotateCookiesResult{
-		Batches:     batches,
-		Interval:    interval,
-		IssuedSIDTS: issuedSIDTS,
-	}, nil
+	return RotateCookiesResult{Batches: runtime.session.takeReceived(), Interval: interval}, nil
 }
 
 // BootstrapSessionFromLSID 凭 accounts.google.com LSID 经 ServiceLogin 与 BootstrapSession 重签会话 Cookie
 // 使用账户自身的 Firefox 159 身份、传输与代理（无状态，请求结束关闭临时连接池），最多追踪 maxBootstrapHops 跳
+// 连接断开时换新连接重发，与浏览器载入页面相同
 func BootstrapSessionFromLSID(ctx context.Context, state StorageState, options camoufoxnative.Options) (BootstrapResult, error) {
+	ctx = withResend(ctx)
 	now := time.Now()
 	if !state.HasLSID(now) {
 		return BootstrapResult{}, fmt.Errorf("%w: 缺少 accounts.google.com LSID", ErrSessionSignedOut)
@@ -291,6 +280,9 @@ func BootstrapSessionFromLSID(ctx context.Context, state StorageState, options c
 		if response.StatusCode == http.StatusUnauthorized || response.StatusCode == http.StatusForbidden {
 			return BootstrapResult{}, fmt.Errorf("%w: HTTP %d", ErrSessionSignedOut, response.StatusCode)
 		}
+		if response.StatusCode == http.StatusTooManyRequests || response.StatusCode >= http.StatusInternalServerError {
+			return BootstrapResult{}, fmt.Errorf("%w: HTTP %d", ErrSignInUnavailable, response.StatusCode)
+		}
 		break
 	}
 
@@ -377,18 +369,6 @@ func parseRotateInterval(body []byte) (time.Duration, bool) {
 		}
 	}
 	return 0, false
-}
-
-// headersContainCookie 报告 Set-Cookie 响应头列表是否下发了指定非空 Cookie
-func headersContainCookie(headers []string, name string) bool {
-	for _, raw := range headers {
-		first, _, _ := strings.Cut(raw, ";")
-		key, value, ok := strings.Cut(first, "=")
-		if ok && strings.TrimSpace(key) == name && strings.TrimSpace(value) != "" {
-			return true
-		}
-	}
-	return false
 }
 
 // classifySessionStatus 归类 RotateCookiesPage 与 RotateCookies 的异常状态码与跳转目标

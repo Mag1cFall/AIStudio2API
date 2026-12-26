@@ -2,14 +2,12 @@ package api
 
 import (
 	"bytes"
-	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"mime"
 	"net/http"
 	"net/url"
 	"path"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -17,6 +15,7 @@ import (
 	"time"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
+	"github.com/Mag1cFall/AIStudio2API/internal/jsonscan"
 )
 
 type chatRequest struct {
@@ -114,7 +113,23 @@ type openAITool struct {
 	legacy bool
 }
 
-var assistantImagePattern = regexp.MustCompile(`!\[[^\]]*\]\((data:image/[A-Za-z0-9.+-]+;base64,[A-Za-z0-9+/_=\r\n-]+)\)`)
+// UnmarshalJSON 读取工具，没有 type 而只有一个键的工具（如 {"googleSearch":{}}）以键名为类型
+func (tool *openAITool) UnmarshalJSON(data []byte) error {
+	type plain openAITool
+	if err := json.Unmarshal(data, (*plain)(tool)); err != nil || tool.Type != "" {
+		return err
+	}
+	var keys map[string]json.RawMessage
+	if err := json.Unmarshal(data, &keys); err != nil {
+		return err
+	}
+	if len(keys) == 1 {
+		for key := range keys {
+			tool.Type = key
+		}
+	}
+	return nil
+}
 
 func openAIModelObject(model aistudio.Model) map[string]any {
 	item := map[string]any{
@@ -246,8 +261,8 @@ func (s *server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", err.Error())
 		return
 	}
-	if err := s.restoreMediaLinks(generateRequest.Contents); err != nil {
-		writeOpenAIRequestError(w, err)
+	if err := s.restoreAssistantImages(generateRequest.Contents); err != nil {
+		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", "assistant message content: "+err.Error())
 		return
 	}
 	if err := inlineRemoteMedia(r.Context(), generateRequest.Contents); err != nil {
@@ -440,10 +455,6 @@ func chatMessageContent(message chatMessage) (aistudio.Content, error) {
 		return aistudio.Content{}, fmt.Errorf("%s message content: %w", message.Role, err)
 	}
 	if role == aistudio.RoleAssistant {
-		parts, err = openAIAssistantContentParts(message.Content, parts)
-		if err != nil {
-			return aistudio.Content{}, fmt.Errorf("assistant message content: %w", err)
-		}
 		if message.Refusal != "" {
 			parts = append(parts, aistudio.Part{Text: message.Refusal})
 		}
@@ -479,43 +490,6 @@ func chatMessageContent(message chatMessage) (aistudio.Content, error) {
 		}})
 	}
 	return aistudio.Content{Role: role, Parts: parts}, nil
-}
-
-func openAIAssistantContentParts(raw json.RawMessage, fallback []aistudio.Part) ([]aistudio.Part, error) {
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 || trimmed[0] != '"' {
-		return fallback, nil
-	}
-	var text string
-	if len(fallback) == 1 && fallback[0].Text != "" && !fallback[0].Thought && fallback[0].InlineData == nil && fallback[0].File == nil {
-		text = fallback[0].Text
-	} else if json.Unmarshal(trimmed, &text) != nil {
-		return fallback, nil
-	}
-	if !strings.Contains(text, "data:image/") {
-		return fallback, nil
-	}
-	matches := assistantImagePattern.FindAllStringSubmatchIndex(text, -1)
-	if len(matches) == 0 {
-		return fallback, nil
-	}
-	parts := make([]aistudio.Part, 0, len(matches)*2+1)
-	position := 0
-	for _, match := range matches {
-		if match[0] > position {
-			parts = append(parts, aistudio.Part{Text: text[position:match[0]]})
-		}
-		part, err := fileOrInlinePart(text[match[2]:match[3]], "")
-		if err != nil {
-			return nil, err
-		}
-		parts = append(parts, part)
-		position = match[1]
-	}
-	if position < len(text) {
-		parts = append(parts, aistudio.Part{Text: text[position:]})
-	}
-	return parts, nil
 }
 
 func openAIRole(role string) (aistudio.Role, error) {
@@ -554,10 +528,7 @@ func openAIContentParts(raw json.RawMessage) ([]aistudio.Part, error) {
 		return nil, nil
 	}
 	if raw[0] == '"' {
-		var text string
-		if err := json.Unmarshal(raw, &text); err != nil {
-			return nil, err
-		}
+		text, _ := jsonscan.String(raw)
 		if text == "" {
 			return nil, nil
 		}
@@ -567,8 +538,8 @@ func openAIContentParts(raw json.RawMessage) ([]aistudio.Part, error) {
 	if raw[0] != '[' {
 		return nil, fmt.Errorf("content must be a string or array")
 	}
-	if err := json.Unmarshal(raw, &blocks); err != nil {
-		return nil, err
+	if jsonscan.Unmarshal(raw, &blocks) != nil {
+		return nil, json.Unmarshal(raw, &blocks)
 	}
 	parts := make([]aistudio.Part, 0, len(blocks))
 	for index := range blocks {
@@ -873,6 +844,10 @@ func audioMIME(format string) string {
 func mapOpenAITools(tools []openAITool, choice json.RawMessage) (aistudio.Tools, error) {
 	var mapped aistudio.Tools
 	for _, tool := range tools {
+		if google := googleToolName(tool.Type); google != "" {
+			mapped.Google = appendUnique(mapped.Google, google)
+			continue
+		}
 		switch tool.Type {
 		case "function":
 			if tool.Function.Name == "" {
@@ -893,16 +868,6 @@ func mapOpenAITools(tools []openAITool, choice json.RawMessage) (aistudio.Tools,
 				return aistudio.Tools{}, fmt.Errorf("custom tool name is required")
 			}
 			mapped.Functions = append(mapped.Functions, customToolDeclaration(tool.Custom.Name, tool.Custom.Description, tool.Custom.Format))
-		case "web_search", "web_search_preview":
-			mapped.Google = appendUnique(mapped.Google, "google_search")
-		case "code_interpreter":
-			mapped.Google = appendUnique(mapped.Google, "code_execution")
-		case "url_context":
-			mapped.Google = appendUnique(mapped.Google, "url_context")
-		case "google_maps":
-			mapped.Google = appendUnique(mapped.Google, "google_maps")
-		case "image_search":
-			mapped.Google = appendUnique(mapped.Google, "image_search")
 		default:
 			return aistudio.Tools{}, fmt.Errorf("unsupported tool type %q", tool.Type)
 		}
@@ -972,6 +937,21 @@ func openAIToolChoice(raw json.RawMessage) (aistudio.ToolConfig, []toolReference
 		return aistudio.ToolConfig{}, nil, fmt.Errorf("named tool_choice requires a name")
 	}
 	return aistudio.ToolConfig{}, nil, fmt.Errorf("unsupported tool_choice type %q", object.Type)
+}
+
+// googleToolName 返回 Chat 工具类型对应的 Google 工具，不是 Google 工具时为空；类型取 OpenAI 名称或 Gemini API 的 snake_case、camelCase 名称
+func googleToolName(kind string) string {
+	switch strings.ReplaceAll(strings.ToLower(kind), "_", "") {
+	case "googlesearch":
+		return "google_search"
+	case "codeexecution":
+		return "code_execution"
+	case "urlcontext":
+		return "url_context"
+	case "googlemaps":
+		return "google_maps"
+	}
+	return hostedGoogleTools[kind]
 }
 
 var hostedGoogleTools = map[string]string{
@@ -1369,7 +1349,7 @@ func (s *server) streamChatCompletion(w http.ResponseWriter, r *http.Request, re
 		if format != "" {
 			audioID = newID("audio")
 		}
-		choice := &chatStreamChoice{server: s, tools: request.Tools, index: index, writer: writer, media: media, audioFormat: format, audioID: audioID}
+		choice := &chatStreamChoice{server: s, tools: request.Tools, index: index, writer: writer, media: media, audioFormat: format, audioID: audioID, audio: speechEncoder{format: format}}
 		result, err := collectStreamEvents(choices.ctx, stream, choice.emit, streamed)
 		if err == nil {
 			err = choice.finishAudio(result)
@@ -1396,12 +1376,14 @@ func (s *server) streamChatCompletion(w http.ResponseWriter, r *http.Request, re
 	})
 	if err != nil {
 		choices.settle(r.Context())
+	}
+	choices.record(r.Context(), results)
+	if err != nil {
 		if shouldWriteRequestError(r, err) {
 			writeOpenAISSEError(w, err)
 		}
 		return
 	}
-	choices.record(r.Context(), results)
 	if usage := choicesUsage(results); request.StreamOptions.IncludeUsage && usage != nil {
 		chunk := map[string]any{
 			"id":      id,
@@ -1478,14 +1460,14 @@ type chatStreamChoice struct {
 	hasOutput  bool
 	endsWithNL bool
 	media      mediaOutput
-	// audioFormat 是音频输出的编码格式，pcm 逐块输出，其他格式在结束时整段输出，正文作为 transcript 输出
+	// audioFormat 是音频输出的编码格式，空值表示不输出音频；输出音频时正文作为 transcript 输出
 	audioFormat string
 	audioID     string
-	audio       []aistudio.Blob
+	audio       speechEncoder
 	rendered    chatContent
 }
 
-// finishAudio 输出缓存的整段音频，或在逐块输出的 PCM 之后补充过期时间
+// finishAudio 输出剩余的音频与过期时间
 func (choice *chatStreamChoice) finishAudio(result generationResult) error {
 	if choice.audioFormat == "" || len(result.media) == 0 {
 		return nil
@@ -1494,13 +1476,12 @@ func (choice *chatStreamChoice) finishAudio(result generationResult) error {
 		return err
 	}
 	audio := map[string]any{"id": choice.audioID, "expires_at": time.Now().Add(chatAudioTTL).Unix()}
-	if len(choice.audio) > 0 {
-		message, err := chatAudioMessage(choice.audioID, choice.audio, choice.audioFormat, "")
-		if err != nil {
-			return err
-		}
-		delete(message, "transcript")
-		audio = message
+	data, err := choice.audio.closeBase64()
+	if err != nil {
+		return err
+	}
+	if data != "" {
+		audio["data"] = data
 	}
 	return choice.writer.write(choice.index, map[string]any{"audio": audio}, nil)
 }
@@ -1534,15 +1515,11 @@ func (choice *chatStreamChoice) emit(event aistudio.Event) error {
 		return choice.writer.write(choice.index, map[string]any{"tool_calls": []any{toolCall}}, nil)
 	case aistudio.EventMedia, aistudio.EventExecutableCode, aistudio.EventCodeExecutionResult:
 		if choice.audioFormat != "" && audioEvent(event) {
-			if choice.audioFormat != "pcm" {
-				choice.audio = append(choice.audio, *event.InlineData)
-				return nil
-			}
-			data, _, err := encodeSpeechResponse(*event.InlineData, "pcm")
-			if err != nil {
+			data, err := choice.audio.writeBase64(*event.InlineData)
+			if err != nil || data == "" {
 				return err
 			}
-			return choice.writer.write(choice.index, map[string]any{"audio": map[string]any{"id": choice.audioID, "data": base64.StdEncoding.EncodeToString(data)}}, nil)
+			return choice.writer.write(choice.index, map[string]any{"audio": map[string]any{"id": choice.audioID, "data": data}}, nil)
 		}
 		var piece string
 		if choice.audioFormat == "" {

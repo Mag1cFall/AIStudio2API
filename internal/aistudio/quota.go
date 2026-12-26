@@ -151,9 +151,28 @@ func QuotaCooldownForError(err error, now time.Time) (QuotaCooldown, bool) {
 	return QuotaCooldown{Until: until, Global: global, SearchOnly: searchOnly, Kind: kind, Reason: kind + ": " + err.Error(), Escalate: escalate}, true
 }
 
+// searchQuotaMetric 是 Google 搜索每日额度的指标名
+const searchQuotaMetric = "search_grounding_request_per_project_per_day_per_user"
+
 // isSearchQuotaEvidence 判断小写的额度元数据或报文是否指向 Google Search 每日额度
 func isSearchQuotaEvidence(value string) bool {
-	return strings.Contains(value, "search_grounding_request_per_project_per_day_per_user")
+	return strings.Contains(value, searchQuotaMetric)
+}
+
+// SearchQuotaLimit 从已记录的 429 错误文本取 Google 搜索的每日限额，文本中其他指标的上限不算，没有搜索限额时返回 0
+func SearchQuotaLimit(errText string) int64 {
+	_, search, _ := strings.Cut(errText, searchQuotaMetric)
+	return quotaLimit(search)
+}
+
+// quotaLimit 返回小写额度错误文本写明的额度上限，没有写明时为 0
+func quotaLimit(text string) int64 {
+	match := quotaLimitPattern.FindStringSubmatch(text)
+	if match == nil {
+		return 0
+	}
+	limit, _ := strconv.ParseInt(match[1], 10, 64)
+	return limit
 }
 
 // ClassifyDailyQuotaErrorText 复用 QuotaCooldownForError 判断已记录的 429 错误文本属于 TPD、RPD 或其他限额
@@ -165,12 +184,7 @@ func ClassifyDailyQuotaErrorText(errText string) (kind string, limit int64) {
 	}
 	low := strings.ToLower(errText)
 	if strings.Contains(low, "requests_per_model_per_user") {
-		if match := quotaLimitPattern.FindStringSubmatch(low); len(match) == 2 {
-			if n, err := strconv.ParseInt(match[1], 10, 64); err == nil && n > 0 {
-				limit = n
-			}
-		}
-		return "rpd", limit
+		return "rpd", quotaLimit(low)
 	}
 	if strings.Contains(low, "tokens_per_model_per_user") {
 		return "tpd", 0
@@ -284,16 +298,21 @@ func dailyQuotaEvidence(value string) bool {
 		strings.Contains(value, "daily limit") || strings.Contains(value, "try again tomorrow")
 }
 
-// minuteQuotaReset 按 windowStart（Unix 秒）计算分钟窗口结束时刻，仅在落在 (now, now+1m] 内时采信，否则退回 now+1m
+// minuteQuotaLag 是分钟窗口已结束而上游仍按它拒绝时的冷却时长
+const minuteQuotaLag = 10 * time.Second
+
+// minuteQuotaReset 按 windowStart（Unix 秒）计算分钟窗口结束时刻，窗口在 1 分钟内刚结束时为 now+minuteQuotaLag，windowStart 无效时为 now+1m
 func minuteQuotaReset(windowStart string, now time.Time) time.Time {
 	seconds, err := strconv.ParseInt(strings.TrimSpace(windowStart), 10, 64)
-	if err == nil {
-		until := time.Unix(seconds, 0).Add(time.Minute)
-		if until.After(now) && !until.After(now.Add(time.Minute)) {
-			return until
-		}
+	until := time.Unix(seconds, 0).Add(time.Minute)
+	remaining := until.Sub(now)
+	switch {
+	case err != nil || remaining > time.Minute || remaining <= -time.Minute:
+		return now.Add(time.Minute)
+	case remaining <= 0:
+		return now.Add(minuteQuotaLag)
 	}
-	return now.Add(time.Minute)
+	return until
 }
 
 func nextQuotaDay(now time.Time) time.Time {

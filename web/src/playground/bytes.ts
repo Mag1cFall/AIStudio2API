@@ -39,3 +39,18 @@ export function pcmToWav(
   header.setUint32(40, size, true)
   return new Blob([header, ...chunks], { type: 'audio/wav' })
 }
+
+// fileSize 把字节数写为界面语言的 KB、MB 或 GB
+export function fileSize(bytes: number, locale: string): string {
+  const [unit, scale] =
+    bytes >= 1e9
+      ? (['gigabyte', 1e9] as const)
+      : bytes >= 1e6
+        ? (['megabyte', 1e6] as const)
+        : (['kilobyte', 1e3] as const)
+  return new Intl.NumberFormat(locale, {
+    style: 'unit',
+    unit,
+    maximumFractionDigits: unit === 'kilobyte' ? 0 : 1,
+  }).format(bytes / scale)
+}

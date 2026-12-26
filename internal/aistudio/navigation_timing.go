@@ -62,10 +62,15 @@ func navigationTiming(load pageLoad) (map[string]any, int) {
 
 // documentTiming 补全导航条目的文档解析与 load 阶段（单位毫秒，零点为导航开始）
 // domInteractive 不早于 responseEnd 与文档子资源载入完成（resources），后续阶段按 Firefox 159 分布抽样
-func documentTiming(entry map[string]any, resources time.Duration) {
+// cached 表示前端资源已在页面缓存中，取以每秒 60 帧渲染时重复载入的分布，否则取首次载入的分布
+func documentTiming(entry map[string]any, resources time.Duration, cached bool) {
 	ready := max(entry["responseEnd"].(int), int(resources.Milliseconds()))
 	interactive := ready + max(200, lognormal(6.13, 0.62))
 	complete := interactive + lognormal(6.96, 0.48)
+	if cached {
+		interactive = ready + max(165, lognormal(5.73, 0.54))
+		complete = interactive + max(340, lognormal(6.4, 0.3))
+	}
 	loadEnd := complete + pick(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1)
 	entry["domInteractive"] = interactive
 	entry["domContentLoadedEventStart"] = interactive

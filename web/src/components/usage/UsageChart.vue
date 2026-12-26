@@ -115,7 +115,10 @@ function niceScale(maxVal: number, axis: ChartAxis): { min: number; max: number;
   const rough = maxVal / 5
   const mag = 10 ** Math.floor(Math.log10(rough))
   const norm = rough / mag
-  const step = (norm <= 1 ? 1 : norm <= 2 ? 2 : norm <= 2.5 ? 2.5 : norm <= 5 ? 5 : 10) * mag
+  // 自动刻度的纵轴都是次数或 Token，刻度取整数
+  const step = Math.ceil(
+    (norm <= 1 ? 1 : norm <= 2 ? 2 : norm <= 2.5 ? 2.5 : norm <= 5 ? 5 : 10) * mag,
+  )
   const max = Math.ceil(maxVal / step) * step
   const ticks: number[] = []
   for (let v = 0; v <= max + step * 1e-6; v += step) {
@@ -219,57 +222,34 @@ const visibleXLabels = computed(() => {
   return result
 })
 
-interface BarRect {
-  key: string
-  seriesName: string
-  x: number
-  y: number
-  width: number
-  height: number
-  color: string
-}
-
+// BarGroup 是一个系列的全部柱，合成一条路径
 interface BarGroup {
   name: string
   color: string
-  rects: BarRect[]
+  path: string
 }
 
 const barGroups = computed<BarGroup[]>(() => {
   const { n, bandWidth } = layout.value
   if (n === 0 || bandWidth <= 0) return []
   const barSeries = visibleSeries.value.filter((s) => s.type === 'bar')
-  if (barSeries.length === 0) return []
-  const maxWidth = barSeries[0]?.barMaxWidth ?? 22
-  const barWidth = Math.min(maxWidth, Math.max(2, bandWidth * 0.6))
+  const width = Math.min(barSeries[0]?.barMaxWidth ?? 22, Math.max(2, bandWidth * 0.6))
   const stacks = new Map<string, number[]>()
   const groups: BarGroup[] = []
   for (const s of barSeries) {
     const stackKey = s.stack ?? s.name
-    let base = stacks.get(stackKey)
-    if (!base) {
-      base = Array.from<number>({ length: n }).fill(0)
-      stacks.set(stackKey, base)
-    }
-    const rects: BarRect[] = []
+    const base = stacks.get(stackKey) ?? Array.from<number>({ length: n }).fill(0)
+    stacks.set(stackKey, base)
+    let path = ''
     for (let i = 0; i < n; i++) {
       const val = s.data[i]
       if (val === null || val === undefined || val <= 0) continue
-      const y0 = yFor(s, base[i]!)
-      const y1 = yFor(s, base[i]! + val)
+      const bottom = yFor(s, base[i]!)
       base[i] = base[i]! + val
-      const rectHeight = Math.max(0.5, y0 - y1)
-      rects.push({
-        key: `${s.name}-${i}`,
-        seriesName: s.name,
-        x: xCenter(i) - barWidth / 2,
-        y: y1,
-        width: barWidth,
-        height: rectHeight,
-        color: s.color,
-      })
+      const top = yFor(s, base[i]!)
+      path += `M${xCenter(i) - width / 2} ${top}h${width}v${Math.max(0.5, bottom - top)}h${-width}z`
     }
-    if (rects.length > 0) groups.push({ name: s.name, color: s.color, rects })
+    if (path !== '') groups.push({ name: s.name, color: s.color, path })
   }
   return groups
 })
@@ -484,22 +464,14 @@ function onPointerLeave(): void {
         stroke-dasharray="3 3"
       />
 
-      <g
+      <path
         v-for="group in barGroups"
         :key="group.name"
+        :d="group.path"
         :fill="group.color"
         :opacity="seriesOpacity(group.name)"
         class="transition-opacity duration-150"
-      >
-        <rect
-          v-for="bar in group.rects"
-          :key="bar.key"
-          :x="bar.x"
-          :y="bar.y"
-          :width="bar.width"
-          :height="bar.height"
-        />
-      </g>
+      />
 
       <g
         v-for="line in lines"

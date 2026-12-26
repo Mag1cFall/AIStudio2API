@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onDeactivated, onUnmounted, reactive, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
+import { serviceURL } from '@/base'
 import { useConsole } from '@/console'
 import { useI18n, type TranslationKey } from '@/i18n'
 import { useMediaQuery } from '../media-query'
@@ -11,7 +12,7 @@ import UiDialog from '@/playground/ui/UiDialog.vue'
 import CodeDialog from '../CodeDialog.vue'
 import RunSettingsFrame from '../RunSettingsFrame.vue'
 import ModelCard from '../ModelCard.vue'
-import AddImageButton from './AddImageButton.vue'
+import AddMediaButton from './AddMediaButton.vue'
 import AudioFooter from './AudioFooter.vue'
 import CopyPromptButton from './CopyPromptButton.vue'
 import MediaLayout from './MediaLayout.vue'
@@ -35,11 +36,11 @@ const route = useRoute()
 const { t, logText } = useI18n()
 const store = useConsole()
 const music = useMusic()
-const { state, currentModel } = music
+const { state, currentModel, accepts, source } = music
 const codeOpen = ref(false)
 const confirmNew = ref(false)
 const dragging = ref(false)
-const maxImages = 10
+const maxAttachments = 10
 // failedImageURLs 记录浏览器无法解码的图片 data URL，缩略图改显文件图标与文件名
 const failedImageURLs = reactive(new Set<string>())
 
@@ -161,7 +162,7 @@ function openEditor(prompt = '', audio?: string): void {
 // requestNewSession 与官网一致：已有提示词、图片或音频时先确认再清空
 function requestNewSession(): void {
   if (!state.editing || realtime.value) return
-  if (state.prompt !== '' || state.images.length > 0 || state.audio !== undefined)
+  if (state.prompt !== '' || state.attachments.length > 0 || state.audio !== undefined)
     confirmNew.value = true
   else music.newSession()
 }
@@ -171,15 +172,16 @@ function confirmNewSession(): void {
   music.newSession()
 }
 
-async function addImages(files: File[]): Promise<void> {
-  for (const file of files.slice(0, maxImages - state.images.length))
-    state.images.push({ ...(await readImage(file)), name: file.name })
+// addFiles 加入当前模型接受的图片与音频
+async function addFiles(files: File[]): Promise<void> {
+  const accepted = files.filter((file) => music.acceptsFile(fileMIME(file)))
+  for (const file of accepted.slice(0, maxAttachments - state.attachments.length))
+    state.attachments.push({ ...(await readImage(file)), name: file.name })
 }
 
 function onDrop(event: DragEvent): void {
   dragging.value = false
-  const files = [...event.dataTransfer!.files].filter((file) => fileMIME(file).startsWith('image/'))
-  void addImages(files)
+  void addFiles([...event.dataTransfer!.files])
 }
 
 function appendText(text: string): void {
@@ -201,16 +203,16 @@ function onKeydown(event: KeyboardEvent): void {
 function code(language: MusicCodeLanguage): string {
   if (realtime.value)
     return realtimeMusicCode(language, {
-      baseURL: window.location.origin,
+      baseURL: serviceURL,
       model: state.model,
       prompts: realtimeMusic.activePrompts(),
       config: realtimeMusic.configFrame(),
     })
   return musicCode(language, {
-    baseURL: window.location.origin,
+    baseURL: serviceURL,
     model: state.model,
     prompt: state.prompt,
-    images: state.images,
+    attachments: state.attachments,
   })
 }
 
@@ -317,21 +319,40 @@ onUnmounted(() => {
         <textarea
           v-model="state.prompt"
           class="textarea"
-          :placeholder="t('pg.describeMusic')"
+          :placeholder="t(source ? 'pg.describeSongEdit' : 'pg.describeMusic')"
           :aria-label="t('pg.promptInput')"
           @keydown="onKeydown"
         ></textarea>
         <div class="prompt-media-container">
           <div class="prompt-media-list">
-            <div v-for="(image, index) in state.images" :key="index" class="media-item">
+            <div v-if="source" class="media-item">
+              <div v-tooltip.below="t('pg.songEditTip')" class="media-fallback">
+                <UiIcon name="modeMusic" :size="24" class="thumbnail-icon" />
+                <span class="media-fallback-name">{{ state.title || t('pg.untitledMusic') }}</span>
+              </div>
+              <button
+                type="button"
+                ms-button
+                class="ms-button-borderless ms-button-icon ms-button-small remove-media"
+                :aria-label="t('pg.newSong')"
+                @click="music.detachSource()"
+              >
+                <UiIcon name="close" :size="14" />
+              </button>
+            </div>
+            <div v-for="(image, index) in state.attachments" :key="index" class="media-item">
               <img
-                v-if="!imagePreviewFailed(dataURL(image))"
+                v-if="image.mimeType.startsWith('image/') && !imagePreviewFailed(dataURL(image))"
                 :src="dataURL(image)"
                 :alt="image.name"
                 @error="markImagePreviewFailed(dataURL(image))"
               />
               <div v-else v-tooltip.below="image.name" class="media-fallback">
-                <UiIcon name="document" :size="24" class="thumbnail-icon" />
+                <UiIcon
+                  :name="image.mimeType.startsWith('audio/') ? 'modeMusic' : 'document'"
+                  :size="24"
+                  class="thumbnail-icon"
+                />
                 <span class="media-fallback-name">{{ image.name }}</span>
               </div>
               <button
@@ -339,19 +360,21 @@ onUnmounted(() => {
                 ms-button
                 class="ms-button-borderless ms-button-icon ms-button-small remove-media"
                 :aria-label="t('pg.removeMedia')"
-                @click="state.images.splice(index, 1)"
+                @click="state.attachments.splice(index, 1)"
               >
                 <UiIcon name="close" :size="14" />
               </button>
             </div>
           </div>
           <div class="prompt-input-buttons-container">
-            <AddImageButton
+            <AddMediaButton
+              v-if="accepts.image || accepts.audio"
               icon="addCircle"
               multiple
-              :label="t('pg.addImages')"
-              :disabled="state.images.length >= maxImages"
-              @images="addImages"
+              v-bind="accepts"
+              :label="t(accepts.audio ? 'pg.uploadFiles' : 'pg.addImages')"
+              :disabled="state.attachments.length >= maxAttachments"
+              @files="addFiles"
             />
             <SttButton @text="appendText" />
           </div>
@@ -498,7 +521,7 @@ onUnmounted(() => {
   flex-grow: 1;
   flex-direction: column;
   align-items: center;
-  justify-content: center;
+  justify-content: safe center;
   width: 100%;
   min-height: 0;
   padding-inline: 20px;

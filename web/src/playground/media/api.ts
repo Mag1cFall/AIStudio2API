@@ -1,3 +1,4 @@
+import { serviceFetch } from '@/base'
 import { useI18n } from '@/i18n'
 import { fileMIME } from '@/playground/file-types'
 import { base64Bytes, bytesToBase64, pcmToWav } from '../bytes'
@@ -26,7 +27,7 @@ function headers(): Headers {
 
 // post 以 JSON 调用本服务公开接口，非 2xx 或保活 200 返回错误体时抛出上游说明
 async function post<T>(path: string, body: unknown, signal: AbortSignal): Promise<T> {
-  const response = await fetch(path, {
+  const response = await serviceFetch(path, {
     method: 'POST',
     headers: headers(),
     body: JSON.stringify(body),

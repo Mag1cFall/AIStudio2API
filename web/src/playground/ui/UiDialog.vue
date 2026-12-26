@@ -15,6 +15,7 @@ import UiIcon from './UiIcon.vue'
 const open = defineModel<boolean>('open', { required: true })
 // headerless 的对话框不显示标题栏，标题只供读屏
 // scrim 的对话框以 30% 不透明的页面底色盖住整个页面
+// media 的对话框供看图片与视频，窗口窄时几乎占满屏幕宽度，内容左右贴边；--dialog-max-width 是对话框的最大宽度，内容可引用
 withDefaults(
   defineProps<{
     title: string
@@ -22,8 +23,9 @@ withDefaults(
     closable?: boolean
     headerless?: boolean
     scrim?: boolean
+    media?: boolean
   }>(),
-  { width: '560px', closable: true, headerless: false, scrim: false },
+  { width: '560px', closable: true, headerless: false, scrim: false, media: false },
 )
 const { t } = useI18n()
 // shown 在首次打开后保持为真，对话框首次打开前不挂载浮层与内容
@@ -35,7 +37,12 @@ watch(open, (value) => (shown.value ||= value))
   <DialogRoot v-model:open="open">
     <DialogPortal v-if="shown">
       <DialogOverlay class="ms-dialog-overlay" :class="{ 'ms-dialog-scrim': scrim }" />
-      <DialogContent class="ms-dialog" :style="{ width }" :aria-describedby="undefined">
+      <DialogContent
+        class="ms-dialog"
+        :class="{ 'ms-dialog-media': media }"
+        :style="{ width }"
+        :aria-describedby="undefined"
+      >
         <VisuallyHidden v-if="headerless" as-child>
           <DialogTitle>{{ title }}</DialogTitle>
         </VisuallyHidden>
@@ -75,13 +82,15 @@ watch(open, (value) => (shown.value ||= value))
 }
 
 .ms-dialog {
+  --dialog-max-width: 80vw;
+
   position: fixed;
   z-index: 901;
   top: 50%;
   left: 50%;
   display: flex;
   flex-direction: column;
-  max-width: 80vw;
+  max-width: var(--dialog-max-width);
   max-height: calc(100dvh - 48px);
   border: 1px solid var(--color-v3-outline-var);
   border-radius: 12px;
@@ -94,8 +103,21 @@ watch(open, (value) => (shown.value ||= value))
 
 @media screen and (max-width: 600px) {
   .ms-dialog {
-    max-width: calc(100vw - 32px);
+    --dialog-max-width: calc(100vw - 32px);
   }
+
+  .ms-dialog-media .ms-dialog-content {
+    padding-inline: 0;
+  }
+}
+
+.ms-dialog-media {
+  --dialog-max-width: max(80vw, min(100vw - 32px, 1000px));
+}
+
+/* 媒体对话框打开时，左右滑动与放大后拖到头不触发浏览器的前进与后退 */
+:global(:root:has(.ms-dialog-media)) {
+  overscroll-behavior-x: none;
 }
 
 .ms-dialog-header {

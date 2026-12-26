@@ -230,7 +230,7 @@ func (runtime *goWAARuntime) loadPageScripts(ctx context.Context) {
 			runtime.vitals.setCookieBar(false)
 		}
 		close(ready)
-		if err == nil && ctx.Err() == nil {
+		if err == nil && closedBefore(ctx, runtime.settled) {
 			runtime.analytics.load(ctx)
 		}
 	})
@@ -331,7 +331,7 @@ func (runtime *goWAARuntime) loadProfile(ctx context.Context) (string, error) {
 }
 
 // loadRenderedResources 在页面各部分渲染时在后台请求对应图片与字体
-// 框架请求产品标志、Inter 与 Google Symbols；主体请求 Inter Tight 与 Google 标志；入门卡片错峰请求示例预览图
+// 框架请求产品标志、Inter 与 Google Symbols；主体请求 Inter Tight 与 Google 标志；入门卡片错峰请求示例预览图；代码编辑框请求 Google Sans Mono
 func (runtime *goWAARuntime) loadRenderedResources(ctx context.Context, document pageDocument, part pageRenderPart, images []string) {
 	var fonts [][2]string
 	switch part {
@@ -341,6 +341,8 @@ func (runtime *goWAARuntime) loadRenderedResources(ctx context.Context, document
 	case pageRenderMain:
 		images = append(images, googleLogoImage)
 		fonts = append(fonts, [2]string{runtime.fontURL(document, "Inter Tight"), "https://" + googleFontsHost + "/"})
+	case pageRenderCode:
+		fonts = append(fonts, [2]string{document.monoFont, aiStudioOrigin + "/"})
 	}
 	priority := "u=4, i"
 	if part == pageRenderCards {
@@ -401,8 +403,8 @@ func (runtime *goWAARuntime) fontURL(document pageDocument, family string) strin
 	return ""
 }
 
-// lockupImageURL 按官网页面主题偏好与账户 prefers-color-scheme 返回左上角产品标志地址
-func (runtime *goWAARuntime) lockupImageURL() string {
+// pageTheme 返回官网页面的主题偏好（1 为浅色、2 为深色、3 为跟随系统）与页面是否显示深色，跟随系统时取账户的 prefers-color-scheme
+func (runtime *goWAARuntime) pageTheme() (int, bool) {
 	theme := ""
 	if runtime.storage != nil {
 		var pref struct {
@@ -413,16 +415,21 @@ func (runtime *goWAARuntime) lockupImageURL() string {
 		}
 	}
 	switch theme {
-	case "dark":
-		return lockupDarkImage
 	case "light":
-		return lockupImage
+		return 1, false
+	case "dark":
+		return 2, true
 	default:
-		if strings.EqualFold(strings.TrimSpace(runtime.profile.ColorScheme), "dark") {
-			return lockupDarkImage
-		}
-		return lockupImage
+		return 3, strings.EqualFold(strings.TrimSpace(runtime.profile.ColorScheme), "dark")
 	}
+}
+
+// lockupImageURL 按页面主题返回左上角产品标志地址
+func (runtime *goWAARuntime) lockupImageURL() string {
+	if _, dark := runtime.pageTheme(); dark {
+		return lockupDarkImage
+	}
+	return lockupImage
 }
 
 // pageStorage 是 SpiderMonkey 页面写入并落盘的 localStorage 项
@@ -1019,10 +1026,10 @@ func (runtime *goWAARuntime) driveDenied(ctx context.Context) bool {
 	return closedBefore(ctx, runtime.tokenReady) && runtime.accessToken == ""
 }
 
-// acknowledgedMedia 判断 GetUserPreferences 响应中是否已确认首次上传素材提示（0-based 下标 1 非空）
-func acknowledgedMedia(preferences []byte) bool {
+// acknowledged 判断 GetUserPreferences 响应中是否已确认 disclaimer 的首次使用提示（对应下标非空）
+func acknowledged(preferences []byte, disclaimer bidiDisclaimer) bool {
 	var fields []json.RawMessage
-	return json.Unmarshal(preferences, &fields) == nil && len(fields) > mediaDisclaimer.index && !isJSONNull(fields[mediaDisclaimer.index])
+	return json.Unmarshal(preferences, &fields) == nil && len(fields) > disclaimer.index && !isJSONNull(fields[disclaimer.index])
 }
 
 // beforeUpload 在上传附件前记录官网插入文件的界面操作，返回页面载入时取得的 access token
@@ -1039,7 +1046,13 @@ func (runtime *goWAARuntime) beforeUpload(ctx context.Context, rerun bool) strin
 	if !closedBefore(ctx, runtime.preferencesReady) {
 		return ""
 	}
-	dialog := !runtime.mediaAcknowledged.Load() && !acknowledgedMedia(runtime.preferences)
+	runtime.recordInsert(ctx)
+	return runtime.pageToken()
+}
+
+// recordInsert 把插入文件的界面操作排入此前空闲区间，放不下时跳过并将步数计入 skippedInserts；调用前 GetUserPreferences 已返回
+func (runtime *goWAARuntime) recordInsert(ctx context.Context) {
+	dialog := !runtime.mediaAcknowledged.Load() && !acknowledged(runtime.preferences, mediaDisclaimer)
 	menu, picker := insertPause(), insertPause()
 	var reading time.Duration
 	steps := 2
@@ -1050,16 +1063,15 @@ func (runtime *goWAARuntime) beforeUpload(ctx context.Context, rerun bool) strin
 	opened := finished.Add(-menu - picker - reading)
 	if opened.Before(runtime.elements.lastRecorded()) {
 		runtime.skippedInserts.Add(int64(steps))
-	} else {
-		runtime.elements.insertClicked(opened)
-		runtime.elements.insertClicked(opened.Add(menu))
-		if dialog {
-			runtime.mediaAcknowledged.Store(true)
-			runtime.elements.disclaimer(opened.Add(menu+picker), finished)
-			runtime.acknowledgeMedia(ctx, finished)
-		}
+		return
 	}
-	return runtime.pageToken()
+	runtime.elements.insertClicked(opened)
+	runtime.elements.insertClicked(opened.Add(menu))
+	if dialog {
+		runtime.mediaAcknowledged.Store(true)
+		runtime.elements.disclaimer(opened.Add(menu+picker), finished)
+		runtime.acknowledge(ctx, mediaDisclaimer, finished)
+	}
 }
 
 // pageToken 返回页面载入时取得、仍在 pageTokenLifetime 内的 access token，没有时为空
@@ -1070,8 +1082,24 @@ func (runtime *goWAARuntime) pageToken() string {
 	return runtime.accessToken
 }
 
-// acknowledgeMedia 在后台以 Priority u=0 发出确认时刻为 confirmed 的 UpdateUserPreferences
-func (runtime *goWAARuntime) acknowledgeMedia(ctx context.Context, confirmed time.Time) {
+// acknowledgeRobotics 在页面首次运行 Robotics 模型且账户没有确认过该模型的首次使用提示时发出确认，不等待响应；GetUserPreferences 尚未返回时留到下一次运行
+func (runtime *goWAARuntime) acknowledgeRobotics(ctx context.Context, model string) {
+	if !strings.HasPrefix(model, "models/gemini-robotics") || runtime.roboticsAcknowledged.Load() {
+		return
+	}
+	select {
+	case <-runtime.preferencesReady:
+	default:
+		return
+	}
+	disclaimer := bidiDisclaimers[BidiModeRobotics]
+	if runtime.roboticsAcknowledged.Store(true); !acknowledged(runtime.preferences, disclaimer) {
+		runtime.acknowledge(ctx, disclaimer, time.Now())
+	}
+}
+
+// acknowledge 在后台以 Priority u=0 发出 disclaimer 的确认时刻为 confirmed 的 UpdateUserPreferences
+func (runtime *goWAARuntime) acknowledge(ctx context.Context, disclaimer bidiDisclaimer, confirmed time.Time) {
 	headers, err := runtime.rpcHeaders(runtime.headers.Get("x-goog-api-key"))
 	if err != nil {
 		return
@@ -1081,7 +1109,7 @@ func (runtime *goWAARuntime) acknowledgeMedia(ctx context.Context, confirmed tim
 		headers.Set("X-Goog-Ext-519733851-Bin", extension)
 	}
 	headers.Set("Priority", "u=0")
-	body, _ := json.Marshal(disclaimerBody(mediaDisclaimer, confirmed))
+	body, _ := json.Marshal(disclaimerBody(disclaimer, confirmed))
 	runtime.startBackground(ctx, func(bg context.Context) {
 		runtime.drain(runtime.do(bg, http.MethodPost, makerSuiteRPCURL+"UpdateUserPreferences", body, headers))
 	})
@@ -1168,6 +1196,11 @@ func (runtime *goWAARuntime) inlined(ctx context.Context, rerun bool, files []in
 
 // inlinedWith 与 inlined 相同；提供 countParts 且附件达分段阈值（4096 字节）时按分段零拷贝发送
 func (runtime *goWAARuntime) inlinedWith(ctx context.Context, rerun bool, files []inlineFile, count func(context.Context, []byte) ([]byte, error), countParts func(context.Context, [][]byte) ([]byte, error)) {
+	runtime.inlinedAfter(ctx, rerun, files, count, countParts, nil)
+}
+
+// inlinedAfter 与 inlinedWith 相同，附件当场登记为统计中，gate 放行后才发出 CountTokens；gate 取消或页面已关闭时按 0 结清
+func (runtime *goWAARuntime) inlinedAfter(ctx context.Context, rerun bool, files []inlineFile, count func(context.Context, []byte) ([]byte, error), countParts func(context.Context, [][]byte) ([]byte, error), gate *AsyncUploadGate) {
 	if rerun && !runtime.pointer.Clicked().IsZero() {
 		return
 	}
@@ -1176,6 +1209,10 @@ func (runtime *goWAARuntime) inlinedWith(ctx context.Context, rerun bool, files 
 		file := file
 		counted := runtime.elements.chipCounting()
 		started := runtime.startBackground(ctx, func(bg context.Context) {
+			if !gate.wait() {
+				counted(0)
+				return
+			}
 			tokens := 0
 			var response []byte
 			var err error
@@ -1217,11 +1254,7 @@ func (runtime *goWAARuntime) countChip(ctx context.Context, body []byte, count f
 	}
 }
 
-// readAttached 在发出 GenerateContent 后 [700, 900) ms 经上传时登记的 pageDrive 读取末个 user 轮的非图片 Drive 附件
-func (runtime *goWAARuntime) readAttached(ctx context.Context, body []byte) {
-	runtime.readAttachedMeta(ctx, body, nil)
-}
-
+// readAttachedMeta 在发出 GenerateContent 后 [700, 900) ms 经上传时登记的 pageDrive 读取末个 user 轮的非图片 Drive 附件
 func (runtime *goWAARuntime) readAttachedMeta(ctx context.Context, body []byte, meta *GenerateBodyMeta) {
 	var ids []string
 	if meta != nil {

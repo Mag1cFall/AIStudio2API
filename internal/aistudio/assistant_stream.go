@@ -523,12 +523,9 @@ func (d *AssistantStreamDecoder) decodePart(step int64, index int, raw json.RawM
 	if err != nil {
 		return nil, withMethod(err, method)
 	}
-	thought := false
-	if thoughtRaw := rawAt(part, 12); !isJSONNull(thoughtRaw) {
-		thought, err = rawBool(thoughtRaw, path+"[12]", evidence)
-		if err != nil {
-			return nil, withMethod(err, method)
-		}
+	thought, err := optionalField(part, 12, path, evidence, rawBool)
+	if err != nil {
+		return nil, withMethod(err, method)
 	}
 	emitted := d.emitted[step]
 	for len(emitted) <= index {

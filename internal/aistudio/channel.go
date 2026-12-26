@@ -167,12 +167,12 @@ func (p *AccountPool) routeForLocked(accountID string, route InteractionRouting)
 	return route
 }
 
-// interactionModelRouteLocked 判断账户按自己的目录与发送方式设置经 Interaction 的模型目标发送 modelID（图片保持内联），调用方持有 p.mu
-func (p *AccountPool) interactionModelRouteLocked(account *Account, modelID string) bool {
+// interactionRouteLocked 判断账户按自己的目录与发送方式设置经 Interaction 接口发送 modelID（图片保持内联），调用方持有 p.mu
+func (p *AccountPool) interactionRouteLocked(account *Account, modelID string) bool {
 	modelID = strings.TrimPrefix(strings.TrimSpace(modelID), "models/")
 	for _, model := range account.Models {
 		if modelMatchesID(model, modelID) {
-			return p.routeForLocked(account.ID, interactionRouting(model, GenerationDefaults{}, ChannelPlayground)).IsModel()
+			return p.routeForLocked(account.ID, interactionRouting(model, GenerationDefaults{}, ChannelPlayground)).IsInteraction()
 		}
 	}
 	return false
@@ -448,6 +448,7 @@ func effectiveOption(outer, opt AccountSelection) AccountSelection {
 	if outer.RequireDrive {
 		opt.RequireDrive = true
 	}
+	opt.CopyResourceID = outer.CopyResourceID
 	if outer.PlaygroundOnly {
 		opt.PlaygroundOnly = true
 		opt.PreferredChannel = ""
@@ -473,8 +474,7 @@ func (p *AccountPool) accountOptionPickLocked(account *Account, selection Accoun
 			continue
 		}
 		if isGroup && !opt.anyState && opt.AccountID == "" && opt.ResourceID == "" &&
-			(opt.RequireDrive || opt.RequireInteractionDrive && p.interactionModelRouteLocked(account, opt.ModelID)) &&
-			p.driveRankLocked(account, now) == driveRankUnavailable {
+			p.needsDriveLocked(account, opt) && p.driveRankLocked(account, now) == driveRankUnavailable {
 			driveSkipped = true
 			continue
 		}
@@ -622,9 +622,9 @@ func (p *AccountPool) buildSupportsModelLocked(account *Account, modelID string,
 	return !buildRequiresSpecialTool(modelID)
 }
 
-// buildExcludedPlaygroundModel 判断 Playground 目录模型是否使用 Build 未接入的专用路由
+// buildExcludedPlaygroundModel 判断 Playground 目录模型是否经 Build 未接入的 Interaction 接口发送或输出转写
 func buildExcludedPlaygroundModel(model Model) bool {
-	return model.Capabilities["interactions_api"] || model.Capabilities["transcription_output"]
+	return interactionRouting(model, GenerationDefaults{}, ChannelPlayground).IsInteraction() || model.Capabilities["transcription_output"]
 }
 
 // buildRequiresSpecialTool 判断 Build 独有模型是否只能配合 Computer Use 等专用工具调用
@@ -762,8 +762,8 @@ func (p *AccountPool) OutputContinuationRounds(modelID string, maxOutputTokens *
 					step = continuationStep
 				}
 				total := max(model.InputTokenLimit, model.OutputTokenLimit)
-				if maxOutputTokens != nil {
-					total = min(*maxOutputTokens, total)
+				if requested := positiveSetting(maxOutputTokens); requested != nil {
+					total = min(*requested, total)
 				}
 				return max(1, int((total+step-1)/step))
 			}

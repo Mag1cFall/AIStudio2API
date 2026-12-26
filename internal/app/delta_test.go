@@ -12,8 +12,10 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
+	"github.com/Mag1cFall/AIStudio2API/internal/bindelta"
 	"github.com/klauspost/compress/zstd"
 )
 
@@ -41,7 +43,7 @@ func makeTestDeltaPatch(t *testing.T, oldData, newData []byte) []byte {
 	extraZ := enc.EncodeAll(extra, nil)
 
 	var out bytes.Buffer
-	out.WriteString(binaryDeltaMagic)
+	out.WriteString(bindelta.Magic)
 	var hdr [32]byte
 	binary.LittleEndian.PutUint64(hdr[0:8], uint64(len(newData)))
 	binary.LittleEndian.PutUint64(hdr[8:16], uint64(len(ctrlZ)))
@@ -94,23 +96,17 @@ func (u *selfUpdater) resolveUpdatePayload(
 	return buf.Bytes(), nil
 }
 
-func TestResolveUpdatePayloadDeltaFullAndFallback(t *testing.T) {
+func TestResolveUpdatePayloadDeltaAndFallback(t *testing.T) {
 	oldBin := bytes.Repeat([]byte("OLD-BINARY-DATA-0123456789abcdef"), 128)
 	newBin := append(bytes.Repeat([]byte("NEW-BINARY-DATA-0123456789abcdef"), 128), []byte("EXTRA-TAIL")...)
 	patch := makeTestDeltaPatch(t, oldBin, newBin)
 
-	enc, err := zstd.NewWriter(nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	fullZst := enc.EncodeAll(newBin, nil)
-	enc.Close()
 	fallbackZip := makeTestZipArchive(t, "aistudio2api-v0.4.0-windows-amd64/aistudio2api.exe", newBin)
 
-	// 验证 applyBinaryDelta 逐字节精确重建
-	rebuilt, err := applyBinaryDelta(oldBin, patch)
+	// 验证 bindelta.Apply 逐字节精确重建
+	rebuilt, err := bindelta.Apply(oldBin, patch)
 	if err != nil || !bytes.Equal(rebuilt, newBin) {
-		t.Fatalf("applyBinaryDelta failed: err=%v equal=%v", err, bytes.Equal(rebuilt, newBin))
+		t.Fatalf("bindelta.Apply failed: err=%v equal=%v", err, bytes.Equal(rebuilt, newBin))
 	}
 
 	dir := t.TempDir()
@@ -119,151 +115,47 @@ func TestResolveUpdatePayloadDeltaFullAndFallback(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	t.Run("delta_hit", func(t *testing.T) {
-		manifest := updateManifest{
-			Tag: "v0.4.0",
-			Targets: map[string]updateTargetAssets{
-				"windows-amd64": {
-					Full: &updateFullAsset{Asset: "full.exe.zst", SHA256: sha256Hex(newBin), Size: int64(len(fullZst))},
-					Deltas: []updateDeltaAsset{{
-						From:       "v0.3.19",
-						FromSHA256: sha256Hex(oldBin),
-						Asset:      "delta.bsz",
-						SHA256:     sha256Hex(patch),
-						Size:       int64(len(patch)),
-					}},
-				},
-			},
-		}
-		var fetched []string
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			fetched = append(fetched, filepath.Base(r.URL.Path))
-			switch filepath.Base(r.URL.Path) {
-			case updateManifestAsset:
-				_ = json.NewEncoder(w).Encode(manifest)
-			case "delta.bsz":
-				_, _ = w.Write(patch)
-			default:
-				http.NotFound(w, r)
-			}
-		}))
-		defer srv.Close()
-
-		u := newSelfUpdater("v0.3.19", baseExe, func() string { return "" }, nil, func() {})
-		u.releaseURL = srv.URL
-		got, err := u.resolveUpdatePayload(context.Background(), &githubRelease{TagName: "v0.4.0"}, "windows-amd64", baseExe, "fallback.zip", "aistudio2api.exe")
+	manifest := func(tag string) []byte {
+		encoded, err := json.Marshal(updateManifest{Tag: tag, Targets: map[string]updateTargetAssets{"windows-amd64": {
+			Full:   updateFullAsset{SHA256: sha256Hex(newBin)},
+			Deltas: []updateDeltaAsset{{From: "v0.3.19", FromSHA256: sha256Hex(oldBin), Asset: "delta.bsz", SHA256: sha256Hex(patch), Size: int64(len(patch))}},
+		}}})
 		if err != nil {
-			t.Fatalf("delta resolve failed: %v", err)
+			t.Fatal(err)
 		}
-		if !bytes.Equal(got, newBin) {
-			t.Fatalf("rebuilt bytes mismatch")
-		}
-		if len(fetched) != 2 || fetched[1] != "delta.bsz" {
-			t.Fatalf("expected only manifest + delta.bsz, got %v", fetched)
-		}
-	})
-
-	t.Run("corrupt_delta_falls_back_to_zst", func(t *testing.T) {
-		manifest := updateManifest{
-			Tag: "v0.4.0",
-			Targets: map[string]updateTargetAssets{
-				"windows-amd64": {
-					Full: &updateFullAsset{Asset: "full.exe.zst", SHA256: sha256Hex(newBin), Size: int64(len(fullZst))},
-					Deltas: []updateDeltaAsset{{
-						From:       "v0.3.19",
-						FromSHA256: sha256Hex(oldBin),
-						Asset:      "delta.bsz",
-						SHA256:     sha256Hex(patch),
-						Size:       int64(len(patch)),
-					}},
-				},
-			},
-		}
-		var fetched []string
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			fetched = append(fetched, filepath.Base(r.URL.Path))
-			switch filepath.Base(r.URL.Path) {
-			case updateManifestAsset:
-				_ = json.NewEncoder(w).Encode(manifest)
-			case "delta.bsz":
-				_, _ = w.Write([]byte("corrupted-patch"))
-			case "full.exe.zst":
-				_, _ = w.Write(fullZst)
-			default:
+		return encoded
+	}
+	const manifestPath, deltaPath, packagePath = "/updates/" + updateManifestAsset, "/updates/delta.bsz", "/releases/download/v0.4.0/fallback.zip"
+	for name, test := range map[string]struct {
+		files map[string][]byte
+		want  []string
+	}{
+		"delta_hit":                        {map[string][]byte{manifestPath: manifest("v0.4.0"), deltaPath: patch}, []string{manifestPath, deltaPath}},
+		"corrupt_delta_falls_back_to_zip":  {map[string][]byte{manifestPath: manifest("v0.4.0"), deltaPath: []byte("corrupted-patch"), packagePath: fallbackZip}, []string{manifestPath, deltaPath, packagePath}},
+		"other_manifest_falls_back_to_zip": {map[string][]byte{manifestPath: manifest("v0.4.1"), deltaPath: patch, packagePath: fallbackZip}, []string{manifestPath, packagePath}},
+		"missing_manifest_falls_back":      {map[string][]byte{packagePath: fallbackZip}, []string{manifestPath, packagePath}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var fetched []string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				fetched = append(fetched, r.URL.Path)
+				if body, ok := test.files[r.URL.Path]; ok {
+					_, _ = w.Write(body)
+					return
+				}
 				http.NotFound(w, r)
+			}))
+			defer srv.Close()
+
+			u := newSelfUpdater("v0.3.19", baseExe, func() string { return "" }, nil, func() {})
+			u.releaseURL, u.deltaURL = srv.URL, srv.URL+"/updates"
+			got, err := u.resolveUpdatePayload(context.Background(), &githubRelease{TagName: "v0.4.0"}, "windows-amd64", baseExe, "fallback.zip", "aistudio2api.exe")
+			if err != nil || !bytes.Equal(got, newBin) {
+				t.Fatalf("err=%v 内容相同=%v", err, bytes.Equal(got, newBin))
 			}
-		}))
-		defer srv.Close()
-
-		u := newSelfUpdater("v0.3.19", baseExe, func() string { return "" }, nil, func() {})
-		u.releaseURL = srv.URL
-		got, err := u.resolveUpdatePayload(context.Background(), &githubRelease{TagName: "v0.4.0"}, "windows-amd64", baseExe, "fallback.zip", "aistudio2api.exe")
-		if err != nil {
-			t.Fatalf("zst fallback failed: %v", err)
-		}
-		if !bytes.Equal(got, newBin) {
-			t.Fatalf("zst fallback bytes mismatch")
-		}
-		if len(fetched) != 3 || fetched[2] != "full.exe.zst" {
-			t.Fatalf("expected fallback to full.exe.zst, got %v", fetched)
-		}
-	})
-
-	t.Run("corrupt_zst_returns_error", func(t *testing.T) {
-		manifest := updateManifest{
-			Tag: "v0.4.0",
-			Targets: map[string]updateTargetAssets{
-				"windows-amd64": {
-					Full: &updateFullAsset{Asset: "full.exe.zst", SHA256: sha256Hex(newBin), Size: int64(len(fullZst))},
-				},
-			},
-		}
-		var fetched []string
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			fetched = append(fetched, filepath.Base(r.URL.Path))
-			switch filepath.Base(r.URL.Path) {
-			case updateManifestAsset:
-				_ = json.NewEncoder(w).Encode(manifest)
-			case "full.exe.zst":
-				_, _ = w.Write([]byte("corrupted-zst"))
-			case "fallback.zip":
-				_, _ = w.Write(fallbackZip)
-			default:
-				http.NotFound(w, r)
+			if !slices.Equal(fetched, test.want) {
+				t.Fatalf("请求 %v，应为 %v", fetched, test.want)
 			}
-		}))
-		defer srv.Close()
-
-		u := newSelfUpdater("v0.3.19", baseExe, func() string { return "" }, newRequestRegistry(), func() {})
-		u.releaseURL = srv.URL
-		if _, err := u.resolveUpdatePayload(context.Background(), &githubRelease{TagName: "v0.4.0"}, "windows-amd64", baseExe, "fallback.zip", "aistudio2api.exe"); err == nil {
-			t.Fatal("损坏的 .zst 应直接返回错误，不应回落传统发行包")
-		}
-		for _, f := range fetched {
-			if f == "fallback.zip" {
-				t.Fatalf("损坏的 .zst 不应继续下载 fallback.zip: fetched=%v", fetched)
-			}
-		}
-	})
-
-	t.Run("missing_manifest_falls_back_to_zip", func(t *testing.T) {
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if filepath.Base(r.URL.Path) == "fallback.zip" {
-				_, _ = w.Write(fallbackZip)
-				return
-			}
-			http.NotFound(w, r)
-		}))
-		defer srv.Close()
-
-		u := newSelfUpdater("v0.3.19", baseExe, func() string { return "" }, nil, func() {})
-		u.releaseURL = srv.URL
-		got, err := u.resolveUpdatePayload(context.Background(), &githubRelease{TagName: "v0.4.0"}, "windows-amd64", baseExe, "fallback.zip", "aistudio2api.exe")
-		if err != nil {
-			t.Fatalf("zip fallback failed: %v", err)
-		}
-		if !bytes.Equal(got, newBin) {
-			t.Fatalf("zip fallback bytes mismatch")
-		}
-	})
+		})
+	}
 }

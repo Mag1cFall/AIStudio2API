@@ -18,6 +18,13 @@ import {
   DropdownMenuTrigger,
   FocusScope,
 } from 'reka-ui'
+import { serviceURL } from '@/base'
+import {
+  displayState,
+  stateKeys,
+  useTransitionText,
+  type DisplayAccountState,
+} from '@/accountState'
 import { api, ApiError } from '@/api'
 import { useDownloadProgress, waitsForCamoufox } from '@/camoufox'
 import { copyText } from '@/clipboard'
@@ -27,13 +34,13 @@ import { clearSearchOnEscape } from '@/keyboard'
 import { useI18n, type TranslationKey } from '@/i18n'
 import { useImportCandidates } from '@/importCandidates'
 import { usePaged } from '@/paging'
-import { readPreference, writePreference } from '@/preference'
+import { preference } from '@/preference'
 import { maskedProxy } from '@/proxy'
+import { tapTooltip } from '@/tooltip'
 import type {
   Account,
   AccountDraft,
   AccountRefresh,
-  AccountState,
   AccountTask,
   AccountTaskItem,
   PreparationStatus,
@@ -47,6 +54,7 @@ import type { IconName } from '@/icons'
 import AccountEnvironmentFields from './AccountEnvironmentFields.vue'
 import AccountModelsDialog from './AccountModelsDialog.vue'
 import AccountExits from './AccountExits.vue'
+import AccountRow, { reasonClass, type AccountReason } from './AccountRow.vue'
 import AutoDismissRow from './AutoDismissRow.vue'
 import CamoufoxProgressBar from './CamoufoxProgressBar.vue'
 import DetailDialog from './DetailDialog.vue'
@@ -74,6 +82,8 @@ const props = defineProps<{
   error: string
   // chromeImport 表示服务所在平台能从 Chrome 导入账户
   chromeImport: boolean
+  // android 表示服务是安卓版，不能打开浏览器登录
+  android: boolean
   // camoufox 是 Camoufox 的准备状态，浏览器登录等待下载时在任务行显示进度
   camoufox: PreparationStatus | undefined
   models: Model[]
@@ -89,6 +99,7 @@ const emit = defineEmits<{
 
 const { t, locale, errorText, logText } = useI18n()
 const { commitDelete } = useConsole()
+const { transitionStep, transitionElapsed } = useTransitionText()
 const defaultAccountLocale = navigator.language
 const showEditor = ref(false)
 const showBrowserLogin = ref(false)
@@ -167,7 +178,7 @@ const pairingSystem = ref<'windows' | 'unix'>(
 )
 // pairingLoopback 表示本页经本机地址打开，命令中的地址只在这台设备上有效
 const pairingLoopback = loopbackHost(window.location.hostname)
-const pairingAddress = ref(window.location.origin)
+const pairingAddress = ref(serviceURL)
 const pairingCommand = computed(
   () =>
     `${pairingSystem.value === 'windows' ? 'cmd /c start /wait aistudio2api.exe' : './aistudio2api'} setup --remote ${pairingAddress.value.trim()} --token ${pairing.value?.token}${pairingLogin.value ? ' --login' : ''}`,
@@ -307,119 +318,17 @@ const draft = reactive<AccountDraft>({
   timezone: '',
 })
 
-// DisplayAccountState 是账户列表与筛选使用的展示状态，区分需要验证与一般服务受限
-type DisplayAccountState = AccountState | 'verification_required'
-
-function displayState(account: Account): DisplayAccountState {
-  return account.state === 'restricted' && account.verification_required
-    ? 'verification_required'
-    : account.state
-}
-
-const stateKeys: Record<DisplayAccountState, TranslationKey> = {
-  ready: 'state.ready',
-  busy: 'state.busy',
-  cooldown: 'state.cooldown',
-  auth_required: 'state.auth_required',
-  verification_required: 'state.verification_required',
-  restricted: 'state.restricted',
-  unavailable: 'state.unavailable',
-  disabled: 'state.disabled',
-}
-const stateTone: Record<DisplayAccountState, string> = {
-  ready: 'bg-green-400/10 text-green-400',
-  busy: 'bg-blue-400/10 text-blue-400',
-  cooldown: 'bg-yellow-400/10 text-yellow-400',
-  auth_required: 'bg-red-400/10 text-red-400',
-  verification_required: 'bg-amber-400/10 text-amber-400',
-  restricted: 'bg-red-400/10 text-red-400',
-  unavailable: 'bg-red-400/10 text-red-400',
-  disabled: 'bg-gray-500/10 text-gray-500',
-}
-const accountIconClass =
-  'flex size-7 items-center justify-center rounded text-gray-400 transition hover:bg-line disabled:opacity-50'
-const reasonClass =
-  'shrink-0 text-xs text-gray-400 underline underline-offset-2 transition hover:text-gray-200'
-const transitionTitles: Record<NonNullable<Account['transition']>, TranslationKey> = {
-  draining: 'accounts.stageDisabling',
-  syncing: 'accounts.stageSyncing',
-  saving: 'accounts.stageSaving',
-  refreshing: 'accounts.stageRefreshing',
-}
-const stepLabels: Record<NonNullable<Account['transition_step']>, TranslationKey> = {
-  waiting: 'accounts.waiting',
-  catalog: 'accounts.refreshCatalog',
-  verifying: 'accounts.refreshVerifying',
-}
-// transitionSizer 是停用时等待在途请求的文字，宽屏下各行按它留出位置（上限 18rem），操作出现时状态列宽度不变，更长的文字截断
-const transitionSizer = computed(
-  () =>
-    `${t('accounts.stageDisabling')} · ${t('accounts.waitingRequests').replace('{count}', '88')}`,
-)
-// reasonKeys 是状态旁说明按钮的文字，宽屏下各行按最长的一项留出位置，按钮出现时状态列宽度不变
-const reasonKeys: TranslationKey[] = [
-  'accounts.reason',
-  'accounts.refreshFailed',
-  'accounts.syncFailed',
-]
-
 const now = useSecondClock(
   () =>
-    props.accounts.some((account) => account.transition !== undefined) ||
+    pendingAction.value.startsWith('edit:') ||
     props.tasks.some((task) => task.state === 'running') ||
     discoveringCookies.value ||
     scanningBrowsers.value,
 )
 
-// elapsedSizer 是 888 秒的已用时间文字，已用时间按它留出位置
-const elapsedSizer = computed(() => elapsedText(0, 888000, locale.value))
-
 // elapsedSince 返回从 start 到现在的已用时间文字，start 为毫秒时间戳
 function elapsedSince(start: number): string {
   return elapsedText(start, now.value, locale.value)
-}
-
-// transitionStep 格式化后台操作当前步骤
-// 停用收尾无 step 时显示在途请求数或“正在收尾”，有步骤序号时附带 index/total
-function transitionStep(account: Account): string {
-  const step = account.transition_step
-  const requests =
-    account.active_requests > 0
-      ? t('accounts.waitingRequests').replace('{count}', String(account.active_requests))
-      : ''
-  if (step === undefined) {
-    return account.transition === 'draining' ? requests || t('accounts.finishing') : ''
-  }
-  const text = step === 'waiting' && requests ? requests : t(stepLabels[step])
-  return account.transition_index && account.transition_total
-    ? `${text} ${account.transition_index}/${account.transition_total}`
-    : text
-}
-
-function transitionTitle(account: Account): string {
-  return t(transitionTitles[account.transition!])
-}
-
-// transitionLabel 返回宽屏状态按钮上的后台操作文字：读取目录与核对验证两步只写步骤，其余写操作与步骤
-function transitionLabel(account: Account): string {
-  const step = account.transition_step
-  return step === 'catalog' || step === 'verifying'
-    ? transitionStep(account)
-    : transitionOperation(account)
-}
-
-function transitionElapsed(account: Account): string {
-  return account.transition_since === undefined
-    ? ''
-    : elapsedSince(serverTime(account.transition_since))
-}
-
-function transitionOperation(account: Account): string {
-  return [transitionTitle(account), transitionStep(account)].filter(Boolean).join(' · ')
-}
-
-function transitionText(account: Account): string {
-  return [transitionOperation(account), transitionElapsed(account)].filter(Boolean).join(' · ')
 }
 
 const modelsAccountID = ref('')
@@ -492,18 +401,15 @@ const stateRank: Record<DisplayAccountState, number> = {
   ready: 7,
 }
 
-const sort = ref<{ key: SortKey; descending: boolean }>(
-  readPreference(
-    'accounts.sort',
-    { key: 'name' as SortKey, descending: false },
-    (value) =>
-      typeof value === 'object' &&
-      value !== null &&
-      sortKeys.includes((value as { key?: SortKey }).key as SortKey) &&
-      typeof (value as { descending?: unknown }).descending === 'boolean',
-  ),
+const sort = preference<{ key: SortKey; descending: boolean }>(
+  'accounts.sort',
+  { key: 'name', descending: false },
+  (value) =>
+    typeof value === 'object' &&
+    value !== null &&
+    sortKeys.includes((value as { key?: SortKey }).key as SortKey) &&
+    typeof (value as { descending?: unknown }).descending === 'boolean',
 )
-watch(sort, (value) => writePreference('accounts.sort', value), { deep: true })
 
 function accountAddedTime(account: Account): number {
   if (!account.added_at) return 0
@@ -520,19 +426,6 @@ function toggleSort(key: SortKey): void {
 
 function sortDirectionKey(key: SortKey, descending: boolean): TranslationKey {
   return descending ? sortDirections[key].desc : sortDirections[key].asc
-}
-
-function addedDateText(account: Account): string {
-  const timestamp = accountAddedTime(account)
-  if (timestamp === 0) return ''
-  return t('accounts.addedDate').replace(
-    '{date}',
-    new Date(timestamp).toLocaleDateString(locale.value, {
-      year: 'numeric',
-      month: 'numeric',
-      day: 'numeric',
-    }),
-  )
 }
 
 const visibleAccounts = computed(() => {
@@ -604,14 +497,6 @@ function toggleAccountSelected(accountID: string): void {
   else selected.add(accountID)
 }
 
-// toggleRowSelected 点击账户行时勾选或取消该账户，点击行内控件与拖选文字时不切换
-function toggleRowSelected(account: Account, event: MouseEvent): void {
-  const path = event.composedPath()
-  if (path.some((node) => node instanceof Element && node.matches('button, a, input'))) return
-  if (!getSelection()!.isCollapsed) return
-  toggleAccountSelected(account.id)
-}
-
 function toggleAllSelected(): void {
   if (allSelected.value) for (const account of visibleAccounts.value) selected.delete(account.id)
   else for (const account of visibleAccounts.value) selected.add(account.id)
@@ -648,40 +533,8 @@ function bulkDelete(): void {
   selected.clear()
 }
 
-// reason 是悬窗中显示的账户或任务、原因类别与完整原因，syncError 是同时存在的目录同步失败原因
-const reason = ref<{
-  title: string
-  kind: string
-  text: string
-  restricted?: boolean
-  verificationRequired?: boolean
-  syncError?: string | undefined
-} | null>(null)
-
-function accountSummary(account: Account): string {
-  const joined = sort.value.key === 'added' ? addedDateText(account) : ''
-  return [
-    ...(joined ? [joined] : []),
-    account.benefit_tier === 'Unknown' ? t('accounts.tierUnknown') : account.benefit_tier,
-    account.egress ? maskedProxy(account.egress) : t('accounts.direct'),
-    account.locale,
-    account.timezone,
-    ...(account.pairing_renewed_at
-      ? [
-          t('accounts.pairingRenewed').replace(
-            '{time}',
-            new Date(account.pairing_renewed_at).toLocaleString(locale.value, {
-              month: 'numeric',
-              day: 'numeric',
-              hour: '2-digit',
-              minute: '2-digit',
-              hour12: false,
-            }),
-          ),
-        ]
-      : []),
-  ].join(' · ')
-}
+// reason 是悬窗中显示的账户或任务的原因
+const reason = ref<AccountReason | null>(null)
 
 function actionError(error: unknown): void {
   emit('notice', errorText(error), 'error')
@@ -1330,8 +1183,9 @@ const addMethods = computed<
 >(() => [
   {
     label: 'accounts.browserLogin',
-    help: 'accounts.browserLoginHelp',
+    help: props.android ? 'accounts.browserLoginUnavailable' : 'accounts.browserLoginHelp',
     icon: 'login',
+    disabled: props.android,
     action: () => void openBrowserLogin(),
   },
   {
@@ -1394,7 +1248,7 @@ const reasonCopy = computed(() =>
 const savingText = computed(() => {
   const account = props.accounts.find((item) => item.id === editingAccountID.value)
   return account?.transition === 'saving' && pendingAction.value.startsWith('edit:')
-    ? [transitionStep(account), transitionElapsed(account)].filter(Boolean).join(' · ')
+    ? [transitionStep(account), transitionElapsed(account, now.value)].filter(Boolean).join(' · ')
     : ''
 })
 
@@ -2012,322 +1866,40 @@ watch(
         </div>
         <div
           ref="accountList"
-          class="min-h-0 flex-1 overflow-y-auto [scrollbar-gutter:stable] lg:grid lg:grid-cols-[minmax(0,1fr)_auto_auto_auto] lg:content-start"
+          class="min-h-0 flex-1 overflow-y-auto [scrollbar-gutter:stable] @5xl:grid @5xl:grid-cols-[minmax(18rem,1fr)_auto_auto_auto] @5xl:content-start"
         >
-          <div
+          <AccountRow
             v-for="account in pagedAccounts"
             :key="account.id"
-            class="flex cursor-pointer flex-wrap items-center gap-x-4 gap-y-2 border-b border-line/60 px-4 py-2.5 transition-colors lg:col-span-4 lg:grid lg:grid-cols-subgrid"
-            :class="selected.has(account.id) ? 'bg-blue-500/[0.06]' : 'hover:bg-raised/50'"
-            @click="toggleRowSelected(account, $event)"
-          >
-            <div class="flex min-w-0 flex-1 basis-72 items-center gap-3">
-              <input
-                class="h-4 w-4 shrink-0 accent-blue-600"
-                type="checkbox"
-                :checked="selected.has(account.id)"
-                :aria-label="t('accounts.selectRow').replace('{name}', account.label)"
-                @change="toggleAccountSelected(account.id)"
-              />
-              <div class="min-w-0 flex-1">
-                <div class="flex min-w-0 items-center gap-2">
-                  <span
-                    v-tooltip.overflow="account.label"
-                    class="min-w-0 truncate text-sm font-medium text-white"
-                    >{{ account.label }}</span
-                  >
-                  <span
-                    v-if="account.note"
-                    v-tooltip.overflow="account.note"
-                    class="max-w-[min(45%,13rem)] shrink-0 truncate rounded border border-line bg-raised px-1.5 text-xs text-gray-300"
-                    >{{ account.note }}</span
-                  >
-                </div>
-                <div
-                  class="flex min-w-0 items-center gap-1.5"
-                  :class="{ 'max-lg:hidden': account.transition }"
-                >
-                  <span
-                    v-tooltip.overflow="accountSummary(account)"
-                    class="min-w-0 truncate text-xs text-gray-500"
-                    >{{ accountSummary(account) }}</span
-                  >
-                  <span
-                    v-if="account.device_bound_session && account.state !== 'auth_required'"
-                    v-tooltip="t('accounts.deviceBoundHint')"
-                    class="shrink-0 rounded border border-amber-500/35 bg-amber-500/10 px-1.5 text-xs text-amber-300"
-                    >{{ t('accounts.deviceBoundShort') }}</span
-                  >
-                </div>
-                <span
-                  v-if="account.transition"
-                  class="block truncate text-xs text-gray-400 lg:hidden"
-                  >{{ transitionOperation(account) }}</span
-                >
-                <template
-                  v-if="
-                    downloadingRelogins.has(account.id) || downloadingVerifications.has(account.id)
-                  "
-                >
-                  <span class="mt-1 flex flex-wrap gap-x-2 text-xs text-gray-400"
-                    >{{ t('accounts.downloadingBrowser') }}
-                    <span v-if="camoufoxSize" class="font-mono text-gray-500 tabular-nums"
-                      >{{ camoufoxSize
-                      }}<template v-if="camoufoxPercent !== null">
-                        · {{ camoufoxPercent }}%</template
-                      ></span
-                    ></span
-                  >
-                  <CamoufoxProgressBar
-                    class="mt-1.5"
-                    :label="t('accounts.downloadingBrowser')"
-                    :percent="camoufoxPercent"
-                    :size-text="camoufoxSize"
-                  />
-                </template>
-              </div>
-            </div>
-            <button
-              v-if="account.models.length > 0"
-              type="button"
-              class="shrink-0 rounded text-left text-xs text-gray-500 underline decoration-gray-600 decoration-dotted underline-offset-4 transition hover:text-gray-200 md:w-20"
-              @click="openModels(account, $event)"
-            >
-              {{ t('accounts.models') }} {{ account.models.length }}
-            </button>
-            <span v-else class="shrink-0 text-xs text-gray-500 md:w-20"
-              >{{ t('accounts.models') }} —</span
-            >
-            <div
-              class="flex shrink-0 flex-wrap items-center gap-x-2 gap-y-1 max-md:min-w-0 max-md:flex-1 max-md:basis-0 md:w-36 lg:w-auto lg:min-w-36 lg:flex-nowrap lg:whitespace-nowrap"
-            >
-              <span class="grid min-w-0 grid-cols-[minmax(0,1fr)] text-xs">
-                <span
-                  v-for="(key, state) in stateKeys"
-                  :key="state"
-                  class="invisible border pr-5 pl-1.5 [grid-area:1/1] max-md:hidden"
-                  aria-hidden="true"
-                  >{{ t(key) }}</span
-                >
-                <span
-                  class="invisible max-w-72 overflow-hidden pr-4 pl-[18px] whitespace-nowrap [grid-area:1/1] max-lg:hidden"
-                  aria-hidden="true"
-                  >{{ transitionSizer }} · {{ elapsedSizer }}</span
-                >
-                <DropdownMenuRoot :modal="false">
-                  <DropdownMenuTrigger
-                    v-tooltip="account.transition ? transitionText(account) : undefined"
-                    class="flex min-w-0 items-center gap-1 justify-self-start rounded [grid-area:1/1] disabled:opacity-50"
-                    :class="
-                      account.transition
-                        ? 'w-0 min-w-full py-px text-gray-400 hover:text-gray-200'
-                        : [
-                            'border border-current pr-1 pl-1.5 hover:brightness-125',
-                            stateTone[displayState(account)],
-                          ]
-                    "
-                    :disabled="
-                      pendingAction !== '' || refreshing.has(account.id) || toggling.has(account.id)
-                    "
-                    :aria-label="
-                      t('accounts.stateMenu').replace(
-                        '{state}',
-                        account.transition
-                          ? transitionText(account)
-                          : t(stateKeys[displayState(account)]),
-                      )
-                    "
-                    :aria-busy="toggling.has(account.id)"
-                  >
-                    <template v-if="account.transition">
-                      <UiIcon name="spinner" :size="13" />
-                      <span class="truncate max-lg:hidden">{{ transitionLabel(account) }}</span>
-                      <span v-if="account.transition_since" class="grid shrink-0 tabular-nums">
-                        <span class="invisible [grid-area:1/1]" aria-hidden="true"
-                          ><span class="max-lg:hidden">· </span>{{ elapsedSizer }}</span
-                        >
-                        <span class="[grid-area:1/1]"
-                          ><span class="max-lg:hidden">· </span
-                          >{{ transitionElapsed(account) }}</span
-                        >
-                      </span>
-                    </template>
-                    <template v-else>{{ t(stateKeys[displayState(account)]) }}</template>
-                    <UiIcon
-                      :name="
-                        toggling.has(account.id) && !account.transition ? 'spinner' : 'chevronDown'
-                      "
-                      :size="12"
-                    />
-                  </DropdownMenuTrigger>
-                  <DropdownMenuPortal>
-                    <DropdownMenuContent
-                      align="start"
-                      :side-offset="4"
-                      class="z-[60] min-w-32 rounded-lg border border-line bg-panel p-1 shadow-xl"
-                    >
-                      <DropdownMenuItem
-                        class="flex cursor-pointer items-center gap-2.5 rounded-md px-3 py-1.5 text-sm text-gray-200 outline-none data-[disabled]:cursor-default data-[disabled]:opacity-40 data-[highlighted]:bg-raised"
-                        :disabled="account.state === 'ready' || account.state === 'busy'"
-                        @select="changeState(account, 'ready')"
-                      >
-                        <UiIcon name="success" :size="15" />
-                        {{ t('state.ready') }}
-                      </DropdownMenuItem>
-                      <DropdownMenuItem
-                        class="flex cursor-pointer items-center gap-2.5 rounded-md px-3 py-1.5 text-sm text-gray-200 outline-none data-[disabled]:cursor-default data-[disabled]:opacity-40 data-[highlighted]:bg-raised"
-                        :disabled="!account.enabled"
-                        @select="changeState(account, 'disabled')"
-                      >
-                        <UiIcon name="disable" :size="15" />
-                        {{ t('state.disabled') }}
-                      </DropdownMenuItem>
-                    </DropdownMenuContent>
-                  </DropdownMenuPortal>
-                </DropdownMenuRoot>
-              </span>
-              <span class="grid text-xs">
-                <span
-                  v-for="key in reasonKeys"
-                  :key="key"
-                  aria-hidden="true"
-                  class="invisible [grid-area:1/1] max-lg:hidden"
-                  >{{ t(key) }}</span
-                >
-                <button
-                  v-if="account.message"
-                  type="button"
-                  class="[grid-area:1/1]"
-                  :class="reasonClass"
-                  @click="
-                    reason = {
-                      title: account.label,
-                      kind: t(stateKeys[displayState(account)]),
-                      text: account.message,
-                      restricted: account.state === 'restricted' && !account.verification_required,
-                      verificationRequired:
-                        account.state === 'restricted' && Boolean(account.verification_required),
-                      syncError: account.catalog_error,
-                    }
-                  "
-                >
-                  {{ t('accounts.reason') }}
-                </button>
-                <button
-                  v-else-if="refreshErrors.has(account.id)"
-                  type="button"
-                  class="[grid-area:1/1]"
-                  :class="reasonClass"
-                  @click="
-                    reason = {
-                      title: account.label,
-                      kind: t('accounts.refreshFailed'),
-                      text: refreshErrors.get(account.id) ?? '',
-                    }
-                  "
-                >
-                  {{ t('accounts.refreshFailed') }}
-                </button>
-                <button
-                  v-else-if="account.catalog_error"
-                  type="button"
-                  class="[grid-area:1/1]"
-                  :class="reasonClass"
-                  @click="
-                    reason = {
-                      title: account.label,
-                      kind: t('accounts.syncFailed'),
-                      text: account.catalog_error,
-                    }
-                  "
-                >
-                  {{ t('accounts.syncFailed') }}
-                </button>
-              </span>
-            </div>
-            <div
-              class="ml-auto flex max-w-full flex-wrap items-center justify-end gap-1 lg:flex-nowrap"
-            >
-              <button
-                v-if="account.state === 'auth_required'"
-                class="rounded bg-blue-600 px-3 py-1 text-xs text-white transition hover:bg-blue-500 disabled:opacity-50"
-                type="button"
-                :disabled="
-                  pendingAction !== '' ||
-                  reloggingAccounts.has(account.id) ||
-                  refreshing.has(account.id) ||
-                  !account.enabled
-                "
-                :aria-busy="
-                  pendingAction === `login:${account.id}` || reloggingAccounts.has(account.id)
-                "
-                @click="loginAccount(account)"
-              >
-                {{ t('common.relogin') }}
-              </button>
-              <button
-                v-else-if="account.state === 'restricted' && account.verification_required"
-                class="rounded bg-blue-600 px-3 py-1 text-xs text-white transition hover:bg-blue-500 disabled:opacity-50"
-                type="button"
-                :disabled="
-                  pendingAction !== '' ||
-                  verifyingAccounts.has(account.id) ||
-                  refreshing.has(account.id) ||
-                  !account.enabled
-                "
-                :aria-busy="
-                  pendingAction === `verify:${account.id}` || verifyingAccounts.has(account.id)
-                "
-                @click="verifyAccount(account)"
-              >
-                {{ t('accounts.verify') }}
-              </button>
-              <button
-                v-tooltip="t(queued.has(account.id) ? 'accounts.queued' : 'accounts.refresh')"
-                type="button"
-                :class="[accountIconClass, 'hover:text-gray-200']"
-                :disabled="
-                  refreshing.has(account.id) ||
-                  queued.has(account.id) ||
-                  pendingAction === `login:${account.id}` ||
-                  pendingAction === `verify:${account.id}` ||
-                  reloggingAccounts.has(account.id) ||
-                  verifyingAccounts.has(account.id) ||
-                  !account.enabled ||
-                  account.transition !== undefined
-                "
-                :aria-label="t(queued.has(account.id) ? 'accounts.queued' : 'accounts.refresh')"
-                :aria-busy="refreshing.has(account.id)"
-                @click="refreshAccount(account)"
-              >
-                <UiIcon :name="refreshing.has(account.id) ? 'spinner' : 'refresh'" :size="15" />
-              </button>
-              <button
-                v-tooltip="t('common.edit')"
-                type="button"
-                :class="[accountIconClass, 'hover:text-gray-200']"
-                :disabled="
-                  pendingAction !== '' || refreshing.has(account.id) || toggling.has(account.id)
-                "
-                :aria-label="t('common.edit')"
-                @click="beginEdit(account, $event)"
-              >
-                <UiIcon name="edit" :size="15" />
-              </button>
-              <button
-                v-tooltip="t('common.delete')"
-                type="button"
-                :class="[accountIconClass, 'hover:text-red-400']"
-                :disabled="
-                  pendingAction !== '' || refreshing.has(account.id) || toggling.has(account.id)
-                "
-                :aria-label="t('common.delete')"
-                @click="emit('delete', [account])"
-              >
-                <UiIcon name="trash" :size="15" />
-              </button>
-            </div>
-          </div>
+            :account="account"
+            :selected="selected.has(account.id)"
+            :added="sort.key === 'added'"
+            :pending="pendingAction !== ''"
+            :refreshing="refreshing.has(account.id)"
+            :queued="queued.has(account.id)"
+            :toggling="toggling.has(account.id)"
+            :relogging="
+              pendingAction === `login:${account.id}` || reloggingAccounts.has(account.id)
+            "
+            :verifying="
+              pendingAction === `verify:${account.id}` || verifyingAccounts.has(account.id)
+            "
+            :download="
+              downloadingRelogins.has(account.id) || downloadingVerifications.has(account.id)
+                ? { size: camoufoxSize, percent: camoufoxPercent }
+                : undefined
+            "
+            :failure="refreshErrors.get(account.id)"
+            @toggle="toggleAccountSelected(account.id)"
+            @models="openModels(account, $event)"
+            @state="changeState(account, $event)"
+            @reason="reason = $event"
+            @login="loginAccount(account)"
+            @verify="verifyAccount(account)"
+            @refresh="refreshAccount(account)"
+            @edit="beginEdit(account, $event)"
+            @delete="emit('delete', [account])"
+          />
         </div>
         <UiPager v-model="accountPage" :pages="accountPages" />
       </div>
@@ -2387,7 +1959,7 @@ watch(
         >
           <FocusScope trapped loop as-child @unmount-auto-focus="restoreModalFocus">
             <form
-              class="mx-4 w-full max-w-md rounded-lg border border-line bg-panel p-6 shadow-xl focus:outline-none"
+              class="mx-4 w-full max-w-md max-h-full overflow-y-auto rounded-lg border border-line bg-panel p-6 shadow-xl focus:outline-none"
               role="dialog"
               aria-modal="true"
               aria-labelledby="account-editor-title"
@@ -2468,7 +2040,7 @@ watch(
         >
           <FocusScope trapped loop as-child @unmount-auto-focus="restoreModalFocus">
             <form
-              class="mx-4 w-full max-w-md rounded-lg border border-line bg-panel p-6 shadow-xl focus:outline-none"
+              class="mx-4 w-full max-w-md max-h-full overflow-y-auto rounded-lg border border-line bg-panel p-6 shadow-xl focus:outline-none"
               role="dialog"
               aria-modal="true"
               aria-labelledby="browser-login-title"
@@ -2891,6 +2463,7 @@ watch(
                             v-if="candidate.device_bound"
                             v-tooltip="t('accounts.deviceBound')"
                             class="shrink-0 rounded border border-amber-500/35 bg-amber-500/10 px-1.5 text-xs text-amber-300"
+                            @click="tapTooltip"
                             >{{ t('accounts.deviceBoundShort') }}</span
                           >
                         </span>
@@ -3112,6 +2685,7 @@ watch(
                           v-if="browser.device_bound"
                           v-tooltip="t('accounts.deviceBound')"
                           class="shrink-0 rounded border border-amber-500/35 bg-amber-500/10 px-1.5 text-xs text-amber-300"
+                          @click="tapTooltip"
                           >{{ t('accounts.deviceBoundShort') }}</span
                         >
                       </span>
@@ -3204,7 +2778,7 @@ watch(
         >
           <FocusScope trapped loop as-child @unmount-auto-focus="restoreModalFocus">
             <div
-              class="mx-4 w-full max-w-lg rounded-lg border border-line bg-panel p-6 shadow-xl focus:outline-none"
+              class="mx-4 w-full max-w-lg max-h-full overflow-y-auto rounded-lg border border-line bg-panel p-6 shadow-xl focus:outline-none"
               role="dialog"
               aria-modal="true"
               aria-labelledby="pairing-title"

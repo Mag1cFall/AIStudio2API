@@ -599,7 +599,7 @@ func writeGeminiUploadFailure(w http.ResponseWriter, err error, uploadStatus str
 	setAccessLogResponseError(w, err.Error())
 }
 
-// requestOrigin 返回客户端访问本服务使用的协议与主机
+// requestOrigin 返回客户端访问本服务使用的协议、主机与反向代理的子目录
 func requestOrigin(r *http.Request) string {
 	scheme := "http"
 	if r.TLS != nil {
@@ -608,7 +608,16 @@ func requestOrigin(r *http.Request) string {
 	if forwarded := strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")); forwarded != "" {
 		scheme = forwarded
 	}
-	return scheme + "://" + r.Host
+	return scheme + "://" + r.Host + forwardedPrefix(r)
+}
+
+// forwardedPrefix 返回反向代理或子目录下的管理页面以 X-Forwarded-Prefix 声明的子目录，以 / 开头、不以 / 结尾，部署在根路径时为空
+func forwardedPrefix(r *http.Request) string {
+	prefix, _, _ := strings.Cut(r.Header.Get("X-Forwarded-Prefix"), ",")
+	if prefix = strings.Trim(prefix, "/ "); prefix == "" {
+		return ""
+	}
+	return "/" + prefix
 }
 
 // handleGeminiFileGet 返回上传文件的 File 资源，files/{name}:download 返回文件内容
