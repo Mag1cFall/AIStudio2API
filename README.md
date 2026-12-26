@@ -335,7 +335,7 @@ Windows 桌面版在命令行中运行以下命令时写作 `cmd /c start /wait 
 
 - 不带参数时扫描本机 Chrome 账户，`--email` 或 `--profile` 选择明确的 Chrome 账户
 - `--locale`、`--timezone` 指定账户的语言与时区，省略时按出口 IP 的地理位置填写；时区写 IANA 名称（如 `Asia/Shanghai`），无效时直接报错
-- 隔离登录：`aistudio2api setup --login`，需要图形界面；没有图形界面时启动服务，在管理页面的“浏览器登录”中登录
+- 隔离登录：`aistudio2api setup --login`，需要图形界面；没有图形界面时启动服务，在管理页面的“浏览器登录”中登录。隔离登录按 `--proxy`、`PROXY` 中的第一个代理、系统代理的顺序选择出口，均为空时直连。
 - 文件导入：`aistudio2api setup --storage-state <file>`
 - Cookie 导入：`aistudio2api setup --cookie-file <file>`、`aistudio2api setup --cookie "<Cookie 请求头>"` 或 `aistudio2api setup --cdp <调试地址>`
   - 账户邮箱按 Cookie 识别，`--cdp` 导入的账户沿用该浏览器的语言与时区
@@ -733,7 +733,7 @@ cp .env.example .env
 | `UPSTREAM_CHANNELS` | `playground` | 生成请求使用的上游通道，`playground`、`build` 逗号分隔；`build` 为旧通道，上游已停用其生成 |
 | `MODEL_MAPPING` | 空 | 客户端模型名到目录模型的映射，每项写成 `别名:模型 ID`，逗号分隔多项 |
 | `MODEL_CHANNELS` | 空 | 限定模型只走一个通道，每项写成 `模型 ID:playground` 或 `模型 ID:build`；也可在“模型目录”的模型详情中选择 |
-| `MODEL_ACCOUNTS` | 空 | 模型可用的账户，每项写成 `模型 ID:账户\|账户`，未列出的模型可用全部账户；也可在“模型目录”的模型详情中勾选 |
+| `MODEL_ACCOUNTS` | 空 | 模型可用的账户，每项写成 `模型 ID:账户\|账户`，未列出的模型自动使用符合条件的账户。Neon 等付费模型自动选择已启用且具备权限的 Pro 或 Ultra 账户。可在“模型目录”的模型详情中勾选账户来缩小范围 |
 | `MODEL_GROUPS` | 空 | 模型组，每项写成 `组名:模型 ID\|模型 ID`，逗号分隔多项；以组名请求时按顺序使用第一个可用的模型，组名列在 `/v1/models` 中 |
 | `HIDE_MODELS` | 空 | 不在 API 中显示的模型 ID，逗号分隔；这些模型不出现在 `/v1/models`，请求时返回模型已在设置中隐藏的错误；也可在“模型目录”中逐个切换 |
 | `GENERATE_CONTENT_ACCOUNTS` | 空 | 被 Google 迁到任务接口的模型在这些账户上改用 GenerateContent 发送，账户 ID 逗号分隔；请求方式与官网不同，可能触发 Google 风控 |
@@ -790,7 +790,8 @@ cp .env.example .env
 - `FIRST_EVENT_HEDGE`：
   - 备用请求优先用其他账户，没有时用原账户的空闲槽位；先出首字的一方继续，另一方取消
   - 备用请求同样计入账户额度
-  - `auto` 按各模型与通道近 24 小时首字等待的 p95，请求少于 20 次的模型与通道不发起
+  - `auto` 按各模型与通道近 24 小时首字等待的 p95，通常至少需要 20 条样本
+  - Playground 的 `gemini-4-neon` 在自动模式下样本不足 20 条时等待 30 秒，满 20 条后按 p95 等待 20–45 秒。统计页显示实测 p95。设置 `FIRST_EVENT_HEDGE=auto` 和 `FIRST_EVENT_HEDGE_MODELS=gemini-4-neon` 可为 Neon 单独启用。没有空闲槽位时原请求继续等待
   - 正整数为等待秒数，设置页选自定义时填入请求最多的模型的近期 p95
 - `FIRST_EVENT_TIMEOUT`：
   - 每次尝试从取得账户起独立计时，收到首个语义事件即停止；到时取消这次尝试并换号，计入 `MAX_ACCOUNT_SWITCHES`、不冷却账户，没有可换账户时返回 504

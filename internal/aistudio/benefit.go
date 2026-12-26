@@ -244,12 +244,22 @@ func modelUnavailableReason(model Model) string {
 	return ""
 }
 
+// modelAccessModes 优先保留上游的限制，包括仅 Ultra 和仅付费 API key。
+// 部分目录只标 paid，隐藏的 Neon 还可能没有任何标记，此时最低要求 Pro。
+func modelAccessModes(model Model) []int64 {
+	if len(model.AccessModes) == 0 && (model.Paid || assistantBaseModelID(model.ID) == "gemini-4-neon") {
+		return []int64{3}
+	}
+	return model.AccessModes
+}
+
 // modelAllowedByTier 按 docs/protocol.md「账户权益」校验账户权益是否满足模型 AccessModes（3=Pro/Ultra，4=Ultra）
 func modelAllowedByTier(model Model, tier BenefitTier) bool {
-	if len(model.AccessModes) == 0 {
+	modes := modelAccessModes(model)
+	if len(modes) == 0 {
 		return true
 	}
-	for _, mode := range model.AccessModes {
+	for _, mode := range modes {
 		switch mode {
 		case 3:
 			if tier == BenefitTierPro || tier == BenefitTierUltra {

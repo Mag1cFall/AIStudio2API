@@ -690,6 +690,11 @@ export const messages: Record<TranslationKey, string> = {
   'logs.channel': '채널',
   'models.channels': '채널',
   'models.accounts': '사용 계정',
+  'models.autoAccounts': '자동 · {count}개 계정',
+  'models.restoreAccounts': '자동 선택 복원',
+  'models.noEligibleAccounts': '사용 가능한 계정 없음',
+  'models.paidAccountsHelp':
+    '권한이 있는 활성 Pro 및 Ultra 계정을 자동으로 추가합니다. 직접 선택하면 범위가 좁아집니다. Free 계정은 사용하지 않습니다.',
   'models.accountsHelp':
     '자동 선택 시 이 계정만 사용합니다. 선택하지 않으면 모든 계정을 사용합니다',
   'models.accountsSaved': '계정을 저장했고 바로 적용됩니다',
@@ -2344,7 +2349,7 @@ export const messages: Record<TranslationKey, string> = {
   'settings.firstEventHedgeSeconds': '대기 시간(초)',
   'settings.firstEventHedgeUnit': '초',
   'settings.firstEventHedgeAutoHint':
-    '모델과 채널마다 최근 24시간 첫 토큰 p95만큼 기다리며, 요청이 20건 미만이면 보내지 않습니다',
+    'Playground Neon은 표본이 20개 미만이면 30초, 이후에는 최근 24시간 p95를 20~45초로 제한합니다. 다른 모델과 채널은 표본 20개부터 최근 24시간 p95를 사용합니다.',
   'settings.firstEventHedgeCustomHint': '참고: {model}의 최근 24시간 첫 토큰 p95는 {seconds}초',
   'settings.firstEventHedgeModels': '예비 요청을 보낼 모델',
   'settings.firstEventHedgeModelsHelp':

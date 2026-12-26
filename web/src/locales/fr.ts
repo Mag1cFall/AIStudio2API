@@ -700,6 +700,11 @@ export const messages: Record<TranslationKey, string> = {
   'logs.channel': 'Canal',
   'models.channels': 'Canaux',
   'models.accounts': 'Comptes',
+  'models.autoAccounts': 'Auto · {count} éligibles',
+  'models.restoreAccounts': 'Rétablir la sélection automatique',
+  'models.noEligibleAccounts': 'Aucun compte éligible',
+  'models.paidAccountsHelp':
+    'Les comptes Pro et Ultra actifs et autorisés sont ajoutés automatiquement. La sélection manuelle réduit la liste. Les comptes Free sont exclus.',
   'models.accountsHelp':
     'La sélection automatique utilise uniquement ces comptes. Sans sélection, tous les comptes sont utilisables',
   'models.accountsSaved': 'Comptes enregistrés et appliqués',
@@ -2418,7 +2423,7 @@ export const messages: Record<TranslationKey, string> = {
   'settings.firstEventHedgeSeconds': 'Délai en secondes',
   'settings.firstEventHedgeUnit': 'secondes',
   'settings.firstEventHedgeAutoHint':
-    'Chaque modèle et canal attend son p95 du premier jeton sur les dernières 24 h ; pas de secours sous 20 requêtes',
+    'Playground Neon attend 30 s avant 20 mesures, puis utilise le p95 des dernières 24 h limité à 20–45 s. Les autres modèles utilisent le p95 sur 24 h par canal à partir de 20 mesures.',
   'settings.firstEventHedgeCustomHint':
     'Pour référence, p95 du premier jeton de {model} sur les dernières 24 h : {seconds} s',
   'settings.firstEventHedgeModels': 'Modèles avec requête de secours',

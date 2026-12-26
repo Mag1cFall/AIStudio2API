@@ -335,7 +335,7 @@ On Windows, run these commands for the desktop app as `cmd /c start /wait aistud
 
 - Without options it scans local Chrome accounts; `--email` or `--profile` selects a Chrome account
 - `--locale` and `--timezone` set the account locale and time zone; when omitted they follow the location of the exit IP; the time zone is an IANA name such as `Asia/Shanghai`, and an invalid one is rejected
-- Isolated login: `aistudio2api setup --login`, which needs a graphical display; without one, start the service and sign in with "Sign in with browser" in the console
+- Isolated login: `aistudio2api setup --login`, which needs a graphical display; without one, start the service and sign in with "Sign in with browser" in the console. Isolated login uses `--proxy`, the first entry in `PROXY`, or the system proxy, in that order. If all three are unset, it connects directly.
 - File import: `aistudio2api setup --storage-state <file>`
 - Cookie import: `aistudio2api setup --cookie-file <file>`, `aistudio2api setup --cookie "<Cookie request header>"`, or `aistudio2api setup --cdp <debugging address>`
   - The account email is detected from the cookies, and an account imported with `--cdp` keeps the language and time zone of that browser
@@ -733,7 +733,7 @@ Process environment variables override the same keys in `.env`, and those settin
 | `UPSTREAM_CHANNELS` | `playground` | Upstream channels for generation requests, `playground` and `build` comma separated; `build` is the legacy channel whose generation upstream has disabled |
 | `MODEL_MAPPING` | empty | Client model names mapped to catalog models, each item `alias:model ID`, comma separated |
 | `MODEL_CHANNELS` | empty | Limit a model to one channel, each item `model ID:playground` or `model ID:build`; also selectable in model details on the Model catalog page |
-| `MODEL_ACCOUNTS` | empty | Accounts a model may use, each item `model ID:account\|account`; models not listed can use every account. Also selectable in model details on the Model catalog page |
+| `MODEL_ACCOUNTS` | empty | List accounts as `model ID:account\|account`. Unlisted models automatically use eligible accounts. For Neon and other subscription models the list includes enabled Pro or Ultra accounts with access. Select accounts in the model details to narrow the list |
 | `MODEL_GROUPS` | empty | Model groups, each item `group:model ID\|model ID`, comma-separated; a request for the group name uses the first available model in order, and group names appear in `/v1/models` |
 | `HIDE_MODELS` | empty | Model IDs not shown in the API, comma-separated; they are left out of `/v1/models` and requests return an error saying the model is hidden in settings. Also switchable per model on the Model catalog page |
 | `GENERATE_CONTENT_ACCOUNTS` | empty | Account IDs, comma-separated, that send models Google moved to the task API via GenerateContent instead; this differs from AI Studio and may trigger Google's risk controls |
@@ -790,7 +790,8 @@ Notes:
 - `FIRST_EVENT_HEDGE`:
   - The backup request uses another account first, otherwise a free slot on the same account; the first to answer continues and the other is cancelled
   - Backup requests also count against account quota
-  - `auto` waits for the p95 of each model and channel over the last 24 hours, and models with fewer than 20 requests are not hedged
+  - `auto` uses the 95th percentile of the last 24 hours of first-token waits for each model and channel once it has 20 samples
+  - For `gemini-4-neon` on Playground, `auto` waits 30 seconds with fewer than 20 samples, then uses the p95 bounded to 20–45 seconds. The statistics page shows the measured p95. Set `FIRST_EVENT_HEDGE=auto` and `FIRST_EVENT_HEDGE_MODELS=gemini-4-neon` to enable this for Neon alone. With no free slot the original request keeps waiting
   - A positive integer is the wait in seconds; choosing Custom in settings fills in the recent p95 of the busiest model
 - `FIRST_EVENT_TIMEOUT`:
   - Each attempt is timed independently from taking an account until the first semantic event arrives; on timeout it cancels the attempt and switches accounts (counts toward `MAX_ACCOUNT_SWITCHES`, does not cool the account), returning 504 if no account is left

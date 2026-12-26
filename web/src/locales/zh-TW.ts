@@ -667,6 +667,11 @@ export const messages: Record<TranslationKey, string> = {
   'logs.channel': '通道',
   'models.channels': '通道',
   'models.accounts': '可用帳號',
+  'models.autoAccounts': '自動 · {count} 個帳號',
+  'models.restoreAccounts': '恢復自動選擇',
+  'models.noEligibleAccounts': '沒有符合條件的帳號',
+  'models.paidAccountsHelp':
+    '自動加入已啟用且有權限的 Pro 或 Ultra 帳號。手動選擇可縮小範圍，沒有可用帳號時不會改用 Free。',
   'models.accountsHelp': '自動選擇帳號時只使用這些帳號；不選時可用全部帳號',
   'models.accountsSaved': '帳號已儲存，立即生效',
   'models.channelAll': '全部通道',
@@ -2249,7 +2254,7 @@ export const messages: Record<TranslationKey, string> = {
   'settings.firstEventHedgeSeconds': '等待秒數',
   'settings.firstEventHedgeUnit': '秒',
   'settings.firstEventHedgeAutoHint':
-    '每個模型與通道取近 24 小時首字等待的 p95，請求少於 20 次時不發起',
+    'Playground 的 Neon 樣本不足 20 筆時等待 30 秒，之後依近 24 小時 p95 等待 20–45 秒。其他模型與通道滿 20 筆後依近 24 小時 p95 觸發。',
   'settings.firstEventHedgeCustomHint': '參考：{model} 近 24 小時首字 p95 為 {seconds} 秒',
   'settings.firstEventHedgeModels': '發起備用請求的模型',
   'settings.firstEventHedgeModelsHelp': '備用請求即使被取消也計入一次請求額度，會讓額度更快耗盡',

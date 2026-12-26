@@ -691,6 +691,11 @@ export const messages: Record<TranslationKey, string> = {
   'logs.channel': 'Channel',
   'models.channels': 'Channels',
   'models.accounts': 'Accounts',
+  'models.autoAccounts': 'Auto · {count} eligible',
+  'models.restoreAccounts': 'Restore automatic selection',
+  'models.noEligibleAccounts': 'No eligible accounts',
+  'models.paidAccountsHelp':
+    'Enabled Pro and Ultra accounts with access are added automatically. Manual selection narrows the list. Free accounts are never used.',
   'models.accountsHelp':
     'Automatic account selection uses only these accounts. Leave empty to use every account',
   'models.accountsSaved': 'Accounts saved and in effect',
@@ -2374,7 +2379,7 @@ export const messages: Record<TranslationKey, string> = {
   'settings.firstEventHedgeSeconds': 'Wait in seconds',
   'settings.firstEventHedgeUnit': 'seconds',
   'settings.firstEventHedgeAutoHint':
-    'Each model and channel waits for its first-token p95 over the last 24 hours; no hedge with fewer than 20 requests',
+    'Playground Neon waits 30s with fewer than 20 samples, then uses the 24h p95 bounded to 20–45s. Other models need 20 samples and use the 24h p95 for each channel.',
   'settings.firstEventHedgeCustomHint':
     'For reference, {model} first-token p95 over the last 24 hours: {seconds} s',
   'settings.firstEventHedgeModels': 'Models to hedge',

@@ -287,6 +287,7 @@ func (p *AccountPool) ClearHiddenModels() []string {
 				filtered = append(filtered, model)
 			}
 		}
+		p.subscriptionModes = nil
 		account.Models = filtered
 		account.hiddenModels = nil
 		account.hiddenDiscovered = false

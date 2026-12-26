@@ -661,6 +661,11 @@ export const messages = {
   'logs.channel': '通道',
   'models.channels': '通道',
   'models.accounts': '可用账户',
+  'models.autoAccounts': '自动 · {count} 个账户',
+  'models.restoreAccounts': '恢复自动选择',
+  'models.noEligibleAccounts': '暂无符合条件的账户',
+  'models.paidAccountsHelp':
+    '自动加入已启用且有权限的 Pro 或 Ultra 账户。手动选择可缩小范围，没有可用账户时不会改用 Free。',
   'models.accountsHelp': '自动选号只在这些账户中进行；不选时可用全部账户',
   'models.accountsSaved': '账户已保存，立即生效',
   'models.channelAll': '全部通道',
@@ -2242,7 +2247,7 @@ export const messages = {
   'settings.firstEventHedgeSeconds': '等待秒数',
   'settings.firstEventHedgeUnit': '秒',
   'settings.firstEventHedgeAutoHint':
-    '每个模型与通道取近 24 小时首字等待的 p95，请求少于 20 次时不发起',
+    'Playground 的 Neon 样本不足 20 条时等待 30 秒，之后按近 24 小时 p95 等待 20–45 秒。其他模型与通道满 20 条后按近 24 小时 p95 触发。',
   'settings.firstEventHedgeCustomHint': '参考：{model} 近 24 小时首字 p95 为 {seconds} 秒',
   'settings.firstEventHedgeModels': '发起备用请求的模型',
   'settings.firstEventHedgeModelsHelp': '备用请求即使被取消也计入一次请求额度，会让额度更快耗尽',
