@@ -3,6 +3,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, useTemplateRef, wa
 import { api } from '@/api'
 import { useI18n } from '@/i18n'
 import { maskedProxy } from '@/proxy'
+import { tapTooltip } from '@/tooltip'
 import type { Account, AccountExit } from '@/types'
 import DisclosureChevron from './DisclosureChevron.vue'
 import UiIcon from './UiIcon.vue'
@@ -140,7 +141,13 @@ function proxyText(proxies: string[]): string {
     <span v-if="loading && groups.length === 0" class="flex items-center gap-1.5 text-gray-500">
       <UiIcon name="spinner" :size="13" />{{ t('accounts.exitLooking') }}
     </span>
-    <span v-else-if="failure" v-tooltip="failure" class="truncate text-red-300">{{ failure }}</span>
+    <span
+      v-else-if="failure"
+      v-tooltip="failure"
+      class="truncate text-red-300"
+      @click="tapTooltip"
+      >{{ failure }}</span
+    >
     <span v-else v-tooltip.overflow="summary" class="truncate text-gray-500 tabular-nums">
       <template v-for="(part, index) in summaryParts" :key="part.text"
         ><template v-if="index > 0"> · </template
@@ -151,6 +158,7 @@ function proxyText(proxies: string[]): string {
             part.tone,
             'cursor-help underline decoration-yellow-400/50 decoration-dotted underline-offset-4',
           ]"
+          @click="tapTooltip"
           >{{ part.text }}</span
         ><span v-else :class="part.tone">{{ part.text }}</span></template
       >
@@ -162,7 +170,7 @@ function proxyText(proxies: string[]): string {
       :class="[
         expanded
           ? 'col-span-full mt-2 max-h-40 cursor-auto overflow-y-auto rounded-md border border-line bg-panel p-2'
-          : 'h-6 overflow-hidden max-md:col-span-full max-md:mt-2',
+          : 'h-6 overflow-hidden @max-2xl:col-span-full @max-2xl:mt-2',
         { invisible: groups.length === 0 },
       ]"
     >
@@ -183,6 +191,7 @@ function proxyText(proxies: string[]): string {
               : 'border-line bg-panel text-gray-300',
           { invisible: !expanded && index >= groups.length - hidden },
         ]"
+        @click="(expanded || hidden === 0) && tapTooltip($event)"
       >
         <UiIcon :name="group.error ? 'warning' : 'network'" :size="13" class="shrink-0" />
         <span v-if="group.error" class="truncate">{{

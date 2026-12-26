@@ -22,6 +22,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unsafe"
 
@@ -54,12 +55,12 @@ type openAIImageRequest struct {
 }
 
 type openAISpeechRequest struct {
-	Model          string  `json:"model"`
-	Input          string  `json:"input"`
-	Voice          string  `json:"voice"`
-	ResponseFormat string  `json:"response_format"`
-	Speed          float64 `json:"speed"`
-	Instructions   string  `json:"instructions"`
+	Model          string          `json:"model"`
+	Input          string          `json:"input"`
+	Voice          json.RawMessage `json:"voice"`
+	ResponseFormat string          `json:"response_format"`
+	Speed          float64         `json:"speed"`
+	Instructions   string          `json:"instructions"`
 	// StreamFormat 为 sse 时以 speech.audio.delta 与 speech.audio.done 事件输出，省略或为 audio 时返回音频文件
 	StreamFormat string `json:"stream_format"`
 }
@@ -143,62 +144,35 @@ func (s *server) writeOpenAIImages(w http.ResponseWriter, r *http.Request, reque
 		writeOpenAISSEError(stream, err)
 		return true
 	}
-	results, err := s.generateImages(r.Context(), aistudio.GenerateRequest{
-		Unary: true,
-		Model: search.Model,
-		Tools: search.Tools,
-		Contents: []aistudio.Content{{
-			Role: aistudio.RoleUser, Parts: append(inputs, aistudio.Part{Text: promptText}),
-		}},
-		Config: aistudio.GenerationConfig{
-			ResponseModalities: []aistudio.ResponseModality{aistudio.ResponseModalityImage, aistudio.ResponseModalityText},
-			ReasoningEffort:    request.Complexity,
-			ImageConfig:        imageConfig,
-		},
-	}, request.N)
-	if err != nil {
-		if shouldWriteRequestError(r, err) && !streamed(err) {
-			writeOpenAIRequestError(w, err)
-		}
-		return
-	}
 	created := time.Now().Unix()
-	quality := openAIImageQuality(request.Quality, imageConfig, image.Point{})
-	data := make([]map[string]any, 0, len(results))
-	var size image.Point
-	background := "opaque"
-	for _, result := range results {
-		images := 0
-		appendImageItem := func(media aistudio.Blob, itemSize image.Point, bg string) {
-			size, background = itemSize, bg
-			quality = openAIImageQuality(request.Quality, imageConfig, size)
-			var encoded string
-			if raw := media.RawBase64(); raw != nil {
-				encoded = string(raw)
-			} else {
-				encoded = base64simd.EncodeToString(media.Bytes())
-			}
+	// convert 把一次生成的图片转换为响应项，返回最后一张图片的尺寸与背景
+	convert := func(result generationResult) (items []map[string]any, size image.Point, background string, err error) {
+		appendImage := func(media aistudio.Blob, itemSize image.Point, itemBackground string) {
+			size, background = itemSize, itemBackground
 			item := map[string]any{}
 			if request.Stream {
 				item["type"] = event + ".completed"
-				item["b64_json"] = encoded
+				item["b64_json"] = aistudio.Base64JSON(&media)
 				item["created_at"] = created
 				item["output_format"] = openAIImageFormatName(format)
-				item["size"], item["quality"], item["background"] = fmt.Sprintf("%dx%d", size.X, size.Y), quality, background
+				item["size"], item["quality"], item["background"] = fmt.Sprintf("%dx%d", size.X, size.Y), openAIImageQuality(request.Quality, imageConfig, size), background
 				item["usage"] = openAIImageUsage(result.usage)
 				if identifier := cmp.Or(request.SafetyIdentifier, request.User); identifier != "" {
 					item["safety_identifier"] = identifier
 				}
 			} else if request.ResponseFormat == "url" {
+				encoded := string(media.RawBase64())
+				if encoded == "" {
+					encoded = base64simd.EncodeToString(media.Bytes())
+				}
 				item["url"] = "data:" + media.MIME + ";base64," + encoded
 			} else {
-				item["b64_json"] = encoded
+				item["b64_json"] = aistudio.Base64JSON(&media)
 			}
 			if result.text.Len() > 0 {
 				item["revised_prompt"] = result.text.String()
 			}
-			data = append(data, item)
-			images++
+			items = append(items, item)
 		}
 		if format == "image/gif" {
 			var frames []aistudio.Blob
@@ -213,12 +187,9 @@ func (s *server) writeOpenAIImages(w http.ResponseWriter, r *http.Request, reque
 				}
 				anim, itemSize, err := encodeAnimatedGIF(frames, target, gifDelayCS)
 				if err != nil {
-					if !streamed(err) {
-						writeOpenAIFailure(w, http.StatusBadGateway, "upstream_error", err)
-					}
-					return
+					return nil, size, background, err
 				}
-				appendImageItem(anim, itemSize, openAIImageBackground(frames[0].MIME, format))
+				appendImage(anim, itemSize, openAIImageBackground(frames[0].MIME, format))
 			}
 		} else {
 			hasSVG := format == "image/svg+xml" && slices.ContainsFunc(result.media, func(item aistudio.Blob) bool {
@@ -242,65 +213,115 @@ func (s *server) writeOpenAIImages(w http.ResponseWriter, r *http.Request, reque
 				} else {
 					media, itemSize, err = fitImage(media, target, format, compression)
 					if err != nil {
-						if !streamed(err) {
-							writeOpenAIFailure(w, http.StatusBadGateway, "upstream_error", err)
-						}
-						return
+						return nil, size, background, err
 					}
 				}
-				appendImageItem(media, itemSize, bg)
+				appendImage(media, itemSize, bg)
 			}
 		}
-		if images == 0 {
+		if len(items) == 0 {
 			message := "AI Studio did not return an image"
 			if reason := result.finishReason; reason != "" && reason != "stop" {
 				message += ": finish reason " + reason
 			}
-			if !streamed(errors.New(message)) {
-				writeOpenAIError(w, http.StatusBadGateway, "upstream_error", message)
+			return nil, size, background, errors.New(message)
+		}
+		return items, size, background, nil
+	}
+	// mu 保护 outputs、convertErr 与流式输出，并使图片逐张转换，同时只有一张解码后的图片在内存中
+	var mu sync.Mutex
+	var convertErr error
+	type imageOutput struct {
+		items      []map[string]any
+		size       image.Point
+		background string
+	}
+	outputs := make([]imageOutput, request.N)
+	results, err := s.generateImages(r.Context(), aistudio.GenerateRequest{
+		Unary: true,
+		Model: search.Model,
+		Tools: search.Tools,
+		Contents: []aistudio.Content{{
+			Role: aistudio.RoleUser, Parts: append(inputs, aistudio.Part{Text: promptText}),
+		}},
+		Config: aistudio.GenerationConfig{
+			ResponseModalities: []aistudio.ResponseModality{aistudio.ResponseModalityImage, aistudio.ResponseModalityText},
+			ReasoningEffort:    request.Complexity,
+			ImageConfig:        imageConfig,
+		},
+	}, request.N, request.Stream, func(index int, result generationResult) error {
+		mu.Lock()
+		defer mu.Unlock()
+		items, size, background, err := convert(result)
+		if err != nil {
+			convertErr = cmp.Or(convertErr, err)
+			return err
+		}
+		if stream == nil {
+			outputs[index] = imageOutput{items: items, size: size, background: background}
+			return nil
+		}
+		if err := stream.open(); err != nil {
+			return err
+		}
+		for _, item := range items {
+			if err := writeSSE(stream, item["type"].(string), officialOrder("openai", item)); err != nil {
+				return err
 			}
-			return
 		}
-	}
-	if !request.Stream {
-		usages := make([]*aistudio.Usage, 0, len(results))
-		for _, result := range results {
-			usages = append(usages, result.usage)
+		return nil
+	})
+	if err != nil {
+		switch {
+		case !shouldWriteRequestError(r, err) || streamed(err):
+		case err == convertErr:
+			writeOpenAIFailure(w, http.StatusBadGateway, "upstream_error", err)
+		default:
+			writeOpenAIRequestError(w, err)
 		}
-		body := map[string]any{
-			"created": created, "data": data, "background": background, "output_format": openAIImageFormatName(format),
-			"quality": quality, "size": fmt.Sprintf("%dx%d", size.X, size.Y), "usage": openAIImageUsage(usages...),
-		}
-		if identifier := cmp.Or(request.SafetyIdentifier, request.User); identifier != "" {
-			body["safety_identifier"] = identifier
-		}
-		writeJSON(w, http.StatusOK, officialOrder("openai", body))
 		return
 	}
-	if err := stream.open(); err != nil {
+	if request.Stream {
 		return
 	}
-	for _, item := range data {
-		if err := writeSSE(stream, item["type"].(string), officialOrder("openai", item)); err != nil {
-			return
-		}
+	data := make([]map[string]any, 0, len(outputs))
+	usages := make([]*aistudio.Usage, 0, len(results))
+	for index, output := range outputs {
+		data = append(data, output.items...)
+		usages = append(usages, results[index].usage)
 	}
+	last := outputs[len(outputs)-1]
+	body := map[string]any{
+		"created": created, "data": data, "background": last.background, "output_format": openAIImageFormatName(format),
+		"quality": openAIImageQuality(request.Quality, imageConfig, last.size), "size": fmt.Sprintf("%dx%d", last.size.X, last.size.Y), "usage": openAIImageUsage(usages...),
+	}
+	if identifier := cmp.Or(request.SafetyIdentifier, request.User); identifier != "" {
+		body["safety_identifier"] = identifier
+	}
+	writeJSON(w, http.StatusOK, officialOrder("openai", body))
 }
 
 // maxImageCount 是 OpenAI Images n 的上限
 const maxImageCount = 10
 
-// generateImages 按 count 并发生成图片并按序返回结果，任一生成失败时取消其余生成并返回首个错误
-func (s *server) generateImages(ctx context.Context, request aistudio.GenerateRequest, count int) ([]generationResult, error) {
+// generateImages 按 count 并发生成图片并按序返回结果，每次生成结束时在各自的协程中调用 finish
+// 任一生成或 finish 失败时返回首个错误；partial 为 true 时已发往上游的其余生成照常完成并调用 finish，否则取消其余生成
+func (s *server) generateImages(ctx context.Context, request aistudio.GenerateRequest, count int, partial bool, finish func(int, generationResult) error) ([]generationResult, error) {
 	request.ID = newID("image")
 	images := s.startChatChoices(ctx, request, count, false)
 	defer images.cancel()
+	images.partial = partial && count > 1
 	if err := images.err; err != nil {
 		images.settle(ctx)
 		return nil, err
 	}
-	results, err := images.run(func(_ int, stream eventStream) (generationResult, error) {
-		return collectStreamEvents(images.ctx, stream, nil, false)
+	results, err := images.run(func(index int, stream eventStream) (generationResult, error) {
+		result, err := collectStreamEvents(images.ctx, stream, nil, false)
+		if err == nil {
+			err = finish(index, result)
+			result.media, result.events = nil, nil
+		}
+		return result, err
 	})
 	images.settle(ctx)
 	images.record(ctx, results)
@@ -650,18 +671,19 @@ func openAIImageUsage(usages ...*aistudio.Usage) map[string]any {
 	}
 }
 
+// imageConfig 只读图片头，返回宽高与颜色模型
+func imageConfig(raw []byte) (image.Config, error) {
+	if libwebp.IsWebP(raw) {
+		return libwebp.DecodeConfigBytes(raw)
+	}
+	config, _, err := image.DecodeConfig(bytes.NewReader(raw))
+	return config, err
+}
+
 // fitImage 把图片居中裁切缩放为 size 并编码为 mimeType，返回实际尺寸；size 为零或图片任一边小于 size 时保持原尺寸，不放大
 func fitImage(media aistudio.Blob, size image.Point, mimeType string, compression int) (aistudio.Blob, image.Point, error) {
 	raw := media.Bytes()
-	var (
-		config image.Config
-		err    error
-	)
-	if libwebp.IsWebP(raw) {
-		config, err = libwebp.DecodeConfigBytes(raw)
-	} else {
-		config, _, err = image.DecodeConfig(bytes.NewReader(raw))
-	}
+	config, err := imageConfig(raw)
 	if err != nil {
 		return media, image.Point{}, fmt.Errorf("decode %s output: %w", media.MIME, err)
 	}
@@ -753,6 +775,11 @@ func (s *server) handleOpenAISpeech(w http.ResponseWriter, r *http.Request) {
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", "model and input are required")
 		return
 	}
+	voice, err := openAIVoice(request.Voice)
+	if err != nil {
+		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", err.Error())
+		return
+	}
 	if request.Speed != 0 && (request.Speed < 0.25 || request.Speed > 4) {
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", "speed must be between 0.25 and 4.0")
 		return
@@ -778,16 +805,17 @@ func (s *server) handleOpenAISpeech(w http.ResponseWriter, r *http.Request) {
 	if style != "" {
 		part.SpeechMetadata = &aistudio.SpeechMetadata{Style: style}
 	}
+	encoder := &speechEncoder{format: format}
 	events, err := s.generate(r.Context(), aistudio.GenerateRequest{
 		ID:    newID("speech"),
-		Unary: streamFormat != "sse",
+		Unary: streamFormat != "sse" && !encoder.streams(),
 		Model: request.Model,
 		Contents: []aistudio.Content{{
 			Role: aistudio.RoleUser, Parts: []aistudio.Part{part},
 		}},
 		Config: aistudio.GenerationConfig{
 			ResponseModalities: []aistudio.ResponseModality{aistudio.ResponseModalityAudio},
-			SpeechConfig:       &aistudio.SpeechConfig{VoiceName: request.Voice},
+			SpeechConfig:       &aistudio.SpeechConfig{VoiceName: voice},
 		},
 	})
 	if err != nil {
@@ -797,60 +825,90 @@ func (s *server) handleOpenAISpeech(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if streamFormat == "sse" {
-		streamSpeech(w, r, events, format)
+		streamSpeech(w, r, events, encoder)
 		return
 	}
-	result, err := consumeEvents(r.Context(), events)
-	if err != nil {
+	writeSpeech(w, r, events, encoder)
+}
+
+// writeSpeech 把编码后的音频作为响应正文，已能确定的部分收到即写出
+// 写出首段后出错时直接断开连接，客户端据此得知音频不完整
+func writeSpeech(w http.ResponseWriter, r *http.Request, events <-chan aistudio.Event, encoder *speechEncoder) {
+	started := false
+	var encodeErr error
+	_, err := collectStreamEvents(r.Context(), eventStream{ch: events}, func(event aistudio.Event) error {
+		if !audioEvent(event) {
+			return nil
+		}
+		data, err := encoder.write(*event.InlineData)
+		if err != nil || len(data) == 0 {
+			encodeErr = err
+			return err
+		}
+		if !started {
+			started = true
+			w.Header().Set("Content-Type", encoder.contentType)
+		}
+		if _, err := w.Write(data); err != nil {
+			return err
+		}
+		return flushResponse(w)
+	}, true)
+	var rest []byte
+	if err == nil {
+		rest, err = encoder.close()
+		encodeErr = err
+	}
+	switch {
+	case err != nil && started:
+		SetAccessLogError(r.Context(), err)
+		if connection, _, hijackErr := http.NewResponseController(w).Hijack(); hijackErr == nil {
+			_ = connection.Close()
+		}
+		return
+	case encodeErr != nil:
+		writeOpenAIFailure(w, http.StatusBadGateway, "upstream_error", err)
+		return
+	case err != nil:
 		if shouldWriteRequestError(r, err) {
 			writeOpenAIRequestError(w, err)
 		}
 		return
+	case !started:
+		w.Header().Set("Content-Type", encoder.contentType)
+		w.Header().Set("Content-Length", strconv.Itoa(len(rest)))
 	}
-	media, err := joinedAudio(result.media)
-	if err != nil {
-		writeOpenAIFailure(w, http.StatusBadGateway, "upstream_error", err)
-		return
-	}
-	data, contentType, err := encodeSpeechResponse(media, format)
-	if err != nil {
-		writeOpenAIFailure(w, http.StatusBadGateway, "upstream_error", err)
-		return
-	}
-	w.Header().Set("Content-Type", contentType)
-	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(data)
+	_, _ = w.Write(rest)
 }
 
-// streamSpeech 以 speech.audio.delta 写出音频，pcm 随上游逐块输出，其他格式在结束时整段输出，最后写出带用量的 speech.audio.done
-func streamSpeech(w http.ResponseWriter, r *http.Request, events <-chan aistudio.Event, format string) {
+// streamSpeech 以 speech.audio.delta 写出编码后的音频，已能确定的部分收到即写出，最后写出带用量的 speech.audio.done
+func streamSpeech(w http.ResponseWriter, r *http.Request, events <-chan aistudio.Event, encoder *speechEncoder) {
 	stream, err := openStream(w, sseHeartbeat)
 	defer stream.stop()
 	if err != nil {
 		return
 	}
 	w = stream
-	delta := func(data []byte) error {
-		return writeSSE(w, "", map[string]any{"type": "speech.audio.delta", "audio": base64.StdEncoding.EncodeToString(data)})
-	}
-	result, err := consumeStreamEvents(r.Context(), events, func(event aistudio.Event) error {
-		if format != "pcm" || !audioEvent(event) {
+	delta := func(audio string) error {
+		if audio == "" {
 			return nil
 		}
-		data, _, err := encodeSpeechResponse(*event.InlineData, "pcm")
+		return writeSSE(w, "", map[string]any{"type": "speech.audio.delta", "audio": audio})
+	}
+	result, err := collectStreamEvents(r.Context(), eventStream{ch: events}, func(event aistudio.Event) error {
+		if !audioEvent(event) {
+			return nil
+		}
+		audio, err := encoder.writeBase64(*event.InlineData)
 		if err != nil {
 			return err
 		}
-		return delta(data)
-	})
-	if err == nil && format != "pcm" {
-		var media aistudio.Blob
-		if media, err = joinedAudio(result.media); err == nil {
-			var data []byte
-			if data, _, err = encodeSpeechResponse(media, format); err == nil {
-				err = delta(data)
-			}
+		return delta(audio)
+	}, true)
+	if err == nil {
+		var audio string
+		if audio, err = encoder.closeBase64(); err == nil {
+			err = delta(audio)
 		}
 	}
 	if err != nil {

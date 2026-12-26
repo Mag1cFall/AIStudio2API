@@ -60,7 +60,12 @@ type pageDocument struct {
 	baseURI string
 	// symbolsFont 是文档内联样式中 Google Symbols 字体的地址
 	symbolsFont string
+	// monoFont 是文档内联样式中 Google Sans Mono 字体的地址
+	monoFont string
 }
+
+// monoFontPattern 匹配文档内联样式中 Google Sans Mono 字体的地址
+var monoFontPattern = regexp.MustCompile(`font-family:'Google Sans Mono';[^}]*?src:url\((https://fonts\.gstatic\.com/[^)]+)\)`)
 
 // symbolsFontPattern 匹配文档内联样式中 Google Symbols 字体的地址
 var symbolsFontPattern = regexp.MustCompile(`font-family:'Google Symbols';[^}]*?src:url\((https://fonts\.gstatic\.com/l/font\?kit=[^)]+)\)`)
@@ -145,9 +150,12 @@ func parsePageDocument(body []byte, pageURL string) pageDocument {
 		}
 		if tag == "style" {
 			endIdx, nextPos := findHTMLRawTextEnd(body, pos, "</style")
-			if !noscript && document.symbolsFont == "" {
-				if match := symbolsFontPattern.FindSubmatch(body[pos:endIdx]); match != nil {
+			if !noscript {
+				if match := symbolsFontPattern.FindSubmatch(body[pos:endIdx]); match != nil && document.symbolsFont == "" {
 					document.symbolsFont = string(match[1])
+				}
+				if match := monoFontPattern.FindSubmatch(body[pos:endIdx]); match != nil && document.monoFont == "" {
+					document.monoFont = string(match[1])
 				}
 			}
 			pos = nextPos
@@ -526,7 +534,7 @@ func (runtime *goWAARuntime) fetchCached(ctx context.Context, target string, hea
 	}
 	read := noteReader(address)
 	entry, fresh := runtime.pageCache.lookup(target, requested)
-	if read != nil && (entry.pageCacheNotes.empty() || strings.HasSuffix(address.Path, "/m="+starterModule) && !entry.StartersGallery) {
+	if read != nil && (entry.pageCacheNotes.empty() || strings.HasSuffix(address.Path, "/m="+starterModule) && entry.Modules == nil) {
 		entry, fresh = pageCacheEntry{}, false
 	}
 	if fresh {
@@ -538,17 +546,15 @@ func (runtime *goWAARuntime) fetchCached(ctx context.Context, target string, hea
 	if entry.ETag != "" {
 		headers.Set("If-None-Match", entry.ETag)
 	}
-	response, err := runtime.do(ctx, http.MethodGet, target, nil, headers)
-	if err != nil {
-		return err
-	}
 	var body []byte
-	if read != nil && response.StatusCode == http.StatusOK {
-		body, err = io.ReadAll(response.Body)
-	} else {
-		_, err = io.Copy(io.Discard, response.Body)
-	}
-	_ = response.Body.Close()
+	response, err := runtime.fetch(ctx, http.MethodGet, target, nil, headers, func(response *http.Response) (err error) {
+		if read != nil && response.StatusCode == http.StatusOK {
+			body, err = io.ReadAll(response.Body)
+		} else {
+			_, err = io.Copy(io.Discard, response.Body)
+		}
+		return err
+	})
 	if err != nil {
 		return err
 	}
@@ -569,7 +575,7 @@ func (runtime *goWAARuntime) fetchCached(ctx context.Context, target string, hea
 
 // empty 判断缓存条目没有记下任何正文内容
 func (notes pageCacheNotes) empty() bool {
-	return notes.Loader == nil && !notes.LoaderMissing && notes.Starters == nil && notes.Fonts == nil && notes.AuditKey == "" && notes.Consent == "" && !notes.ConsentOptional && notes.Gapi == "" && notes.GapiProxy == "" && notes.Tags == nil
+	return notes.Loader == nil && !notes.LoaderMissing && notes.Starters == nil && notes.Modules == nil && notes.Fonts == nil && notes.AuditKey == "" && notes.Consent == "" && !notes.ConsentOptional && notes.Gapi == "" && notes.GapiProxy == "" && notes.Tags == nil
 }
 
 // noteReader 返回从该资源正文读出缓存内容的函数，不需要读正文的资源返回 nil
@@ -587,7 +593,11 @@ func noteReader(address *url.URL) func([]byte) (pageCacheNotes, error) {
 	case strings.HasSuffix(address.Path, "/m="+starterModule):
 		return func(body []byte) (pageCacheNotes, error) {
 			series, err := parseStarterSeries(body)
-			return pageCacheNotes{Starters: series, StartersGallery: true}, err
+			return pageCacheNotes{Starters: series, Modules: moduleReferences(body)}, err
+		}
+	case strings.HasSuffix(address.Path, "/m="+starterDependency):
+		return func(body []byte) (pageCacheNotes, error) {
+			return pageCacheNotes{Modules: moduleReferences(body)}, nil
 		}
 	case address.Host == googleFontsHost:
 		return func(body []byte) (pageCacheNotes, error) {
@@ -668,7 +678,7 @@ func (runtime *goWAARuntime) navigateFrame(ctx context.Context, target string) b
 
 // loadFrame 以 30 s 超时和 Firefox iframe 导航形状载入 WAA 程序插入的 iframe 地址
 func (runtime *goWAARuntime) loadFrame(address string) bool {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(withResend(context.Background()), 30*time.Second)
 	defer cancel()
 	return runtime.navigateFrame(ctx, address)
 }
@@ -713,9 +723,10 @@ type pageCacheNotes struct {
 	Loader *sourcePosition `json:"loader,omitempty"`
 	// LoaderMissing 表示已解析过前端主程序且未找到脚本加载调用，命中缓存时不再重下
 	LoaderMissing bool `json:"loaderMissing,omitempty"`
-	// Starters 是入门卡片模块中各模型系列的入门卡片，StartersGallery 表示已解析其中的画廊标签与轮播属性
-	Starters        []starterSeries `json:"starters,omitempty"`
-	StartersGallery bool            `json:"startersGallery,omitempty"`
+	// Starters 是入门卡片模块中各模型系列的入门卡片
+	Starters []starterSeries `json:"starters,omitempty"`
+	// Modules 是新对话页前端模块中按需加载的模块名，正文中没有时为空切片，没有解析过时为 nil
+	Modules []string `json:"modules,omitzero"`
 	// Fonts 是 Google Fonts 样式表中拉丁字符子集的字体地址，按字体族名索引
 	Fonts map[string]string `json:"fonts,omitempty"`
 	// AuditKey 是 Cookie 提示条脚本发 CreateAuditRecord 用的 API key
@@ -729,7 +740,7 @@ type pageCacheNotes struct {
 	// GapiProxy 是 googleapis.proxy.js 载入代理模块时附加的 le 列表
 	GapiProxy string `json:"gapiProxy,omitempty"`
 	// Tags 是 GTM 容器脚本或 gtag 脚本中生成 GA4 命中用到的值
-	Tags *tagScript `json:"tags,omitempty"`
+	Tags *tagScript `json:"tagScript,omitempty"`
 }
 
 // loadPageCache 读取账户目录中的页面缓存元数据，文件不存在时为空缓存

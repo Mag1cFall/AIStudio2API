@@ -1,4 +1,5 @@
 import { computed, reactive, watch } from 'vue'
+import { serviceFetch } from '@/base'
 import { jsonBody } from '@/api'
 import { useConsole } from '@/console'
 import { keepPage } from '@/desktop'
@@ -404,9 +405,9 @@ function onConversationMessage(message: LiveServerMessage): void {
   switch (message.type) {
     case 'media':
       if (!message.data || !message.mime_type?.startsWith('audio/')) break
-      player.enqueue(message.data, message.mime_type)
-      audioRate = pcmFormat(message.mime_type).rate
       modelAudio.push(base64Bytes(message.data))
+      player.enqueue(modelAudio.at(-1)!, message.mime_type)
+      audioRate = pcmFormat(message.mime_type).rate
       modelAudioPart()
       break
     case 'output_transcription':
@@ -451,7 +452,7 @@ function onTranscriptMessage(message: LiveServerMessage): void {
   switch (message.type) {
     case 'media':
       if (message.data && message.mime_type?.startsWith('audio/'))
-        player.enqueue(message.data, message.mime_type)
+        player.enqueue(base64Bytes(message.data), message.mime_type)
       break
     case 'input_transcription':
       state.interim = ''
@@ -507,7 +508,7 @@ async function answerCall(part: Extract<LivePart, { type: 'call' }>): Promise<vo
   )
   const generator = defaultChatModel(useConsole().models.value)
   try {
-    const response = await fetch(
+    const response = await serviceFetch(
       `/v1beta/models/${generator?.id ?? 'gemini-flash-latest'}:generateContent`,
       {
         method: 'POST',
@@ -645,13 +646,14 @@ function acknowledgeDisclaimer(): void {
   state.disclaimer = false
 }
 
-async function sendText(text: string): Promise<void> {
+// sendText 连接会话并发送文字，返回是否已发出
+async function sendText(text: string): Promise<boolean> {
   const value = text.trim()
-  if (value === '' || requireDisclaimer()) return
-  if (!(await connect())) return
+  if (value === '' || requireDisclaimer() || !(await connect())) return false
   await player.resume()
   lastTurn('user').parts.push({ type: 'text', text: value })
   send({ type: 'text', text: value })
+  return true
 }
 
 function stopSources(): void {

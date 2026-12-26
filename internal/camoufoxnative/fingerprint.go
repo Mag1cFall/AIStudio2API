@@ -62,11 +62,6 @@ func PersistAccountFingerprint(sourceDirectory string, targetDirectory string) e
 	return writeAccountCamoufoxConfig(filepath.Join(targetDirectory, "camoufox-fingerprint.json"), saved)
 }
 
-func buildCamoufoxConfig(ffVersion int, locale string, timezone string) (map[string]any, error) {
-	config, _, err := buildCamoufoxConfigAndProfile(ffVersion, locale, timezone)
-	return config, err
-}
-
 // buildCamoufoxConfigAndProfile 按硬件档位联合生成 Windows Firefox 指纹与配套账户持久化行为特征
 func buildCamoufoxConfigAndProfile(ffVersion int, locale string, timezone string) (map[string]any, AccountProfile, error) {
 	locale = normalizeLocale(locale)
@@ -1032,7 +1027,7 @@ func inferDisplayScale(width, height int) float64 {
 	return 1
 }
 
-// normalizeLegacyDisplay 为缺失 devicePixelRatio 或内窗尺寸的已保存指纹补齐窗口几何，保留原有屏幕分辨率
+// normalizeLegacyDisplay 为缺失 devicePixelRatio 或内窗尺寸、或内外窗同宽的已保存指纹补齐有界面窗口几何，保留原有屏幕分辨率
 func normalizeLegacyDisplay(config map[string]any) {
 	width, _ := integer(config, "screen.width")
 	height, _ := integer(config, "screen.height")
@@ -1044,29 +1039,35 @@ func normalizeLegacyDisplay(config map[string]any) {
 		scale = inferDisplayScale(width, height)
 		config["window.devicePixelRatio"] = scale
 	}
-	_, hasInnerW := integer(config, "window.innerWidth")
-	_, hasInnerH := integer(config, "window.innerHeight")
-	if hasInnerW && hasInnerH {
+	innerW, hasInnerW := integer(config, "window.innerWidth")
+	innerH, hasInnerH := integer(config, "window.innerHeight")
+	outerW, _ := integer(config, "window.outerWidth")
+	outerH, _ := integer(config, "window.outerHeight")
+	// 内外窗同宽是无头 Firefox 的几何，按有界面窗口重算，顶部界面高度取原来的内外窗高度差
+	headless := hasInnerW && hasInnerH && innerW == outerW
+	if hasInnerW && hasInnerH && !headless {
 		return
+	}
+	chromeHeight := windowsChromeHeight
+	if headless {
+		chromeHeight = outerH - innerH
 	}
 	border := windowBorder(config)
 	availHeight := height - firefoxTaskbar
-	outerW, _ := integer(config, "window.outerWidth")
-	outerH, _ := integer(config, "window.outerHeight")
 	sx, hasSX := integer(config, "window.screenX")
 	sy, hasSY := integer(config, "window.screenY")
 	if outerW == width && (!hasSX || sx == 0) && (!hasSY || sy == 0) {
 		config["window.screenX"], config["window.screenY"] = -border, -border
 		config["window.outerWidth"], config["window.outerHeight"] = width+2*border, availHeight+2*border
 		config["window.innerWidth"] = width
-		config["window.innerHeight"] = availHeight + 2*border - int(math.Round(85+18/scale))
+		config["window.innerHeight"] = availHeight + 2*border - maximizedChrome(chromeHeight, scale)
 		return
 	}
-	if !hasInnerW && outerW > 0 {
+	if (!hasInnerW || headless) && outerW > 0 {
 		config["window.innerWidth"] = max(1, outerW-2*border)
 	}
-	if !hasInnerH && outerH > 0 {
-		config["window.innerHeight"] = max(1, outerH-int(math.Round(83+11/scale)))
+	if (!hasInnerH || headless) && outerH > 0 {
+		config["window.innerHeight"] = max(1, outerH-floatingChrome(chromeHeight, scale))
 	}
 }
 

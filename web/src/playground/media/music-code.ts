@@ -14,11 +14,11 @@ interface MusicCodeInput {
   baseURL: string
   model: string
   prompt: string
-  images: readonly InlineImage[]
+  attachments: readonly InlineImage[]
 }
 
-function imageFile(image: InlineImage, index: number): string {
-  return `image_${index + 1}.${extension(image.mimeType)}`
+function attachmentFile(item: InlineImage, index: number): string {
+  return `${item.mimeType.split('/')[0]}_${index + 1}.${extension(item.mimeType)}`
 }
 
 function musicPrompt(input: MusicCodeInput): string {
@@ -26,10 +26,10 @@ function musicPrompt(input: MusicCodeInput): string {
 }
 
 function musicPython(input: MusicCodeInput): string {
-  const images = input.images
+  const images = input.attachments
     .map(
       (image, index) =>
-        `                types.Part.from_bytes(\n                    data=open("${imageFile(image, index)}", "rb").read(),\n                    mime_type="${image.mimeType}",\n                ),\n`,
+        `                types.Part.from_bytes(\n                    data=open("${attachmentFile(image, index)}", "rb").read(),\n                    mime_type="${image.mimeType}",\n                ),\n`,
     )
     .join('')
   return `# To run this code you need to install the following dependencies:
@@ -96,10 +96,10 @@ if __name__ == "__main__":
 }
 
 function musicTypescript(input: MusicCodeInput): string {
-  const images = input.images
+  const images = input.attachments
     .map(
       (image, index) =>
-        `        {\n          inlineData: {\n            mimeType: '${image.mimeType}',\n            data: readFileSync('${imageFile(image, index)}').toString('base64'),\n          },\n        },\n`,
+        `        {\n          inlineData: {\n            mimeType: '${image.mimeType}',\n            data: readFileSync('${attachmentFile(image, index)}').toString('base64'),\n          },\n        },\n`,
     )
     .join('')
   return `// To run this code you need to install the following dependencies:

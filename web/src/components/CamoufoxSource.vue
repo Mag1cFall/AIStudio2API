@@ -5,6 +5,7 @@ import { desktopPlatform } from '@/desktop'
 import { useI18n } from '@/i18n'
 import type { CamoufoxInstallation, CamoufoxRelease } from '@/types'
 import PathPicker from './PathPicker.vue'
+import UiCollapse from './UiCollapse.vue'
 import UiIcon from './UiIcon.vue'
 import UiSelect from './UiSelect.vue'
 
@@ -303,27 +304,30 @@ async function browse(): Promise<void> {
       </template>
     </template>
 
-    <div v-if="conclusion" class="flex items-start gap-1.5 text-xs leading-5 text-gray-400">
-      <UiIcon name="warning" :size="13" class="mt-1 shrink-0 text-amber-400" />
-      <span v-tooltip.overflow="conclusion" class="line-clamp-2 min-w-0 flex-1">{{
-        conclusion
-      }}</span>
-      <button
-        type="button"
-        class="shrink-0 text-blue-400 hover:text-blue-300"
-        :aria-expanded="detailsOpen"
-        @click="detailsOpen = !detailsOpen"
-      >
-        {{ t('logs.details') }}
-      </button>
+    <div v-if="conclusion">
+      <div class="flex items-start gap-1.5 text-xs leading-5 text-gray-400">
+        <UiIcon name="warning" :size="13" class="mt-1 shrink-0 text-amber-400" />
+        <span v-tooltip.overflow="conclusion" class="line-clamp-2 min-w-0 flex-1">{{
+          conclusion
+        }}</span>
+        <button
+          type="button"
+          class="shrink-0 text-blue-400 hover:text-blue-300"
+          :aria-expanded="detailsOpen"
+          @click="detailsOpen = !detailsOpen"
+        >
+          {{ t('logs.details') }}
+        </button>
+      </div>
+      <UiCollapse :open="detailsOpen">
+        <ul
+          class="mt-2 max-h-32 list-disc space-y-0.5 overflow-y-auto rounded-md border border-line py-1.5 pr-2.5 pl-6 text-xs leading-5 text-gray-400 [scrollbar-width:thin]"
+        >
+          <li v-if="warning">{{ logText(warning) }}</li>
+          <li v-for="line in impacts" :key="line">{{ line }}</li>
+        </ul>
+      </UiCollapse>
     </div>
-    <ul
-      v-if="conclusion && detailsOpen"
-      class="max-h-32 list-disc space-y-0.5 overflow-y-auto rounded-md border border-line py-1.5 pr-2.5 pl-6 text-xs leading-5 text-gray-400 [scrollbar-width:thin]"
-    >
-      <li v-if="warning">{{ logText(warning) }}</li>
-      <li v-for="line in impacts" :key="line">{{ line }}</li>
-    </ul>
 
     <PathPicker
       :open="picking"

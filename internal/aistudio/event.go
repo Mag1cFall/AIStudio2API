@@ -50,16 +50,6 @@ func NewFrameDecoder() *FrameDecoder {
 	return &FrameDecoder{}
 }
 
-// Decode 解码一条 repeated 流帧
-func (d *FrameDecoder) Decode(raw json.RawMessage) ([]Event, error) {
-	if !json.Valid(raw) {
-		d.frames++
-		d.lastFrame = raw
-		return nil, withMethod(&ProtocolEvidenceError{Path: "$[0][]", Detail: "期望数组", Raw: cloneEvidence(raw, raw)}, "GenerateContent")
-	}
-	return d.decodeValid(raw)
-}
-
 // decodeValid 解码已确认合法的 JSON 流帧，见 docs/protocol.md「增量流、思考、usage、来源与错误」
 // 帧槽位：0 candidates、1 promptFeedback、2 usage、4 generation 标识、7 turnToken
 // 候选槽位：0 content、1 finishReason、3 finishMessage、4 safetyRatings、
@@ -511,12 +501,9 @@ func decodeCitations(raw json.RawMessage, evidence json.RawMessage) ([]Citation,
 		if err != nil {
 			return nil, withMethod(err, "GenerateContent")
 		}
-		title := ""
-		if titleRaw := rawAt(entry, 3); !isJSONNull(titleRaw) {
-			title, err = rawString(titleRaw, path+"[3]", evidence)
-			if err != nil {
-				return nil, withMethod(err, "GenerateContent")
-			}
+		title, err := optionalStringField(entry, 3, path, evidence)
+		if err != nil {
+			return nil, withMethod(err, "GenerateContent")
 		}
 		citations = append(citations, Citation{URL: url, Title: title})
 	}
@@ -550,26 +537,17 @@ func decodeUsage(raw json.RawMessage, evidence json.RawMessage) (Usage, bool, er
 	if err != nil {
 		return Usage{}, false, withMethod(err, "GenerateContent")
 	}
-	cached := int64(0)
-	if cachedRaw := rawAt(values, 3); !isJSONNull(cachedRaw) {
-		cached, err = rawInt64(cachedRaw, "$[0][][2][3]", raw)
-		if err != nil {
-			return Usage{}, false, withMethod(err, "GenerateContent")
-		}
+	cached, err := optionalIntField(values, 3, "$[0][][2]", raw)
+	if err != nil {
+		return Usage{}, false, withMethod(err, "GenerateContent")
 	}
 	reasoning := int64(0)
-	toolTokens := int64(0)
-	if toolRaw := rawAt(values, 7); !isJSONNull(toolRaw) {
-		toolTokens, err = rawInt64(toolRaw, "$[0][][2][7]", raw)
-		if err != nil {
-			return Usage{}, false, withMethod(err, "GenerateContent")
-		}
+	toolTokens, err := optionalIntField(values, 7, "$[0][][2]", raw)
+	if err != nil {
+		return Usage{}, false, withMethod(err, "GenerateContent")
 	}
-	if reasoningRaw := rawAt(values, 9); !isJSONNull(reasoningRaw) {
-		reasoning, err = rawInt64(reasoningRaw, "$[0][][2][9]", raw)
-		if err != nil {
-			return Usage{}, false, withMethod(err, "GenerateContent")
-		}
+	if reasoning, err = optionalIntField(values, 9, "$[0][][2]", raw); err != nil {
+		return Usage{}, false, withMethod(err, "GenerateContent")
 	}
 	usage := Usage{
 		InputTokens: input, CachedTokens: cached, OutputTokens: output, ReasoningTokens: reasoning,

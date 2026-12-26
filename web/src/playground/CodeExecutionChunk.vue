@@ -2,7 +2,7 @@
 import { computed, ref } from 'vue'
 import { useI18n } from '@/i18n'
 import CodeBlock from './CodeBlock.vue'
-import { attachmentURL } from './attachment'
+import ImageChunk from './ImageChunk.vue'
 import ToolIoCard from './ToolIoCard.vue'
 import ToolStepRow from './ToolStepRow.vue'
 import type { Part } from './types'
@@ -10,7 +10,7 @@ import type { Part } from './types'
 const props = defineProps<{
   code?: Part['executableCode']
   result?: Part['codeExecutionResult']
-  images: NonNullable<Part['inlineData']>[]
+  images: Part[]
   running: boolean
 }>()
 const { t } = useI18n()
@@ -55,12 +55,7 @@ const output = computed(() => {
     </div>
     <ToolIoCard v-if="output !== undefined" :output="output" :error="state === 'error'" />
     <div v-if="images.length > 0" class="step-images">
-      <img
-        v-for="(image, index) in images"
-        :key="index"
-        :src="attachmentURL({ inlineData: image })"
-        alt=""
-      />
+      <ImageChunk v-for="(image, index) in images" :key="index" :part="image" generated />
     </div>
   </ToolStepRow>
 </template>
@@ -77,18 +72,11 @@ const output = computed(() => {
   margin: 0;
 }
 
-/* step-images 为代码运行生成的图片：缩进与间距取 dsh 图片步骤，圆角与尺寸上限取 AI Studio 回答中的图片 */
+/* step-images 为代码运行生成的图片：缩进与间距取 dsh 图片步骤 */
 .step-images {
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
-  margin: 4px 0 4px 4px;
-}
-
-.step-images img {
-  max-width: 100%;
-  max-height: min(30vh, 358px);
-  border-radius: 8px;
-  object-fit: cover;
+  margin-left: 4px;
 }
 </style>

@@ -16,7 +16,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"unicode"
 
 	_ "github.com/mattn/go-sqlite3"
@@ -271,8 +270,4 @@ func splitNatural(value string) []string {
 		lastDigit = isDigit
 	}
 	return append(parts, value[start:])
-}
-
-func isConnResetError(err error) bool {
-	return errors.Is(err, syscall.WSAECONNRESET) || errors.Is(err, syscall.WSAECONNABORTED) || errors.Is(err, syscall.ECONNRESET)
 }

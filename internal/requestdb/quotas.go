@@ -1,12 +1,13 @@
 package requestdb
 
 import (
+	"cmp"
 	"context"
-	"database/sql"
 	"encoding/json"
+	"errors"
+	"maps"
 	"math"
 	"slices"
-	"sort"
 	"strings"
 	"time"
 	_ "time/tzdata"
@@ -18,11 +19,20 @@ import (
 // pacificQuotaTZ 是 Google 每日配额重置所用的太平洋时区
 const pacificQuotaTZ = "America/Los_Angeles"
 
-// quotaArchiveKey 标识可复用的历史配额日扫描缓存
+// quotaLimitDays 与 quotaLimitAge 是估算每日上限所用的窗口：每个模型最近 14 个有撞限的配额日以内，且不早于 30 天
+const (
+	quotaLimitDays = 14
+	quotaLimitAge  = 30 * 24 * time.Hour
+)
+
+// quotaRowsWhere 选出额度统计要逐条读取的请求：报文写明每日指标（名称均以 _per_user 结尾）的撞限请求与声明了 Google 搜索的请求，索引 requests_quota 以它为条件
+const quotaRowsWhere = `(instr(attempts, '_per_user') OR instr(error, '_per_user') OR instr(upstream_calls, '"search":true'))`
+
+// quotaArchiveKey 标识历史配额日扫描缓存：当前配额日的起点、最早一条记录的时刻，以及起点前一小时的记录数（零点前完成的请求可能在零点后才写入）
 type quotaArchiveKey struct {
 	quotaStartMS int64
-	count        int64
-	maxTime      int64
+	minTime      int64
+	lastHour     int64
 }
 
 type quotaModelKey struct {
@@ -30,26 +40,31 @@ type quotaModelKey struct {
 	model string
 }
 
+// quotaAccountBucket 是一个账户在一个模型上一个配额日的成功用量与每日限额观测
 type quotaAccountBucket struct {
-	ok      int64
-	in      int64
-	cached  int64
-	out     int64
-	tpdRL   int64
-	rpdRL   int64
-	otherRL int64
-	rpdLim  int64
+	ok int64
+	in int64
+	// tpd 表示当日撞过每日 Token 上限，rpdLimit 是当日最后一次撞每日次数上限的报文写明的次数
+	tpd      bool
+	rpdLimit int64
+	// limitTime 与 limitTier 是当日最后一次撞每日限额的毫秒时间戳与账户当时的权益档位
+	limitTime int64
+	limitTier string
 }
 
 type quotaDayBucket struct {
-	reqs           int64
-	ok             int64
-	okTok          int64
-	inTokens       int64
-	uncachedTokens int64
-	cachedTokens   int64
-	outTokens      int64
-	accts          map[string]*quotaAccountBucket
+	ok    int64
+	in    int64
+	accts map[string]*quotaAccountBucket
+}
+
+func (b *quotaDayBucket) account(id string) *quotaAccountBucket {
+	am := b.accts[id]
+	if am == nil {
+		am = &quotaAccountBucket{}
+		b.accts[id] = am
+	}
+	return am
 }
 
 func normalizeQuotaModelID(raw string) string {
@@ -66,16 +81,34 @@ func normalizeQuotaModelID(raw string) string {
 type account429Hit struct {
 	account string
 	model   string
+	tier    string
 	kind    string
 	rpdLim  int64
 }
 
-// extract429AttemptHits 从 attempts 与终态 error 提取每次撞限对应的账户与实际成员模型
+// quotaErrorKind 是一段撞限报文的限额类型与写明的次数上限
+type quotaErrorKind struct {
+	kind  string
+	limit int64
+}
+
+// classify 返回撞限报文的限额类型与次数上限，同一次扫描中只有重试时长不同的报文只分类一次
+func (scan *quotaScan) classify(message string) (string, int64) {
+	text, _, _ := strings.Cut(message, "Please retry in")
+	known, ok := scan.kinds[text]
+	if !ok {
+		known.kind, known.limit = aistudio.ClassifyDailyQuotaErrorText(text)
+		scan.kinds[text] = known
+	}
+	return known.kind, known.limit
+}
+
+// hits 从 attempts 与终态 error 提取每次撞限对应的账户、当时的权益档位与实际成员模型，attempts 已有该账户与模型的撞限时不取终态 error
 // 历史记录的尝试不含 model 字段时回退为请求行记录的模型
-func extract429AttemptHits(rowAccount, rowModel string, status int, attemptsRaw, errorRaw string) []account429Hit {
+func (scan *quotaScan) hits(rowAccount, rowModel string, status int, attemptsRaw, errorRaw string) []account429Hit {
 	var hits []account429Hit
 	seen := map[[3]string]int{}
-	add := func(acc, mod, kind string, limit int64) {
+	add := func(acc, mod, tier, kind string, limit int64) {
 		acc = strings.TrimSpace(acc)
 		mod = normalizeQuotaModelID(mod)
 		if acc == "" || mod == "" {
@@ -89,11 +122,12 @@ func extract429AttemptHits(rowAccount, rowModel string, status int, attemptsRaw,
 			return
 		}
 		seen[key] = len(hits)
-		hits = append(hits, account429Hit{account: acc, model: mod, kind: kind, rpdLim: limit})
+		hits = append(hits, account429Hit{account: acc, model: mod, tier: tier, kind: kind, rpdLim: limit})
 	}
 	if attemptsRaw != "" && strings.Contains(attemptsRaw, "429") {
 		var arr []struct {
 			Account string `json:"account"`
+			Tier    string `json:"tier"`
 			Model   string `json:"model"`
 			Error   string `json:"error"`
 		}
@@ -109,170 +143,149 @@ func extract429AttemptHits(rowAccount, rowModel string, status int, attemptsRaw,
 				if strings.TrimSpace(mod) == "" {
 					mod = rowModel
 				}
-				kind, limit := aistudio.ClassifyDailyQuotaErrorText(item.Error)
-				add(item.Account, mod, kind, limit)
+				kind, limit := scan.classify(item.Error)
+				add(item.Account, mod, item.Tier, kind, limit)
 			}
 		}
 	}
 	acc := strings.TrimSpace(rowAccount)
-	if status == 429 && acc != "" {
+	recorded := slices.ContainsFunc(hits, func(hit account429Hit) bool {
+		return hit.account == acc && hit.model == normalizeQuotaModelID(rowModel)
+	})
+	if status == 429 && acc != "" && !recorded {
 		if errorRaw != "" && (strings.Contains(errorRaw, "429") || strings.Contains(strings.ToLower(errorRaw), "quota")) {
-			kind, limit := aistudio.ClassifyDailyQuotaErrorText(errorRaw)
-			add(acc, rowModel, kind, limit)
+			kind, limit := scan.classify(errorRaw)
+			add(acc, rowModel, "", kind, limit)
 		} else if len(hits) == 0 {
-			add(acc, rowModel, "other", 0)
+			add(acc, rowModel, "", "other", 0)
 		}
 	}
 	return hits
 }
 
-func quotaBucketFor(buckets map[quotaModelKey]*quotaDayBucket, qday, model string) *quotaDayBucket {
+// quotaScan 是一段时间内请求记录的额度统计：各配额日与模型的用量分桶，以及声明了 Google 搜索的上游调用
+type quotaScan struct {
+	buckets map[quotaModelKey]*quotaDayBucket
+	// searches 是各账户声明了 Google 搜索的上游成功调用次数，searchLimit 是撞限报文给出的每日搜索限额
+	searches    map[string]int64
+	searchLimit int64
+	// kinds 是已分类的撞限报文
+	kinds map[string]quotaErrorKind
+}
+
+func newQuotaScan() *quotaScan {
+	return &quotaScan{buckets: map[quotaModelKey]*quotaDayBucket{}, searches: map[string]int64{}, kinds: map[string]quotaErrorKind{}}
+}
+
+// countSearches 累加一行请求中声明了 Google 搜索的上游成功调用与撞限报文给出的搜索限额
+func (scan *quotaScan) countSearches(callsRaw, attemptsRaw, errorRaw string) {
+	scan.searchLimit = max(scan.searchLimit, aistudio.SearchQuotaLimit(attemptsRaw), aistudio.SearchQuotaLimit(errorRaw))
+	if !strings.Contains(callsRaw, `"search":true`) {
+		return
+	}
+	var calls []api.UpstreamCall
+	if json.Unmarshal([]byte(callsRaw), &calls) != nil {
+		return
+	}
+	for _, call := range calls {
+		if call.Search && call.State == "completed" {
+			scan.searches[call.Account]++
+		}
+	}
+}
+
+func (scan *quotaScan) bucket(qday, model string) *quotaDayBucket {
 	key := quotaModelKey{qday: qday, model: model}
-	b := buckets[key]
+	b := scan.buckets[key]
 	if b == nil {
 		b = &quotaDayBucket{accts: map[string]*quotaAccountBucket{}}
-		buckets[key] = b
+		scan.buckets[key] = b
 	}
 	return b
 }
 
-func (store *Store) scanQuotaBuckets(ctx context.Context, whereSQL string, args []any, loc *time.Location) (map[quotaModelKey]*quotaDayBucket, error) {
-	rows, err := store.db.QueryContext(ctx, `
-		SELECT time, path, model, account, status,
-		       input_tokens, cached_tokens, reasoning_tokens, reply_tokens,
-		       attempts, error
-		FROM requests
-		WHERE `+whereSQL, args...)
+// addUsage 累加一个账户在一个模型上的上游成功调用数与输入 token
+func (scan *quotaScan) addUsage(qday, rawModel, rawAccount string, requests, input int64) {
+	model, account := normalizeQuotaModelID(rawModel), strings.TrimSpace(rawAccount)
+	if model == "" || account == "" {
+		return
+	}
+	day := scan.bucket(qday, model)
+	day.ok += requests
+	day.in += input
+	used := day.account(account)
+	used.ok += requests
+	used.in += input
+}
+
+// addHits 记下一条请求撞到的每日限额，同一账户与模型一天内取最后一次
+func (scan *quotaScan) addHits(qday string, at int64, hits []account429Hit) {
+	for _, hit := range hits {
+		if hit.kind == "other" {
+			continue
+		}
+		used := scan.bucket(qday, hit.model).account(hit.account)
+		used.tpd = used.tpd || hit.kind == "tpd"
+		if at < used.limitTime {
+			continue
+		}
+		used.limitTime, used.limitTier = at, hit.tier
+		if hit.kind == "rpd" {
+			used.rpdLimit = hit.rpdLim
+		}
+	}
+}
+
+// scanQuotas 统计整点 fromMS 至 toMS 之前的额度用量：成功用量取自上游调用的小时汇总，撞限与搜索逐条读取 quotaRowsWhere 选出的请求
+func (store *Store) scanQuotas(ctx context.Context, fromMS, toMS int64, loc *time.Location) (*quotaScan, error) {
+	scan := newQuotaScan()
+	hours := map[int64]string{}
+	qday := func(at int64) string {
+		hour := floorDiv(at, hourMS)
+		if hours[hour] == "" {
+			hours[hour] = time.UnixMilli(at).In(loc).Format(time.DateOnly)
+		}
+		return hours[hour]
+	}
+	rows, err := store.db.QueryContext(ctx, `SELECT start, model, account, SUM(succeeded), SUM(input_tokens)
+ FROM attempt_hours WHERE start >= ? AND start < ? GROUP BY start, model, account`, fromMS, toMS)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-
-	buckets := map[quotaModelKey]*quotaDayBucket{}
 	for rows.Next() {
-		var ts int64
-		var pathRaw, modRaw, accRaw, attRaw, errRaw string
+		var start, requests, input int64
+		var model, account string
+		if err := rows.Scan(&start, &model, &account, &requests, &input); err != nil {
+			return nil, errors.Join(err, rows.Close())
+		}
+		scan.addUsage(qday(start), model, account, requests, input)
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return nil, err
+	}
+	rows, err = store.db.QueryContext(ctx, `SELECT time, path, model, account, status, attempts, error, upstream_calls
+ FROM requests WHERE time >= ? AND time < ? AND `+quotaRowsWhere, fromMS, toMS)
+	if err != nil {
+		return nil, err
+	}
+	for rows.Next() {
+		var at int64
+		var path, model, account, attempts, message, calls string
 		var status int
-		var inT, cachedT, reasonT, replyT sql.NullInt64
-		if err := rows.Scan(&ts, &pathRaw, &modRaw, &accRaw, &status, &inT, &cachedT, &reasonT, &replyT, &attRaw, &errRaw); err != nil {
-			return nil, err
+		if err := rows.Scan(&at, &path, &model, &account, &status, &attempts, &message, &calls); err != nil {
+			return nil, errors.Join(err, rows.Close())
 		}
-		if ts <= 0 || isCountTokensPath(pathRaw) {
+		if isCountTokensPath(path) {
 			continue
 		}
-		mid := normalizeQuotaModelID(modRaw)
-		if mid == "" {
-			continue
-		}
-		acc := strings.TrimSpace(accRaw)
-		qd := time.UnixMilli(ts).In(loc).Format("2006-01-02")
-		b := quotaBucketFor(buckets, qd, mid)
-		b.reqs++
-		if status == 200 && acc != "" {
-			inV := max(int64(0), inT.Int64)
-			cV := max(int64(0), cachedT.Int64)
-			uncV := max(int64(0), inV-cV)
-			outV := max(int64(0), reasonT.Int64) + max(int64(0), replyT.Int64)
-			b.ok++
-			if inV > 0 {
-				b.okTok++
-			}
-			b.inTokens += inV
-			b.uncachedTokens += uncV
-			b.cachedTokens += cV
-			b.outTokens += outV
-			am := b.accts[acc]
-			if am == nil {
-				am = &quotaAccountBucket{}
-				b.accts[acc] = am
-			}
-			am.ok++
-			am.in += inV
-			am.cached += cV
-			am.out += outV
-		}
-		if status == 429 || (attRaw != "" && strings.Contains(attRaw, "429")) {
-			for _, hit := range extract429AttemptHits(acc, mid, status, attRaw, errRaw) {
-				target := quotaBucketFor(buckets, qd, hit.model)
-				am := target.accts[hit.account]
-				if am == nil {
-					am = &quotaAccountBucket{}
-					target.accts[hit.account] = am
-				}
-				switch hit.kind {
-				case "tpd":
-					am.tpdRL++
-				case "rpd":
-					am.rpdRL++
-					if hit.rpdLim > am.rpdLim {
-						am.rpdLim = hit.rpdLim
-					}
-				default:
-					am.otherRL++
-				}
-			}
-		}
+		scan.countSearches(calls, attempts, message)
+		scan.addHits(qday(at), at, scan.hits(account, model, status, attempts, message))
 	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return buckets, nil
+	return scan, errors.Join(rows.Err(), rows.Close())
 }
 
-// scanRecentHour 按独立滚动区间 [fromMS, toMS] 统计各模型近一小时成功生成次数与输入 token，允许跨太平洋配额日
-func (store *Store) scanRecentHour(ctx context.Context, fromMS, toMS int64) (map[string]int64, map[string]int64, error) {
-	rows, err := store.db.QueryContext(ctx, `
-		SELECT path, model, account, input_tokens
-		FROM requests
-		WHERE time >= ? AND time <= ? AND status = 200 AND account != ''`, fromMS, toMS)
-	if err != nil {
-		return nil, nil, err
-	}
-	defer rows.Close()
-	okCounts := map[string]int64{}
-	inTotals := map[string]int64{}
-	for rows.Next() {
-		var pathRaw, modRaw, accRaw string
-		var inT sql.NullInt64
-		if err := rows.Scan(&pathRaw, &modRaw, &accRaw, &inT); err != nil {
-			return nil, nil, err
-		}
-		if isCountTokensPath(pathRaw) || strings.TrimSpace(accRaw) == "" {
-			continue
-		}
-		mid := normalizeQuotaModelID(modRaw)
-		if mid == "" {
-			continue
-		}
-		okCounts[mid]++
-		inTotals[mid] += max(int64(0), inT.Int64)
-	}
-	return okCounts, inTotals, rows.Err()
-}
-
-func roundOneDecimal(value float64) float64 {
-	return math.RoundToEven(value*10) / 10
-}
-
-// medianSorted 返回已升序排列切片的中位数，偶数个样本取中间两数的四舍五入均值（半数向偶数舍入）
-func medianSorted(sorted []int64) int64 {
-	if len(sorted) == 0 {
-		return 0
-	}
-	mid := len(sorted) / 2
-	if len(sorted)%2 == 1 {
-		return sorted[mid]
-	}
-	return int64(math.RoundToEven(float64(sorted[mid-1]+sorted[mid]) / 2))
-}
-
-func medianInt64(values []int64) int64 {
-	slices.Sort(values)
-	return medianSorted(values)
-}
-
-// Quotas 按太平洋配额日统计全部历史与当日的用量、撞限基线、14 日波动、单账号历史观测上限与滚动近一小时速率
-// 历史配额日（time < quotaStart）作为只读桶按行数与最大时间戳缓存，实时刷新只重扫当日请求与滚动近一小时
+// Quotas 按太平洋配额日统计各模型全部历史与当日的用量、滚动近一小时用量，以及每日限额观测
+// 当前配额日之前的统计按 quotaArchiveKey 缓存，刷新只重读当日与滚动近一小时
 func (store *Store) Quotas(ctx context.Context, now time.Time) (api.QuotaReport, error) {
 	loc, err := time.LoadLocation(pacificQuotaTZ)
 	if err != nil {
@@ -285,341 +298,152 @@ func (store *Store) Quotas(ctx context.Context, now time.Time) (api.QuotaReport,
 	quotaStart := time.Date(local.Year(), local.Month(), local.Day(), 0, 0, 0, 0, loc)
 	nextReset := time.Date(local.Year(), local.Month(), local.Day()+1, 0, 0, 0, 0, loc)
 	quotaStartMS := quotaStart.UnixMilli()
-	nowMS := now.UnixMilli()
-	todayQDay := quotaStart.Format("2006-01-02")
+	todayQDay := quotaStart.Format(time.DateOnly)
 
-	var archCount, archMax int64
-	if err := store.db.QueryRowContext(ctx, `SELECT count(*), coalesce(max(time), 0) FROM requests WHERE time < ?`, quotaStartMS).Scan(&archCount, &archMax); err != nil {
+	key := quotaArchiveKey{quotaStartMS: quotaStartMS}
+	if err := store.db.QueryRowContext(ctx, `SELECT COALESCE(MIN(time), 0), (SELECT COUNT(*) FROM requests WHERE time >= ? AND time < ?) FROM requests`, quotaStartMS-hourMS, quotaStartMS).
+		Scan(&key.minTime, &key.lastHour); err != nil {
 		return api.QuotaReport{}, err
 	}
-	key := quotaArchiveKey{quotaStartMS: quotaStartMS, count: archCount, maxTime: archMax}
 	store.quotaCacheMu.Lock()
-	var archBuckets map[quotaModelKey]*quotaDayBucket
-	if store.quotaCacheKey == key && store.quotaCacheBuckets != nil {
-		archBuckets = store.quotaCacheBuckets
-	} else {
-		store.quotaCacheMu.Unlock()
-		scanned, err := store.scanQuotaBuckets(ctx, "time < ?", []any{quotaStartMS}, loc)
-		if err != nil {
+	archive := store.quotaCache
+	if store.quotaCacheKey != key {
+		archive = nil
+	}
+	store.quotaCacheMu.Unlock()
+	if archive == nil {
+		if archive, err = store.scanQuotas(ctx, floorDiv(key.minTime, hourMS)*hourMS, quotaStartMS, loc); err != nil {
 			return api.QuotaReport{}, err
 		}
 		store.quotaCacheMu.Lock()
-		store.quotaCacheKey = key
-		store.quotaCacheBuckets = scanned
-		archBuckets = scanned
+		store.quotaCacheKey, store.quotaCache = key, archive
+		store.quotaCacheMu.Unlock()
 	}
-	store.quotaCacheMu.Unlock()
-
-	todayBuckets, err := store.scanQuotaBuckets(ctx, "time >= ? AND time <= ?", []any{quotaStartMS, nowMS}, loc)
+	today, err := store.scanQuotas(ctx, quotaStartMS, nextReset.UnixMilli(), loc)
 	if err != nil {
 		return api.QuotaReport{}, err
 	}
-	recentHourOK, recentHourIn, err := store.scanRecentHour(ctx, nowMS-3600_000, nowMS)
+	pairs, err := store.usagePairAttempts(ctx, api.UsageQuery{From: now.Add(-time.Hour), To: now})
 	if err != nil {
 		return api.QuotaReport{}, err
 	}
-
-	byModelDays := map[string][]api.QuotaDailyModel{}
-	seenModels := map[string]struct{}{}
-	observedRPD := map[string]int64{}
-	type accModelKey struct{ acc, model string }
-	accTPDSamples := map[accModelKey][]int64{}
-	accRPDMax := map[accModelKey]int64{}
-	accountsToday := make([]api.QuotaAccountUsage, 0)
-
-	consumeBucket := func(k quotaModelKey, b *quotaDayBucket) {
-		if len(b.accts) == 0 && b.ok == 0 && b.reqs == 0 {
-			return
-		}
-		seenModels[k.model] = struct{}{}
-		var tpdIn, tpdOK []int64
-		tpdCount, rpdOnlyCount, usedCount := 0, 0, 0
-		for acc, v := range b.accts {
-			amKey := accModelKey{acc: acc, model: k.model}
-			if v.rpdLim > observedRPD[k.model] {
-				observedRPD[k.model] = v.rpdLim
-			}
-			if v.rpdLim > accRPDMax[amKey] {
-				accRPDMax[amKey] = v.rpdLim
-			}
-			if v.tpdRL > 0 && v.in > 0 {
-				tpdCount++
-				tpdIn = append(tpdIn, v.in)
-				tpdOK = append(tpdOK, v.ok)
-				accTPDSamples[amKey] = append(accTPDSamples[amKey], v.in)
-			} else if v.rpdRL > 0 && v.tpdRL == 0 && v.ok > 0 {
-				rpdOnlyCount++
-			}
-			if k.qday == todayQDay {
-				accountsToday = append(accountsToday, api.QuotaAccountUsage{
-					Account:      acc,
-					Model:        k.model,
-					Requests:     v.ok,
-					InputTokens:  v.in,
-					CachedTokens: v.cached,
-					OutputTokens: v.out,
-					TPDHits:      v.tpdRL,
-					RPDHits:      v.rpdRL,
-					RPDLimit:     v.rpdLim,
-				})
-			}
-			if v.ok > 0 {
-				usedCount++
-			}
-		}
-		slices.Sort(tpdIn)
-		slices.Sort(tpdOK)
-		day := api.QuotaDailyModel{
-			QDay:           k.qday,
-			Model:          k.model,
-			OK:             b.ok,
-			Reqs:           b.reqs,
-			ZeroTokOK:      max(int64(0), b.ok-b.okTok),
-			InTokens:       b.inTokens,
-			UncachedTokens: b.uncachedTokens,
-			CachedTokens:   b.cachedTokens,
-			OutTokens:      b.outTokens,
-			AcctsUsed:      usedCount,
-			TPDAccts:       tpdCount,
-			RPDAccts:       rpdOnlyCount,
-			TPDMedIn:       medianSorted(tpdIn),
-			TPDMedOK:       medianSorted(tpdOK),
-			StatusFlag:     "none",
-		}
-		if len(tpdIn) > 0 {
-			day.TPDMinIn, day.TPDMaxIn = tpdIn[0], tpdIn[len(tpdIn)-1]
-		}
-		if len(tpdOK) > 0 {
-			day.TPDMinOK, day.TPDMaxOK = tpdOK[0], tpdOK[len(tpdOK)-1]
-		}
-		byModelDays[k.model] = append(byModelDays[k.model], day)
-	}
-	for k, b := range archBuckets {
-		consumeBucket(k, b)
-	}
-	for k, b := range todayBuckets {
-		consumeBucket(k, b)
+	recent := newQuotaScan()
+	for _, pair := range pairs {
+		recent.addUsage("", pair.Model, pair.Account, pair.Succeeded, pair.InputTokens)
 	}
 
-	// 将每个账户自身的历史观测上限写回今日明细，并补齐今日尚无请求但有历史观测上限的账户模型行
-	seenToday := make(map[accModelKey]struct{}, len(accountsToday))
-	for i := range accountsToday {
-		amKey := accModelKey{acc: accountsToday[i].Account, model: accountsToday[i].Model}
-		seenToday[amKey] = struct{}{}
-		if lim := accRPDMax[amKey]; lim > accountsToday[i].RPDLimit {
-			accountsToday[i].RPDLimit = lim
-		}
-		if samples := accTPDSamples[amKey]; len(samples) > 0 {
-			accountsToday[i].ObservedTPDIn = medianInt64(samples)
+	days := map[string]map[string]*quotaDayBucket{}
+	for _, scan := range []*quotaScan{archive, today} {
+		for key, bucket := range scan.buckets {
+			if days[key.model] == nil {
+				days[key.model] = map[string]*quotaDayBucket{}
+			}
+			days[key.model][key.qday] = bucket
 		}
 	}
-	histKeys := map[accModelKey]struct{}{}
-	for k, lim := range accRPDMax {
-		if lim > 0 {
-			histKeys[k] = struct{}{}
+	models := make([]api.QuotaModelSummary, 0, len(days))
+	limits := []api.QuotaLimit{}
+	for _, model := range slices.Sorted(maps.Keys(days)) {
+		limits = append(limits, quotaLimits(model, days[model], now)...)
+		if summary := quotaSummary(model, days[model], todayQDay); summary.TotalOK > 0 {
+			hour := recent.bucket("", model)
+			summary.RecentHourOK, summary.RecentHourIn = hour.ok, hour.in
+			models = append(models, summary)
 		}
 	}
-	for k, samples := range accTPDSamples {
-		if len(samples) > 0 {
-			histKeys[k] = struct{}{}
-		}
+
+	searches := make([]api.QuotaSearchUsage, 0, len(today.searches))
+	searchLimit := max(archive.searchLimit, today.searchLimit)
+	for account, requests := range today.searches {
+		searches = append(searches, api.QuotaSearchUsage{Account: account, Requests: requests, Limit: searchLimit})
 	}
-	for amKey := range histKeys {
-		if _, exists := seenToday[amKey]; exists {
-			continue
-		}
-		row := api.QuotaAccountUsage{
-			Account:  amKey.acc,
-			Model:    amKey.model,
-			RPDLimit: accRPDMax[amKey],
-		}
-		if samples := accTPDSamples[amKey]; len(samples) > 0 {
-			row.ObservedTPDIn = medianInt64(samples)
-		}
-		accountsToday = append(accountsToday, row)
-	}
-	sort.Slice(accountsToday, func(i, j int) bool {
-		if accountsToday[i].Account != accountsToday[j].Account {
-			return accountsToday[i].Account < accountsToday[j].Account
-		}
-		return accountsToday[i].Model < accountsToday[j].Model
-	})
-
-	orderedModels := make([]string, 0, len(seenModels))
-	for mid := range seenModels {
-		orderedModels = append(orderedModels, mid)
-	}
-	sort.Strings(orderedModels)
-
-	models := make([]api.QuotaModelSummary, 0, len(orderedModels))
-	for _, mid := range orderedModels {
-		daysList := byModelDays[mid]
-		sort.Slice(daysList, func(i, j int) bool { return daysList[i].QDay < daysList[j].QDay })
-		var qualMulti, qualSingle []api.QuotaDailyModel
-		for _, d := range daysList {
-			if d.QDay != todayQDay && d.TPDAccts >= 2 {
-				qualMulti = append(qualMulti, d)
-			}
-			if d.QDay != todayQDay && d.TPDAccts >= 1 {
-				qualSingle = append(qualSingle, d)
-			}
-		}
-		qualDays := qualMulti
-		if len(qualDays) == 0 {
-			qualDays = qualSingle
-		}
-		baseWin := qualDays
-		if len(baseWin) > 14 {
-			baseWin = baseWin[len(baseWin)-14:]
-		}
-		var baseInVals, baseOKVals []int64
-		for _, d := range baseWin {
-			baseInVals = append(baseInVals, d.TPDMedIn)
-			baseOKVals = append(baseOKVals, d.TPDMedOK)
-		}
-		baseTPDIn := medianInt64(baseInVals)
-		baseOKMed := medianInt64(baseOKVals)
-
-		var todayD *api.QuotaDailyModel
-		var totalOK, totalIn int64
-		activeDays, tpdDays := 0, 0
-		for i := range daysList {
-			d := &daysList[i]
-			if d.TPDAccts >= 1 && baseTPDIn > 0 {
-				pct := roundOneDecimal(float64(d.TPDMedIn-baseTPDIn) / float64(baseTPDIn) * 100)
-				d.VsBasePct = &pct
-				switch {
-				case d.TPDAccts >= 2 && pct <= -12:
-					d.StatusFlag = "drop"
-				case d.TPDAccts >= 2 && pct >= 12:
-					d.StatusFlag = "up"
-				default:
-					d.StatusFlag = "stable"
-				}
-			} else if d.RPDAccts >= 1 {
-				d.StatusFlag = "rpd"
-			}
-			if d.QDay == todayQDay {
-				todayD = d
-			}
-			if d.OK > 0 {
-				activeDays++
-			}
-			if d.TPDAccts > 0 {
-				tpdDays++
-			}
-			totalOK += d.OK
-			totalIn += d.InTokens
-		}
-
-		var probe *api.QuotaDailyModel
-		switch {
-		case todayD != nil && todayD.TPDAccts >= 2:
-			probe = todayD
-		case len(qualDays) > 0:
-			probe = &qualDays[len(qualDays)-1]
-		case todayD != nil && todayD.TPDAccts >= 1:
-			probe = todayD
-		}
-
-		var deltaPct *float64
-		verdict := "new"
-		if probe != nil {
-			var prior []api.QuotaDailyModel
-			for _, d := range qualDays {
-				if d.QDay < probe.QDay {
-					prior = append(prior, d)
-				}
-			}
-			if len(prior) > 14 {
-				prior = prior[len(prior)-14:]
-			}
-			if len(prior) >= 2 {
-				pIns := make([]int64, 0, len(prior))
-				for _, d := range prior {
-					pIns = append(pIns, d.TPDMedIn)
-				}
-				priorBase := medianInt64(pIns)
-				if priorBase > 0 {
-					pct := roundOneDecimal(float64(probe.TPDMedIn-priorBase) / float64(priorBase) * 100)
-					deltaPct = &pct
-					switch {
-					case pct <= -12:
-						verdict = "drop"
-					case pct >= 12:
-						verdict = "up"
-					default:
-						verdict = "stable"
-					}
-				}
-			} else if len(qualDays) >= 1 {
-				verdict = "baseline"
-			}
-		}
-
-		var histNonToday []api.QuotaDailyModel
-		for _, d := range daysList {
-			if d.QDay != todayQDay && d.OK > 0 {
-				histNonToday = append(histNonToday, d)
-			}
-		}
-		if len(histNonToday) > 7 {
-			histNonToday = histNonToday[len(histNonToday)-7:]
-		}
-		var avgDayOK, avgDayIn int64
-		if len(histNonToday) > 0 {
-			var sumOK, sumIn int64
-			for _, d := range histNonToday {
-				sumOK += d.OK
-				sumIn += d.InTokens
-			}
-			avgDayOK = int64(math.RoundToEven(float64(sumOK) / float64(len(histNonToday))))
-			avgDayIn = sumIn / int64(len(histNonToday))
-		}
-
-		if totalOK == 0 {
-			continue
-		}
-		summary := api.QuotaModelSummary{
-			ID:               mid,
-			ActiveDays:       activeDays,
-			TPDDays:          tpdDays,
-			TotalOK:          totalOK,
-			TotalInTokens:    totalIn,
-			AvgDayOK:         avgDayOK,
-			AvgDayInTokens:   avgDayIn,
-			BaselineTPDIn:    baseTPDIn,
-			BaselineOKMed:    baseOKMed,
-			ObservedRPDLimit: observedRPD[mid],
-			DeltaPct:         deltaPct,
-			Verdict:          verdict,
-			RecentHourOK:     recentHourOK[mid],
-			RecentHourIn:     recentHourIn[mid],
-			Today: api.QuotaDailyModel{
-				QDay:       todayQDay,
-				Model:      mid,
-				StatusFlag: "none",
-			},
-		}
-		if todayD != nil {
-			summary.Today = *todayD
-		}
-		if probe != nil {
-			summary.LatestTPDIn = probe.TPDMedIn
-			summary.LatestTPDQDay = probe.QDay
-			summary.LatestTPDAccts = probe.TPDAccts
-			summary.LatestTPDMedOK = probe.TPDMedOK
-			summary.LatestTPDMinOK = probe.TPDMinOK
-			summary.LatestTPDMaxOK = probe.TPDMaxOK
-		}
-		models = append(models, summary)
-	}
+	slices.SortFunc(searches, func(a, b api.QuotaSearchUsage) int { return strings.Compare(a.Account, b.Account) })
 
 	return api.QuotaReport{
+		Searches:   searches,
 		TodayQDay:  todayQDay,
 		QuotaStart: quotaStart.UTC(),
 		NextReset:  nextReset.UTC(),
 		Models:     models,
-		Accounts:   accountsToday,
+		Limits:     limits,
 	}, nil
+}
+
+// quotaSummary 汇总一个模型各配额日的成功用量，日均取当日之前最近 7 个有成功请求的配额日
+func quotaSummary(model string, days map[string]*quotaDayBucket, todayQDay string) api.QuotaModelSummary {
+	summary := api.QuotaModelSummary{ID: model}
+	var past []*quotaDayBucket
+	for _, qday := range slices.Sorted(maps.Keys(days)) {
+		day := days[qday]
+		summary.TotalOK += day.ok
+		summary.TotalInTokens += day.in
+		for _, account := range day.accts {
+			if account.tpd && account.in > 0 {
+				summary.TPDDays++
+				break
+			}
+		}
+		if day.ok == 0 {
+			continue
+		}
+		summary.ActiveDays++
+		if qday == todayQDay {
+			summary.TodayOK, summary.TodayInTokens = day.ok, day.in
+		} else {
+			past = append(past, day)
+		}
+	}
+	if len(past) > 7 {
+		past = past[len(past)-7:]
+	}
+	if len(past) > 0 {
+		var ok, in int64
+		for _, day := range past {
+			ok += day.ok
+			in += day.in
+		}
+		summary.AvgDayOK = int64(math.RoundToEven(float64(ok) / float64(len(past))))
+		summary.AvgDayInTokens = in / int64(len(past))
+	}
+	return summary
+}
+
+// quotaLimits 返回一个模型在估算窗口内的全部每日限额观测，以及窗口外各账户自己最近一次的次数上限与 Token 上限，按撞限时刻先后排列
+func quotaLimits(model string, days map[string]*quotaDayBucket, now time.Time) []api.QuotaLimit {
+	var limits []api.QuotaLimit
+	requestsSeen, tokensSeen := map[string]bool{}, map[string]bool{}
+	hitDays := 0
+	for _, qday := range slices.Backward(slices.Sorted(maps.Keys(days))) {
+		hit := false
+		for id, account := range days[qday].accts {
+			limit := api.QuotaLimit{Account: id, Model: model, Time: time.UnixMilli(account.limitTime).UTC(), Tier: account.limitTier, Requests: account.rpdLimit}
+			if account.tpd {
+				limit.InputTokens = account.in
+			}
+			if limit.Requests == 0 && limit.InputTokens == 0 {
+				continue
+			}
+			hit = true
+			if limit.Old = hitDays >= quotaLimitDays || now.Sub(limit.Time) > quotaLimitAge; limit.Old {
+				if requestsSeen[id] {
+					limit.Requests = 0
+				}
+				if tokensSeen[id] {
+					limit.InputTokens = 0
+				}
+			}
+			requestsSeen[id] = requestsSeen[id] || limit.Requests > 0
+			tokensSeen[id] = tokensSeen[id] || limit.InputTokens > 0
+			if limit.Requests > 0 || limit.InputTokens > 0 {
+				limits = append(limits, limit)
+			}
+		}
+		if hit {
+			hitDays++
+		}
+	}
+	slices.SortFunc(limits, func(a, b api.QuotaLimit) int {
+		return cmp.Or(a.Time.Compare(b.Time), strings.Compare(a.Account, b.Account))
+	})
+	return limits
 }

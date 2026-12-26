@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"os/exec"
+	"runtime"
 	"sync"
 	"syscall"
 	"time"
@@ -15,9 +16,8 @@ import (
 )
 
 var (
-	browserJobOnce   sync.Once
+	browserJobMu     sync.Mutex
 	browserJob       windows.Handle
-	browserJobErr    error
 	ntResumeProcess  = windows.NewLazySystemDLL("ntdll.dll").NewProc("NtResumeProcess")
 	browserJobAccess = uint32(windows.PROCESS_SET_QUOTA | windows.PROCESS_TERMINATE | windows.PROCESS_SUSPEND_RESUME)
 )
@@ -32,26 +32,31 @@ func configureBrowserProcess(command *exec.Cmd, headless bool) {
 	command.SysProcAttr = attributes
 }
 
-// serviceBrowserJob 返回服务进程退出时终止全部 Camoufox 的 Job
+// serviceBrowserJob 返回服务进程退出时终止全部 Camoufox 的 Job，首次成功创建后共用
 func serviceBrowserJob() (windows.Handle, error) {
-	browserJobOnce.Do(func() {
-		job, err := windows.CreateJobObject(nil, nil)
-		if err != nil {
-			browserJobErr = fmt.Errorf("创建 Camoufox Job: %w", err)
-			return
-		}
-		info := windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION{}
-		info.BasicLimitInformation.LimitFlags = windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-		if _, err := windows.SetInformationJobObject(
-			job, windows.JobObjectExtendedLimitInformation, uintptr(unsafe.Pointer(&info)), uint32(unsafe.Sizeof(info)),
-		); err != nil {
-			windows.CloseHandle(job)
-			browserJobErr = fmt.Errorf("配置 Camoufox Job: %w", err)
-			return
-		}
-		browserJob = job
-	})
-	return browserJob, browserJobErr
+	browserJobMu.Lock()
+	defer browserJobMu.Unlock()
+	if browserJob != 0 {
+		return browserJob, nil
+	}
+	job, err := windows.CreateJobObject(nil, nil)
+	if err != nil {
+		return 0, fmt.Errorf("创建 Camoufox Job: %w", err)
+	}
+	info := windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION{}
+	info.BasicLimitInformation.LimitFlags = windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+	// 以 uintptr 传入的地址在调用途中须保持不变
+	var pinner runtime.Pinner
+	defer pinner.Unpin()
+	pinner.Pin(&info)
+	if _, err := windows.SetInformationJobObject(
+		job, windows.JobObjectExtendedLimitInformation, uintptr(unsafe.Pointer(&info)), uint32(unsafe.Sizeof(info)),
+	); err != nil {
+		windows.CloseHandle(job)
+		return 0, fmt.Errorf("配置 Camoufox Job: %w", err)
+	}
+	browserJob = job
+	return browserJob, nil
 }
 
 // browserTree 是只含一个 Camoufox 及其全部子孙进程的嵌套 Job
@@ -104,21 +109,34 @@ func waitBrowserTreeExited(ctx context.Context, process *browserProcess) error {
 	if tree == 0 {
 		return nil
 	}
+	active, err := waitTreeEmpty(ctx, tree)
+	if active == 0 {
+		return err
+	}
+	termCtx, cancel := context.WithTimeout(context.Background(), browserProcessCloseTimeout)
+	defer cancel()
+	return terminateBrowserProcess(termCtx, process)
+}
+
+// waitTreeEmpty 每 20 ms 查询一次 Job，等到没有活动进程或 ctx 结束，返回仍在运行的进程数
+func waitTreeEmpty(ctx context.Context, tree windows.Handle) (uint32, error) {
+	var info jobAccountingInformation
+	// 以 uintptr 传入的地址在调用途中须保持不变
+	var pinner runtime.Pinner
+	defer pinner.Unpin()
+	pinner.Pin(&info)
 	for {
-		var info jobAccountingInformation
 		if err := windows.QueryInformationJobObject(
 			tree, windows.JobObjectBasicAccountingInformation, uintptr(unsafe.Pointer(&info)), uint32(unsafe.Sizeof(info)), nil,
 		); err != nil {
-			return fmt.Errorf("查询 Camoufox 进程树: %w", err)
+			return 0, fmt.Errorf("查询 Camoufox 进程树: %w", err)
 		}
 		if info.ActiveProcesses == 0 {
-			return nil
+			return 0, nil
 		}
 		select {
 		case <-ctx.Done():
-			termCtx, cancel := context.WithTimeout(context.Background(), browserProcessCloseTimeout)
-			defer cancel()
-			return terminateBrowserProcess(termCtx, process)
+			return info.ActiveProcesses, ctx.Err()
 		case <-time.After(20 * time.Millisecond):
 		}
 	}
@@ -130,22 +148,11 @@ func terminateBrowserProcess(ctx context.Context, process *browserProcess) error
 	if err := windows.TerminateJobObject(tree, 1); err != nil {
 		return fmt.Errorf("结束 Camoufox 进程树: %w", err)
 	}
-	for {
-		var info jobAccountingInformation
-		if err := windows.QueryInformationJobObject(
-			tree, windows.JobObjectBasicAccountingInformation, uintptr(unsafe.Pointer(&info)), uint32(unsafe.Sizeof(info)), nil,
-		); err != nil {
-			return fmt.Errorf("查询 Camoufox 进程树: %w", err)
-		}
-		if info.ActiveProcesses == 0 {
-			return nil
-		}
-		select {
-		case <-ctx.Done():
-			return fmt.Errorf("等待 Camoufox 进程树退出: %d 个进程仍在运行: %w", info.ActiveProcesses, ctx.Err())
-		case <-time.After(20 * time.Millisecond):
-		}
+	active, err := waitTreeEmpty(ctx, tree)
+	if active > 0 {
+		return fmt.Errorf("等待 Camoufox 进程树退出: %d 个进程仍在运行: %w", active, err)
 	}
+	return err
 }
 
 func releaseBrowserTree(tree browserTree) {

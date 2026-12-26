@@ -80,6 +80,7 @@ type selfUpdater struct {
 	version    string
 	mode       string
 	releaseURL string
+	deltaURL   string
 	executable string
 	proxy      func() string
 	requests   *requestRegistry
@@ -97,7 +98,7 @@ type selfUpdater struct {
 
 func newSelfUpdater(version, executable string, proxy func() string, requests *requestRegistry, restart func()) *selfUpdater {
 	return &selfUpdater{
-		version: version, mode: updateMode(version), releaseURL: releaseRepo, executable: executable,
+		version: version, mode: updateMode(version), releaseURL: releaseRepo, deltaURL: deltaReleaseURL, executable: executable,
 		proxy: proxy, requests: requests, restart: restart, now: time.Now,
 	}
 }
@@ -331,6 +332,11 @@ func (u *selfUpdater) fetchReleaseNotes(ctx context.Context, client *http.Client
 
 // download 经 releases/download 直链将目标发行包读入内存，同时按字节更新下载进度
 func (u *selfUpdater) download(ctx context.Context, release *githubRelease, name string) ([]byte, error) {
+	return u.downloadAsset(ctx, u.repoURL()+"/releases/download/"+url.PathEscape(release.TagName), name)
+}
+
+// downloadAsset 从 baseURL 下载名为 name 的附件，并更新下载进度
+func (u *selfUpdater) downloadAsset(ctx context.Context, baseURL, name string) ([]byte, error) {
 	transport, err := u.newTransport()
 	if err != nil {
 		return nil, fmt.Errorf("下载 %s: %w", name, err)
@@ -338,8 +344,7 @@ func (u *selfUpdater) download(ctx context.Context, release *githubRelease, name
 	defer transport.CloseIdleConnections()
 	client := &http.Client{Transport: transport}
 
-	assetURL := fmt.Sprintf("%s/releases/download/%s/%s", u.repoURL(), url.PathEscape(release.TagName), url.PathEscape(name))
-	response, err := u.doRequest(ctx, client, http.MethodGet, assetURL, "application/octet-stream")
+	response, err := u.doRequest(ctx, client, http.MethodGet, baseURL+"/"+url.PathEscape(name), "application/octet-stream")
 	if err != nil {
 		return nil, fmt.Errorf("下载 %s: %w", name, err)
 	}

@@ -21,19 +21,16 @@ func TestEncodeDecodeParity(t *testing.T) {
 		if gotEnc != wantEnc {
 			t.Fatalf("EncodeToString(len=%d) mismatch:\ngot =%q\nwant=%q", n, gotEnc[:min(len(gotEnc), 80)], wantEnc[:min(len(wantEnc), 80)])
 		}
-		appended := AppendEncode([]byte("pre:"), src)
-		if string(appended) != "pre:"+wantEnc {
-			t.Fatalf("AppendEncode(len=%d) mismatch", n)
-		}
 		if !Validate([]byte(gotEnc)) {
 			t.Fatalf("Validate(len=%d) returned false on valid base64", n)
 		}
-		gotDec, err := DecodeString(gotEnc)
+		gotDec := make([]byte, DecodedLen(len(gotEnc)))
+		written, err := Decode(gotDec, []byte(gotEnc))
 		if err != nil {
-			t.Fatalf("DecodeString(len=%d) err=%v", n, err)
+			t.Fatalf("Decode(len=%d) err=%v", n, err)
 		}
-		if !bytes.Equal(gotDec, src) {
-			t.Fatalf("DecodeString(len=%d) payload mismatch", n)
+		if !bytes.Equal(gotDec[:written], src) {
+			t.Fatalf("Decode(len=%d) payload mismatch", n)
 		}
 	}
 }
@@ -78,12 +75,13 @@ func TestDecodeWithNewlinesParity(t *testing.T) {
 	raw := bytes.Repeat([]byte("hello world 1234567890"), 20)
 	enc := base64.StdEncoding.EncodeToString(raw)
 	withNL := enc[:40] + "\r\n" + enc[40:100] + "\n" + enc[100:]
-	got, err := DecodeString(withNL)
+	got := make([]byte, DecodedLen(len(withNL)))
+	written, err := Decode(got, []byte(withNL))
 	if err != nil {
-		t.Fatalf("DecodeString with newlines failed: %v", err)
+		t.Fatalf("Decode with newlines failed: %v", err)
 	}
-	if !bytes.Equal(got, raw) {
-		t.Fatal("DecodeString with newlines mismatch")
+	if !bytes.Equal(got[:written], raw) {
+		t.Fatal("Decode with newlines mismatch")
 	}
 	if Validate([]byte(withNL)) {
 		t.Fatal("Validate must reject newlines")
@@ -178,7 +176,7 @@ func BenchmarkBase64Encode30MiB(b *testing.B) {
 	for i := range src {
 		src[i] = byte(i*131 + 17)
 	}
-	dst := make([]byte, EncodedLen(len(src)))
+	dst := make([]byte, base64.StdEncoding.EncodedLen(len(src)))
 	b.Run("Stdlib", func(b *testing.B) {
 		b.SetBytes(int64(len(src)))
 		b.ReportAllocs()
@@ -200,7 +198,7 @@ func BenchmarkBase64Decode30MiB(b *testing.B) {
 	for i := range raw {
 		raw[i] = byte(i*131 + 17)
 	}
-	enc := make([]byte, EncodedLen(len(raw)))
+	enc := make([]byte, base64.StdEncoding.EncodedLen(len(raw)))
 	Encode(enc, raw)
 	dst := make([]byte, DecodedLen(len(enc)))
 	b.Run("Stdlib", func(b *testing.B) {

@@ -336,6 +336,60 @@ func (copies *TemporaryFileCopies) cleanup(parent context.Context) error {
 	return copies.err
 }
 
+// InlineMediaFiles 返回 contents 中由内联附件上传成的 Drive 文件 ID（多处引用的只列一次），以及是否引用了其他 Drive 文件
+func InlineMediaFiles(contents []Content) (inline []string, others bool) {
+	for _, content := range contents {
+		for _, part := range content.Parts {
+			switch {
+			case part.File == nil:
+			case part.File.inlineMIME != "":
+				if !slices.Contains(inline, part.File.ID) {
+					inline = append(inline, part.File.ID)
+				}
+			default:
+				others = true
+			}
+		}
+	}
+	return inline, others
+}
+
+type skippedInlineMediaKey struct{}
+
+// ContextWithoutInlineMedia 返回不复用 ids 这些已上传内联附件的上下文，其中的附件重新上传
+func ContextWithoutInlineMedia(ctx context.Context, ids []string) context.Context {
+	return context.WithValue(ctx, skippedInlineMediaKey{}, ids)
+}
+
+func skippedInlineMedia(ctx context.Context) []string {
+	ids, _ := ctx.Value(skippedInlineMediaKey{}).([]string)
+	return ids
+}
+
+// ExpireInlineMedia 使账户中 ids 对应的内联附件立即到期，之后的请求重新上传相同附件，文件在没有进行中的请求引用后删除
+func (p *AccountPool) ExpireInlineMedia(ctx context.Context, accountID string, ids []string) error {
+	p.mu.Lock()
+	account := p.byID[accountID]
+	p.mu.Unlock()
+	if account == nil {
+		return nil
+	}
+	account.storageMu.Lock()
+	defer account.storageMu.Unlock()
+	_, err := p.updateRuntimeContext(ctx, accountID, func(_ *Account, runtimeState *accountRuntimeState) (bool, func(*Account), error) {
+		changed := false
+		for _, id := range ids {
+			if binding, exists := runtimeState.Resources[id]; exists && binding.Kind == "inline-media" {
+				binding.UsedAt = time.Time{}
+				runtimeState.Resources[id] = binding
+				changed = true
+			}
+		}
+		return changed, nil, nil
+	})
+	return err
+}
+
 // ForgetMissingInlineMedia 在生成请求返回 404 时查询本次复用的内联附件文件，解除 Drive 中已不存在的文件的绑定，返回是否有复用的文件已不存在
 func (copies *TemporaryFileCopies) ForgetMissingInlineMedia(ctx context.Context, cause error) (bool, error) {
 	var rpcError *RPCError
@@ -918,7 +972,7 @@ func (s *PooledService) UploadFile(ctx context.Context, request UploadRequest) (
 			releaseErr = lease.Release()
 			uploadErr = errors.Join(uploadErr, releaseErr)
 		}
-		if uploadErr == nil || !automatic || !authFailure && !driveUnavailable || counter.count != 0 || stateErr != nil || releaseErr != nil {
+		if uploadErr == nil || !automatic || !authFailure && !errors.Is(uploadErr, ErrRenewalUnfinished) && !driveUnavailable || counter.count != 0 || stateErr != nil || releaseErr != nil {
 			return file, uploadErr
 		}
 	}
@@ -1713,13 +1767,14 @@ const maxInlineMediaFallbackBytes int64 = 200 << 20
 // ErrNoDriveAccount 表示请求的附件只能经 Google Drive 发送，而可选的账户都没有可用的 Drive
 var ErrNoDriveAccount = fmt.Errorf("%w：没有可用 Google Drive 的账户", ErrNoEligibleAccount)
 
-// InlineMediaDriveRequiredError 表示附件无法走内联路径（超限或该模型非图片附件需引用 Google Drive）
+// InlineMediaDriveRequiredError 表示附件无法内联发送（超过上限或上游不接受该类型内联）
 // 且当前账户无法使用 Google Drive（无授权或空间已满）
 type InlineMediaDriveRequiredError struct {
-	SizeBytes         int64
-	InlineLimit       int64
-	QuotaExceeded     bool
-	InlineUnsupported bool
+	SizeBytes     int64
+	InlineLimit   int64
+	QuotaExceeded bool
+	// DriveOnlyMIME 是所选模型只能从 Drive 读取的附件类型，为空表示原因是大小超过上限
+	DriveOnlyMIME string
 }
 
 func (e *InlineMediaDriveRequiredError) Error() string {
@@ -1727,11 +1782,8 @@ func (e *InlineMediaDriveRequiredError) Error() string {
 	if e.QuotaExceeded {
 		reason = "account Google Drive storage quota is full"
 	}
-	if e.InlineUnsupported {
-		if e.SizeBytes > 0 {
-			return fmt.Sprintf("non-image attachment (%s) for this model requires Google Drive, and %s", formatInlineBytes(e.SizeBytes), reason)
-		}
-		return fmt.Sprintf("non-image attachments for this model require Google Drive, and %s", reason)
+	if e.DriveOnlyMIME != "" {
+		return fmt.Sprintf("this model can only read %s attachments from Google Drive, and %s", e.DriveOnlyMIME, reason)
 	}
 	if e.SizeBytes > 0 {
 		return fmt.Sprintf("attachment size %s exceeds inline limit %s and %s", formatInlineBytes(e.SizeBytes), formatInlineBytes(e.InlineLimit), reason)
@@ -1740,14 +1792,14 @@ func (e *InlineMediaDriveRequiredError) Error() string {
 }
 
 func (e *InlineMediaDriveRequiredError) HTTPStatus() int {
-	if e.InlineUnsupported {
+	if e.DriveOnlyMIME != "" {
 		return http.StatusBadRequest
 	}
 	return http.StatusRequestEntityTooLarge
 }
 
 func (e *InlineMediaDriveRequiredError) ErrorCode() string {
-	if e.InlineUnsupported {
+	if e.DriveOnlyMIME != "" {
 		return "invalid_request"
 	}
 	return "file_too_large"
@@ -1830,6 +1882,19 @@ func (p *AccountPool) markDriveFull(account *Account) {
 	}
 	p.driveFull[account.ID] = driveFullEntry{account: account, until: time.Now().Add(driveQuotaFullTTL)}
 	p.mu.Unlock()
+}
+
+// DriveFull 表示有账户因 Drive 存储空间已满而不能上传附件
+func (p *AccountPool) DriveFull() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	now := time.Now()
+	for _, entry := range p.driveFull {
+		if now.Before(entry.until) {
+			return true
+		}
+	}
+	return false
 }
 
 // recordDriveUpload 记下账户实测上传 Drive 成功：授权状态记为已授权，并清除空间已满的记录
@@ -1932,8 +1997,8 @@ func (p *AccountPool) driveUnavailableState(accountID string, account *Account, 
 }
 
 // inlineMediaTotal 返回请求中经 Drive 或内联发送的附件原始字节总数，keepImages 为真时不计 Interactions 可内联的图片
-// nonImage 表示 keepImages 为真时含有只能经 Drive 引用的非图片附件
-func inlineMediaTotal(contents []Content, keepImages bool) (total int64, nonImage bool) {
+// driveOnly 是 keepImages 为真时首个只能经 Drive 引用的附件的 MIME
+func inlineMediaTotal(contents []Content, keepImages bool) (total int64, driveOnly string) {
 	for i := range contents {
 		for j := range contents[i].Parts {
 			blob := contents[i].Parts[j].InlineData
@@ -1941,10 +2006,12 @@ func inlineMediaTotal(contents []Content, keepImages bool) (total int64, nonImag
 				continue
 			}
 			total += int64(blob.Size())
-			nonImage = nonImage || keepImages
+			if _, _, _, ok := interactionMediaType(blob.MIME); keepImages && !ok {
+				driveOnly = cmp.Or(driveOnly, blob.MIME)
+			}
 		}
 	}
-	return total, nonImage
+	return total, driveOnly
 }
 
 // RequestPrefersDrive 判断请求的附件总量超过 inlineMediaPreferDriveBytes，选号时组内先选已授权 Drive 的账户
@@ -1953,22 +2020,17 @@ func RequestPrefersDrive(contents []Content, keepImages bool) bool {
 	return total > inlineMediaPreferDriveBytes
 }
 
-// RequestDriveRequirement 返回请求的附件只能经 Drive 发送时的报错：附件总量超过内联上限，或 keepImages 为真时含非图片附件；可以内联时返回 nil
+// RequestDriveRequirement 返回请求的附件只能经 Drive 发送时的报错：附件总量超过内联上限，或 keepImages 为真时含上游不接受内联的类型；可以内联时返回 nil
 func RequestDriveRequirement(contents []Content, keepImages bool) *InlineMediaDriveRequiredError {
 	return driveRequirement(inlineMediaTotal(contents, keepImages))
 }
 
-// driveRequirement 返回 total 字节附件只能经 Drive 发送时的报错，nonImage 表示含 Interactions 只能经 Drive 引用的非图片附件
-func driveRequirement(total int64, nonImage bool) *InlineMediaDriveRequiredError {
-	if inlineFallbackAllowed(total, nonImage) {
+// driveRequirement 返回 total 字节附件在 Drive 不可用的账户上不能内联时的报错，driveOnly 是只能经 Drive 引用的附件的 MIME；可以内联时返回 nil
+func driveRequirement(total int64, driveOnly string) *InlineMediaDriveRequiredError {
+	if driveOnly == "" && total <= maxInlineMediaFallbackBytes {
 		return nil
 	}
-	return &InlineMediaDriveRequiredError{SizeBytes: total, InlineLimit: maxInlineMediaFallbackBytes, InlineUnsupported: nonImage}
-}
-
-// inlineFallbackAllowed 判断 Drive 不可用的账户能否内联发送 pending 字节的附件，keepImages 为真时待传附件都是只能经 Drive 引用的非图片
-func inlineFallbackAllowed(pending int64, keepImages bool) bool {
-	return !keepImages && pending <= maxInlineMediaFallbackBytes
+	return &InlineMediaDriveRequiredError{SizeBytes: total, InlineLimit: maxInlineMediaFallbackBytes, DriveOnlyMIME: driveOnly}
 }
 
 // RequestNeedsSyncDriveUpload 判断请求携带的内联附件在新账户上是否需要同步上传到 Drive
@@ -2148,7 +2210,7 @@ func (p *AccountPool) InlineMediaAccounts(contents []Content, allowed []string) 
 	return result
 }
 
-// claimInlineMedia 在当前账户已上传且未到期的内联附件中查找 keys 并刷新命中项的使用时间，返回命中的文件与已到期待删除的附件
+// claimInlineMedia 在当前账户已上传且未到期、ctx 没有排除的内联附件中查找 keys 并刷新命中项的使用时间，返回命中的文件与已到期待删除的附件
 func (l *AccountLease) claimInlineMedia(ctx context.Context, keys []inlineMediaKey, busy func(string) bool) (map[inlineMediaKey]FileRef, []string, error) {
 	l.operation.Lock()
 	defer l.operation.Unlock()
@@ -2161,6 +2223,7 @@ func (l *AccountLease) claimInlineMedia(ctx context.Context, keys []inlineMediaK
 	for _, key := range keys {
 		wanted[key] = true
 	}
+	skipped := skippedInlineMedia(ctx)
 	var found map[inlineMediaKey]FileRef
 	var expired []string
 	_, err := l.pool.updateRuntimeContext(ctx, l.account.ID, func(_ *Account, runtimeState *accountRuntimeState) (bool, func(*Account), error) {
@@ -2175,7 +2238,7 @@ func (l *AccountLease) claimInlineMedia(ctx context.Context, keys []inlineMediaK
 				if !busy(id) {
 					expired = append(expired, id)
 				}
-			} else if _, claimed := found[key]; wanted[key] && !claimed {
+			} else if _, claimed := found[key]; wanted[key] && !claimed && !slices.Contains(skipped, id) {
 				found[key] = FileRef{ID: id, Name: binding.Name, MIME: binding.MIME}
 				binding.UsedAt = now
 				runtimeState.Resources[id] = binding
@@ -2257,12 +2320,7 @@ type inlineMediaBinding struct {
 	size int64
 }
 
-// bindInlineMediaAccount 把上传到 account 的内联附件记录到账户资源，account 已不是池中当前实例时返回 ErrAccountNotFound
-func (p *AccountPool) bindInlineMediaAccount(ctx context.Context, account *Account, file FileRef, key inlineMediaKey, size int64) error {
-	return p.bindInlineMediaBatchAccount(ctx, account, []inlineMediaBinding{{file: file, key: key, size: size}})
-}
-
-// bindInlineMediaBatchAccount 在单次运行状态事务中把一批已上传内联附件批量记录到账户资源，已存在同账户绑定时幂等跳过
+// bindInlineMediaBatchAccount 在单次运行状态事务中把一批已上传内联附件批量记录到账户资源，已存在同账户绑定时幂等跳过，account 已不是池中当前实例时返回 ErrAccountNotFound
 func (p *AccountPool) bindInlineMediaBatchAccount(ctx context.Context, account *Account, items []inlineMediaBinding) error {
 	account.storageMu.Lock()
 	defer account.storageMu.Unlock()
@@ -2353,8 +2411,8 @@ func canAsyncInlineDriveUpload(pending []inlineMediaUploadJob, pendingBytes int6
 	return true
 }
 
-// lookupBoundInlineMedia 检查账户资源缓存中是否已存在未到期的同内容内联附件绑定
-func (p *AccountPool) lookupBoundInlineMedia(account *Account, key inlineMediaKey) (FileRef, bool) {
+// lookupBoundInlineMedia 检查账户资源缓存中是否已存在未到期且不在 skipped 中的同内容内联附件绑定
+func (p *AccountPool) lookupBoundInlineMedia(account *Account, key inlineMediaKey, skipped []string) (FileRef, bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if current := p.byID[account.ID]; current != account {
@@ -2362,7 +2420,7 @@ func (p *AccountPool) lookupBoundInlineMedia(account *Account, key inlineMediaKe
 	}
 	now := time.Now().UTC()
 	for id, binding := range account.runtime.Resources {
-		if binding.Kind != "inline-media" || !binding.expiresAt().After(now) {
+		if binding.Kind != "inline-media" || !binding.expiresAt().After(now) || slices.Contains(skipped, id) {
 			continue
 		}
 		if binding.MIME == key.mime && binding.SHA256 == key.sha256 && binding.DisplayName == key.name {
@@ -2374,6 +2432,7 @@ func (p *AccountPool) lookupBoundInlineMedia(account *Account, key inlineMediaKe
 
 // uploadAndBindInlineMedia 并发上传 pending 到 targetAccount 的 Drive（同账户同内容在途去重）并批量写入绑定
 // background 为真时在上传前按官网先后发出页面 CheckImage RPC；取消或绑定失败时回收已上传的孤儿文件
+// 一个附件失败时取消其余上传，driveRequired 为真（pending 不能全部内联）且失败原因是空间已满时其余附件继续上传
 func (s *PooledService) uploadAndBindInlineMedia(
 	opCtx context.Context,
 	targetID string,
@@ -2383,6 +2442,7 @@ func (s *PooledService) uploadAndBindInlineMedia(
 	pending []inlineMediaUploadJob,
 	summary *uploadFailureSummary,
 	background bool,
+	driveRequired bool,
 ) (map[inlineMediaKey]FileRef, []string, int, error) {
 	type uploadResult struct {
 		index int
@@ -2403,7 +2463,7 @@ func (s *PooledService) uploadAndBindInlineMedia(
 			}
 			defer func() { <-sem }()
 			file, err := s.client.doInlineUpload(uploadCtx, targetID, targetAccount, job.key, func(flightCtx context.Context) (FileRef, error) {
-				if existing, ok := s.pool.lookupBoundInlineMedia(targetAccount, job.key); ok {
+				if existing, ok := s.pool.lookupBoundInlineMedia(targetAccount, job.key, skippedInlineMedia(opCtx)); ok {
 					return existing, nil
 				}
 				if background {
@@ -2461,7 +2521,7 @@ func (s *PooledService) uploadAndBindInlineMedia(
 	for range pending {
 		result := <-resultChannel
 		results[result.index] = result
-		if result.err != nil {
+		if result.err != nil && !(driveRequired && driveStorageQuotaExceeded(result.err)) {
 			cancelUploads()
 		}
 	}
@@ -2539,6 +2599,7 @@ func (s *PooledService) startBackgroundInlineMediaUpload(
 	pageToken string,
 	pageTokenAt time.Time,
 	pending []inlineMediaUploadJob,
+	skipped []string,
 ) {
 	if _, ok := s.client.transport.(DriveTransport); !ok || len(pending) == 0 {
 		return
@@ -2551,7 +2612,7 @@ func (s *PooledService) startBackgroundInlineMediaUpload(
 		if !gate.wait() || !s.pool.isCurrentAccount(targetAccount) {
 			return
 		}
-		bgCtx, cancel := context.WithTimeout(contextWithFlightAccount(context.Background(), targetAccount), inlineAsyncUploadTimeout)
+		bgCtx, cancel := context.WithTimeout(contextWithFlightAccount(ContextWithoutInlineMedia(context.Background(), skipped), targetAccount), inlineAsyncUploadTimeout)
 		defer cancel()
 		token := pageToken
 		if token != "" {
@@ -2599,7 +2660,7 @@ func (s *PooledService) startBackgroundInlineMediaUpload(
 		}
 		state := &driveUploadState{token: token, folder: folder, tokenFromCache: tokenFromCache, folderFromCache: folderFromCache}
 		var summary uploadFailureSummary
-		_, _, _, uploadErr := s.uploadAndBindInlineMedia(bgCtx, targetID, targetAccount, targetAuthGen, state, jobs, &summary, true)
+		_, _, _, uploadErr := s.uploadAndBindInlineMedia(bgCtx, targetID, targetAccount, targetAuthGen, state, jobs, &summary, true, false)
 		if uploadErr != nil {
 			if summary.allAuthMissing() {
 				s.pool.recordDriveAccess(targetAccount, DriveDenied)
@@ -2617,7 +2678,7 @@ func (s *PooledService) startBackgroundInlineMediaUpload(
 // keepImages 为真时 CreateInteractionStream 可内联的图片保持内联
 // 同一账户已上传过的相同内容直接引用；闲置超过 inlineMediaIdle 的旧文件在本次请求结束时删除
 // 未命中缓存且满足小附件阈值时首轮保持内联发出并在后台上传登记缓存，后续轮次命中缓存引用 Drive
-// Drive 存储空间已满或缺少授权时：允许内联回退的附件保持内联，keepImages 为真且含非图片附件或超限时返回 InlineMediaDriveRequiredError
+// Drive 存储空间已满或缺少授权时附件保持内联，超过上限或 keepImages 为真且含上游不接受内联的类型时返回 InlineMediaDriveRequiredError
 func (s *PooledService) UploadInlineMediaToLease(
 	ctx context.Context,
 	target *AccountLease,
@@ -2711,18 +2772,25 @@ func (s *PooledService) UploadInlineMediaToLease(
 		replaceUploaded()
 		return rewritten, temporary, nil
 	}
-	var pendingBytes int64
-	for _, job := range pending {
-		pendingBytes += int64(job.blob.Size())
-	}
-	allowInlineFallback := inlineFallbackAllowed(pendingBytes, keepImages)
-	driveRequiredErr := func(quotaExceeded bool) error {
-		return &InlineMediaDriveRequiredError{
-			SizeBytes:         pendingBytes,
-			InlineLimit:       maxInlineMediaFallbackBytes,
-			QuotaExceeded:     quotaExceeded,
-			InlineUnsupported: keepImages,
+	// remaining 返回还没有 Drive 文件的附件的总字节数，以及它们不能内联时的报错
+	remaining := func() (total int64, required *InlineMediaDriveRequiredError) {
+		driveOnly := ""
+		for _, job := range pending {
+			if _, uploaded := files[job.key]; uploaded {
+				continue
+			}
+			total += int64(job.blob.Size())
+			if _, _, _, ok := interactionMediaType(job.blob.MIME); keepImages && !ok {
+				driveOnly = cmp.Or(driveOnly, job.blob.MIME)
+			}
 		}
+		return total, driveRequirement(total, driveOnly)
+	}
+	pendingBytes, driveRequired := remaining()
+	allowInlineFallback := driveRequired == nil
+	driveRequiredErr := func(quotaExceeded bool) error {
+		driveRequired.QuotaExceeded = quotaExceeded
+		return driveRequired
 	}
 	var token, folder string
 	var tokenAt time.Time
@@ -2746,9 +2814,16 @@ func (s *PooledService) UploadInlineMediaToLease(
 			deferredPage = true
 		}
 	}
-	makeInlineFiles := func() []inlineFile {
+	// imagesCounted 表示图片附件的内联 CountTokens 已在插入时发出
+	imagesCounted := false
+	// makeInlineFiles 返回还没有 Drive 文件、要内联统计的附件，images 为真时只取图片，imagesCounted 后不再含图片
+	makeInlineFiles := func(images bool) []inlineFile {
 		inline := make([]inlineFile, 0, len(staged))
 		for _, job := range staged {
+			image := strings.HasPrefix(strings.ToLower(job.blob.MIME), "image/")
+			if _, uploaded := files[job.key]; uploaded || images && !image || !images && image && imagesCounted {
+				continue
+			}
 			inline = append(inline, inlineFile{name: job.name, blob: job.blob})
 		}
 		return inline
@@ -2763,11 +2838,11 @@ func (s *PooledService) UploadInlineMediaToLease(
 	inlineOnPage := func() {
 		switch {
 		case pageRuntime != nil:
-			pageRuntime.inlinedWith(targetCtx, rerun, makeInlineFiles(), countTokens, countTokensParts)
+			pageRuntime.inlinedWith(targetCtx, rerun, makeInlineFiles(false), countTokens, countTokensParts)
 		case uploader != nil:
-			uploader.inlined(targetCtx, rerun, makeInlineFiles(), countTokens)
+			uploader.inlined(targetCtx, rerun, makeInlineFiles(false), countTokens)
 		case deferredPage && len(staged) > 0:
-			inline := makeInlineFiles()
+			inline := makeInlineFiles(false)
 			worker.deferOnPage(targetCtx, target, func(pageCtx context.Context, page workerRuntime) {
 				if rt, ok := page.(*goWAARuntime); ok {
 					rt.beforeUploadNonBlocking(pageCtx, rerun)
@@ -2853,8 +2928,14 @@ func (s *PooledService) UploadInlineMediaToLease(
 		temporary.release = s.useInlineMedia(used)
 		replaceUploaded()
 		inlineOnPage()
-		s.startBackgroundInlineMediaUpload(asyncUploadGateFrom(ctx), targetAccount, targetAuthGen, token, tokenAt, pending)
+		s.startBackgroundInlineMediaUpload(asyncUploadGateFrom(ctx), targetAccount, targetAuthGen, token, tokenAt, pending, skippedInlineMedia(ctx))
 		return rewritten, temporary, nil
+	}
+	// stagedImages 是本轮先上传 Drive 的图片，立即取得与延后取得的页面都按它在主请求收到首事件后发出只含内联数据的 CountTokens，不与 Drive 上传和 GenerateContent 争抢上行
+	stagedImages := makeInlineFiles(true)
+	if pageRuntime != nil && len(stagedImages) > 0 {
+		pageRuntime.inlinedAfter(targetCtx, rerun, stagedImages, countTokens, countTokensParts, asyncUploadGateFrom(ctx))
+		imagesCounted = true
 	}
 	if token != "" {
 		s.client.storeDriveTokenFor(targetID, targetAccount, targetAuthGen, token, tokenAt)
@@ -2946,11 +3027,13 @@ func (s *PooledService) UploadInlineMediaToLease(
 	if len(pending) > 0 && folderErr == nil {
 		var uploadedFiles map[inlineMediaKey]FileRef
 		var boundIDs []string
-		uploadedFiles, boundIDs, uploadedCount, uploadErr = s.uploadAndBindInlineMedia(targetCtx, targetID, targetAccount, targetAuthGen, state, pending, &summary, false)
+		uploadedFiles, boundIDs, uploadedCount, uploadErr = s.uploadAndBindInlineMedia(targetCtx, targetID, targetAccount, targetAuthGen, state, pending, &summary, false, !allowInlineFallback)
 		for key, file := range uploadedFiles {
 			files[key] = file
 		}
 		used = append(used, boundIDs...)
+		_, driveRequired = remaining()
+		allowInlineFallback = driveRequired == nil
 	}
 	if timing != nil {
 		timing.Upload = time.Since(uploadStart)
@@ -2979,7 +3062,7 @@ func (s *PooledService) UploadInlineMediaToLease(
 		}
 		return nil, nil, errors.Join(driveRequiredErr(true), temporary.Cleanup())
 	}
-	if uploadErr != nil && (!allowInlineFallback || !summary.allQuotaExceeded()) {
+	if uploadErr != nil {
 		if summary.authErr != nil {
 			s.client.InvalidateDriveCache(targetID)
 			uploadErr = errors.Join(uploadErr, target.ConfirmAuthenticationFailure(targetCtx, summary.authErr))
@@ -2996,9 +3079,22 @@ func (s *PooledService) UploadInlineMediaToLease(
 			}
 		}
 	}
+	// driveCounted 返回上传后仍按 Drive 文件统计的附件；SpiderMonkey 页面的图片已在插入时按内联数据统计，只登记供回答占位曝光
+	driveCounted := func(page any, refs []FileRef) []FileRef {
+		rt, _ := page.(*goWAARuntime)
+		counted := make([]FileRef, 0, len(refs))
+		for _, file := range refs {
+			if rt != nil && strings.HasPrefix(strings.ToLower(file.MIME), "image/") {
+				rt.elements.recordImageFile(file.ID)
+				continue
+			}
+			counted = append(counted, file)
+		}
+		return counted
+	}
 	if uploader != nil && len(staged) > 0 {
 		if reader, ok := s.client.transport.(DriveFileReader); ok {
-			uploader.uploaded(targetCtx, stagedRefs, pageDrive{
+			uploader.uploaded(targetCtx, driveCounted(uploader, stagedRefs), pageDrive{
 				count: countTokens,
 				read: func(ctx context.Context, fileID string) {
 					reader.ReadDriveFile(ctx, targetID, finalToken, fileID)
@@ -3017,8 +3113,9 @@ func (s *PooledService) UploadInlineMediaToLease(
 						s.client.storeAppFolderFor(targetID, targetAccount, targetAuthGen, fresh)
 					})
 				}
+				rt.inlinedAfter(pageCtx, rerun, stagedImages, countTokens, countTokensParts, asyncUploadGateFrom(ctx))
 				if len(stagedRefs) > 0 && hasReader {
-					rt.uploaded(pageCtx, stagedRefs, pageDrive{
+					rt.uploaded(pageCtx, driveCounted(rt, stagedRefs), pageDrive{
 						count: countTokens,
 						read: func(ctx context.Context, fileID string) {
 							reader.ReadDriveFile(ctx, targetID, finalToken, fileID)

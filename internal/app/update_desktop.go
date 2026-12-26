@@ -61,7 +61,7 @@ func (p *releaseProvider) Check(context.Context, updater.CheckRequest) (*updater
 }
 
 // Download 获取当前平台桌面版更新并写入 dst
-// Windows 经 resolveUpdateStream 优先取差分或 .zst 整包（清单缺项时回落 zip）；macOS 下载整份 zip
+// Windows 经 resolveUpdateStream 优先取差分，没有时下载整份 zip；macOS 下载整份 zip
 func (p *releaseProvider) Download(ctx context.Context, _ *updater.Release, dst io.Writer, onProgress func(written, total int64)) error {
 	name, binary := desktopPackage(p.release.TagName)
 	var src io.ReadCloser

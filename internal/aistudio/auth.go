@@ -5,14 +5,18 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/camoufoxnative"
@@ -178,7 +182,7 @@ func (s StorageState) HasBoundSIDTSCookie() bool {
 }
 
 // HasUnboundSIDTSCookie 表示认证状态包含未分区的非设备绑定 __Secure-1PSIDTS 或 __Secure-3PSIDTS Cookie
-// 约束：不含 1PSIDTS 的非绑定会话不需要轮换，仅已有非绑定 1PSIDTS 的会话才需定时 RotateCookies 维持新鲜
+// 约束：只有已带 1PSIDTS 的非绑定会话需要定时 RotateCookies，对不带 1PSIDTS 的长期会话轮换会使上游从此校验它的新鲜度
 func (s StorageState) HasUnboundSIDTSCookie() bool {
 	for _, cookie := range s.Cookies {
 		if cookie.PartitionKey != "" || cookie.Value == "" {
@@ -326,7 +330,11 @@ type AccountVerifyDriver interface {
 
 // LoadStorageState 读取并校验 Playwright storage state
 func LoadStorageState(filePath string) (StorageState, error) {
-	data, err := os.ReadFile(filePath)
+	var data []byte
+	err := retryFileBusy(filePath, func() (err error) {
+		data, err = os.ReadFile(filePath)
+		return err
+	})
 	if err != nil {
 		return StorageState{}, fmt.Errorf("读取 storage state: %w", err)
 	}
@@ -477,6 +485,7 @@ func (s StorageState) cookieValueFor(name, host, reqPath string, isHTTPS bool, n
 }
 
 // MergeSetCookieHeaders 将响应 Set-Cookie 合并到未分区条目：替换保留原位、新项追加末尾、过期删除
+// 约束：改写在 Cookies 的副本上进行，与 s 共用切片的其他状态不变
 func (s *StorageState) MergeSetCookieHeaders(headers []string, sourceURL string, now time.Time) error {
 	source, err := url.Parse(sourceURL)
 	if err != nil {
@@ -491,6 +500,7 @@ func (s *StorageState) MergeSetCookieHeaders(headers []string, sourceURL string,
 		}
 		parsed = append(parsed, cookies[0])
 	}
+	cookies := slices.Clone(s.Cookies)
 	for _, incoming := range parsed {
 		rawDomain := strings.ToLower(strings.TrimSpace(incoming.Domain))
 		domainCookie := rawDomain != ""
@@ -505,7 +515,7 @@ func (s *StorageState) MergeSetCookieHeaders(headers []string, sourceURL string,
 			cookiePath = defaultCookiePath(source.EscapedPath())
 		}
 		index := -1
-		for existingIndex, existing := range s.Cookies {
+		for existingIndex, existing := range cookies {
 			if existing.Name != incoming.Name || existing.Path != cookiePath || existing.PartitionKey != "" {
 				continue
 			}
@@ -517,7 +527,7 @@ func (s *StorageState) MergeSetCookieHeaders(headers []string, sourceURL string,
 		expired := incoming.MaxAge < 0 || (incoming.MaxAge == 0 && !incoming.Expires.IsZero() && !incoming.Expires.After(now))
 		if expired {
 			if index >= 0 {
-				s.Cookies = append(s.Cookies[:index], s.Cookies[index+1:]...)
+				cookies = slices.Delete(cookies, index, index+1)
 			}
 			continue
 		}
@@ -538,11 +548,12 @@ func (s *StorageState) MergeSetCookieHeaders(headers []string, sourceURL string,
 			SameSite: sameSiteText(incoming.SameSite),
 		}
 		if index >= 0 {
-			s.Cookies[index] = cookie
+			cookies[index] = cookie
 		} else {
-			s.Cookies = append(s.Cookies, cookie)
+			cookies = append(cookies, cookie)
 		}
 	}
+	s.Cookies = cookies
 	return nil
 }
 
@@ -693,8 +704,31 @@ func atomicWrite(filePath string, data []byte, mode os.FileMode, createDir bool)
 	if err := temporary.Close(); err != nil {
 		return fmt.Errorf("关闭临时文件: %w", err)
 	}
-	if err := os.Rename(temporaryPath, target); err != nil {
+	if err := retryFileBusy(target, func() error { return os.Rename(temporaryPath, target) }); err != nil {
 		return fmt.Errorf("替换文件: %w", err)
 	}
 	return nil
+}
+
+// retryFileBusy 执行读取或替换 filePath 的 run，文件正被别处打开时每 10 ms 重试，最多 2 秒；其他错误立即返回
+func retryFileBusy(filePath string, run func() error) error {
+	err := run()
+	for deadline := time.Now().Add(2 * time.Second); fileBusy(filePath, err) && time.Now().Before(deadline); err = run() {
+		time.Sleep(10 * time.Millisecond)
+	}
+	return err
+}
+
+// fileBusy 判断 err 是否因 Windows 上 filePath 正被别处打开：读取时为错误码 32，替换时为与权限不足相同的错误码 5，以文件本身能否打开写入区分
+func fileBusy(filePath string, err error) bool {
+	const accessDenied, sharingViolation = syscall.Errno(5), syscall.Errno(32)
+	if runtime.GOOS != "windows" || !errors.Is(err, accessDenied) {
+		return runtime.GOOS == "windows" && errors.Is(err, sharingViolation)
+	}
+	file, openErr := os.OpenFile(filePath, os.O_WRONLY, 0)
+	if openErr != nil {
+		return errors.Is(openErr, sharingViolation)
+	}
+	_ = file.Close()
+	return true
 }

@@ -122,12 +122,7 @@ func (loop *eventLoop) wall() time.Time {
 	return time.Now().Add(time.Duration((mozjs.Clock() - mozjs.Now()) * float64(time.Millisecond)))
 }
 
-// schedule 在 VM 时钟 delay（负值按 0 计）之后执行任务，只在事件循环线程中调用
-func (loop *eventLoop) schedule(delay time.Duration, job func()) {
-	loop.push(&task{at: loop.now() + milliseconds(max(delay, 0)), job: job})
-}
-
-// scheduleCancelable 在 VM 时钟 delay 之后执行任务，只在事件循环线程中调用
+// scheduleCancelable 在 VM 时钟 delay（负值按 0 计）之后执行任务，只在事件循环线程中调用
 // 返回取消指针供 cancel 标记；取消后任务不再等待或推进 VM 时钟
 func (loop *eventLoop) scheduleCancelable(delay time.Duration, job func()) *bool {
 	halted := false

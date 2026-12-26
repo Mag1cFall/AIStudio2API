@@ -113,6 +113,9 @@ export function useUsageFormat() {
     return t('usage.daysAgo').replace('{n}', String(Math.floor(seconds / 86_400)))
   }
 
+  // monthDay 返回本地日期的月与日
+  const monthDay = (value: number): string => formats.value.day.format(value)
+
   const bucketLabel = (at: string, bucketSeconds: number, multiDay: boolean): string => {
     const date = new Date(at)
     const day = formats.value.day.format(date)
@@ -140,6 +143,7 @@ export function useUsageFormat() {
     dateTime,
     clock,
     ago,
+    monthDay,
     bucketLabel,
     dimensionLabel,
   }

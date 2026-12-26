@@ -16,6 +16,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/Mag1cFall/AIStudio2API/internal/jsonscan"
 )
 
 // encodeRequestedToolsWithNames 按 names 把函数声明名换成 Playground 函数名后编码 Tool 数组，names 中没有的名称按 wireFunctionName 改写，见 docs/protocol.md「函数与 Google 工具」
@@ -691,6 +693,14 @@ func parseOrderedJSON(raw []byte) (any, error) {
 // decodeOrderedJSON 从 decoder 读取一个 JSON 值，对象转为 orderedObject，数字转为 float64
 // 超出 float64 范围的数字返回 json.Unmarshal 的错误
 func decodeOrderedJSON(decoder *jsontext.Decoder) (any, error) {
+	if decoder.PeekKind() == '"' {
+		raw, err := decoder.ReadValue()
+		if err != nil {
+			return nil, err
+		}
+		value, _ := jsonscan.String(raw)
+		return value, nil
+	}
 	token, err := decoder.ReadToken()
 	if err != nil {
 		return nil, err
@@ -732,8 +742,6 @@ func decodeOrderedJSON(decoder *jsontext.Decoder) (any, error) {
 		}
 		slices.SortStableFunc(object, func(left, right orderedMember) int { return compareObjectKeys(left.key, right.key) })
 		return object, nil
-	case '"':
-		return token.String(), nil
 	case '0':
 		number, err := token.Float()
 		if err != nil {

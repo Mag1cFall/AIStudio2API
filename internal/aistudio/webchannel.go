@@ -380,13 +380,7 @@ func (s *BidiSession) SendMedia(ctx context.Context, mimeType string, data []byt
 // Interactions Live 会话自动语音检测时补发静音让上游处理已发送的音频，手动检测时不发送
 func (s *BidiSession) SendMediaEnd(ctx context.Context) error {
 	if s.interaction {
-		s.heldMu.Lock()
-		defer s.heldMu.Unlock()
-		messages, err := s.interactionActivityMessages("stream_end", "", nil)
-		if err != nil || len(messages) == 0 {
-			return err
-		}
-		return s.enqueueMessages(ctx, messages, false)
+		return s.sendInteractionActivity(ctx, "stream_end")
 	}
 	body, proofAt, binding, err := s.liveFrame(EncodeBidiMediaEndRequest, func() ([]byte, int, string, error) {
 		return encodeBuildBidiMessage(buildLivePath, map[string]any{"realtimeInput": map[string]any{"audioStreamEnd": true}})
@@ -395,6 +389,17 @@ func (s *BidiSession) SendMediaEnd(ctx context.Context) error {
 		return err
 	}
 	return s.sendProtected(ctx, body, proofAt, binding, "", false, true)
+}
+
+// sendInteractionActivity 把活动信号换算成 Interactions Live 消息后排队发送，不需要发送时直接返回
+func (s *BidiSession) sendInteractionActivity(ctx context.Context, activity string) error {
+	s.heldMu.Lock()
+	defer s.heldMu.Unlock()
+	messages, err := s.interactionActivityMessages(activity, "", nil)
+	if err != nil || len(messages) == 0 {
+		return err
+	}
+	return s.enqueueMessages(ctx, messages, false)
 }
 
 // SendActivityStart 发送手动活动开始信号并等待前序帧送达
@@ -415,13 +420,7 @@ func (s *BidiSession) SendActivityStart(ctx context.Context) error {
 // SendActivityEnd 发送手动活动结束信号并等待前序媒体帧送达
 func (s *BidiSession) SendActivityEnd(ctx context.Context) error {
 	if s.interaction {
-		s.heldMu.Lock()
-		defer s.heldMu.Unlock()
-		messages, err := s.interactionActivityMessages("activity_end", "", nil)
-		if err != nil || len(messages) == 0 {
-			return err
-		}
-		return s.enqueueMessages(ctx, messages, false)
+		return s.sendInteractionActivity(ctx, "activity_end")
 	}
 	body, proofAt, binding, err := s.liveFrame(EncodeBidiActivityEndRequest, func() ([]byte, int, string, error) {
 		return encodeBuildBidiMessage(buildLivePath, map[string]any{"realtimeInput": map[string]any{"activityEnd": map[string]any{}}})
@@ -636,7 +635,7 @@ func (t *WorkerProtectedTransport) OpenBidiProtected(
 	}
 	var settle func(string, bool)
 	if err == nil {
-		settle = beginUpstreamCall(ctx, lease.Account().Config.Label, session.model, string(lease.Channel()))
+		settle = beginUpstreamCall(ctx, lease, session.model)
 		err = session.postBatch(setupCtx, []bidiOutgoing{{payload: prepared.Payload()}})
 	}
 	if err == nil {
@@ -722,6 +721,30 @@ func (s *BidiSession) forwardEvent(event BidiEvent) bool {
 	}
 }
 
+// post 向 WebChannel 发送一次表单请求并合并响应 Cookie，返回响应头与正文，stage 是错误说明中的步骤名
+func (s *BidiSession) post(ctx context.Context, stage string, query url.Values, form string) (http.Header, []byte, error) {
+	requestURL := s.webChannelURL() + "?" + query.Encode()
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, requestURL, strings.NewReader(form))
+	if err != nil {
+		return nil, nil, fmt.Errorf("创建 bidi WebChannel %s: %w", stage, err)
+	}
+	request.Header = s.cloneHeaders()
+	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	response, err := sendHTTP(s.client, request)
+	if err != nil {
+		return nil, nil, fmt.Errorf("执行 bidi WebChannel %s: %w", stage, err)
+	}
+	defer response.Body.Close()
+	body, err := io.ReadAll(response.Body)
+	if err != nil {
+		return nil, nil, fmt.Errorf("读取 bidi WebChannel %s: %w", stage, err)
+	}
+	if response.StatusCode != http.StatusOK {
+		return nil, nil, DecodeRPCError("BidiGenerateContent", response.StatusCode, body)
+	}
+	return response.Header, body, s.mergeCookies(response, requestURL)
+}
+
 // handshake 执行 WebChannel 初始化握手（POST count=0），获取 gsessionid 与 SID 并递增 rid
 func (s *BidiSession) handshake(ctx context.Context, protocolHeaders http.Header) error {
 	query := url.Values{
@@ -733,29 +756,11 @@ func (s *BidiSession) handshake(ctx context.Context, protocolHeaders http.Header
 		"zx":                []string{newWebChannelZX()},
 		"t":                 []string{"1"},
 	}
-	requestURL := s.webChannelURL() + "?" + query.Encode()
-	request, err := http.NewRequestWithContext(ctx, http.MethodPost, requestURL, strings.NewReader("count=0"))
+	header, body, err := s.post(ctx, "handshake", query, "count=0")
 	if err != nil {
-		return fmt.Errorf("创建 bidi WebChannel handshake: %w", err)
-	}
-	request.Header = s.cloneHeaders()
-	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	response, err := sendHTTP(s.client, request)
-	if err != nil {
-		return fmt.Errorf("执行 bidi WebChannel handshake: %w", err)
-	}
-	defer response.Body.Close()
-	body, err := io.ReadAll(response.Body)
-	if err != nil {
-		return fmt.Errorf("读取 bidi WebChannel handshake: %w", err)
-	}
-	if response.StatusCode != http.StatusOK {
-		return DecodeRPCError("BidiGenerateContent", response.StatusCode, body)
-	}
-	if err := s.mergeCookies(response, requestURL); err != nil {
 		return err
 	}
-	s.gsessionID = strings.TrimSpace(response.Header.Get("X-HTTP-Session-Id"))
+	s.gsessionID = strings.TrimSpace(header.Get("X-HTTP-Session-Id"))
 	if s.gsessionID == "" {
 		return fmt.Errorf("bidi WebChannel handshake 缺少 gsessionid")
 	}
@@ -930,26 +935,8 @@ func (s *BidiSession) postBatch(ctx context.Context, batch []bidiOutgoing) (resu
 	for index, entry := range batch {
 		form.WriteString("&req" + strconv.Itoa(index) + "___data__=" + url.QueryEscape(string(entry.payload)))
 	}
-	requestURL := s.webChannelURL() + "?" + query.Encode()
-	request, err := http.NewRequestWithContext(requestCtx, http.MethodPost, requestURL, strings.NewReader(form.String()))
+	_, body, err := s.post(requestCtx, "message", query, form.String())
 	if err != nil {
-		return fmt.Errorf("创建 bidi WebChannel message: %w", err)
-	}
-	request.Header = s.cloneHeaders()
-	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	response, err := sendHTTP(s.client, request)
-	if err != nil {
-		return fmt.Errorf("执行 bidi WebChannel message: %w", err)
-	}
-	defer response.Body.Close()
-	body, err := io.ReadAll(response.Body)
-	if err != nil {
-		return fmt.Errorf("读取 bidi WebChannel ACK: %w", err)
-	}
-	if response.StatusCode != http.StatusOK {
-		return DecodeRPCError("BidiGenerateContent", response.StatusCode, body)
-	}
-	if err := s.mergeCookies(response, requestURL); err != nil {
 		return err
 	}
 	if err := parseWebChannelACK(bytes.NewReader(body)); err != nil {

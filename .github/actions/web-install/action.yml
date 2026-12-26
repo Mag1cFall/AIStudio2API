@@ -1,0 +1,12 @@
+name: Web Install
+description: 安装 Node 与前端依赖
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-node@v7
+      with:
+        node-version: '22'
+        package-manager-cache: false
+    - shell: bash
+      working-directory: web
+      run: npm ci --no-audit --no-fund

@@ -1111,7 +1111,7 @@ func responseSchemaBeyondPlayground(config GenerationConfig, wire []any) bool {
 // RequestNeedsBuild 判断请求是否含 Playground 无法完整表达的设置
 func RequestNeedsBuild(request GenerateRequest) bool {
 	if computer := request.Tools.ComputerUse; computer != nil {
-		if _, ok := computerEnvironments[computer.Environment]; !ok || len(computer.DisabledSafetyPolicies) > 0 || computer.EnablePromptInjectionDetection {
+		if len(computer.DisabledSafetyPolicies) > 0 || computer.EnablePromptInjectionDetection {
 			return true
 		}
 	}
@@ -1124,7 +1124,7 @@ func RequestNeedsBuild(request GenerateRequest) bool {
 			return true
 		}
 	}
-	return mixedMediaResolution(request.Config.MediaResolution, request.Contents) || len(request.Tools.FileSearch) > 0 ||
+	return len(request.Tools.FileSearch) > 0 ||
 		request.ServiceTier != "" || request.Store != nil && !*request.Store ||
 		slices.ContainsFunc(request.SafetySettings, func(setting SafetySetting) bool {
 			return strings.EqualFold(strings.TrimSpace(setting.Category), buildHarmCategory)

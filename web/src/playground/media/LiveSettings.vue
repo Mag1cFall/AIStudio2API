@@ -630,12 +630,14 @@ function addVocabulary(): void {
   cursor: pointer;
 }
 
-.language-panel {
-  max-height: 320px;
-  overflow-y: auto;
-}
-
 .language-panel .hidden {
   visibility: hidden;
+}
+</style>
+
+<style>
+.ms-select-panel.language-panel {
+  max-height: 320px;
+  overflow-y: auto;
 }
 </style>

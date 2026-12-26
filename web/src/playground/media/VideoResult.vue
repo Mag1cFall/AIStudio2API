@@ -2,13 +2,15 @@
 import { ref } from 'vue'
 import { useI18n } from '@/i18n'
 import UiIcon from '@/playground/ui/UiIcon.vue'
-import MediaViewDialog from './MediaViewDialog.vue'
+import { attachmentURL, conversationMedia, downloadAttachment, viewAttachment } from '../attachment'
+import { usePlayground } from '../session'
+import type { Part } from '../types'
 
-const props = defineProps<{ src: string }>()
+const props = defineProps<{ part: Part }>()
 const { t } = useI18n()
+const { session } = usePlayground()
 const element = ref<HTMLVideoElement>()
 const playing = ref(false)
-const largeView = ref(false)
 const portrait = ref(false)
 
 function toggle(): void {
@@ -19,14 +21,13 @@ function toggle(): void {
 
 function openLargeView(): void {
   element.value!.pause()
-  largeView.value = true
+  void viewAttachment(conversationMedia(session.turns, props.part), props.part)
 }
 
 function save(): void {
-  const link = document.createElement('a')
-  link.href = props.src
-  link.download = 'video.mp4'
-  link.click()
+  downloadAttachment(
+    conversationMedia(session.turns, props.part).find((item) => item.part === props.part)!,
+  )
 }
 </script>
 
@@ -36,7 +37,7 @@ function save(): void {
       <video
         ref="element"
         class="video"
-        :src="src"
+        :src="attachmentURL(part)"
         loop
         playsinline
         @loadedmetadata="portrait = element!.videoHeight > element!.videoWidth"
@@ -78,12 +79,6 @@ function save(): void {
         </button>
       </div>
     </div>
-    <MediaViewDialog
-      v-model:open="largeView"
-      :title="t('pg.generatedVideo')"
-      :src="src"
-      @download="save"
-    />
   </div>
 </template>
 

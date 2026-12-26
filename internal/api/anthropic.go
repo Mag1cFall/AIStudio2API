@@ -1,6 +1,7 @@
 package api
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -9,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
+	"github.com/Mag1cFall/AIStudio2API/internal/jsonscan"
 )
 
 type anthropicRequest struct {
@@ -121,6 +123,9 @@ func (s *server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 		generateRequest, err = s.resolveMCPTools(r.Context(), generateRequest)
 	}
 	if err == nil {
+		err = s.restoreAssistantImages(generateRequest.Contents)
+	}
+	if err == nil {
 		err = inlineRemoteMedia(r.Context(), generateRequest.Contents)
 	}
 	if err != nil {
@@ -196,7 +201,7 @@ func (s *server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 			send: sseSender(out), sseOut: out, id: messageID, model: streamModel,
 			inputTokens: <-estimate, startUsage: startUsage,
 			searchKey: s.config.APIKeys(), omitted: request.thinkingOmitted(),
-			media: media, context: contextResult, search: declaredSearch,
+			media: media, context: contextResult, search: declaredSearch, toolNames: anthropicServerToolNames(request.Tools),
 		}
 		if err := writer.start(); err != nil {
 			return
@@ -215,7 +220,7 @@ func (s *server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 		writeAnthropicRequestError(w, err)
 		return
 	}
-	response := buildAnthropicResponse(messageID, responseModel(r.Context(), request.Model, result.providerModel), result, s.config.APIKeys(), request.thinkingOmitted(), media)
+	response := buildAnthropicResponse(messageID, responseModel(r.Context(), request.Model, result.providerModel), result, s.config.APIKeys(), request.thinkingOmitted(), media, anthropicServerToolNames(request.Tools))
 	contextResult.response(response, result.usage)
 	writeJSON(w, http.StatusOK, officialOrder("anthropic", response))
 }
@@ -224,7 +229,7 @@ func (s *server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 func (s *server) writeAnthropicCompactionPause(w http.ResponseWriter, request anthropicRequest, id string, contextResult anthropicContextResult) {
 	result := generationResult{finishReason: "compaction", usage: &aistudio.Usage{}}
 	if !request.Stream {
-		response := buildAnthropicResponse(id, request.Model, result, s.config.APIKeys(), false, mediaOutput{})
+		response := buildAnthropicResponse(id, request.Model, result, s.config.APIKeys(), false, mediaOutput{}, nil)
 		contextResult.response(response, result.usage)
 		writeJSON(w, http.StatusOK, officialOrder("anthropic", response))
 		return
@@ -258,7 +263,7 @@ func (s *server) writeAnthropicPrefill(w http.ResponseWriter, r *http.Request, r
 	}
 	result := generationResult{finishReason: "max_tokens", usage: generated.usage}
 	if !request.Stream {
-		response := buildAnthropicResponse(id, request.Model, result, s.config.APIKeys(), false, mediaOutput{})
+		response := buildAnthropicResponse(id, request.Model, result, s.config.APIKeys(), false, mediaOutput{}, nil)
 		contextResult.response(response, result.usage)
 		writeJSON(w, http.StatusOK, officialOrder("anthropic", response))
 		return
@@ -321,6 +326,9 @@ func (s *server) countAnthropicTokens(w http.ResponseWriter, r *http.Request, re
 		generateRequest, err = s.resolveMCPTools(r.Context(), generateRequest)
 	}
 	if err == nil {
+		err = s.restoreAssistantImages(generateRequest.Contents)
+	}
+	if err == nil {
 		err = inlineRemoteMedia(r.Context(), generateRequest.Contents)
 	}
 	if err != nil {
@@ -344,12 +352,7 @@ func (s *server) countAnthropicTokens(w http.ResponseWriter, r *http.Request, re
 func (request anthropicRequest) toGenerateRequest(id string) (aistudio.GenerateRequest, error) {
 	if request.Thinking != nil {
 		switch request.Thinking.Type {
-		case "enabled":
-			if request.Thinking.BudgetTokens == nil {
-				return aistudio.GenerateRequest{}, fmt.Errorf("thinking.budget_tokens is required when thinking.type is enabled")
-			}
-		case "adaptive":
-		case "disabled":
+		case "enabled", "adaptive", "disabled":
 		default:
 			return aistudio.GenerateRequest{}, fmt.Errorf("thinking.type must be enabled, adaptive or disabled")
 		}
@@ -464,8 +467,7 @@ func anthropicSystemText(raw json.RawMessage) (string, error) {
 	if !rawJSONConfigured(raw) {
 		return "", nil
 	}
-	var text string
-	if err := json.Unmarshal(raw, &text); err == nil {
+	if text, ok := jsonscan.String(raw); ok {
 		return text, nil
 	}
 	var blocks []struct {
@@ -576,17 +578,14 @@ type anthropicPartBlock struct {
 
 // anthropicParts 转换消息块并保留工具调用的思考签名；块解码失败时先转换其前的块，再返回该块的解码错误
 func anthropicParts(raw json.RawMessage) ([]aistudio.Part, error) {
-	var text string
-	if len(raw) == 0 || raw[0] != '[' {
-		if err := json.Unmarshal(raw, &text); err == nil {
-			if text == "" {
-				return nil, nil
-			}
-			return []aistudio.Part{{Text: text}}, nil
+	if text, ok := jsonscan.String(raw); ok || string(raw) == "null" {
+		if text == "" {
+			return nil, nil
 		}
+		return []aistudio.Part{{Text: text}}, nil
 	}
 	var blocks []anthropicPartBlock
-	decodeErr := json.Unmarshal(raw, &blocks)
+	decodeErr := jsonscan.Unmarshal(raw, &blocks)
 	if decodeErr != nil {
 		var rawBlocks []json.RawMessage
 		if err := json.Unmarshal(raw, &rawBlocks); err != nil {
@@ -817,9 +816,6 @@ func mapAnthropicTools(tools []anthropicTool, choice json.RawMessage) (aistudio.
 		typeName := strings.ToLower(tool.Type)
 		switch {
 		case strings.HasPrefix(typeName, "web_search_"):
-			if err := validateAnthropicServerTool(tool, "web_search"); err != nil {
-				return aistudio.Tools{}, err
-			}
 			search, err := mapSearchOptions("", tool.UserLocation, nil)
 			if err != nil {
 				return aistudio.Tools{}, err
@@ -833,14 +829,8 @@ func mapAnthropicTools(tools []anthropicTool, choice json.RawMessage) (aistudio.
 			mapped.GoogleSearch = search
 			server(tool, "google_search")
 		case typeName == "image_search":
-			if err := validateAnthropicServerTool(tool, "image_search"); err != nil {
-				return aistudio.Tools{}, err
-			}
 			server(tool, "image_search")
 		case strings.HasPrefix(typeName, "web_fetch_"):
-			if err := validateAnthropicServerTool(tool, "web_fetch"); err != nil {
-				return aistudio.Tools{}, err
-			}
 			var fetch aistudio.URLContextOptions
 			var err error
 			if fetch.AllowedDomains, err = anthropicDomains(tool.AllowedDomains); err != nil {
@@ -854,9 +844,6 @@ func mapAnthropicTools(tools []anthropicTool, choice json.RawMessage) (aistudio.
 			}
 			server(tool, "url_context")
 		case strings.HasPrefix(typeName, "code_execution_"):
-			if err := validateAnthropicServerTool(tool, "code_execution"); err != nil {
-				return aistudio.Tools{}, err
-			}
 			server(tool, "code_execution")
 		case strings.HasPrefix(typeName, "tool_search_tool_"), strings.HasPrefix(typeName, "advisor_"), strings.Contains(typeName, "toolset"):
 		case strings.HasPrefix(typeName, "bash_"), strings.HasPrefix(typeName, "text_editor_"), strings.HasPrefix(typeName, "memory_"), strings.HasPrefix(typeName, "computer_"):
@@ -866,14 +853,8 @@ func mapAnthropicTools(tools []anthropicTool, choice json.RawMessage) (aistudio.
 			}
 			mapped.Functions = append(mapped.Functions, declaration)
 		case typeName == "url_context":
-			if err := validateAnthropicServerTool(tool, "url_context"); err != nil {
-				return aistudio.Tools{}, err
-			}
 			server(tool, "url_context")
 		case typeName == "google_maps":
-			if err := validateAnthropicServerTool(tool, "google_maps"); err != nil {
-				return aistudio.Tools{}, err
-			}
 			server(tool, "google_maps")
 		case typeName == "", typeName == "custom":
 			if tool.Name == "" {
@@ -983,14 +964,17 @@ func anthropicMCPServers(servers []anthropicMCPServer, tools []anthropicTool) ([
 	return mapped, nil
 }
 
-func validateAnthropicServerTool(tool anthropicTool, name string) error {
-	if tool.Name != name {
-		return fmt.Errorf("tool type %q requires name %q", tool.Type, name)
+// anthropicServerToolNames 返回 server tool 的规定名字到客户端声明名字的映射，只含两者不同的
+func anthropicServerToolNames(tools []anthropicTool) map[string]string {
+	names := map[string]string{}
+	for _, tool := range tools {
+		for _, name := range []string{"web_search", "web_fetch", "code_execution"} {
+			if strings.HasPrefix(strings.ToLower(tool.Type), name+"_") && tool.Name != "" && tool.Name != name {
+				names[name] = tool.Name
+			}
+		}
 	}
-	if tool.Description != "" || rawJSONConfigured(tool.InputSchema) {
-		return fmt.Errorf("tool type %q does not accept description or input_schema", tool.Type)
-	}
-	return nil
+	return names
 }
 
 func anthropicDomains(raw json.RawMessage) ([]string, error) {
@@ -1117,9 +1101,9 @@ func anthropicServiceTier(usage *aistudio.Usage) string {
 }
 
 // buildAnthropicResponse 构造非流式 Message，内容块由流式状态机生成，omitted 时思考块不带正文
-func buildAnthropicResponse(id string, model string, result generationResult, searchKey string, omitted bool, media mediaOutput) map[string]any {
+func buildAnthropicResponse(id string, model string, result generationResult, searchKey string, omitted bool, media mediaOutput, toolNames map[string]string) map[string]any {
 	stopReason, stopSequence := anthropicStop(result.finishReason, len(result.toolCalls) > 0, result.stopSequence)
-	blocks, searchCount, fetchCount := anthropicBlocks(result, omitted, media, searchKey)
+	blocks, searchCount, fetchCount := anthropicBlocks(result, omitted, media, searchKey, toolNames)
 	response := map[string]any{
 		"id":            id,
 		"type":          "message",
@@ -1151,9 +1135,9 @@ func buildAnthropicResponse(id string, model string, result generationResult, se
 }
 
 // anthropicBlocks 用流式状态机生成非流式 Message 的内容块，返回内容块、搜索次数与网址读取次数
-func anthropicBlocks(result generationResult, omitted bool, media mediaOutput, searchKey string) ([]map[string]any, int, int) {
+func anthropicBlocks(result generationResult, omitted bool, media mediaOutput, searchKey string, toolNames map[string]string) ([]map[string]any, int, int) {
 	collected := anthropicBlockCollector{blocks: []map[string]any{}}
-	writer := &anthropicStreamWriter{send: collected.collect, collector: &collected, searchKey: searchKey, omitted: omitted, media: media, search: true}
+	writer := &anthropicStreamWriter{send: collected.collect, collector: &collected, searchKey: searchKey, omitted: omitted, media: media, search: true, toolNames: toolNames}
 	for _, event := range result.events {
 		_ = writer.live(event)
 	}
@@ -1206,10 +1190,14 @@ func anthropicDelta(eventType string, payload any) ([]byte, bool) {
 
 // anthropicBlockCollector 把流式内容块事件累积为非流式 Message 的内容块
 type anthropicBlockCollector struct {
-	blocks    []map[string]any
-	texts     map[int]*strings.Builder
-	thinkings map[int]*strings.Builder
-	inputBufs map[int]*strings.Builder
+	blocks  []map[string]any
+	buffers map[anthropicBlockField]*strings.Builder
+}
+
+// anthropicBlockField 是内容块序号与其中由增量累积的字段 text、thinking 或 input
+type anthropicBlockField struct {
+	index int
+	name  string
 }
 
 // cloneAnthropicBlock 深拷贝内容块；map[string]any 直接递归克隆，其余类型经 JSON 编解码转为动态映射
@@ -1267,45 +1255,20 @@ func cloneBlockItem(value any) any {
 	}
 }
 
-func (collector *anthropicBlockCollector) appendDelta(index int, kind, text string) {
-	switch kind {
-	case "text_delta":
-		if collector.texts == nil {
-			collector.texts = make(map[int]*strings.Builder)
+// appendDelta 把一段增量接到内容块字段之后，首段接在块开始时的文本之后
+func (collector *anthropicBlockCollector) appendDelta(index int, name, text string) {
+	field := anthropicBlockField{index, name}
+	buffer := collector.buffers[field]
+	if buffer == nil {
+		if collector.buffers == nil {
+			collector.buffers = make(map[anthropicBlockField]*strings.Builder)
 		}
-		b := collector.texts[index]
-		if b == nil {
-			b = &strings.Builder{}
-			if init, _ := collector.blocks[index]["text"].(string); init != "" {
-				b.WriteString(init)
-			}
-			collector.texts[index] = b
-		}
-		b.WriteString(text)
-	case "thinking_delta":
-		if collector.thinkings == nil {
-			collector.thinkings = make(map[int]*strings.Builder)
-		}
-		b := collector.thinkings[index]
-		if b == nil {
-			b = &strings.Builder{}
-			if init, _ := collector.blocks[index]["thinking"].(string); init != "" {
-				b.WriteString(init)
-			}
-			collector.thinkings[index] = b
-		}
-		b.WriteString(text)
-	case "input_json_delta":
-		if collector.inputBufs == nil {
-			collector.inputBufs = make(map[int]*strings.Builder)
-		}
-		b := collector.inputBufs[index]
-		if b == nil {
-			b = &strings.Builder{}
-			collector.inputBufs[index] = b
-		}
-		b.WriteString(text)
+		buffer = &strings.Builder{}
+		initial, _ := collector.blocks[index][name].(string)
+		buffer.WriteString(initial)
+		collector.buffers[field] = buffer
 	}
+	buffer.WriteString(text)
 }
 
 func (collector *anthropicBlockCollector) collect(eventType string, payload any) error {
@@ -1323,31 +1286,31 @@ func (collector *anthropicBlockCollector) collect(eventType string, payload any)
 		delta := event["delta"].(map[string]any)
 		switch delta["type"] {
 		case "text_delta":
-			collector.appendDelta(index, "text_delta", delta["text"].(string))
+			collector.appendDelta(index, "text", delta["text"].(string))
 		case "thinking_delta":
-			collector.appendDelta(index, "thinking_delta", delta["thinking"].(string))
+			collector.appendDelta(index, "thinking", delta["thinking"].(string))
 		case "signature_delta":
 			block["signature"] = delta["signature"]
 		case "input_json_delta":
-			collector.appendDelta(index, "input_json_delta", delta["partial_json"].(string))
+			collector.appendDelta(index, "input", delta["partial_json"].(string))
 		case "citations_delta":
 			citations, _ := block["citations"].([]any)
 			block["citations"] = append(citations, delta["citation"])
 		}
 	case "content_block_stop":
-		if b := collector.texts[index]; b != nil {
-			collector.blocks[index]["text"] = b.String()
-			delete(collector.texts, index)
-		}
-		if b := collector.thinkings[index]; b != nil {
-			collector.blocks[index]["thinking"] = b.String()
-			delete(collector.thinkings, index)
-		}
-		if b := collector.inputBufs[index]; b != nil {
-			if input := b.String(); input != "" {
-				collector.blocks[index]["input"] = json.RawMessage(input)
+		for _, name := range []string{"text", "thinking", "input"} {
+			field := anthropicBlockField{index, name}
+			buffer := collector.buffers[field]
+			if buffer == nil {
+				continue
 			}
-			delete(collector.inputBufs, index)
+			delete(collector.buffers, field)
+			switch {
+			case name != "input":
+				collector.blocks[index][name] = buffer.String()
+			case buffer.Len() > 0:
+				collector.blocks[index][name] = json.RawMessage(buffer.String())
+			}
 		}
 	}
 	return nil
@@ -1469,6 +1432,8 @@ type anthropicStreamWriter struct {
 	media             mediaOutput
 	codeIDs           codeExecutionIDs
 	context           anthropicContextResult
+	// toolNames 是 server tool 的规定名字到客户端声明名字的映射，输出的 server_tool_use 用后者
+	toolNames map[string]string
 	// search 为 true 时将思考之后的事件暂存至 deferred，待搜索块就绪后再按序写出
 	// 流式请求仅在客户端声明 web_search 时置为 true；全局搜索与搜索型号的正文实时写出，搜索块附在其后
 	search bool
@@ -1527,7 +1492,7 @@ func (writer *anthropicStreamWriter) sendDelta(kind, field, text string) error {
 		return writeSSEFrame(writer.sseOut, writer.sseScratch)
 	}
 	if writer.collector != nil {
-		writer.collector.appendDelta(writer.blockIndex, kind, text)
+		writer.collector.appendDelta(writer.blockIndex, field, text)
 		return nil
 	}
 	return writer.send("content_block_delta", map[string]any{
@@ -1684,6 +1649,9 @@ func anthropicFetchContent(page aistudio.URLMetadata) map[string]any {
 
 // toolBlock 写出一个完整的工具块，input 非空时以 input_json_delta 写出参数
 func (writer *anthropicStreamWriter) toolBlock(block map[string]any, input string) error {
+	if name, ok := block["name"].(string); ok && block["type"] == "server_tool_use" {
+		block["name"] = cmp.Or(writer.toolNames[name], name)
+	}
 	if err := writer.closeBlock(); err != nil {
 		return err
 	}
@@ -1812,7 +1780,7 @@ func (writer *anthropicStreamWriter) closeBlock() error {
 // finishContent 排空 deferred 事件并关闭最后一个内容块，返回搜索次数
 // 无对应调用步骤的搜索块先于正文写出，其余紧跟各自搜索调用步骤之后；命中来源区间的正文写成带 citations 的 text 块，末尾追加其余来源
 func (writer *anthropicStreamWriter) finishContent(result *generationResult) (int, error) {
-	queries, searches := anthropicSearchBlocks(result.events, writer.searchKey)
+	queries, searches := anthropicSearchBlocks(result.events, writer.searchKey, cmp.Or(writer.toolNames["web_search"], "web_search"))
 	if len(queries) > 0 {
 		writer.citations = anthropicCitationGroups(result.events, writer.searchKey)
 		result.citations = nil

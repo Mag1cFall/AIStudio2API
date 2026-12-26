@@ -1,4 +1,5 @@
 import { readonly, ref } from 'vue'
+import { serviceFetch, storageKey } from '@/base'
 import { ApiError } from '@/api'
 import type { TranslationKey } from '@/locales/zh-CN'
 import { Catalog } from '@/messages'
@@ -39,7 +40,7 @@ const numberFormats: Partial<Record<Locale, Intl.NumberFormat>> = {}
 // fetchServerMessages 从后端只读接口读取非源语言的服务文案翻译表，与 Go 侧共用一份压缩表
 async function fetchServerMessages(code: Locale): Promise<Record<string, string> | undefined> {
   try {
-    const response = await fetch(`/api/i18n/${encodeURIComponent(code)}`)
+    const response = await serviceFetch(`/api/i18n/${encodeURIComponent(code)}`)
     if (!response.ok) return undefined
     return (await response.json()) as Record<string, string>
   } catch {
@@ -83,7 +84,7 @@ function browserLocale(): Locale {
   return 'en'
 }
 
-const savedLocale = window.localStorage.getItem('user_lang') as Locale | null
+const savedLocale = window.localStorage.getItem(storageKey('user_lang')) as Locale | null
 const locale = ref<Locale>(
   savedLocale !== null && Object.hasOwn(localeLabels, savedLocale) ? savedLocale : browserLocale(),
 )
@@ -108,7 +109,7 @@ export function useI18n() {
     await loadMessages(value)
     locale.value = value
     document.documentElement.lang = value
-    window.localStorage.setItem('user_lang', value)
+    window.localStorage.setItem(storageKey('user_lang'), value)
   }
 
   // logText 把服务生成的日志、错误与状态说明换成当前语言，上游原文、账户、模型名与数值保持原样

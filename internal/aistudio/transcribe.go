@@ -102,6 +102,41 @@ func encodeTranscriptionConfig(config *TranscriptionConfig) ([]any, error) {
 	return wire, nil
 }
 
+// encodeInteractionTranscription 按 docs/protocol.md「Gemini Transcribe」编码 Interaction 模型设置 field 23 的转写参数
+// 槽位（field N 对应下标 N-1）：[2]=语言，[3]=智能模式的原文，[4]=词表，[5]=2 为智能模式，[8]=[[["word"],"speaker"]] 为逐字模式的词级时间戳与说话人
+func encodeInteractionTranscription(config *TranscriptionConfig) ([]any, error) {
+	if config == nil {
+		return nil, nil
+	}
+	if config.SmartTranscription && (config.WordTimestamps || config.SpeakerLabels) {
+		return nil, fmt.Errorf("smart transcription 不能同时启用 word timestamps 或 speaker labels")
+	}
+	wire := make([]any, 9)
+	if languages := mergeUniqueStrings(config.LanguageCodes, config.LanguageHints); len(languages) > 0 {
+		wire[2] = languages
+	}
+	if vocabulary := mergeUniqueStrings(config.CustomVocabulary, config.AdaptationPhrases); len(vocabulary) > 0 {
+		wire[4] = vocabulary
+	}
+	if config.SourceText != "" {
+		wire[3] = config.SourceText
+	}
+	if config.SmartTranscription {
+		wire[5] = int64(2)
+	}
+	if config.WordTimestamps || config.SpeakerLabels {
+		verbatim := []any{nil, nil}
+		if config.WordTimestamps {
+			verbatim[0] = []string{"word"}
+		}
+		if config.SpeakerLabels {
+			verbatim[1] = "speaker"
+		}
+		wire[8] = []any{trimWireNil(verbatim)}
+	}
+	return trimWireNil(wire), nil
+}
+
 func mergeUniqueStrings(primary, fallback []string) []string {
 	var merged []string
 	for _, item := range slices.Concat(primary, fallback) {
@@ -164,17 +199,11 @@ func decodeTranscriptMetadata(raw json.RawMessage, path string, evidence json.Ra
 		return TranscriptMetadata{}, withMethod(err, "GenerateContent")
 	}
 	metadata := TranscriptMetadata{}
-	if textRaw := rawAt(values, 0); !isJSONNull(textRaw) {
-		metadata.Text, err = rawString(textRaw, path+"[0]", evidence)
-		if err != nil {
-			return TranscriptMetadata{}, withMethod(err, "GenerateContent")
-		}
+	if metadata.Text, err = optionalStringField(values, 0, path, evidence); err != nil {
+		return TranscriptMetadata{}, withMethod(err, "GenerateContent")
 	}
-	if speakerRaw := rawAt(values, 1); !isJSONNull(speakerRaw) {
-		metadata.Speaker, err = rawString(speakerRaw, path+"[1]", evidence)
-		if err != nil {
-			return TranscriptMetadata{}, withMethod(err, "GenerateContent")
-		}
+	if metadata.Speaker, err = optionalStringField(values, 1, path, evidence); err != nil {
+		return TranscriptMetadata{}, withMethod(err, "GenerateContent")
 	}
 	if wordsRaw := rawAt(values, 2); !isJSONNull(wordsRaw) {
 		words, err := rawArray(wordsRaw, path+"[2]", evidence)
@@ -191,6 +220,74 @@ func decodeTranscriptMetadata(raw json.RawMessage, path string, evidence json.Ra
 		}
 	}
 	return metadata, nil
+}
+
+// decodeInteractionWordInfo 解码 Interaction 注解的 WordInfo：[0]=文字，[1]=起点，[2]=终点，[3]=说话人，没有时间时整段文字只写 Text
+func decodeInteractionWordInfo(method string, raw json.RawMessage, path string, evidence json.RawMessage) (TranscriptMetadata, error) {
+	values, err := rawArray(raw, path, evidence)
+	if err != nil {
+		return TranscriptMetadata{}, withMethod(err, method)
+	}
+	word, err := decodeTranscriptWord(raw, path, evidence)
+	if err != nil {
+		return TranscriptMetadata{}, withMethod(err, method)
+	}
+	metadata := TranscriptMetadata{Text: word.Word}
+	if !isJSONNull(rawAt(values, 1)) || !isJSONNull(rawAt(values, 2)) {
+		metadata.Words = []TranscriptWord{word}
+	}
+	if metadata.Speaker, err = optionalStringField(values, 3, path, evidence); err != nil {
+		return TranscriptMetadata{}, withMethod(err, method)
+	}
+	return metadata, nil
+}
+
+// transcriptEmitter 把 Interaction 转写模型先到的正文与后到的 WordInfo 合成与 GenerateContent 相同的分段事件
+// 同一说话人首尾相接的带时间单词合为一段，时间断开处另起一段，其余 WordInfo 各为一段；没有注解的正文在其后第一个其他事件之前原样发出
+func transcriptEmitter(emit func(Event) error) func(Event) error {
+	text, sent := "", 0
+	var marks []Event
+	flush := func() error {
+		pending := marks
+		marks = nil
+		for start := 0; start < len(pending); {
+			first, end := pending[start].Transcript, start+1
+			segment := TranscriptMetadata{Speaker: first.Speaker, Words: slices.Clone(first.Words)}
+			for ; end < len(pending) && len(first.Words) > 0; end++ {
+				next := pending[end].Transcript
+				if len(next.Words) == 0 || next.Speaker != first.Speaker || next.Words[0].Start != segment.Words[len(segment.Words)-1].End {
+					break
+				}
+				segment.Words = append(segment.Words, next.Words...)
+			}
+			sent = min(max(pending[end-1].Citation.End, sent), len(text))
+			segment.Text = text[min(pending[start].Citation.Start, sent):sent]
+			if err := emit(Event{Kind: EventText, Part: Part{Text: segment.Text, Transcript: &segment}}); err != nil {
+				return err
+			}
+			start = end
+		}
+		rest := text[sent:]
+		sent = len(text)
+		if strings.TrimSpace(rest) == "" {
+			return nil
+		}
+		return emit(Event{Kind: EventText, Part: Part{Text: rest}})
+	}
+	return func(event Event) error {
+		switch {
+		case event.Kind != EventText:
+			if err := flush(); err != nil {
+				return err
+			}
+			return emit(event)
+		case event.Transcript != nil:
+			marks = append(marks, event)
+		default:
+			text += event.Text
+		}
+		return nil
+	}
 }
 
 // decodeTranscriptWord 解码 WordInfo：[0]=word，[1]=start_offset，[2]=end_offset（均为 [seconds, nanos]）
@@ -236,17 +333,11 @@ func decodeTranscriptDuration(raw json.RawMessage, path string, evidence json.Ra
 		return TranscriptDuration{}, withMethod(err, "GenerateContent")
 	}
 	duration := TranscriptDuration{}
-	if secondsRaw := rawAt(values, 0); !isJSONNull(secondsRaw) {
-		duration.Seconds, err = rawInt64(secondsRaw, path+"[0]", evidence)
-		if err != nil {
-			return TranscriptDuration{}, withMethod(err, "GenerateContent")
-		}
+	if duration.Seconds, err = optionalIntField(values, 0, path, evidence); err != nil {
+		return TranscriptDuration{}, withMethod(err, "GenerateContent")
 	}
-	if nanosRaw := rawAt(values, 1); !isJSONNull(nanosRaw) {
-		duration.Nanos, err = rawInt64(nanosRaw, path+"[1]", evidence)
-		if err != nil {
-			return TranscriptDuration{}, withMethod(err, "GenerateContent")
-		}
+	if duration.Nanos, err = optionalIntField(values, 1, path, evidence); err != nil {
+		return TranscriptDuration{}, withMethod(err, "GenerateContent")
 	}
 	return duration, nil
 }

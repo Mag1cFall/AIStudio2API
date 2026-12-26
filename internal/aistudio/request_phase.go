@@ -25,14 +25,14 @@ type regenerationContextKey struct{}
 
 type upstreamCallContextKey struct{}
 
-// ContextWithUpstreamCallObserver 记录每次实际发往上游的生成调用，返回在调用结束时写入终态与是否 429 的结算函数
-func ContextWithUpstreamCallObserver(ctx context.Context, observer func(accountLabel, model, channel string) func(state string, rateLimited bool)) context.Context {
+// ContextWithUpstreamCallObserver 记录每次实际发往上游的生成调用与它是否声明了 Google 搜索，返回在调用结束时写入终态与是否 429 的结算函数
+func ContextWithUpstreamCallObserver(ctx context.Context, observer func(accountLabel, model, channel string, search bool) func(state string, rateLimited bool)) context.Context {
 	return context.WithValue(ctx, upstreamCallContextKey{}, observer)
 }
 
-func beginUpstreamCall(ctx context.Context, accountLabel, model, channel string) func(state string, rateLimited bool) {
-	if observer, ok := ctx.Value(upstreamCallContextKey{}).(func(string, string, string) func(string, bool)); ok && observer != nil {
-		return observer(accountLabel, model, channel)
+func beginUpstreamCall(ctx context.Context, lease *AccountLease, model string) func(state string, rateLimited bool) {
+	if observer, ok := ctx.Value(upstreamCallContextKey{}).(func(string, string, string, bool) func(string, bool)); ok && observer != nil {
+		return observer(lease.Account().Config.Label, model, string(lease.Channel()), lease.GoogleSearch())
 	}
 	return nil
 }

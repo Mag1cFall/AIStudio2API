@@ -28,8 +28,9 @@ import {
 } from './catalog'
 import { protocolOptions, protocolsFor, protocolSupports, type ProtocolSetting } from './protocols'
 import { defaultSettings, useCompare, usePlayground } from './session'
+import { advancedOpen, groundingTools, lastChatModel, toolsOpen } from './shell/preferences'
 import { useTools } from './tools'
-import type { ImageOutput, ImageQuality, MediaResolution } from './types'
+import type { ImageBackground, ImageOutput, ImageQuality, MediaResolution } from './types'
 import type { Model } from '@/types'
 import type { IconName } from '@/playground/ui/icons'
 
@@ -44,8 +45,6 @@ const { panes, comparing, syncInstructions, setSync } = useCompare()
 const paneIndex = computed(() => panes.findIndex((pane) => pane.session === session))
 const { tools, setTool } = useTools()
 
-const toolsOpen = ref(true)
-const advancedOpen = ref(false)
 const systemOpen = ref(false)
 const safetyOpen = ref(false)
 const schemaOpen = ref(false)
@@ -161,6 +160,7 @@ const videoTaskLabels: Record<string, TranslationKey> = {
 // selectModel 切换对话模型，新对话与官网一样把模型写入地址
 function selectModel(model: Model): void {
   playground.selectModel(model.id)
+  if (route.name !== 'image') lastChatModel.value = model.id
   if (route.params.id === undefined)
     void router.push({ query: { ...route.query, model: model.id } })
 }
@@ -175,6 +175,11 @@ const imagesProtocol = computed(() => settings.value.protocol === 'openai-images
 const imageOutputs: { value: ImageOutput; label: string; icon: IconName }[] = [
   { value: 'IMAGE_TEXT', label: 'pg.imagesAndText', icon: 'imagesAndText' },
   { value: 'IMAGE', label: 'pg.imagesOnly', icon: 'modeImage' },
+]
+const imageBackgrounds: { value: ImageBackground; label: TranslationKey; icon: IconName }[] = [
+  { value: '', label: 'playground.auto', icon: 'sparkle' },
+  { value: 'opaque', label: 'pg.backgroundOpaque', icon: 'opaque' },
+  { value: 'transparent', label: 'pg.backgroundTransparent', icon: 'transparent' },
 ]
 // aspectRatioOrder 是官网宽高比下拉列表的固定排序
 const aspectRatioOrder = [
@@ -282,6 +287,7 @@ function reset(): void {
     ...defaultSettings(model.value),
     systemInstruction: settings.value.systemInstruction,
   }
+  groundingTools.value = []
 }
 
 // defaultResponseSchema 是官网关闭 Schema 编辑器时为空 Schema 填入的默认值
@@ -503,6 +509,32 @@ watch(schemaOpen, (open) => {
           <UiSelect v-model="settings.imageSize" class="w-full" :aria-label="t('pg.resolution')">
             <option v-for="size in imageSizes" :key="size" :value="size">{{ size }}</option>
           </UiSelect>
+        </div>
+        <div
+          v-if="can(Capability.ImageBackground)"
+          v-tooltip.left="t('pg.backgroundTip')"
+          class="settings-item-column"
+        >
+          <h3 class="item-description-title">{{ t('pg.background') }}</h3>
+          <div
+            role="radiogroup"
+            class="output-format background-toggle"
+            :aria-label="t('pg.background')"
+          >
+            <button
+              v-for="option in imageBackgrounds"
+              :key="option.value"
+              type="button"
+              role="radio"
+              class="output-format-option"
+              :class="{ active: settings.imageBackground === option.value }"
+              :aria-checked="settings.imageBackground === option.value"
+              @click="settings.imageBackground = option.value"
+            >
+              <UiIcon :name="option.icon" :size="20" />
+              <span class="toggle-label">{{ t(option.label) }}</span>
+            </button>
+          </div>
         </div>
       </div>
 
@@ -1077,6 +1109,18 @@ watch(schemaOpen, (open) => {
   transition:
     color 0.2s ease,
     background-color 0.2s cubic-bezier(0.4, 0, 0.2, 1);
+}
+
+/* background-toggle 与官网一致为每行两项、图标在左的选项 */
+.background-toggle {
+  flex-wrap: wrap;
+  gap: 2px;
+}
+
+.background-toggle .output-format-option {
+  flex: 0 0 calc(50% - 1px);
+  flex-direction: row;
+  padding: 4px;
 }
 
 .output-format-option:hover:not(.active) {

@@ -53,11 +53,7 @@ func interactionMedia(media aistudio.Blob, audioFormat string) (map[string]any, 
 		content["data"] = base64.StdEncoding.EncodeToString(data)
 		return content, nil
 	}
-	if raw := media.RawBase64(); raw != nil {
-		content["data"] = aistudio.Base64JSON(&media)
-	} else {
-		content["data"] = base64.StdEncoding.EncodeToString(media.Bytes())
-	}
+	content["data"] = aistudio.Base64JSON(&media)
 	return content, nil
 }
 
@@ -415,11 +411,7 @@ func interactionTextDelta(kind string, value map[string]any, eventID string) ([]
 	return append(frame, "}\n\n"...), true
 }
 
-// streamInteraction 输出创建、步骤增量、步骤结束与交互终态，返回生成失败的错误；客户端流的响应头由调用方写出
-func (s *server) streamInteraction(w http.ResponseWriter, r *http.Request, request interactionRequest, generate aistudio.GenerateRequest, audioExpected bool, previous responseHistory, current []aistudio.Content, created string, events <-chan aistudio.Event) error {
-	return s.streamInteractionEvents(w, r, request, generate, audioExpected, previous, current, created, eventStream{ch: events})
-}
-
+// streamInteractionEvents 输出创建、步骤增量、步骤结束与交互终态，返回生成失败的错误；客户端流的响应头由调用方写出
 func (s *server) streamInteractionEvents(w http.ResponseWriter, r *http.Request, request interactionRequest, generate aistudio.GenerateRequest, audioExpected bool, previous responseHistory, current []aistudio.Content, created string, events eventStream) error {
 	sequence := 0
 	send := func(kind string, value map[string]any) error {

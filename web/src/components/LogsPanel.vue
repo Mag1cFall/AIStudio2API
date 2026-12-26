@@ -12,6 +12,7 @@ import {
 } from 'vue'
 import { useI18n, type TranslationKey } from '@/i18n'
 import { clearSearchOnEscape } from '@/keyboard'
+import { escapeRegExp } from '@/messages'
 import type { AdminLog } from '@/types'
 import UiIcon from './UiIcon.vue'
 import UiSelect, { keepSelected } from './UiSelect.vue'
@@ -115,44 +116,43 @@ function sourceLabel(row: LogRow): string {
     : sourceName(row.entry.source)
 }
 
-function matchText(text: string, query: string): boolean {
-  return text.toLowerCase().includes(query) || logText(text).toLowerCase().includes(query)
+// matchText 判断原文或译文是否含有搜索词
+function matchText(text: string, pattern: RegExp): boolean {
+  if (pattern.test(text)) return true
+  const translated = logText(text)
+  return translated !== text && pattern.test(translated)
 }
 
-function matchLog(entry: AdminLog, query: string): boolean {
-  if (matchText(entry.message, query)) return true
-  if (entry.source.toLowerCase().includes(query)) return true
-  if (sourceName(entry.source).toLowerCase().includes(query)) return true
-  if (entry.event.toLowerCase().includes(query)) return true
-  if (entry.stage && matchText(entry.stage.name, query)) return true
-  for (const field of entry.fields ?? []) {
-    if (matchText(field.value, query)) return true
-    const label = t(`logs.field.${field.key}` as TranslationKey) ?? field.key
-    if (label.toLowerCase().includes(query)) return true
-  }
-  if (entry.request) {
-    const req = entry.request
-    if (req.id.toLowerCase().includes(query)) return true
-    if (req.model?.toLowerCase().includes(query)) return true
-    if (req.path?.toLowerCase().includes(query)) return true
-    if (req.status !== undefined && String(req.status).includes(query)) return true
-    if (req.error?.toLowerCase().includes(query)) return true
-    if (req.error && logText(req.error).toLowerCase().includes(query)) return true
-    if (req.finish_reason?.toLowerCase().includes(query)) return true
-  }
-  return false
+function matchLog({ message, source, event, stage, fields, request }: AdminLog, pattern: RegExp) {
+  return (
+    matchText(message, pattern) ||
+    pattern.test(source) ||
+    pattern.test(sourceName(source)) ||
+    pattern.test(event) ||
+    (stage !== undefined && matchText(stage.name, pattern)) ||
+    fields?.some(
+      ({ key, value }) =>
+        matchText(value, pattern) || pattern.test(t(`logs.field.${key}` as TranslationKey) ?? key),
+    ) ||
+    (request !== undefined &&
+      (matchText(request.error ?? '', pattern) ||
+        [request.id, request.model, request.path, request.status, request.finish_reason].some(
+          (value) => value !== undefined && pattern.test(String(value)),
+        )))
+  )
 }
 
 const rows = computed(() => grouped.value.rows)
 // filteredLogs 按级别、来源与搜索筛选日志行，请求卡片的警告、错误与搜索和阶段卡片的任一步骤命中即显示，请求卡片的信息按最终级别筛选
 const filteredLogs = computed(() => {
-  const query = search.value.trim().toLowerCase()
+  const query = search.value.trim()
+  const pattern = new RegExp(escapeRegExp(query), 'i')
   return rows.value.filter(({ entry, events, stage }) => {
     const levelEvents = level.value === 'INFO' && !stage ? [entry] : events
     return (
       (level.value === 'ALL' || levelEvents.some((event) => event.level === level.value)) &&
       (source.value === 'ALL' || events.some((event) => event.source === source.value)) &&
-      (query === '' || events.some((event) => matchLog(event, query)))
+      (query === '' || events.some((event) => matchLog(event, pattern)))
     )
   })
 })
@@ -756,6 +756,12 @@ onUnmounted(() => {
   width: 100%;
   min-width: 0;
   container: log-table / inline-size;
+}
+
+/* 浅色主题的黄字与红字在警告行、错误行与悬停的底色上对比度都不低于 4.5 */
+:root[data-theme='light'] .log-table {
+  --color-yellow-400: #a94d08;
+  --color-red-400: #c92020;
 }
 
 .log-entry {

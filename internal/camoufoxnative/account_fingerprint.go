@@ -55,6 +55,8 @@ func AccountProfileConfig(options Options) (AccountProfile, error) {
 }
 
 func loadAccountProfile(storageStatePath string) (AccountProfile, error) {
+	fingerprintMu.Lock()
+	defer fingerprintMu.Unlock()
 	data, err := os.ReadFile(filepath.Join(filepath.Dir(storageStatePath), "camoufox-fingerprint.json"))
 	if err != nil {
 		return AccountProfile{}, fmt.Errorf("读取账户 Camoufox 指纹: %w", err)

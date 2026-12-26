@@ -106,6 +106,11 @@ func (c *Client) CreateDecision(ctx context.Context, request DecisionRequest) (D
 	if !hasMethod(entry.model, "createDecision") {
 		return DecisionResult{}, fmt.Errorf("%w: 模型 %q 的实时目录没有 createDecision 方法", ErrInvalidArgument, entry.model.ID)
 	}
+	input, err := attachmentNotes([]Content{{Role: RoleUser, Parts: request.Input}})
+	if err != nil {
+		return DecisionResult{}, fmt.Errorf("%w: %v", ErrInvalidArgument, err)
+	}
+	request.Input = input[0].Parts
 	body, proofAt, err := EncodeCreateDecisionRequest(request)
 	if err != nil {
 		return DecisionResult{}, fmt.Errorf("%w: %v", ErrInvalidArgument, err)
@@ -194,7 +199,7 @@ func EncodeCreateDecisionRequest(request DecisionRequest) ([]byte, int, error) {
 	return marshalWAAArray([]any{"models/" + request.Model, input, questions, nil, nil}, 5)
 }
 
-// decisionContent 编码一个输入块：field 1 文本，field 2 至 5 依次为图片、音频、文档与视频的 MIME 枚举、Base64 数据或 URI 与分辨率
+// decisionContent 编码一个输入块：field 1 文本，field 2 至 5 依次为图片、音频、文档与视频的 MIME 枚举、Base64 数据或 URI 与分辨率，没有枚举的文档另在 field 6 写 MIME
 func decisionContent(part Part) ([]any, error) {
 	mime, data, uri := "", "", ""
 	switch {
@@ -212,11 +217,11 @@ func decisionContent(part Part) ([]any, error) {
 	default:
 		return []any{[]any{part.Text}}, nil
 	}
-	field, code, ok := interactionMediaCode(mime)
+	field, code, document, ok := interactionMediaType(mime)
 	if !ok {
 		return nil, fmt.Errorf("不支持的 MIME 类型 %q", mime)
 	}
-	media := []any{code, emptyNil(data), emptyNil(uri), nil}
+	media := []any{zeroNil(code), emptyNil(data), emptyNil(uri), nil, nil, emptyNil(document)}
 	if part.MediaResolution != "" {
 		resolution, ok := mediaResolutions[part.MediaResolution]
 		if !ok {

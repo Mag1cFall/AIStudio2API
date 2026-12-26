@@ -1,4 +1,5 @@
 import { reactive } from 'vue'
+import { serviceFetch } from '@/base'
 import { apiKey } from './request'
 import type { Part } from './types'
 
@@ -17,7 +18,7 @@ export interface DriveFile {
 export const driveNames = reactive(new Map<string, string>())
 
 export async function listDriveFiles(): Promise<DriveFile[]> {
-  const response = await fetch('/v1beta/files?pageSize=100', { headers: filesHeaders() })
+  const response = await serviceFetch('/v1beta/files?pageSize=100', { headers: filesHeaders() })
   if (!response.ok) throw new Error(await response.text())
   return ((await response.json()) as { files?: DriveFile[] }).files ?? []
 }
@@ -28,7 +29,7 @@ export async function driveFileExists(
 ): Promise<boolean> {
   const name = fileUri.split('/files/')[1]
   if (!name) return false
-  const response = await fetch(`/v1beta/files/${encodeURIComponent(name)}`, {
+  const response = await serviceFetch(`/v1beta/files/${encodeURIComponent(name)}`, {
     headers: filesHeaders(),
     signal,
   })
@@ -51,7 +52,7 @@ export async function uploadDriveFile(
   const form = new FormData()
   form.append('metadata', JSON.stringify({ file: { displayName: name } }))
   form.append('file', file, name)
-  const response = await fetch('/upload/v1beta/files?uploadType=multipart', {
+  const response = await serviceFetch('/upload/v1beta/files?uploadType=multipart', {
     method: 'POST',
     headers: filesHeaders(),
     body: form,
@@ -67,7 +68,7 @@ export async function countVideoFrames(
   fileUri: string,
   videoMetadata: Part['videoMetadata'],
 ): Promise<number> {
-  const response = await fetch('/api/video-tokens', {
+  const response = await serviceFetch('/api/video-tokens', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ model, file: fileUri, videoMetadata }),

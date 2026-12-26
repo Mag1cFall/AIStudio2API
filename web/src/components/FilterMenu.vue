@@ -85,7 +85,9 @@ function toggle(value: string, checked: boolean): void {
             class="w-full rounded-md border border-line bg-canvas py-1.5 pr-2 pl-7 text-xs text-white focus:border-blue-500 focus:outline-none"
           />
         </label>
-        <fieldset class="max-h-64 min-w-0 overflow-y-auto">
+        <fieldset
+          class="max-h-[min(16rem,calc(var(--reka-popover-content-available-height)-4rem))] min-w-0 overflow-y-auto"
+        >
           <legend class="sr-only">{{ label }}</legend>
           <p v-if="visible.length === 0" class="px-2 py-3 text-center text-xs text-gray-500">
             {{ emptyLabel }}

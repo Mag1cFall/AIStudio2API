@@ -28,6 +28,7 @@ func listModelRowWithField79(id string, field79 any, extraCaps ...int64) []any {
 	return row
 }
 
+// TestSpeechStreamUsesGenerateContentWithVoice 核对目录标为流式模型目标的语音模型走 GenerateContent，并在 generation config 索引 15 带上音色
 func TestSpeechStreamUsesGenerateContentWithVoice(t *testing.T) {
 	row := listModelRowWithField79("gemini-3.8-flash-tts", []any{nil, nil, nil, 2}, 37)
 	raw, err := json.Marshal([]any{[]any{row}})
@@ -184,7 +185,7 @@ func TestField79InteractionRoutingMatrix(t *testing.T) {
 				t.Fatalf("agentModel=%q want=%q", entry.model.AgentModel, tc.wantAgentModel)
 			}
 			if tc.wantInteract {
-				body, _, _, err := encodeInteractionRequest(GenerateRequest{
+				body, _, _, _, _, err := encodeInteractionRequestParts(GenerateRequest{
 					Model:    "gemini-4-hydrogen",
 					Contents: []Content{{Role: RoleUser, Parts: []Part{{Text: "hello"}}}},
 				}, entry.model, entry.defaults, route)
@@ -227,14 +228,15 @@ func TestCreateInteractionModelTargetMatchesOfficialShape(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	model := catalog.entries["gemini-4-hydrogen"].model
+	entry := catalog.entries["gemini-4-hydrogen"]
+	route := interactionRouting(entry.model, entry.defaults, ChannelPlayground)
 
 	// Turn 1 对照官网现场：默认 High(4) 思考、Google Search、无 field 54、模型名写 interaction[17] 带 models/ 前缀、interaction[18] 为 nil
-	body, _, binding, err := EncodeCreateInteractionRequest(GenerateRequest{
+	body, _, _, _, binding, err := encodeInteractionRequestParts(GenerateRequest{
 		Model:    "gemini-4-hydrogen",
 		Contents: []Content{{Role: RoleUser, Parts: []Part{{Text: "Reply with the single word OK."}}}},
 		Tools:    Tools{Google: []string{"google_search"}},
-	}, model)
+	}, entry.model, entry.defaults, route)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -257,7 +259,7 @@ func TestCreateInteractionModelTargetMatchesOfficialShape(t *testing.T) {
 
 	// Turn 2 对照官网续接现场：带 previous_interaction_id 写 interaction[16]，只发最后模型轮后的新输入
 	prevID := "v1_ChcwRVFGYTVPb0JLZVZtdGtQMk1YR2lBMBIXMEVRRmE1T29CS2VWbXRrUDJNWEdpQTA"
-	body, _, binding, err = EncodeCreateInteractionRequest(GenerateRequest{
+	body, _, _, _, binding, err = encodeInteractionRequestParts(GenerateRequest{
 		Model:                 "gemini-4-hydrogen",
 		PreviousInteractionID: prevID,
 		Contents: []Content{
@@ -266,7 +268,7 @@ func TestCreateInteractionModelTargetMatchesOfficialShape(t *testing.T) {
 			{Role: RoleUser, Parts: []Part{{Text: "Now reply with the single word YES."}}},
 		},
 		Tools: Tools{Google: []string{"google_search"}},
-	}, model)
+	}, entry.model, entry.defaults, route)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -285,11 +287,11 @@ func TestCreateInteractionModelTargetMatchesOfficialShape(t *testing.T) {
 
 	// Turn 3 Low(2) 与 ExtraHigh(5) 思考档位对照官网 hLb/mMb 枚举映射
 	for effort, wantLevel := range map[string]float64{"low": 2, "medium": 3, "high": 4, "xhigh": 5, "extra_high": 5, "max": 5} {
-		body, _, _, err := EncodeCreateInteractionRequest(GenerateRequest{
+		body, _, _, _, _, err := encodeInteractionRequestParts(GenerateRequest{
 			Model:    "gemini-4-hydrogen",
 			Contents: []Content{{Role: RoleUser, Parts: []Part{{Text: "hi"}}}},
 			Config:   GenerationConfig{ReasoningEffort: effort},
-		}, model)
+		}, entry.model, entry.defaults, route)
 		if err != nil {
 			t.Fatalf("effort=%s: %v", effort, err)
 		}
@@ -308,7 +310,7 @@ func TestCreateInteractionModelTargetMatchesOfficialShape(t *testing.T) {
 	}
 
 	// 无 previous_interaction_id 时保留多轮 user+model 与原生工具步骤，且工具步骤不参与 WAA binding（对齐官网 wLb + $qb + _.Aub）
-	body, _, binding, err = EncodeCreateInteractionRequest(GenerateRequest{
+	body, _, _, _, binding, err = encodeInteractionRequestParts(GenerateRequest{
 		Model: "gemini-4-hydrogen",
 		Contents: []Content{
 			{Role: RoleUser, Parts: []Part{{Text: "Remember code 7391 and check weather."}}},
@@ -323,7 +325,7 @@ func TestCreateInteractionModelTargetMatchesOfficialShape(t *testing.T) {
 			{Role: RoleAssistant, Parts: []Part{{Text: "Noted 7391. Tokyo is 22C."}}},
 			{Role: RoleUser, Parts: []Part{{Text: "What code?"}}},
 		},
-	}, model)
+	}, entry.model, entry.defaults, route)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -348,7 +350,7 @@ func TestCreateInteractionModelTargetMatchesOfficialShape(t *testing.T) {
 	}
 
 	// 客户端没有回传签名的函数调用历史以占位签名步骤开头，上游现场接受该形状
-	body, _, _, err = EncodeCreateInteractionRequest(GenerateRequest{
+	body, _, _, _, _, err = encodeInteractionRequestParts(GenerateRequest{
 		Model: "gemini-4-hydrogen",
 		Contents: []Content{
 			{Role: RoleUser, Parts: []Part{{Text: "Check weather."}}},
@@ -361,7 +363,7 @@ func TestCreateInteractionModelTargetMatchesOfficialShape(t *testing.T) {
 				{FunctionResult: &FunctionResult{ID: "call_2", Content: json.RawMessage(`{"temp":25}`)}},
 			}},
 		},
-	}, model)
+	}, entry.model, entry.defaults, route)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -386,8 +388,10 @@ func TestInteractionToolsMatchesSupportedTools(t *testing.T) {
 			"google_search":      true,
 			"image_search":       true,
 			"browse":             true,
+			"google_maps":        true,
 		},
 	}
+	latitude, longitude := 35.6, 139.7
 	for _, tc := range []struct {
 		name  string
 		tools Tools
@@ -417,6 +421,23 @@ func TestInteractionToolsMatchesSupportedTools(t *testing.T) {
 			name:  "web and image",
 			tools: Tools{Google: []string{"google_search", "image_search"}, GoogleSearch: &GoogleSearchOptions{WebSearch: true, ImageSearch: true}},
 			want:  []any{[]any{nil, nil, nil, nil, nil, []any{[]int64{1, 2}}}},
+		},
+		{
+			name:  "google_maps",
+			tools: Tools{Google: []string{"google_maps"}, ToolConfig: ToolConfig{Retrieval: &RetrievalConfig{Latitude: &latitude, Longitude: &longitude}}},
+			want:  []any{[]any{nil, nil, nil, nil, nil, nil, nil, []any{nil, latitude, longitude}}},
+		},
+		{
+			name:  "computer_use",
+			tools: Tools{ComputerUse: &ComputerUse{Environment: "ENVIRONMENT_BROWSER", ExcludedPredefinedFunctions: []string{"navigate"}}},
+			want:  []any{[]any{nil, nil, nil, []any{int64(1), []string{"navigate"}}}},
+		},
+		{
+			name:  "mcp_server",
+			tools: Tools{MCPServers: []MCPServer{{Name: "wiki", URL: "https://mcp.example/mcp", Headers: map[string]string{"X-B": "2", "X-A": "1"}, AllowedTools: []string{"read"}}}},
+			want: []any{[]any{nil, nil, nil, nil, []any{
+				"wiki", "https://mcp.example/mcp", []any{[]any{"X-A", "1"}, []any{"X-B", "2"}}, []any{[]any{nil, []string{"read"}}},
+			}}},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

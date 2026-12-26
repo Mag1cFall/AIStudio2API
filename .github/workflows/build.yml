@@ -3,70 +3,54 @@ name: Build And Release
 on:
   push:
     tags: ['v*']
-  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
   group: build-${{ github.ref }}
-  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+defaults:
+  run:
+    shell: bash
 
 env:
   GOTOOLCHAIN: local
+  GH_TOKEN: ${{ github.token }}
+  GH_REPO: ${{ github.repository }}
+  VERSION: ${{ github.ref_name }}
 
 jobs:
   web:
     runs-on: ubuntu-24.04
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v7
-      - uses: ./.github/actions/web-build
+      - name: Create Draft Release
+        run: |
+          case $(gh release view "$VERSION" --json isDraft -q .isDraft || true) in
+            true) gh release delete "$VERSION" --yes ;; # 上一次没有完成的构建留下的草稿
+            false) echo "::error::$VERSION 已经公开"; exit 1 ;;
+          esac
+          flags=()
+          [[ "$VERSION" != *-* ]] || flags+=(--prerelease)
+          gh release create "$VERSION" --draft --verify-tag --generate-notes --title "$VERSION" ${flags[@]+"${flags[@]}"}
+      - uses: ./.github/actions/web-install
+      - name: Build
+        working-directory: web
+        run: npx vp build
       - uses: actions/upload-artifact@v7
         with:
           name: frontend
           path: internal/webui/dist
           retention-days: 1
 
-  go-test:
-    runs-on: ubuntu-24.04
-    env:
-      CGO_ENABLED: '1'
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-go@v7
-        id: go
-        with:
-          go-version-file: go.mod
-          cache: false
-      - uses: actions/cache/restore@v5
-        with:
-          path: |
-            ~/go/pkg/mod
-            ~/.cache/go-build
-          key: go-checks-linux-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum') }}-${{ github.sha }}
-          restore-keys: |
-            go-checks-linux-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum') }}-
-            go-checks-linux-${{ steps.go.outputs.go-version }}-
-      - uses: ./.github/actions/static-libraries
-        with:
-          target: linux-amd64-gnu
-      - name: Vet And Test
-        run: |
-          mkdir -p internal/webui/dist && : > internal/webui/dist/index.html
-          go version
-          go vet -mod=readonly -trimpath ./...
-          go test -mod=readonly -trimpath -vet=off ./cmd/... ./internal/...
-      - uses: actions/cache/save@v5
-        if: github.ref == 'refs/heads/main'
-        with:
-          path: |
-            ~/go/pkg/mod
-            ~/.cache/go-build
-          key: go-checks-linux-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum') }}-${{ github.sha }}
-
   build-linux:
-    needs: web
     runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: write
     strategy:
       matrix:
         include:
@@ -76,341 +60,338 @@ jobs:
             target: aarch64
     env:
       CGO_ENABLED: '1'
-      ZIG_GLOBAL_CACHE_DIR: /home/runner/.cache/zig
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v8
+      - uses: ./.github/actions/go-setup
+        with:
+          cache: checks-linux
+          target: linux-${{ matrix.arch }}
+      - name: Install Zig
+        run: |
+          pip install --quiet --target "$RUNNER_TEMP/zig" ziglang==0.16.0
+          echo "$RUNNER_TEMP/zig/ziglang" >> "$GITHUB_PATH"
+      - uses: ./.github/actions/artifact
         with:
           name: frontend
           path: internal/webui/dist
-      - uses: actions/setup-go@v7
-        id: go
-        with:
-          go-version: stable
-          cache: false
-      - uses: actions/cache/restore@v5
-        with:
-          path: |
-            ~/go/pkg/mod
-            ~/.cache/go-build
-            ~/.cache/zig
-          key: go-linux-${{ matrix.arch }}-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum') }}-${{ github.sha }}
-          restore-keys: |
-            go-linux-${{ matrix.arch }}-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum') }}-
-            go-linux-${{ matrix.arch }}-${{ steps.go.outputs.go-version }}-
-            go-checks-linux-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum') }}-
-            go-checks-linux-${{ steps.go.outputs.go-version }}-
-      - uses: mlugg/setup-zig@v2
-        with:
-          version: 0.16.0
-      - uses: ./.github/actions/static-libraries
-        with:
-          target: linux-${{ matrix.arch }}
       - name: Build
-        shell: bash
         env:
           GOARCH: ${{ matrix.arch }}
           CC: zig cc -target ${{ matrix.target }}-linux-musl
           CXX: zig c++ -target ${{ matrix.target }}-linux-musl
         run: |
-          link=""
-          if [[ "$GITHUB_REF_TYPE" == tag ]]; then link="-X github.com/Mag1cFall/AIStudio2API/internal/app.version=$GITHUB_REF_NAME"; fi
-          GOOS=linux go build -mod=readonly -trimpath -tags netgo,osusergo -ldflags="-s -w -linkmode external -extldflags '-static -Wl,--strip-all -Wl,--gc-sections' $link" -o bin/aistudio2api ./cmd/aistudio2api
+          go build -mod=readonly -trimpath -tags netgo,osusergo -ldflags="-s -w -linkmode external -extldflags '-static -Wl,--strip-all -Wl,--gc-sections' -X github.com/Mag1cFall/AIStudio2API/internal/app.version=$VERSION" -o dist/bin/aistudio2api ./cmd/aistudio2api
       - name: Package
-        if: github.ref_type == 'tag'
-        shell: bash
         run: |
-          name="aistudio2api-${GITHUB_REF_NAME}-linux-${{ matrix.arch }}"
-          mkdir -p "dist/$name"
-          mv bin/aistudio2api "dist/$name/"
+          bash build/delta/target.sh "$VERSION" linux-${{ matrix.arch }} dist/bin/aistudio2api dist & delta=$!
+          name="aistudio2api-$VERSION-linux-${{ matrix.arch }}"
+          mkdir "dist/$name"
+          cp dist/bin/aistudio2api "dist/$name/"
           tar -cf - -C dist "$name" | 7z a -tgzip -mx=9 -mfb=258 -mpass=1 -si "dist/$name.tar.gz" > /dev/null
-      - uses: actions/cache/save@v5
-        if: github.ref == 'refs/heads/main'
-        with:
-          path: |
-            ~/go/pkg/mod
-            ~/.cache/go-build
-            ~/.cache/zig
-          key: go-linux-${{ matrix.arch }}-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum') }}-${{ github.sha }}
+          gh release upload "$VERSION" --clobber dist/*.tar.gz
+          wait "$delta"
       - uses: actions/upload-artifact@v7
-        if: github.ref_type == 'tag'
         with:
-          name: packages-linux-${{ matrix.arch }}
-          path: dist/*.tar.gz
-          retention-days: 7
+          name: update-linux-${{ matrix.arch }}
+          path: dist/update-*.json
+          retention-days: 1
 
-  build-windows:
-    needs: web
+  build-android:
     runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: write
     env:
       CGO_ENABLED: '1'
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v8
+      - uses: ./.github/actions/go-setup
+        with:
+          cache: checks-linux
+          target: android-arm64
+      - uses: ./.github/actions/artifact
         with:
           name: frontend
           path: internal/webui/dist
-      - uses: actions/setup-go@v7
-        id: go
-        with:
-          go-version: stable
-          cache: false
-      - uses: actions/cache/restore@v5
-        with:
-          path: |
-            ~/go/pkg/mod
-            ~/.cache/go-build
-          key: go-windows-amd64-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum') }}-${{ github.sha }}
-          restore-keys: |
-            go-windows-amd64-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum') }}-
-            go-windows-amd64-${{ steps.go.outputs.go-version }}-
-            go-checks-windows-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum') }}-
-            go-checks-windows-${{ steps.go.outputs.go-version }}-
-      - name: Install Windows C Compiler
-        run: |
-          curl -fsSL https://github.com/mstorsjo/llvm-mingw/releases/download/20261020/llvm-mingw-20261020-ucrt-ubuntu-22.04-x86_64.tar.xz | tar -xJ -C "$RUNNER_TEMP"
-          echo "$RUNNER_TEMP/llvm-mingw-20261020-ucrt-ubuntu-22.04-x86_64/bin" >> "$GITHUB_PATH"
-      - uses: ./.github/actions/static-libraries
-        with:
-          target: windows-amd64
       - name: Build
-        shell: bash
-        run: |
-          number=0.0.0
-          link=""
-          if [[ "$GITHUB_REF_TYPE" == tag ]]; then number="${GITHUB_REF_NAME#v}"; link="-X github.com/Mag1cFall/AIStudio2API/internal/app.version=$GITHUB_REF_NAME"; fi
-          mkdir -p bin
-          bash build/windows/syso.sh "$number" cmd/aistudio2api/rsrc_windows_amd64.syso
-          CC=x86_64-w64-mingw32-clang CXX=x86_64-w64-mingw32-clang++ GOOS=windows GOARCH=amd64 go build -mod=readonly -trimpath -tags desktop,production -ldflags="-s -w -H windowsgui -extldflags '-Wl,--gc-sections -Wl,--icf=safe' $link" -o bin/aistudio2api.exe ./cmd/aistudio2api
-      - name: Package
-        if: github.ref_type == 'tag'
-        shell: bash
-        run: |
-          name="aistudio2api-${GITHUB_REF_NAME}-windows-amd64"
-          mkdir -p "dist/$name"
-          mv bin/aistudio2api.exe "dist/$name/"
-          (cd dist && 7z a -tzip -mm=Deflate -mx=9 -mfb=258 -mpass=1 "$name.zip" "$name" > /dev/null)
-      - uses: actions/cache/save@v5
-        if: github.ref == 'refs/heads/main'
-        with:
-          path: |
-            ~/go/pkg/mod
-            ~/.cache/go-build
-          key: go-windows-amd64-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum') }}-${{ github.sha }}
-      - uses: actions/upload-artifact@v7
-        if: github.ref_type == 'tag'
-        with:
-          name: packages-windows-amd64
-          path: dist/*.zip
-          retention-days: 7
-
-  desktop-macos:
-    needs: web
-    runs-on: macos-15
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v8
-        with:
-          name: frontend
-          path: internal/webui/dist
-      - uses: actions/setup-go@v7
-        id: go
-        with:
-          go-version: stable
-          cache: false
-      - uses: actions/cache/restore@v5
-        with:
-          path: |
-            ~/go/pkg/mod
-            ~/Library/Caches/go-build
-          key: go-macos-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum') }}-${{ github.sha }}
-          restore-keys: |
-            go-macos-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum') }}-
-            go-macos-${{ steps.go.outputs.go-version }}-
-      - uses: ./.github/actions/static-libraries
-        with:
-          target: darwin-arm64,darwin-amd64
-      - name: Build
-        shell: bash
         env:
-          CGO_ENABLED: '1'
-          MACOSX_DEPLOYMENT_TARGET: '13.0'
+          GOOS: android
+          GOARCH: arm64
         run: |
-          link=""
-          if [[ "$GITHUB_REF_TYPE" == tag ]]; then link="-X github.com/Mag1cFall/AIStudio2API/internal/app.version=$GITHUB_REF_NAME"; fi
-          mkdir -p bin
-          build() {
-            export GOARCH=$1
-            export CGO_CPPFLAGS="-mmacosx-version-min=13.0 -I$RUNNER_TEMP/spidermonkey/darwin-$1/include -I$RUNNER_TEMP/libwebp/darwin-$1/include"
-            export CGO_LDFLAGS="-mmacosx-version-min=13.0 -L$RUNNER_TEMP/spidermonkey/darwin-$1/lib -L$RUNNER_TEMP/libwebp/darwin-$1/lib"
-            go build -mod=readonly -trimpath -tags desktop,production,bundle_resources -ldflags="-s -w -extldflags -Wl,-dead_strip $link" -o "bin/desktop-$1" ./cmd/aistudio2api
-            go build -mod=readonly -trimpath -ldflags="-s -w -extldflags -Wl,-dead_strip $link" -o "bin/cli-$1" ./cmd/aistudio2api
-          }
-          build arm64 & arm64=$!
-          build amd64 & amd64=$!
-          wait "$arm64"
-          wait "$amd64"
+          export CC="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang"
+          export CXX="$CC++"
+          go build -mod=readonly -trimpath -ldflags="-s -w -extldflags -Wl,--gc-sections -X github.com/Mag1cFall/AIStudio2API/internal/app.version=$VERSION" -o dist/bin/aistudio2api ./cmd/aistudio2api
       - name: Package
-        if: github.ref_type == 'tag'
-        shell: bash
         run: |
-          version="$GITHUB_REF_NAME"
-          number="${version#v}"
-          pack() {
-            name="aistudio2api-${version}-darwin-$1"
-            mkdir -p "dist/$name"
-            mv "bin/cli-$1" "dist/$name/aistudio2api"
-            tar -cf - -C dist "$name" | 7z a -tgzip -mx=9 -mfb=258 -mpass=1 -si "dist/$name.tar.gz" > /dev/null
-          }
-          mkdir -p dist
-          pack arm64 & arm64=$!
-          pack amd64 & amd64=$!
-          app=dist/AIStudio2API.app
-          bundle="$app/Contents/Resources/bundle"
-          mkdir -p "$app/Contents/MacOS" "$bundle/webui" "$bundle/i18n/messages"
-          lipo -create -output "$app/Contents/MacOS/aistudio2api" bin/desktop-arm64 bin/desktop-amd64
-          cp -R build/darwin/icons.icns build/darwin/*.lproj "$app/Contents/Resources/"
-          cp -R internal/webui/dist "$bundle/webui/dist"
-          cp internal/i18n/messages/*.json.gz "$bundle/i18n/messages/"
-          cp internal/aistudio/gemma3.model.zst internal/aistudio/s2t_dict.zst "$bundle/"
-          cp build/darwin/Info.plist "$app/Contents/"
-          plutil -replace CFBundleShortVersionString -string "$number" "$app/Contents/Info.plist"
-          plutil -replace CFBundleVersion -string "$number" "$app/Contents/Info.plist"
-          codesign --force --deep --sign - "$app"
-          codesign --verify --deep --strict "$app"
-          ditto -c -k --keepParent "$app" "dist/aistudio2api-${version}-darwin-universal.zip" & zip_pid=$!
-          mkdir dist/dmg
-          cp -cR "$app" dist/dmg/
-          ln -s /Applications dist/dmg/Applications
-          # hdiutil 在 GitHub macOS runner 上偶发 Resource busy，重试三次
-          for attempt in 1 2 3; do
-            hdiutil create -volname AIStudio2API -srcfolder dist/dmg -fs HFS+ -ov -format ULMO "dist/aistudio2api-${version}-darwin-universal.dmg" && break
-            [ "$attempt" = 3 ] && exit 1
-            sleep 5
-          done
-          wait "$zip_pid"
-          wait "$arm64"
-          wait "$amd64"
-      - uses: actions/cache/save@v5
-        if: github.ref == 'refs/heads/main'
-        with:
-          path: |
-            ~/go/pkg/mod
-            ~/Library/Caches/go-build
-          key: go-macos-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum') }}-${{ github.sha }}
+          bash build/delta/target.sh "$VERSION" android-arm64 dist/bin/aistudio2api dist & delta=$!
+          name="aistudio2api-$VERSION-android-arm64"
+          mkdir "dist/$name"
+          cp dist/bin/aistudio2api "dist/$name/"
+          tar -cf - -C dist "$name" | 7z a -tgzip -mx=9 -mfb=258 -mpass=1 -si "dist/$name.tar.gz" > /dev/null
+          gh release upload "$VERSION" --clobber dist/*.tar.gz
+          wait "$delta"
       - uses: actions/upload-artifact@v7
-        if: github.ref_type == 'tag'
         with:
-          name: desktop-macos
-          path: |
-            dist/*.zip
-            dist/*.dmg
-            dist/*.tar.gz
-          retention-days: 7
+          name: update-android-arm64
+          path: dist/update-*.json
+          retention-days: 1
 
-  desktop-linux:
-    needs: web
-    runs-on: ubuntu-22.04
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v8
-        with:
-          name: frontend
-          path: internal/webui/dist
-      - uses: actions/setup-go@v7
-        id: go
-        with:
-          go-version: stable
-          cache: false
-      - uses: actions/cache/restore@v5
-        with:
-          path: |
-            ~/go/pkg/mod
-            ~/.cache/go-build
-          key: go-desktop-linux-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum') }}-${{ github.sha }}
-          restore-keys: |
-            go-desktop-linux-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum') }}-
-            go-desktop-linux-${{ steps.go.outputs.go-version }}-
-            go-checks-linux-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum') }}-
-            go-checks-linux-${{ steps.go.outputs.go-version }}-
-      - name: Install Dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libgtk-3-dev libwebkit2gtk-4.1-dev glib-networking ibus-gtk3 fcitx5-frontend-gtk3
-      - uses: ./.github/actions/static-libraries
-        with:
-          target: linux-amd64-gnu
-      - name: Build
-        shell: bash
-        run: |
-          link=""
-          if [[ "$GITHUB_REF_TYPE" == tag ]]; then link="-X github.com/Mag1cFall/AIStudio2API/internal/app.version=$GITHUB_REF_NAME"; fi
-          mkdir -p bin
-          CGO_ENABLED=1 go build -mod=readonly -trimpath -tags desktop,production,gtk3 -ldflags="-s -w -extldflags -Wl,--gc-sections $link" -o bin/aistudio2api ./cmd/aistudio2api
-      - name: Package
-        if: github.ref_type == 'tag'
-        shell: bash
-        run: |
-          version="$GITHUB_REF_NAME"
-          mkdir -p dist
-          bash build/linux/appimage.sh bin/aistudio2api "dist/aistudio2api-${version}-linux-amd64.AppImage" & ai_pid=$!
-          bash build/linux/deb.sh bin/aistudio2api "${version#v}" amd64 "dist/aistudio2api-${version}-linux-amd64.deb" & deb_pid=$!
-          wait "$ai_pid"
-          wait "$deb_pid"
-      - uses: actions/cache/save@v5
-        if: github.ref == 'refs/heads/main'
-        with:
-          path: |
-            ~/go/pkg/mod
-            ~/.cache/go-build
-          key: go-desktop-linux-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum') }}-${{ github.sha }}
-      - uses: actions/upload-artifact@v7
-        if: github.ref_type == 'tag'
-        with:
-          name: desktop-linux
-          path: |
-            dist/*.AppImage
-            dist/*.deb
-          retention-days: 7
-
-  release:
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
-    needs: [go-test, build-linux, build-windows, desktop-macos, desktop-linux]
+  build-windows:
     runs-on: ubuntu-24.04
     permissions:
+      actions: read
       contents: write
+    env:
+      CGO_ENABLED: '1'
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/llvm-mingw
+      - uses: ./.github/actions/go-setup
+        with:
+          cache: checks-windows
+          target: windows-amd64
+      - uses: ./.github/actions/artifact
+        with:
+          name: frontend
+          path: internal/webui/dist
+      - name: Build
+        env:
+          CC: x86_64-w64-mingw32-clang
+          CXX: x86_64-w64-mingw32-clang++
+          GOOS: windows
+          GOARCH: amd64
+        run: |
+          number="${VERSION#v}"
+          # 仓库里的 syso 供源码构建使用，发行包换成带版本号的；标为未改动，构建信息不带 +dirty
+          git update-index --assume-unchanged cmd/aistudio2api/rsrc_windows_amd64.syso
+          bash build/windows/syso.sh "$number" cmd/aistudio2api/rsrc_windows_amd64.syso
+          go build -mod=readonly -trimpath -tags desktop,production -ldflags="-s -w -H windowsgui -extldflags '-Wl,--gc-sections -Wl,--icf=safe' -X github.com/Mag1cFall/AIStudio2API/internal/app.version=$VERSION" -o dist/bin/aistudio2api.exe ./cmd/aistudio2api
+      - name: Package
+        run: |
+          bash build/delta/target.sh "$VERSION" windows-amd64 dist/bin/aistudio2api.exe dist & delta=$!
+          name="aistudio2api-$VERSION-windows-amd64"
+          mkdir "dist/$name"
+          cp dist/bin/aistudio2api.exe "dist/$name/"
+          (cd dist && 7z a -tzip -mm=Deflate -mx=9 -mfb=258 -mpass=1 "$name.zip" "$name" > /dev/null)
+          gh release upload "$VERSION" --clobber dist/*.zip
+          wait "$delta"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: update-windows
+          path: dist/update-*.json
+          retention-days: 1
+
+  # macOS runner 核少，不含 cgo 的包在 Linux 上编译，desktop-macos 解开编译缓存后由 Go 直接复用
+  darwin-packages:
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        arch: [amd64, arm64]
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
           cache: false
+      - name: Build
+        env:
+          GOOS: darwin
+          GOARCH: ${{ matrix.arch }}
+          CGO_ENABLED: '1'
+          GOCACHE: /home/runner/gocache
+        run: |
+          mkdir -p internal/webui/dist && : > internal/webui/dist/index.html
+          # cgo 包没有 macOS SDK 会报错，不影响其余包编译
+          go build -mod=readonly -trimpath -tags desktop,production,bundle_resources ./cmd/aistudio2api 2> /dev/null || true
+          tar -C "$GOCACHE" -cf - . | zstd -T0 -qo gocache.tar.zst
+      - uses: actions/upload-artifact@v7
+        with:
+          name: darwin-packages-${{ matrix.arch }}
+          path: gocache.tar.zst
+          compression-level: 0
+          retention-days: 1
+
+  # macos-15（arm）编译更快，但等满 15 分钟分不到机器会取消任务使发布失败；它能稳定分到机器时换回
+  desktop-macos:
+    runs-on: macos-15-intel
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/go-setup
+        with:
+          target: darwin-arm64,darwin-amd64
+      - uses: ./.github/actions/artifact
+        with:
+          name: frontend
+          path: internal/webui/dist
+      - run: go mod download
+      - name: Build Desktop
+        run: |
+          # darwin-packages 最多等 60 秒，没有它就全部在这里编译
+          mkdir -p "$(go env GOCACHE)"
+          for arch in amd64 arm64; do
+            packages="$RUNNER_TEMP/packages/$arch"
+            until gh run download "$GITHUB_RUN_ID" -n "darwin-packages-$arch" -D "$packages" 2> /dev/null || ((SECONDS > 60)); do sleep 3; done
+            [[ ! -f "$packages/gocache.tar.zst" ]] || zstd -dc "$packages/gocache.tar.zst" | tar -xf - -C "$(go env GOCACHE)"
+          done
+          # cgo 对每个 Objective-C 文件重复解析 Cocoa 与 WebKit 头文件，用 clang 模块只解析一次
+          cat > "$RUNNER_TEMP/clang" <<'EOF'
+          #!/bin/sh
+          case " $* " in *" -x objective-c "*) exec clang -fmodules "$@" ;; esac
+          exec clang "$@"
+          EOF
+          chmod +x "$RUNNER_TEMP/clang"
+          cat > "$RUNNER_TEMP/build.sh" <<'EOF'
+          # build <架构> <输出> [编译参数]...
+          export GOARCH=$1 CGO_ENABLED=1 CC="$RUNNER_TEMP/clang" MACOSX_DEPLOYMENT_TARGET=13.0
+          export CGO_CPPFLAGS="-mmacosx-version-min=13.0 -I$RUNNER_TEMP/spidermonkey/darwin-$1/include -I$RUNNER_TEMP/libwebp/darwin-$1/include"
+          export CGO_LDFLAGS="-mmacosx-version-min=13.0 -L$RUNNER_TEMP/spidermonkey/darwin-$1/lib -L$RUNNER_TEMP/libwebp/darwin-$1/lib"
+          go build -mod=readonly -trimpath -ldflags="-s -w -extldflags -Wl,-dead_strip -X github.com/Mag1cFall/AIStudio2API/internal/app.version=$VERSION" -o "$2" "${@:3}" ./cmd/aistudio2api
+          EOF
+          bash "$RUNNER_TEMP/build.sh" arm64 dist/bin/desktop-arm64 -tags desktop,production,bundle_resources & arm64=$!
+          bash "$RUNNER_TEMP/build.sh" amd64 dist/bin/desktop-amd64 -tags desktop,production,bundle_resources & amd64=$!
+          wait "$arm64"
+          wait "$amd64"
+      - name: Build Command Line And Package
+        run: |
+          pack() {
+            local name="aistudio2api-$VERSION-darwin-$1"
+            bash "$RUNNER_TEMP/build.sh" "$1" "dist/$name/aistudio2api"
+            tar -cf - -C dist "$name" | 7z a -tgzip -mx=9 -mfb=258 -mpass=1 -si "dist/$name.tar.gz" > /dev/null
+            gh release upload "$VERSION" --clobber "dist/$name.tar.gz"
+          }
+          pack arm64 & arm64=$!
+          pack amd64 & amd64=$!
+          number="${VERSION#v}"
+          app=dist/AIStudio2API.app
+          bundle="$app/Contents/Resources/bundle"
+          mkdir -p "$app/Contents/MacOS" "$bundle/webui" "$bundle/i18n/messages"
+          lipo -create -output "$app/Contents/MacOS/aistudio2api" dist/bin/desktop-arm64 dist/bin/desktop-amd64
+          cp -R build/darwin/icons.icns build/darwin/*.lproj "$app/Contents/Resources/"
+          cp -R internal/webui/dist "$bundle/webui/dist"
+          cp internal/i18n/messages/*.json "$bundle/i18n/messages/"
+          cp internal/aistudio/gemma3.model.zst internal/aistudio/s2t_dict.zst "$bundle/"
+          cp build/darwin/Info.plist "$app/Contents/"
+          plutil -replace CFBundleShortVersionString -string "$number" "$app/Contents/Info.plist"
+          plutil -replace CFBundleVersion -string "$number" "$app/Contents/Info.plist"
+          codesign --force --deep --sign - "$app"
+          codesign --verify --deep --strict "$app"
+          ditto -c -k --keepParent "$app" "dist/aistudio2api-$VERSION-darwin-universal.zip" & zip=$!
+          mkdir dist/dmg
+          cp -cR "$app" dist/dmg/
+          ln -s /Applications dist/dmg/Applications
+          # hdiutil 在 GitHub macOS runner 上偶发 Resource busy，重试三次
+          for attempt in 1 2 3; do
+            hdiutil create -volname AIStudio2API -srcfolder dist/dmg -fs HFS+ -ov -format ULMO "dist/aistudio2api-$VERSION-darwin-universal.dmg" && break
+            [ "$attempt" = 3 ] && exit 1
+            sleep 5
+          done
+          wait "$zip"
+          gh release upload "$VERSION" --clobber dist/*.zip dist/*.dmg
+          wait "$arm64"
+          wait "$amd64"
+
+  # macOS runner 核少且排队久，命令行版的差分在 Linux 上与桌面打包同时生成
+  update-macos:
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: write
+    strategy:
+      matrix:
+        arch: [amd64, arm64]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Package
+        run: |
+          name="aistudio2api-$VERSION-darwin-${{ matrix.arch }}"
+          until gh release download "$VERSION" --clobber --pattern "$name.tar.gz" 2> /dev/null; do
+            state=$(gh api "repos/$GH_REPO/actions/runs/$GITHUB_RUN_ID/jobs" -q '.jobs[] | select(.name == "desktop-macos").conclusion // ""')
+            [[ -z "$state" || "$state" == success ]] || { echo "::error::desktop-macos 没有产出 $name.tar.gz（$state）"; exit 1; }
+            sleep 15
+          done
+          tar -xzf "$name.tar.gz"
+          mkdir dist
+          bash build/delta/target.sh "$VERSION" darwin-${{ matrix.arch }} "$name/aistudio2api" dist
+      - uses: actions/upload-artifact@v7
+        with:
+          name: update-darwin-${{ matrix.arch }}
+          path: dist/update-*.json
+          retention-days: 1
+
+  desktop-linux:
+    runs-on: ubuntu-22.04
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libgtk-3-dev libwebkit2gtk-4.1-dev glib-networking ibus-gtk3 fcitx5-frontend-gtk3
+      - uses: ./.github/actions/go-setup
+        with:
+          cache: checks-linux
+          target: linux-amd64-gnu
+      - uses: ./.github/actions/artifact
+        with:
+          name: frontend
+          path: internal/webui/dist
+      - name: Build
+        env:
+          CGO_ENABLED: '1'
+        run: |
+          go build -mod=readonly -trimpath -tags desktop,production,gtk3 -ldflags="-s -w -extldflags -Wl,--gc-sections -X github.com/Mag1cFall/AIStudio2API/internal/app.version=$VERSION" -o dist/bin/aistudio2api ./cmd/aistudio2api
+      - name: Package
+        run: |
+          bash build/linux/deb.sh dist/bin/aistudio2api "${VERSION#v}" amd64 "dist/aistudio2api-$VERSION-linux-amd64.deb" & deb=$!
+          image="dist/aistudio2api-$VERSION-linux-amd64.AppImage"
+          bash build/linux/appimage.sh dist/bin/aistudio2api "$image"
+          bash build/delta/target.sh "$VERSION" linux-amd64-appimage "$image" dist & delta=$!
+          wait "$deb"
+          gh release upload "$VERSION" --clobber "$image" dist/*.deb
+          wait "$delta"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: update-appimage
+          path: dist/update-*.json
+          retention-days: 1
+
+  release:
+    needs: [build-linux, build-android, build-windows, desktop-macos, update-macos, desktop-linux]
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      checks: read
+      contents: write
+    steps:
       - uses: actions/download-artifact@v8
         with:
           path: dist
-          pattern: '{packages-*,desktop-*}'
+          pattern: update-*
           merge-multiple: true
-      - name: Generate Zstd Packages And Cross-Version Deltas
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          RELEASE_TAG: ${{ github.ref_name }}
-        shell: bash
-        run: bash build/delta/release_deltas.sh "$RELEASE_TAG" dist
-      - name: Publish Release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          RELEASE_TAG: ${{ github.ref_name }}
-        shell: bash
+      - name: Upload Update Manifest
         run: |
-          flags=()
-          if [[ "$RELEASE_TAG" == *-* ]]; then flags+=(--prerelease); fi
-          gh release create "$RELEASE_TAG" dist/* --verify-tag --generate-notes --title "$RELEASE_TAG" "${flags[@]}"
+          jq -s '{tag: .[0].tag, targets: map(.targets) | add}' dist/update-*.json > dist/update-manifest.json
+          gh release upload "$VERSION" --clobber dist/update-manifest.json
+      - name: Publish Release
+        run: |
+          checks=$(gh run list --workflow checks.yml --commit "$GITHUB_SHA" --json databaseId,conclusion -q '(map(select(.conclusion == "success")) + .)[0].databaseId // empty')
+          if [[ -z "$checks" ]] || ! gh run watch "$checks" --interval 10 --exit-status > /dev/null; then
+            echo "::error::$GITHUB_SHA 的 Checks 没有通过，$VERSION 未公开"
+            exit 1
+          fi
+          gh release edit "$VERSION" --draft=false --verify-tag
 
   docker:
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
-    needs: [go-test, build-linux]
+    needs: release
     strategy:
       matrix:
         include:
@@ -426,13 +407,11 @@ jobs:
       packages: write
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v8
-        with:
-          name: packages-linux-${{ matrix.arch }}
-          path: release
-      - run: mkdir -p release/linux-${{ matrix.arch }} && tar -xzf release/*.tar.gz --strip-components=1 -C release/linux-${{ matrix.arch }}
-      - uses: docker/setup-buildx-action@v3
-      - uses: docker/login-action@v3
+      - run: |
+          mkdir -p release/linux-${{ matrix.arch }}
+          gh release download "$VERSION" --pattern '*-linux-${{ matrix.arch }}.tar.gz' -O - | tar -xz --strip-components=1 -C release/linux-${{ matrix.arch }}
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -440,7 +419,7 @@ jobs:
       - id: image
         run: echo "name=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
       - id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@v6
         with:
           images: ${{ steps.image.outputs.name }}
       - name: Write Bake Definition
@@ -460,8 +439,6 @@ jobs:
             platforms  = ["${PLATFORM}"]
             labels     = ${LABELS_JSON}
             output     = ["type=image,name=${IMAGE},push-by-digest=true,name-canonical=true,push=true"]
-            cache-from = ["type=gha,scope=${PLATFORM}"]
-            cache-to   = ["type=gha,mode=max,scope=${PLATFORM}"]
           }
           target "slim" {
             context    = "."
@@ -469,12 +446,10 @@ jobs:
             platforms  = ["${PLATFORM}"]
             labels     = ${LABELS_JSON}
             output     = ["type=image,name=${IMAGE},push-by-digest=true,name-canonical=true,push=true"]
-            cache-from = ["type=gha,scope=${PLATFORM}-slim"]
-            cache-to   = ["type=gha,mode=max,scope=${PLATFORM}-slim"]
           }
           EOF
       - id: bake
-        uses: docker/bake-action@v6
+        uses: docker/bake-action@v7
         with:
           source: .
           files: ${{ runner.temp }}/docker-bake.hcl
@@ -493,7 +468,7 @@ jobs:
           retention-days: 1
 
   docker-manifest:
-    needs: [go-test, docker]
+    needs: docker
     runs-on: ubuntu-24.04
     permissions:
       packages: write
@@ -503,8 +478,8 @@ jobs:
           path: digests
           pattern: digest-*
           merge-multiple: true
-      - uses: docker/setup-buildx-action@v3
-      - uses: docker/login-action@v3
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -512,12 +487,12 @@ jobs:
       - id: image
         run: echo "name=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
       - id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@v6
         with:
           images: ${{ steps.image.outputs.name }}
           tags: type=semver,pattern={{raw}}
       - id: meta-slim
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@v6
         with:
           images: ${{ steps.image.outputs.name }}
           flavor: |
@@ -526,7 +501,6 @@ jobs:
             type=semver,pattern={{raw}}-slim
             type=raw,value=slim,enable=${{ !contains(github.ref_name, '-') }}
       - name: Create Multi-Arch Manifests
-        shell: bash
         env:
           IMAGE: ${{ steps.image.outputs.name }}
           FULL_METADATA_OUTPUT_JSON: ${{ steps.meta.outputs.json }}

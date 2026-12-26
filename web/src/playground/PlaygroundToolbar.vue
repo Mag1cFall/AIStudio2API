@@ -15,6 +15,7 @@ import UiIcon from '@/playground/ui/UiIcon.vue'
 import SavePromptDialog from './SavePromptDialog.vue'
 import TokenCountTooltip from './TokenCountTooltip.vue'
 import { isOmniModel } from './catalog'
+import { copyToClipboard } from './clipboard'
 import { useMediaQuery } from './media-query'
 import { useCompare, usePlayground } from './session'
 
@@ -50,6 +51,22 @@ const temporaryLabel = computed(() =>
 const title = computed(() =>
   hasPrompt.value ? session.title || t('pg.untitled') : t('nav.playground'),
 )
+
+// copyConversation 复制整段对话的 Markdown：每轮以角色开头，思考不写入，附件写文件名
+function copyConversation(): void {
+  const turns = session.turns.map((turn) => {
+    const body = turn.parts
+      .filter((part) => !part.thought)
+      .map((part) =>
+        part.executableCode
+          ? `\n\n\`\`\`${part.executableCode.language.toLowerCase()}\n${part.executableCode.code}\n\`\`\`\n\n`
+          : (part.text ?? (part.fileName ? `[${part.fileName}]\n\n` : '')),
+      )
+      .join('')
+    return `**${t(turn.role === 'user' ? 'pg.user' : 'pg.model')}**\n\n${body.trim()}`
+  })
+  void copyToClipboard([...(session.title ? [`# ${session.title}`] : []), ...turns].join('\n\n'))
+}
 
 async function makeCopy(): Promise<void> {
   try {
@@ -109,7 +126,12 @@ async function removePrompt(): Promise<void> {
       >
         <UiIcon name="warning" :size="18" />
       </span>
-      <span v-if="session.temporary" class="temporary-badge">
+      <span
+        v-if="session.temporary"
+        v-tooltip.below="t('pg.temporaryNote')"
+        class="temporary-badge"
+        tabindex="0"
+      >
         <UiIcon name="incognito" :size="18" />
         {{ t('pg.temporaryChat') }}
       </span>
@@ -181,6 +203,14 @@ async function removePrompt(): Promise<void> {
             >
               <UiIcon name="copy" :size="18" />
               <span class="ms-menu-item-text">{{ t('pg.makeCopy') }}</span>
+            </DropdownMenuItem>
+            <DropdownMenuItem
+              class="ms-menu-item"
+              :disabled="session.turns.length === 0"
+              @select="copyConversation"
+            >
+              <UiIcon name="markdownCopy" :size="18" />
+              <span class="ms-menu-item-text">{{ t('pg.copyMarkdown') }}</span>
             </DropdownMenuItem>
             <DropdownMenuItem
               class="ms-menu-item"

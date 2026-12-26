@@ -4,6 +4,7 @@ package resample
 import (
 	"encoding/binary"
 	"math"
+	"slices"
 )
 
 const (
@@ -24,6 +25,24 @@ var kaiserNorm = 1 / besselI0(beta)
 
 // PCM 把 16 位小端交错 PCM 从 from Hz 转换为 to Hz，输出 ceil(帧数×to/from) 帧，第 n 帧取输入时刻 n×from/to 处的值
 func PCM(data []byte, channels, from, to int) []byte {
+	return NewStream(channels, from, to).Write(data, true)
+}
+
+// Stream 分段转换一段 PCM 的采样率，各次 Write 的输出拼接后与 PCM 整段转换逐字节相同
+type Stream struct {
+	channels, from, to int
+	taps               int
+	filter             filter
+	// x 是各声道尚会用到的输入，前补 taps/2-1 个零；dropped 是已从 x 开头丢弃的采样数
+	x       [][]float32
+	dropped int
+	// frames 是已收到的输入帧数，next 是下一个输出帧
+	frames, next int
+	y            []float32
+}
+
+// NewStream 返回 channels 个声道从 from Hz 到 to Hz 的分段转换
+func NewStream(channels, from, to int) *Stream {
 	g := gcd(from, to)
 	up, down := to/g, from/g
 	taps, cutoff := 2*halfTaps, bandwidth
@@ -31,40 +50,67 @@ func PCM(data []byte, channels, from, to int) []byte {
 		taps = (2*halfTaps*down/up + 7) &^ 7
 		cutoff = bandwidth * float64(up) / float64(down)
 	}
-	var f filter
+	stream := &Stream{channels: channels, from: from, to: to, taps: taps, x: make([][]float32, channels)}
 	if up <= phases {
-		f = newExact(up, down, taps, cutoff)
+		stream.filter = newExact(up, down, taps, cutoff)
 	} else {
-		f = newInterpolated(up, down, taps, cutoff)
+		stream.filter = newInterpolated(up, down, taps, cutoff)
 	}
-	frames := len(data) / 2 / channels
-	outFrames := (frames*to + from - 1) / from
-	lead := taps/2 - 1
-	x := make([]float32, lead+frames+taps/2)
-	y := make([]float32, f.block())
-	out := make([]byte, outFrames*channels*2)
-	for c := range channels {
+	for c := range stream.x {
+		stream.x[c] = make([]float32, taps/2-1)
+	}
+	stream.y = make([]float32, stream.filter.block())
+	return stream
+}
+
+// Write 收入 data 并返回已能确定的输出，data 须含整数个采样帧；last 为真时补零并返回剩余全部输出
+func (stream *Stream) Write(data []byte, last bool) []byte {
+	frames := len(data) / 2 / stream.channels
+	stream.frames += frames
+	for c, x := range stream.x {
+		start := len(x)
+		x = slices.Grow(x, frames+stream.taps/2)[:start+frames]
 		for i := range frames {
-			x[lead+i] = float32(int16(binary.LittleEndian.Uint16(data[(i*channels+c)*2:])))
+			x[start+i] = float32(int16(binary.LittleEndian.Uint16(data[(i*stream.channels+c)*2:])))
 		}
-		for first := 0; first < outFrames; first += len(y) {
-			block := y[:min(len(y), outFrames-first)]
-			f.run(block, x, first)
+		if last {
+			x = append(x, make([]float32, stream.taps/2)...)
+		}
+		stream.x[c] = x
+	}
+	end := (stream.frames*stream.to + stream.from - 1) / stream.from
+	if !last {
+		// 第 n 个输出用到补零后第 n×from/to 起的 taps 个输入，只算整块且输入已到齐的输出
+		reach := max(stream.dropped+len(stream.x[0])-stream.taps, 0)
+		end = min(end, reach*stream.to/stream.from) / len(stream.y) * len(stream.y)
+	}
+	out := make([]byte, max(end-stream.next, 0)*stream.channels*2)
+	for c, x := range stream.x {
+		for first := stream.next; first < end; first += len(stream.y) {
+			block := stream.y[:min(len(stream.y), end-first)]
+			stream.filter.run(block, x, first, stream.dropped)
 			for i, v := range block {
 				sample := int16(math.Round(max(math.MinInt16, min(math.MaxInt16, float64(v)))))
-				binary.LittleEndian.PutUint16(out[((first+i)*channels+c)*2:], uint16(sample))
+				binary.LittleEndian.PutUint16(out[((first-stream.next+i)*stream.channels+c)*2:], uint16(sample))
 			}
 		}
+	}
+	stream.next = max(end, stream.next)
+	if used := stream.next*stream.from/stream.to - stream.dropped; !last && used > 0 {
+		for c, x := range stream.x {
+			stream.x[c] = append(x[:0], x[used:]...)
+		}
+		stream.dropped += used
 	}
 	return out
 }
 
-// filter 计算一段连续输出，x 为前补 taps/2-1 个、后补 taps/2 个零的单声道输入
+// filter 计算一段连续输出，x 为前补 taps/2-1 个零的单声道输入去掉开头 dropped 个之后的部分
 type filter interface {
 	// block 返回 run 每次计算的输出数
 	block() int
 	// run 计算从第 first 个输出起的 len(y) 个输出，first 为 block 的整数倍
-	run(y, x []float32, first int)
+	run(y, x []float32, first, dropped int)
 }
 
 // exact 为化简输出采样率不超过 phases 时的多相滤波，每块含整数个周期，各块的系数行与相对输入起点相同
@@ -89,8 +135,8 @@ func newExact(up, down, taps int, cutoff float64) *exact {
 
 func (f *exact) block() int { return len(f.rows) }
 
-func (f *exact) run(y, x []float32, first int) {
-	base := first / len(f.rows) * f.advance
+func (f *exact) run(y, x []float32, first, dropped int) {
+	base := first/len(f.rows)*f.advance - dropped
 	dots(y, f.coef, x[base:], f.rows[:len(y)], f.starts[:len(y)], f.taps)
 }
 
@@ -113,12 +159,12 @@ func newInterpolated(up, down, taps int, cutoff float64) *interpolated {
 
 func (f *interpolated) block() int { return blockOutputs }
 
-func (f *interpolated) run(y, x []float32, first int) {
+func (f *interpolated) run(y, x []float32, first, dropped int) {
 	n := len(y)
 	for i := range n {
 		position := (first + i) * f.down
 		phase := position % f.up * phases
-		f.rows[i], f.starts[i] = int32(phase/f.up), int32(position/f.up)
+		f.rows[i], f.starts[i] = int32(phase/f.up), int32(position/f.up-dropped)
 		f.fracs[i] = float32(float64(phase%f.up) / float64(f.up))
 	}
 	a, b := f.a[:n], f.b[:n]

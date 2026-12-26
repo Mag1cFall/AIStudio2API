@@ -4,8 +4,11 @@ import (
 	"context"
 	"crypto/x509"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
+	"math"
+	"log/slog"
 	"net"
 	stdhttp "net/http"
 	"net/http/httptrace"
@@ -15,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/proxydial"
@@ -27,10 +31,24 @@ import (
 )
 
 const (
-	// firefoxPingThreshold 是 Firefox network.http.http2.ping-threshold，连接持续未收到帧达到该时长时发送 PING
+	// firefoxPingThreshold 是 Firefox network.http.http2.ping-threshold，连接持续没有收到数据达到该时长时发送 PING
 	firefoxPingThreshold = 58 * time.Second
-	// firefoxPingTimeout 是 Firefox network.http.http2.ping-timeout，PING 超过该时长未应答时关闭连接
+	// firefoxPingTimeout 是 Firefox network.http.http2.ping-timeout，发送 PING 后超过该时长没有收到任何数据时关闭连接
 	firefoxPingTimeout = 8 * time.Second
+	// replyCheckDelay 是 withResend 的请求每次等待连接、响应头或下一段正文的时长，到时仍未等到便检查所用连接
+	replyCheckDelay = 3 * time.Second
+	// replyCheckTimeout 是检查时等待 PING 应答的上限，也是建连超过 replyCheckDelay 后再等的时长
+	replyCheckTimeout = 2 * time.Second
+	// idleCheckThreshold 是连接安静多久后随生成请求发送 PING，与 Chrome 的 connection_at_risk_of_loss_time 相同
+	idleCheckThreshold = 10 * time.Second
+	// writeBlockLimit 是一次写入的时长上限，超过后新请求不再使用这条连接；关闭连接时也最多等这么久发完队列
+	writeBlockLimit = time.Second
+	// uploadQueueLimit 是连接的写入队列中的字节数上限，达到后请求正文等队列发出再继续
+	uploadQueueLimit = 64 << 10
+	// uploadTurn 是排在最前的请求正文多久没有写入后，同一连接上的其余正文可以写入，也是页面后台的大正文开始写入前等其他请求的时长
+	uploadTurn = 100 * time.Millisecond
+	// slowestUpload 是估计正文何时传完所用的上行速度，单位为字节每秒
+	slowestUpload = 16 << 10
 	// nssTLSGREASEECHInner 是 NSS 为 TCP ClientHello GREASE ECH 估算的内层 ClientHello 基础字节长度
 	nssTLSGREASEECHInner = 217
 	// firefoxConnectionTimeout 是 Firefox network.http.connection-timeout，直连 TCP 拨号在系统未先放弃时的上限
@@ -361,6 +379,9 @@ func newBrowserRoundTripper(proxyURL string) (stdhttp.RoundTripper, error) {
 		conns:       map[string][]*http2.ClientConn{},
 		experienced: map[*http2.ClientConn]bool{},
 		dialing:     map[string]int{},
+		silent:      map[*http2.ClientConn]chan struct{}{},
+		usage:       map[*http2.ClientConn]*connUsage{},
+		network:     localNetwork,
 		added:       make(chan struct{}),
 	}
 	pool.transport = &http2.Transport{
@@ -368,10 +389,8 @@ func newBrowserRoundTripper(proxyURL string) (stdhttp.RoundTripper, error) {
 		ConnectionFlow:             firefoxConnectionWindowUpdate,
 		IdleConnTimeout:            browserIdleConnTimeout,
 		InitialStreamID:            firefoxInitialStreamID,
-		PingTimeout:                firefoxPingTimeout,
 		PseudoHeaderOrder:          firefoxPseudoHeaderOrder,
 		PushHandler:                &http2.DefaultPushHandler{},
-		ReadIdleTimeout:            firefoxPingThreshold,
 		Settings:                   firefoxHTTP2Settings,
 		SettingsOrder:              firefoxHTTP2SettingsOrder,
 		StrictMaxConcurrentStreams: true,
@@ -434,7 +453,7 @@ func (dialer tracedDialer) DialContext(ctx context.Context, network, address str
 }
 
 // firefoxConnPool 按 Firefox 规则选择与复用 HTTP/2 连接，匿名与携带凭据请求分池建连
-// mu 保护 conns、experienced、dialing 与 added，不在拨号等网络 I/O 期间持有
+// mu 保护 conns、experienced、dialing、silent、usage 与 added，持有期间不调用连接的方法，也不进行拨号等网络 I/O
 type firefoxConnPool struct {
 	transport *http2.Transport
 	dial      func(ctx context.Context, address string, anonymous bool, timing *connectionTiming) (net.Conn, error)
@@ -444,6 +463,18 @@ type firefoxConnPool struct {
 	experienced map[*http2.ClientConn]bool
 	// dialing 记录各连接池键正在建立的连接数
 	dialing map[string]int
+	// silent 是各连接的通道，连接不应答 PING 时关闭，连接关闭后移除
+	silent map[*http2.ClientConn]chan struct{}
+	// checks 合并同一连接上同时进行的 PING 检查
+	checks singleflight.Group
+	// usage 是各连接的使用情况，连接关闭后移除
+	usage map[*http2.ClientConn]*connUsage
+	// network 是所用的网络状态，epoch 是现有连接所属的网络变化次数，disconnected 是上次读到的是否断网
+	network      *networkMonitor
+	epoch        uint64
+	disconnected bool
+	// received 是全部连接收到数据的时刻
+	received receivedTimes
 	// added 在池中加入或移出连接、一次拨号结束时关闭并换新，等待的请求据此改用可用的连接或补上拨号
 	added chan struct{}
 }
@@ -472,37 +503,114 @@ func poolKey(address string, class requestClass) string {
 }
 
 func (pool *firefoxConnPool) GetClientConn(request *fhttp.Request, address string) (*http2.ClientConn, error) {
-	return pool.get(request.Context(), address)
+	conn, err := pool.get(request.Context(), address)
+	if use, ok := request.Context().Value(connUseKey{}).(*connUse); ok && err == nil {
+		generating := strings.HasSuffix(request.URL.Path, "/GenerateContent") || strings.HasSuffix(request.URL.Path, "/GenerateImage")
+		quiet := generating && !pool.uploading()
+		use.hold(conn)
+		if quiet {
+			pool.probe(conn, address, requestClassOf(request.Context()), use.plain)
+		}
+	}
+	if bound, ok := request.Context().Value(boundConnKey{}).(chan *http2.ClientConn); ok && err == nil {
+		select {
+		case bound <- conn:
+		default:
+		}
+	}
+	return conn, err
+}
+
+// uploading 返回账户的连接上是否有按 slowestUpload 估计要 replyCheckTimeout 以上才传完的正文，这时 PING 的应答会排在正文后面
+func (pool *firefoxConnPool) uploading() bool {
+	pool.mu.Lock()
+	defer pool.mu.Unlock()
+	for _, usage := range pool.usage {
+		if usage.uploads > 0 && time.Duration(usage.uploaded-uptime()) > replyCheckTimeout {
+			return true
+		}
+	}
+	return false
+}
+
+// probe 在安静了 idleCheckThreshold 以上的连接上随生成请求发送 PING，没有应答时检查其余连接并立刻拨一条新的；PING 写入队列后返回，使它先于请求的正文，不等检查结果
+// plain 为 false 的请求由重发检查其余连接与拨号，这里只发送 PING
+func (pool *firefoxConnPool) probe(conn *http2.ClientConn, address string, class requestClass, plain bool) {
+	usage := pool.usageOf(conn)
+	if usage == nil || time.Duration(uptime()-usage.wire.heard.Load()) < idleCheckThreshold {
+		return
+	}
+	pinged, checked := make(chan struct{}), make(chan struct{})
+	// 先登记 pinged 再读 checking：读到 false 时，其他检查的 PING 都在登记之后写入；读到 true 时 PING 可能已经写入，不等
+	if usage.wire.pinged.CompareAndSwap(nil, &pinged) && !usage.checking.Load() {
+		defer func() {
+			select {
+			case <-pinged:
+			case <-checked:
+			}
+		}()
+	}
+	go func() {
+		alive := pool.check(conn)
+		usage.wire.pinged.CompareAndSwap(&pinged, nil)
+		close(checked)
+		if alive || !plain {
+			return
+		}
+		pool.checkAll()
+		key := poolKey(address, class)
+		pool.mu.Lock()
+		dialing := pool.dialing[key] > 0
+		if !dialing {
+			pool.dialing[key]++
+		}
+		pool.mu.Unlock()
+		if !dialing {
+			_, _ = pool.connect(context.Background(), address, class, nil)
+		}
+	}()
 }
 
 // get 返回本类可用连接，无则复用另一类已复用连接，仍无则自行拨号（gapiHosts 在途建连时合并等待）
-// 单类连接与拨号总数达到 firefoxMaxPersistentConns 时等待池变化或 ctx 取消
+// 单类连接与拨号总数达到 firefoxMaxPersistentConns 时使用被写入堵住的连接，没有时等待池变化或 ctx 取消
 func (pool *firefoxConnPool) get(ctx context.Context, address string) (*http2.ClientConn, error) {
+	pool.followNetwork()
 	class := requestClassOf(ctx)
 	key := poolKey(address, class)
 	inverted := poolKey(address, requestClass{anonymous: !class.anonymous})
 	host, _, _ := net.SplitHostPort(address)
 	reuseInflight := gapiHosts[host]
-	pool.mu.Lock()
-	conn := pool.availableLocked(key, inverted)
-	for conn == nil && (len(pool.conns[key])+pool.dialing[key] >= firefoxMaxPersistentConns ||
-		reuseInflight && len(pool.conns[key]) == 0 && pool.dialing[key] > 0) {
+	replacing := ctx.Value(replacingKey{}) != nil
+	for {
+		pool.mu.Lock()
 		added := pool.added
+		var reusable []*http2.ClientConn
+		if !replacing {
+			reusable = append(slices.Clone(pool.conns[key]), pool.experiencedLocked(inverted)...)
+		}
 		pool.mu.Unlock()
+		conn, blocked := pool.pick(reusable)
+		if conn != nil {
+			return conn, nil
+		}
+		pool.mu.Lock()
+		own, dialing := len(pool.conns[key]), pool.dialing[key]
+		full := own+dialing >= firefoxMaxPersistentConns
+		if replacing || !full && !(reuseInflight && own == 0 && dialing > 0) {
+			pool.dialing[key]++
+			pool.mu.Unlock()
+			break
+		}
+		pool.mu.Unlock()
+		if full && blocked != nil {
+			return blocked, nil
+		}
 		select {
 		case <-added:
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		}
-		pool.mu.Lock()
-		conn = pool.availableLocked(key, inverted)
 	}
-	if conn != nil {
-		pool.mu.Unlock()
-		return conn, nil
-	}
-	pool.dialing[key]++
-	pool.mu.Unlock()
 	timing, _ := ctx.Value(connectionTimingKey{}).(*connectionTiming)
 	if timing != nil {
 		timing.dialed = true
@@ -513,13 +621,16 @@ func (pool *firefoxConnPool) get(ctx context.Context, address string) (*http2.Cl
 // connect 拨出一条 class 类别的连接并放入池中，调用方已为它计入 dialing，拨号随 ctx 取消而中止
 func (pool *firefoxConnPool) connect(ctx context.Context, address string, class requestClass, timing *connectionTiming) (*http2.ClientConn, error) {
 	var conn *http2.ClientConn
+	var wire *wireConn
 	raw, err := pool.dial(ctx, address, class.anonymous, timing)
 	if err == nil {
 		if ctx.Err() != nil {
 			_ = raw.Close()
 			err = ctx.Err()
 		} else {
-			conn, err = pool.transport.NewClientConn(raw)
+			wire = &wireConn{Conn: raw, received: &pool.received}
+			wire.heard.Store(uptime())
+			conn, err = pool.transport.NewClientConn(wire)
 			if err != nil {
 				_ = raw.Close()
 			}
@@ -530,6 +641,11 @@ func (pool *firefoxConnPool) connect(ctx context.Context, address string, class 
 	pool.dialing[key]--
 	if err == nil {
 		pool.conns[key] = append(pool.conns[key], conn)
+		pool.silent[conn] = make(chan struct{})
+		usage := &connUsage{wire: wire, busy: wire.heard.Load()}
+		usage.touch()
+		usage.ticker = time.AfterFunc(firefoxPingThreshold, func() { pool.tick(conn) })
+		pool.usage[conn] = usage
 	}
 	pool.notifyLocked()
 	pool.mu.Unlock()
@@ -539,40 +655,221 @@ func (pool *firefoxConnPool) connect(ctx context.Context, address string, class 
 // speculate 与 Firefox 为需要预检的跨域请求预先连接实际请求所属的连接类别一样，本类没有连接或拨号且另一类没有可复用的已复用连接时在后台拨出一条
 func (pool *firefoxConnPool) speculate(address string, class requestClass) {
 	key := poolKey(address, class)
-	inverted := poolKey(address, requestClass{anonymous: !class.anonymous})
+	pool.mu.Lock()
+	reusable := pool.experiencedLocked(poolKey(address, requestClass{anonymous: !class.anonymous}))
+	pool.mu.Unlock()
+	if conn, _ := pool.pick(reusable); conn != nil {
+		return
+	}
 	pool.mu.Lock()
 	defer pool.mu.Unlock()
 	if len(pool.conns[key])+pool.dialing[key] > 0 {
-		return
-	}
-	if slices.ContainsFunc(pool.conns[inverted], func(conn *http2.ClientConn) bool {
-		return pool.experienced[conn] && conn.CanTakeNewRequest()
-	}) {
 		return
 	}
 	pool.dialing[key]++
 	go func() { _, _ = pool.connect(context.Background(), address, class, nil) }()
 }
 
-// availableLocked 返回本类最早可用连接并记为已复用，无则返回另一类已复用可用连接；调用方持有 mu
-func (pool *firefoxConnPool) availableLocked(key string, inverted string) *http2.ClientConn {
+// experiencedLocked 返回 key 的已复用连接；调用方持有 mu
+func (pool *firefoxConnPool) experiencedLocked(key string) []*http2.ClientConn {
+	var found []*http2.ClientConn
 	for _, conn := range pool.conns[key] {
-		if conn.CanTakeNewRequest() {
-			pool.experienced[conn] = true
-			return conn
+		if pool.experienced[conn] {
+			found = append(found, conn)
 		}
 	}
-	for _, conn := range pool.conns[inverted] {
-		if pool.experienced[conn] && conn.CanTakeNewRequest() {
-			return conn
+	return found
+}
+
+// pick 返回 conns 中第一条可用连接并记为已复用，跳过断网恢复后没有应答与写入堵住的连接，blocked 是写入堵住的第一条
+func (pool *firefoxConnPool) pick(conns []*http2.ClientConn) (picked, blocked *http2.ClientConn) {
+	for _, conn := range conns {
+		usage := pool.usageOf(conn)
+		switch {
+		case usage == nil:
+		case usage.unverified.Load() && !pool.check(conn):
+		case !usage.wire.free():
+			if blocked == nil {
+				blocked = conn
+			}
+		case conn.CanTakeNewRequest():
+			pool.mu.Lock()
+			defer pool.mu.Unlock()
+			if pool.usage[conn] != nil {
+				pool.experienced[conn] = true
+			}
+			return conn, blocked
 		}
 	}
-	return nil
+	return nil, blocked
+}
+
+// usageOf 返回连接的使用情况，连接已关闭时返回 nil
+func (pool *firefoxConnPool) usageOf(conn *http2.ClientConn) *connUsage {
+	pool.mu.Lock()
+	defer pool.mu.Unlock()
+	return pool.usage[conn]
+}
+
+// silence 返回连接不应答 PING 时关闭的通道，连接已关闭时返回 nil
+func (pool *firefoxConnPool) silence(conn *http2.ClientConn) <-chan struct{} {
+	pool.mu.Lock()
+	defer pool.mu.Unlock()
+	return pool.silent[conn]
+}
+
+// check 向连接发送 PING 并返回 replyCheckTimeout 内是否收到数据，没有时把它移出池并关闭它的 silence 通道，其上的请求继续等
+// 超过 firefoxPingTimeout 仍没有收到数据时关闭连接，其上的请求以连接没有回应失败；连接上还有正文没有传完时等到传完再判断
+// 网络中断过时，等上游重传的数据送达再判断；断网时不检查，返回 true；已移出池的连接不再检查，返回 false
+func (pool *firefoxConnPool) check(conn *http2.ClientConn) bool {
+	_, err, _ := pool.checks.Do(fmt.Sprintf("%p", conn), func() (any, error) {
+		usage := pool.usageOf(conn)
+		if usage == nil {
+			return nil, errConnSilent
+		}
+		select {
+		case <-pool.silence(conn):
+			return nil, errConnSilent
+		default:
+		}
+		if pool.offline() {
+			return nil, nil
+		}
+		usage.checking.Store(true)
+		defer usage.checking.Store(false)
+		sent := uptime()
+		replied := make(chan error, 1)
+		go func() { replied <- ping(conn) }()
+		var alive int64
+		var expire func()
+		expire = func() {
+			if usage.wire.heard.Load() >= sent || pool.usageOf(conn) == nil || pool.offline() {
+				return
+			}
+			if left := max(firefoxPingTimeout-time.Duration(uptime()-sent), pool.uploadLeft(usage), pool.recoveryLeft(usage, sent, &alive)); left > 0 {
+				time.AfterFunc(min(left, networkCheckInterval), expire)
+				return
+			}
+			pool.network.silentAt.Store(sent)
+			usage.wire.fail(errConnSilent)
+		}
+		time.AfterFunc(networkCheckInterval, expire)
+		select {
+		case err := <-replied:
+			if err == nil {
+				usage.unverified.Store(false)
+				return nil, nil
+			}
+		case <-time.After(replyCheckTimeout):
+			if usage.wire.heard.Load() >= sent {
+				usage.unverified.Store(false)
+				return nil, nil
+			}
+		}
+		if pool.offline() {
+			return nil, nil
+		}
+		pool.mu.Lock()
+		defer pool.mu.Unlock()
+		if silent := pool.silent[conn]; silent != nil {
+			select {
+			case <-silent:
+			default:
+				pool.removeLocked(conn)
+				close(silent)
+			}
+		}
+		return nil, errConnSilent
+	})
+	return err == nil
+}
+
+// offline 返回本机是否断网，断网时记下，恢复后由 followNetwork 检查全部连接
+func (pool *firefoxConnPool) offline() bool {
+	_, offline := pool.network.current()
+	if offline {
+		pool.mu.Lock()
+		defer pool.mu.Unlock()
+		pool.disconnected = true
+	}
+	return offline
+}
+
+// recoveryLeft 返回还要等多久才能确定在 sent 发送 PING 后没有应答的连接已经断开，零或负数表示现在就能确定
+// 换了网络或其上的请求都能重发时不等；其他连接也没有收到数据时说明网络不通，继续等
+// 网络中断过时，重传的间隔随中断时长倍增，恢复后再等与有数据没送达的时长相同的时间；alive 记下恢复的时刻，为 uptime
+func (pool *firefoxConnPool) recoveryLeft(usage *connUsage, sent int64, alive *int64) time.Duration {
+	pool.mu.Lock()
+	defer pool.mu.Unlock()
+	if usage.retired || usage.plain == 0 {
+		return 0
+	}
+	if pool.received.last.Load() < sent {
+		return networkCheckInterval
+	}
+	if *alive == 0 {
+		*alive = pool.received.since.Load()
+	}
+	return time.Duration(2**alive - max(usage.wire.heard.Load(), usage.busy) - uptime())
+}
+
+// ping 发送 PING 并等待应答，最多等 firefoxPingTimeout
+func ping(conn *http2.ClientConn) error {
+	ctx, cancel := context.WithTimeout(context.Background(), firefoxPingTimeout)
+	defer cancel()
+	return conn.Ping(ctx)
+}
+
+// tick 在连接 firefoxPingThreshold 没有收到数据时发送 PING，再过 firefoxPingTimeout 仍没有收到数据时关闭连接，与 Firefox 的 Http2Session::ReadTimeoutTick 相同；断网时等到恢复再判断
+// 约束：由连接的 ticker 依次调用
+func (pool *firefoxConnPool) tick(conn *http2.ClientConn) {
+	usage := pool.usageOf(conn)
+	if usage == nil {
+		return
+	}
+	switch quiet := time.Duration(uptime() - usage.wire.heard.Load()); {
+	case quiet < firefoxPingThreshold:
+		usage.pinged = false
+		usage.ticker.Reset(firefoxPingThreshold - quiet)
+	case pool.offline():
+		usage.pinged = false
+		usage.ticker.Reset(networkCheckInterval)
+	case usage.pinged:
+		usage.wire.fail(errConnSilent)
+	default:
+		usage.pinged = true
+		go func() { _ = ping(conn) }()
+		usage.ticker.Reset(firefoxPingTimeout)
+	}
+}
+
+// checkAll 在后台检查池中的全部连接，replyCheckTimeout 内没有收到过数据的连接在得到应答前不接新请求
+func (pool *firefoxConnPool) checkAll() {
+	pool.mu.Lock()
+	defer pool.mu.Unlock()
+	for _, conns := range pool.conns {
+		for _, conn := range conns {
+			if usage := pool.usage[conn]; usage != nil && time.Duration(uptime()-usage.wire.heard.Load()) > replyCheckTimeout {
+				usage.unverified.Store(true)
+			}
+			go pool.check(conn)
+		}
+	}
 }
 
 func (pool *firefoxConnPool) MarkDead(dead *http2.ClientConn) {
 	pool.mu.Lock()
 	defer pool.mu.Unlock()
+	pool.removeLocked(dead)
+	delete(pool.silent, dead)
+	if usage := pool.usage[dead]; usage != nil {
+		usage.ticker.Stop()
+		delete(pool.usage, dead)
+	}
+}
+
+// removeLocked 把连接移出池并唤醒等待连接的请求；调用方持有 mu
+func (pool *firefoxConnPool) removeLocked(dead *http2.ClientConn) {
 	for address, conns := range pool.conns {
 		pool.conns[address] = slices.DeleteFunc(conns, func(conn *http2.ClientConn) bool { return conn == dead })
 	}
@@ -584,6 +881,528 @@ func (pool *firefoxConnPool) MarkDead(dead *http2.ClientConn) {
 func (pool *firefoxConnPool) notifyLocked() {
 	close(pool.added)
 	pool.added = make(chan struct{})
+}
+
+// followNetwork 在换了网络或电脑睡眠醒来后让全部连接不再接新请求；断网后以原来的网络恢复时检查全部连接，有应答的继续使用
+// 有连接因没有回应而关闭时，检查此后没有收到过数据的连接
+func (pool *firefoxConnPool) followNetwork() {
+	epoch, offline := pool.network.current()
+	pool.mu.Lock()
+	defer pool.mu.Unlock()
+	restored := pool.disconnected && !offline
+	pool.disconnected = offline
+	switch {
+	case epoch > pool.epoch:
+		pool.epoch = epoch
+		pool.retireLocked()
+	case restored:
+		for conn, usage := range pool.usage {
+			if !usage.retired {
+				usage.unverified.Store(true)
+				go pool.check(conn)
+			}
+		}
+	default:
+		silentAt := pool.network.silentAt.Load()
+		for conn, usage := range pool.usage {
+			if silentAt != 0 && !usage.retired && usage.wire.heard.Load() < silentAt && !usage.unverified.Swap(true) {
+				go pool.check(conn)
+			}
+		}
+	}
+}
+
+// retireLocked 让全部连接不再接新请求：没有请求的立即关闭，有请求的等最后一个做完关闭，空闲满 networkIdleThreshold 的先发送 PING
+// 发出的帧与 Firefox 的 nsHttpConnection::CheckForTraffic 与 DontReuse 相同
+func (pool *firefoxConnPool) retireLocked() {
+	for conn, usage := range pool.usage {
+		retired, idle := usage.retired, usage.idle() >= networkIdleThreshold
+		usage.retired = true
+		switch {
+		case usage.uses > 0 && idle:
+			go pool.check(conn)
+		case usage.uses == 0 && !retired:
+			go func() {
+				if idle {
+					sent, cancel := context.WithCancel(context.Background())
+					cancel()
+					_ = conn.Ping(sent)
+				}
+				_ = conn.Shutdown(context.Background())
+			}()
+		}
+	}
+	pool.conns = map[string][]*http2.ClientConn{}
+	pool.experienced = map[*http2.ClientConn]bool{}
+	pool.notifyLocked()
+}
+
+// writeBuffers 是 wireConn 写入队列重用的缓冲，元素为 *[]byte
+var writeBuffers = sync.Pool{New: func() any { return new([]byte) }}
+
+// wireConn 是池中一条连接的底层连接，写入放进队列后立即返回，由后台 goroutine 依次发出
+// HTTP/2 连接在持锁时写入，网络写不出去时锁因此不会被占住
+type wireConn struct {
+	net.Conn
+	// heard 是最近一次收到数据的时刻，为 uptime，received 是所在连接池的
+	heard    atomic.Int64
+	received *receivedTimes
+	// mu 保护以下字段，持有期间不读写网络
+	mu sync.Mutex
+	// queue 是还没有开始写入的数据，取自 writeBuffers，size 是它与正在写入的一段的总字节数
+	queue []*[]byte
+	size  int
+	// writing 表示后台 goroutine 正在运行，since 是当前这一段开始写入的时刻，为 uptime
+	writing bool
+	since   int64
+	// moved 在当前这一段写完或连接失败时关闭，没有等待方时为 nil
+	moved chan struct{}
+	// uploads 是正在发送的请求正文，按 order 排列，相同时先开始的在前
+	uploads []*uploadBody
+	// closing 表示队列发完后关闭连接，err 是连接失败的原因
+	closing bool
+	err     error
+	// pinged 在下一个 PING 写入队列时关闭并清空
+	pinged atomic.Pointer[chan struct{}]
+}
+
+// receivedTimes 是收到数据的时刻，为 uptime：last 是最近一次，since 是间隔超过 replyCheckTimeout 之后的第一次
+type receivedTimes struct {
+	last, since atomic.Int64
+}
+
+func (times *receivedTimes) mark(now int64) {
+	if now-times.last.Swap(now) > int64(replyCheckTimeout) {
+		times.since.Store(now)
+	}
+}
+
+// uptime 返回进程启动后的时长
+func uptime() int64 {
+	return int64(time.Since(startedAt))
+}
+
+func (conn *wireConn) Read(buffer []byte) (int, error) {
+	read, err := conn.Conn.Read(buffer)
+	if read > 0 {
+		now := uptime()
+		conn.heard.Store(now)
+		conn.received.mark(now)
+	}
+	if err != nil {
+		conn.mu.Lock()
+		defer conn.mu.Unlock()
+		if conn.err != nil {
+			err = conn.err
+		}
+	}
+	return read, err
+}
+
+func (conn *wireConn) Write(data []byte) (int, error) {
+	conn.mu.Lock()
+	defer conn.mu.Unlock()
+	switch {
+	case conn.err != nil:
+		return 0, conn.err
+	case conn.closing:
+		return 0, net.ErrClosed
+	}
+	buffer := writeBuffers.Get().(*[]byte)
+	*buffer = append((*buffer)[:0], data...)
+	conn.queue = append(conn.queue, buffer)
+	conn.size += len(data)
+	if len(data) > 3 && http2.FrameType(data[3]) == http2.FramePing {
+		if pinged := conn.pinged.Swap(nil); pinged != nil {
+			close(*pinged)
+		}
+	}
+	conn.flushLocked()
+	return len(data), nil
+}
+
+// flushLocked 启动发出队列的 goroutine；调用方持有 mu
+func (conn *wireConn) flushLocked() {
+	if !conn.writing {
+		conn.writing, conn.since = true, uptime()
+		go conn.flush()
+	}
+}
+
+// flush 依次写入队列中的数据，写完后在需要时关闭连接
+func (conn *wireConn) flush() {
+	conn.mu.Lock()
+	for len(conn.queue) > 0 && conn.err == nil {
+		part := conn.queue[0]
+		conn.queue[0] = nil
+		conn.queue = conn.queue[1:]
+		conn.since = uptime()
+		conn.mu.Unlock()
+		_, err := conn.Conn.Write(*part)
+		conn.mu.Lock()
+		conn.size -= len(*part)
+		writeBuffers.Put(part)
+		if conn.err == nil {
+			conn.err = err
+		}
+		conn.moveLocked()
+	}
+	conn.queue, conn.writing = nil, false
+	done := conn.closing || conn.err != nil
+	conn.mu.Unlock()
+	if done {
+		_ = conn.Conn.Close()
+	}
+}
+
+// moveLocked 唤醒等待当前这一段写完的一方；调用方持有 mu
+func (conn *wireConn) moveLocked() {
+	if conn.moved != nil {
+		close(conn.moved)
+		conn.moved = nil
+	}
+}
+
+// movedLocked 返回当前这一段写完或连接失败时关闭的通道；调用方持有 mu
+func (conn *wireConn) movedLocked() <-chan struct{} {
+	if conn.moved == nil {
+		conn.moved = make(chan struct{})
+	}
+	return conn.moved
+}
+
+// Close 发完队列后关闭连接，写入堵住时 writeBlockLimit 后直接关闭；不等待关闭完成
+func (conn *wireConn) Close() error {
+	conn.mu.Lock()
+	defer conn.mu.Unlock()
+	if conn.closing || conn.err != nil {
+		return nil
+	}
+	conn.closing = true
+	if conn.writing {
+		time.AfterFunc(writeBlockLimit, func() { conn.fail(net.ErrClosed) })
+	}
+	conn.flushLocked()
+	return nil
+}
+
+// fail 立即关闭连接，进行中与之后的读写以 cause 失败
+func (conn *wireConn) fail(cause error) {
+	conn.mu.Lock()
+	if conn.err == nil {
+		conn.err = cause
+	}
+	conn.moveLocked()
+	conn.mu.Unlock()
+	_ = conn.Conn.Close()
+}
+
+// free 返回连接是否能及时写入，正在写入时等当前这一段写完，它超过 writeBlockLimit 时返回 false
+func (conn *wireConn) free() bool {
+	conn.mu.Lock()
+	if !conn.writing {
+		conn.mu.Unlock()
+		return true
+	}
+	left, moved := writeBlockLimit-time.Duration(uptime()-conn.since), conn.movedLocked()
+	conn.mu.Unlock()
+	if left <= 0 {
+		return false
+	}
+	select {
+	case <-moved:
+		return true
+	case <-time.After(left):
+		return false
+	}
+}
+
+// drain 等到轮到 body 写入队列，连接失败或请求结束时返回错误
+// 排在最前的正文在队列少于 uploadQueueLimit 时写入；它在等对方的流量窗口、超过 uploadTurn 没有写入时，其余的用空出的上行
+func (conn *wireConn) drain(body *uploadBody) error {
+	conn.mu.Lock()
+	defer conn.mu.Unlock()
+	if !slices.Contains(conn.uploads, body) {
+		after := slices.IndexFunc(conn.uploads, func(other *uploadBody) bool { return other.order > body.order })
+		if after < 0 {
+			after = len(conn.uploads)
+		}
+		conn.uploads = slices.Insert(conn.uploads, after, body)
+	}
+	body.waiting = true
+	defer func() { body.waiting = false }()
+	for conn.err == nil {
+		wait := conn.turnLocked(body)
+		if wait <= 0 {
+			break
+		}
+		moved := conn.movedLocked()
+		conn.mu.Unlock()
+		timer := time.NewTimer(wait)
+		select {
+		case <-moved:
+		case <-timer.C:
+		case <-body.ctx.Done():
+		}
+		timer.Stop()
+		conn.mu.Lock()
+		if err := body.ctx.Err(); err != nil {
+			return err
+		}
+	}
+	body.started, body.wrote = true, uptime()
+	if len(conn.uploads) > 1 {
+		// 让其余正文从现在起计时
+		conn.moveLocked()
+	}
+	return conn.err
+}
+
+// turnLocked 返回最多再等多久轮到 body 写入，零或负数表示现在就轮到；调用方持有 mu
+func (conn *wireConn) turnLocked(body *uploadBody) time.Duration {
+	if conn.size >= uploadQueueLimit {
+		return math.MaxInt64
+	}
+	var wait time.Duration
+	for _, ahead := range conn.uploads {
+		if ahead == body {
+			if body.order == 2 && !body.started {
+				wait = max(wait, uploadTurn-time.Duration(uptime()-body.wrote))
+			}
+			break
+		}
+		if ahead.waiting {
+			return math.MaxInt64
+		}
+		wait = max(wait, uploadTurn-time.Duration(uptime()-ahead.wrote))
+	}
+	return wait
+}
+
+// uploaded 移出已经发完或不再发送的 body，并让后面的正文继续
+func (conn *wireConn) uploaded(body *uploadBody) {
+	conn.mu.Lock()
+	defer conn.mu.Unlock()
+	if index := slices.Index(conn.uploads, body); index >= 0 {
+		conn.uploads = slices.Delete(conn.uploads, index, index+1)
+		conn.moveLocked()
+	}
+}
+
+// uploadBody 是请求正文，每次读取前等轮到它写入所用连接的队列
+type uploadBody struct {
+	io.ReadCloser
+	ctx  context.Context
+	wire *atomic.Pointer[wireConn]
+	// order 是同一连接上的先后：0 为不超过 uploadQueueLimit 的正文，1 为其余请求的，2 为页面后台请求的
+	order int
+	// waiting 表示正在等轮到它写入，started 表示已经轮到过，wrote 是最近一次轮到或创建的时刻，为 uptime；由 wireConn.mu 保护
+	waiting, started bool
+	wrote            int64
+}
+
+// newUploadBody 返回 size 字节的请求正文，size 为负时表示未知
+func newUploadBody(ctx context.Context, body io.ReadCloser, size int64, wire *atomic.Pointer[wireConn]) *uploadBody {
+	order := 1
+	if size >= 0 && size <= uploadQueueLimit {
+		order = 0
+	} else if ctx.Value(backgroundKey{}) != nil {
+		order = 2
+	}
+	return &uploadBody{ReadCloser: body, ctx: ctx, wire: wire, order: order, wrote: uptime()}
+}
+
+func (body *uploadBody) Read(buffer []byte) (int, error) {
+	wire := body.wire.Load()
+	if wire != nil {
+		if err := wire.drain(body); err != nil {
+			return 0, err
+		}
+	}
+	read, err := body.ReadCloser.Read(buffer)
+	if err != nil && wire != nil {
+		wire.uploaded(body)
+	}
+	return read, err
+}
+
+func (body *uploadBody) Close() error {
+	if wire := body.wire.Load(); wire != nil {
+		wire.uploaded(body)
+	}
+	return body.ReadCloser.Close()
+}
+
+// connUsage 是一条连接的使用情况，uses、busy、retired、uploads 与 uploaded 由 firefoxConnPool.mu 保护
+type connUsage struct {
+	wire *wireConn
+	// ticker 定时调用 tick，pinged 表示 tick 已发送 PING 而还没有收到数据
+	ticker *time.Timer
+	pinged bool
+	// uses 是正在使用连接的请求数，busy 是闲置并收到过数据之后第一个请求开始使用它的时刻，为 uptime，retired 表示不再接新请求
+	uses    int
+	busy    int64
+	retired bool
+	// plain 是其中不能重发的请求数，由 firefoxConnPool.mu 保护；unverified 表示断网恢复或其他连接没有回应之后还没有收到应答
+	plain      int
+	unverified atomic.Bool
+	// checking 表示 check 正在等 PING 的应答
+	checking atomic.Bool
+	// uploads 是带正文而还没有收到响应头的请求数，uploaded 是按 slowestUpload 估计的正文全部传完的时刻，为 uptime
+	uploads  int
+	uploaded int64
+	// received 是最近一次收到响应头或正文的时刻，为 startedAt 之后的时长
+	received atomic.Int64
+}
+
+func (usage *connUsage) touch() {
+	usage.received.Store(uptime())
+}
+
+// idle 返回距最近一次收到响应头或正文的时长
+func (usage *connUsage) idle() time.Duration {
+	return time.Duration(uptime() - usage.received.Load())
+}
+
+// uploadLeft 返回估计连接上的正文还要多久传完，没有正文在传时为零或负数
+func (pool *firefoxConnPool) uploadLeft(usage *connUsage) time.Duration {
+	pool.mu.Lock()
+	defer pool.mu.Unlock()
+	if usage.uploads == 0 {
+		return 0
+	}
+	return time.Duration(usage.uploaded - uptime())
+}
+
+// connUseKey 在上下文中携带 *connUse
+type connUseKey struct{}
+
+// connUse 是一个请求正在使用的连接，除 wire 外只在发出请求与读取响应的 goroutine 中访问
+type connUse struct {
+	pool  *firefoxConnPool
+	conn  *http2.ClientConn
+	usage *connUsage
+	// body 是请求正文的字节数，uploading 表示已计入 usage.uploads，plain 表示请求不能重发
+	body      int64
+	uploading bool
+	plain     bool
+	// wire 是请求正文写往的连接
+	wire atomic.Pointer[wireConn]
+}
+
+// hold 归还原来的连接并改用 conn
+func (use *connUse) hold(conn *http2.ClientConn) {
+	use.release()
+	use.pool.mu.Lock()
+	defer use.pool.mu.Unlock()
+	if usage := use.pool.usage[conn]; usage != nil {
+		if usage.uses == 0 && usage.wire.heard.Load() >= usage.busy {
+			usage.busy = uptime()
+		}
+		usage.uses++
+		if use.plain {
+			usage.plain++
+		}
+		use.conn, use.usage = conn, usage
+		use.wire.Store(usage.wire)
+		if use.body > 0 {
+			from := uptime()
+			if usage.uploads > 0 {
+				from = max(from, usage.uploaded)
+			}
+			use.uploading = true
+			usage.uploads++
+			usage.uploaded = from + use.body*int64(time.Second)/slowestUpload
+		}
+	}
+}
+
+// deliveredLocked 记下请求的正文已经传完；调用方持有 pool.mu
+func (use *connUse) deliveredLocked() {
+	if !use.uploading {
+		return
+	}
+	use.uploading = false
+	use.usage.uploads--
+}
+
+// release 归还所用连接，它不再接新请求且没有其他请求时关闭
+func (use *connUse) release() {
+	if use.usage == nil {
+		return
+	}
+	use.pool.mu.Lock()
+	defer use.pool.mu.Unlock()
+	use.deliveredLocked()
+	if use.plain {
+		use.usage.plain--
+	}
+	if use.usage.uses--; use.usage.uses == 0 && use.usage.retired {
+		conn := use.conn
+		go func() { _ = conn.Shutdown(context.Background()) }()
+	}
+	use.usage = nil
+}
+
+// usedBody 是占用连接的响应体，读完、出错或关闭时归还连接
+type usedBody struct {
+	io.ReadCloser
+	use *connUse
+	mu  sync.Mutex
+}
+
+func (body *usedBody) Read(buffer []byte) (int, error) {
+	read, err := body.ReadCloser.Read(buffer)
+	body.mu.Lock()
+	defer body.mu.Unlock()
+	if read > 0 && body.use.usage != nil {
+		body.use.usage.touch()
+	}
+	if err != nil {
+		body.use.release()
+	}
+	return read, err
+}
+
+func (body *usedBody) Close() error {
+	err := body.ReadCloser.Close()
+	body.mu.Lock()
+	defer body.mu.Unlock()
+	body.use.release()
+	return err
+}
+
+// send 发送请求并在响应结束前占用所用的连接
+func (transport *browserRoundTripper) send(request *fhttp.Request) (*fhttp.Response, error) {
+	_, resend := request.Context().Value(resendKey{}).(int)
+	use := &connUse{pool: transport.pool, body: request.ContentLength, plain: !resend}
+	request = request.WithContext(context.WithValue(request.Context(), connUseKey{}, use))
+	if request.Body != nil && request.Body != fhttp.NoBody {
+		wrap := func(body io.ReadCloser) io.ReadCloser { return newUploadBody(request.Context(), body, request.ContentLength, &use.wire) }
+		request.Body = wrap(request.Body)
+		if again := request.GetBody; again != nil {
+			request.GetBody = func() (io.ReadCloser, error) {
+				body, err := again()
+				if err != nil {
+					return nil, err
+				}
+				return wrap(body), nil
+			}
+		}
+	}
+	response, err := transport.transport.RoundTrip(request)
+	if err != nil {
+		use.release()
+		return nil, err
+	}
+	if use.usage != nil {
+		use.usage.touch()
+		transport.pool.mu.Lock()
+		use.deliveredLocked()
+		transport.pool.mu.Unlock()
+	}
+	response.Body = &usedBody{ReadCloser: response.Body, use: use}
+	return response, nil
 }
 
 // shutdown 让池中全部连接在已有请求结束后关闭，之后的请求重新拨号
@@ -825,6 +1644,7 @@ func dialBrowserTLS(ctx context.Context, dialer proxydial.ContextDialer, session
 }
 
 type requestWroteHeadersKey struct{}
+type requestSentKey struct{}
 type beforeActualRequestKey struct{}
 
 // withRequestWroteHeaders 在主请求（不含 CORS 预检）的 HTTP/2 请求头写入连接后回调 onWrote
@@ -833,6 +1653,11 @@ func withRequestWroteHeaders(ctx context.Context, onWrote func()) context.Contex
 		return ctx
 	}
 	return context.WithValue(ctx, requestWroteHeadersKey{}, onWrote)
+}
+
+// withRequestSent 在主请求（不含 CORS 预检）的正文写完后回调 onSent
+func withRequestSent(ctx context.Context, onSent func()) context.Context {
+	return context.WithValue(ctx, requestSentKey{}, onSent)
 }
 
 // withBeforeActualRequest 在主请求的 CORS 预检完成之后、发出主请求之前调用 wait
@@ -858,6 +1683,9 @@ func (transport *browserRoundTripper) RoundTrip(request *stdhttp.Request) (*stdh
 		upstreamCtx := request.Context()
 		if onWrote, ok := upstreamCtx.Value(requestWroteHeadersKey{}).(func()); ok {
 			upstreamCtx = fhttptrace.WithClientTrace(upstreamCtx, &fhttptrace.ClientTrace{WroteHeaders: onWrote})
+		}
+		if onSent, ok := upstreamCtx.Value(requestSentKey{}).(func()); ok {
+			upstreamCtx = fhttptrace.WithClientTrace(upstreamCtx, &fhttptrace.ClientTrace{WroteRequest: func(fhttptrace.WroteRequestInfo) { onSent() }})
 		}
 		upstream, err = fhttp.NewRequestWithContext(upstreamCtx, request.Method, request.URL.String(), request.Body)
 	}
@@ -910,33 +1738,254 @@ func (transport *browserRoundTripper) RoundTrip(request *stdhttp.Request) (*stdh
 	}, nil
 }
 
+// resendKey 是请求 context 中连接出错或没有回应时还可以重发的次数，取值为 1 或 0；0 时只检查连接，不重发
+type resendKey struct{}
+
+// withResend 让请求在连接出错或没有回应时换一条连接重发一次，用于 CORS 预检与启动、重建 VM 时等到响应才能继续的请求
+func withResend(ctx context.Context) context.Context {
+	return context.WithValue(ctx, resendKey{}, 1)
+}
+
+// boundConnKey 是请求 context 中接收该请求所用连接的 chan *http2.ClientConn，容量为 1
+type boundConnKey struct{}
+
+// replacingKey 标记请求的重发，它总是建立新连接，不受每个主机的连接数上限限制
+type replacingKey struct{}
+
+// roundTripAttempt 是请求的一次发送，response 与 err 在它送入结果通道后可读
+type roundTripAttempt struct {
+	bound  chan *http2.ClientConn
+	cancel context.CancelFunc
+	// conn 是所用连接，建连完成前为 nil；silent 在它不应答 PING 时关闭
+	conn     *http2.ClientConn
+	silent   <-chan struct{}
+	response *fhttp.Response
+	err      error
+	// quiet 表示所用连接在 replyCheckTimeout 内没有应答 PING
+	quiet bool
+	// dropped 表示已出错或不再需要，结果不采用
+	dropped bool
+}
+
+// attempt 在后台发送一次请求，结束后把自己送入 results
+func (transport *browserRoundTripper) attempt(request *fhttp.Request, results chan<- *roundTripAttempt) *roundTripAttempt {
+	attempt := &roundTripAttempt{bound: make(chan *http2.ClientConn, 1)}
+	ctx, cancel := context.WithCancel(context.WithValue(request.Context(), boundConnKey{}, attempt.bound))
+	attempt.cancel = cancel
+	request = request.WithContext(ctx)
+	go func() {
+		attempt.response, attempt.err = transport.send(request)
+		results <- attempt
+	}()
+	return attempt
+}
+
+// roundTripResend 发送 withResend 的请求，在 limit 次以内重发，返回先收到的响应
+// 连接没有回应或出错、建连超过 replyCheckDelay 与 replyCheckTimeout 之和时换连接重发，并检查池中其余连接；没有出错的那次继续等
+// 连不上代理或目标主机时不重发，立即返回错误
+func (transport *browserRoundTripper) roundTripResend(request *fhttp.Request, limit int) (*fhttp.Response, error) {
+	ctx := request.Context()
+	results := make(chan *roundTripAttempt, 2)
+	attempts := []*roundTripAttempt{transport.attempt(request, results)}
+	running := 1
+	defer func() {
+		for _, attempt := range attempts {
+			if attempt.dropped {
+				attempt.cancel()
+			}
+		}
+		if running > 0 {
+			go func(running int) {
+				for ; running > 0; running-- {
+					if late := <-results; late.response != nil {
+						_ = late.response.Body.Close()
+					}
+				}
+			}(running)
+		}
+	}()
+	timer := time.NewTimer(replyCheckDelay)
+	defer timer.Stop()
+	slow := false
+	for {
+		latest := attempts[len(attempts)-1]
+		var failure error
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case conn := <-latest.bound:
+			latest.conn, latest.silent = conn, transport.pool.silence(conn)
+			timer.Reset(replyCheckDelay)
+			continue
+		case attempt := <-results:
+			running--
+			switch {
+			case attempt.err == nil && !attempt.dropped:
+				for _, other := range attempts {
+					other.dropped = other != attempt
+				}
+				select {
+				case attempt.conn = <-attempt.bound:
+				default:
+				}
+				attempt.response.Body = &checkedBody{ReadCloser: attempt.response.Body, attempt: attempt, pool: transport.pool, host: request.URL.Host, resend: len(attempts) <= limit}
+				return attempt.response, nil
+			case attempt.err == nil:
+				_ = attempt.response.Body.Close()
+				continue
+			case attempt.dropped:
+				continue
+			case ctx.Err() != nil:
+				return nil, ctx.Err()
+			}
+			attempt.dropped = true
+			failure = attempt.err
+			if attempt.quiet {
+				failure = silentError(request.URL.Host)
+			}
+			var operation *net.OpError
+			if len(attempts) == 1 && errors.As(failure, &operation) && operation.Op == "dial" {
+				return nil, failure
+			}
+		case <-latest.silent:
+			latest.silent, latest.quiet = nil, true
+			if len(attempts) > limit {
+				continue
+			}
+			failure = silentError(request.URL.Host)
+		case <-timer.C:
+			switch {
+			case latest.conn != nil:
+				go transport.pool.check(latest.conn)
+				timer.Reset(replyCheckDelay)
+				continue
+			case !slow:
+				slow = true
+				timer.Reset(replyCheckTimeout)
+				continue
+			case len(attempts) > limit:
+				continue
+			}
+			failure = fmt.Errorf("建立到 %s 的连接超过 %s", request.URL.Host, replyCheckDelay+replyCheckTimeout)
+		}
+		if len(attempts) > limit {
+			if slices.ContainsFunc(attempts, func(attempt *roundTripAttempt) bool { return !attempt.dropped }) {
+				continue
+			}
+			return nil, failure
+		}
+		slog.Warn("与上游的连接不通，换一条连接重发", "error", failure)
+		transport.pool.checkAll()
+		again := request.WithContext(context.WithValue(ctx, replacingKey{}, true))
+		if request.GetBody != nil {
+			body, err := request.GetBody()
+			if err != nil {
+				return nil, err
+			}
+			again.Body = body
+		}
+		slow = false
+		timer.Reset(replyCheckDelay)
+		attempts = append(attempts, transport.attempt(again, results))
+		running++
+	}
+}
+
+// errConnSilent 表示连接不应答 PING
+var errConnSilent = errors.New("与上游的连接没有回应")
+
+// silentError 是请求所用连接不应答 PING 的错误
+func silentError(host string) error {
+	return fmt.Errorf("%w: %s", errConnSilent, host)
+}
+
+// interruptedError 是 withResend 请求的正文没有读完就中断的错误，resend 表示请求还可以重发
+type interruptedError struct {
+	error
+	resend bool
+}
+
+func (err interruptedError) Unwrap() error { return err.error }
+
+// checkedBody 是 withResend 请求的响应体，读不到数据时每隔 replyCheckDelay 检查连接，正文中断时读取返回 interruptedError
+// 还可以重发时连接在 replyCheckTimeout 内没有应答即中断并检查池中其余连接，否则等到连接关闭
+type checkedBody struct {
+	io.ReadCloser
+	attempt *roundTripAttempt
+	pool    *firefoxConnPool
+	host    string
+	resend  bool
+}
+
+func (body *checkedBody) Read(buffer []byte) (int, error) {
+	var silent atomic.Bool
+	done := make(chan struct{})
+	defer close(done)
+	timer := time.AfterFunc(replyCheckDelay, func() {
+		for {
+			quiet := !body.pool.check(body.attempt.conn)
+			silent.Store(quiet)
+			if quiet && body.resend {
+				body.attempt.cancel()
+				return
+			}
+			select {
+			case <-done:
+				return
+			case <-time.After(replyCheckDelay):
+			}
+		}
+	})
+	defer timer.Stop()
+	read, err := body.ReadCloser.Read(buffer)
+	if err == nil || err == io.EOF {
+		return read, err
+	}
+	if silent.Load() {
+		err = silentError(body.host)
+	}
+	if body.resend {
+		body.pool.checkAll()
+	}
+	return read, interruptedError{err, body.resend}
+}
+
 // roundTrip 经 HTTP/2 按 Firefox HEADERS 帧优先级执行请求，anonymous 标记无凭据连接（如预检与 CSP 报告）
 // ctx 结束时立即返回取消并在后台关闭迟到的响应体
 func (transport *browserRoundTripper) roundTrip(request *fhttp.Request, anonymous bool) (*fhttp.Response, error) {
 	ctx := withRequestClass(request.Context(), requestClass{anonymous: anonymous})
 	request = request.WithContext(http2.WithHeaderPriority(ctx, firefoxStreamPriority(request.Header)))
+	if limit, ok := ctx.Value(resendKey{}).(int); ok && (request.Body == nil || request.GetBody != nil) {
+		return transport.roundTripResend(request, limit)
+	}
 	type result struct {
 		response *fhttp.Response
 		err      error
 	}
 	done := make(chan result, 1)
 	go func() {
-		response, err := transport.transport.RoundTrip(request)
+		response, err := transport.send(request)
 		done <- result{response, err}
 	}()
-	select {
-	case value := <-done:
-		if value.err != nil && request.Context().Err() != nil {
+	ticker := time.NewTicker(networkCheckInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case value := <-done:
+			if value.err != nil && request.Context().Err() != nil {
+				return nil, request.Context().Err()
+			}
+			return value.response, value.err
+		case <-ticker.C:
+			transport.pool.followNetwork()
+		case <-request.Context().Done():
+			go func() {
+				if value := <-done; value.response != nil {
+					_ = value.response.Body.Close()
+				}
+			}()
 			return nil, request.Context().Err()
 		}
-		return value.response, value.err
-	case <-request.Context().Done():
-		go func() {
-			if value := <-done; value.response != nil {
-				_ = value.response.Body.Close()
-			}
-		}()
-		return nil, request.Context().Err()
 	}
 }
 
@@ -1024,7 +2073,7 @@ func (transport *browserRoundTripper) ensurePreflight(request *stdhttp.Request) 
 	}
 }
 
-// sendPreflight 发出单次 CORS 预检请求并将允许的方法与请求头写入预检缓存
+// sendPreflight 发出单次 CORS 预检请求（连接中断时换连接重发一次）并将允许的方法与请求头写入预检缓存
 func (transport *browserRoundTripper) sendPreflight(ctx context.Context, request *stdhttp.Request, key string, class requestClass, unsafe []string) error {
 	target := request.URL.String()
 	if !class.anonymous {
@@ -1033,6 +2082,9 @@ func (transport *browserRoundTripper) sendPreflight(ctx context.Context, request
 			port = "443"
 		}
 		transport.pool.speculate(net.JoinHostPort(request.URL.Hostname(), port), class)
+	}
+	if ctx.Value(resendKey{}) == nil {
+		ctx = withResend(ctx)
 	}
 	preflight, err := fhttp.NewRequestWithContext(ctx, stdhttp.MethodOptions, target, nil)
 	if err != nil {

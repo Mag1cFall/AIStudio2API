@@ -3,6 +3,7 @@ import type { TranslationKey } from '@/i18n'
 import type { IconName } from '@/playground/ui/icons'
 import { hasCode, isAgent, toolCodes, toolCompatible, type Tool } from './catalog'
 import { usePlayground } from './session'
+import { groundingTools } from './shell/preferences'
 
 interface ToolDefinition {
   id: Tool
@@ -35,6 +36,9 @@ const toolDefinitions: ToolDefinition[] = [
   { id: 'url_context', label: 'pg.urlContext', tooltip: 'pg.urlContextTip', icon: 'link' },
 ]
 
+// remembered 是开关状态沿用到新对话的工具
+const remembered: Tool[] = ['google_search', 'google_maps', 'image_search']
+
 // agentCodeExecution 是 agent 的代码执行开关：与官网 agent 页面一样称为代码执行
 const agentCodeExecution = { label: 'pg.codeExecution', tooltip: 'pg.codeExecutionTip' } as const
 
@@ -54,6 +58,11 @@ export function useTools() {
   function setTool(id: Tool, enabled: boolean): void {
     const current = session.settings.tools.filter((tool) => tool !== id)
     session.settings.tools = enabled ? [...current, id] : current
+    if (remembered.includes(id) && !isAgent(currentModel.value))
+      groundingTools.value = [
+        ...groundingTools.value.filter((tool) => tool !== id),
+        ...(enabled ? [id] : []),
+      ]
   }
 
   return { tools, setTool }

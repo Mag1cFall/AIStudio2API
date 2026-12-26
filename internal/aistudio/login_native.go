@@ -66,17 +66,7 @@ func (driver *NativeLoginDriver) Login(ctx context.Context, request IsolatedLogi
 			})
 		}
 	}
-	if request.CheckVerification != nil {
-		options.CheckVerification = func(callbackCtx context.Context, raw []byte) (bool, error) {
-			var state StorageState
-			if len(raw) > 0 {
-				if err := json.Unmarshal(raw, &state); err != nil {
-					return true, fmt.Errorf("解析验证状态: %w", err)
-				}
-			}
-			return request.CheckVerification(callbackCtx, state)
-		}
-	}
+	options.CheckVerification = decodeVerification(request.CheckVerification)
 	result, err := camoufoxnative.Login(ctx, options)
 	if err != nil {
 		return IsolatedLoginResult{}, err
@@ -111,16 +101,22 @@ func (driver *NativeLoginDriver) Verify(ctx context.Context, request AccountVeri
 		OnVerifyStep:     request.OnVerifyStep,
 		PollInterval:     request.PollInterval,
 	}
-	if request.CheckVerification != nil {
-		options.CheckVerification = func(callbackCtx context.Context, raw []byte) (bool, error) {
-			var state StorageState
-			if len(raw) > 0 {
-				if err := json.Unmarshal(raw, &state); err != nil {
-					return true, fmt.Errorf("解析验证状态: %w", err)
-				}
-			}
-			return request.CheckVerification(callbackCtx, state)
-		}
-	}
+	options.CheckVerification = decodeVerification(request.CheckVerification)
 	return camoufoxnative.Verify(ctx, options)
+}
+
+// decodeVerification 把接收认证状态的核对函数包装为接收 storage-state JSON 的回调，check 为空时返回空
+func decodeVerification(check func(context.Context, StorageState) (bool, error)) func(context.Context, []byte) (bool, error) {
+	if check == nil {
+		return nil
+	}
+	return func(ctx context.Context, raw []byte) (bool, error) {
+		var state StorageState
+		if len(raw) > 0 {
+			if err := json.Unmarshal(raw, &state); err != nil {
+				return true, fmt.Errorf("解析验证状态: %w", err)
+			}
+		}
+		return check(ctx, state)
+	}
 }

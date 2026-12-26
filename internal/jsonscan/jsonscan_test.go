@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	"math/rand/v2"
 	"strings"
 	"testing"
 )
@@ -373,6 +374,29 @@ func TestExtractLargeBase64Field(t *testing.T) {
 	} {
 		if _, _, ok := ExtractLargeBase64Field(truncated, "data", 64, `"__m_`); ok {
 			t.Fatalf("expected false on truncated JSON len=%d", len(truncated))
+		}
+	}
+}
+
+// TestStringMatchesStdJSON 随机拼接各类字符与转义，核对字符串解码与 encoding/json 相同
+func TestStringMatchesStdJSON(t *testing.T) {
+	pieces := []string{
+		"a", "中文", "é", "😀", "\u2028", "\xff", "\xe4\xb8", "\xed\xa0\x80", "\x7f", "<&>",
+		`\n`, `\b\f\r\t`, `\\`, `\"`, `\/`, `\u0000`, `\u4e2d`, `\ud83d\ude00`, `\ud83d`, `\ude00`, `\ud83dx`, `\ud83d\u0041`, `\ud83d\ud83d\ude00`,
+	}
+	random := rand.New(rand.NewPCG(1, 2))
+	for range 20000 {
+		raw := []byte{'"'}
+		for range random.IntN(8) {
+			raw = append(raw, pieces[random.IntN(len(pieces))]...)
+		}
+		raw = append(raw, '"')
+		var want string
+		if err := json.Unmarshal(raw, &want); err != nil {
+			t.Fatalf("%q: %v", raw, err)
+		}
+		if got, ok := String(raw); !ok || got != want {
+			t.Fatalf("String(%q) = %q，encoding/json 为 %q", raw, got, want)
 		}
 	}
 }

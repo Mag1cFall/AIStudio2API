@@ -49,7 +49,7 @@ func requestLogData(entry api.AccessLog) *api.RequestLog {
 			DurationMS:        float64(entry.Latency) / float64(time.Millisecond),
 			FirstEventMS:      float64(entry.FirstEvent) / float64(time.Millisecond),
 			LastOutputMS:      float64(entry.LastOutput) / float64(time.Millisecond),
-			QueueMS:           float64(entry.QueueWait) / float64(time.Millisecond),
+			AttemptStartMS:    float64(entry.AttemptStart) / float64(time.Millisecond),
 			ProofMS:           float64(entry.Proof.Total) / float64(time.Millisecond),
 			AttemptCount:      len(entry.Attempts),
 			ReasoningTokens:   usage.ReasoningTokens,

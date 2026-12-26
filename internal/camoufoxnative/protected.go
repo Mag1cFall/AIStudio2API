@@ -15,6 +15,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/Mag1cFall/AIStudio2API/internal/i18n"
 )
 
 // ProtectedResponse 表示由固定指纹浏览器流式返回的 MakerSuite 响应，Proof 为界面运行时页面应用写入请求的 proof
@@ -188,22 +190,25 @@ const protectedGrant = `(page, id, count) => {
 
 // SendProtected 通过固定指纹 Camoufox 页面发送受保护请求，保留原生 TLS、HTTP/2、Cookie 与页面指纹
 // 请求头带 Priority: u=0 时经一次可信 Pause 按键激活后发出
-func (worker *Worker) SendProtected(ctx context.Context, rawURL string, headers http.Header, body []byte) (*ProtectedResponse, error) {
+func (worker *Worker) SendProtected(ctx context.Context, rawURL string, headers http.Header, body []byte) (response *ProtectedResponse, err error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	shown := worker.showRequest(ctx, i18n.Translate(i18n.Console, "正在处理请求"))
+	defer func() { shown(response, err) }()
 	worker.lockInput()
 	worker.mu.Lock()
 	if worker.closed {
+		err := worker.closedErrorLocked()
 		worker.mu.Unlock()
 		worker.unlockInput()
-		return nil, errors.New("Camoufox runtime 已关闭")
+		return nil, err
 	}
 	client := worker.client
 	contextID, page := worker.beginRequest()
 	worker.mu.Unlock()
 	worker.unlockInput()
-	response, err := worker.sendProtected(ctx, client, contextID, page, rawURL, headers, body)
+	response, err = worker.sendProtected(ctx, client, contextID, page, rawURL, headers, body)
 	if err != nil {
 		worker.finishRequest(contextID)
 	}
@@ -336,13 +341,12 @@ func (worker *Worker) SetCookies(ctx context.Context, encoded []byte) error {
 	}
 	worker.mu.Lock()
 	if worker.closed {
+		err := worker.closedErrorLocked()
 		worker.mu.Unlock()
-		return errors.New("Camoufox runtime 已关闭")
+		return err
 	}
-	client := worker.client
-	useChrome := chromeSystemAccess(worker.options)
 	worker.mu.Unlock()
-	return worker.applyCookies(ctx, client, useChrome, cookies, false)
+	return worker.applyCookies(ctx, cookies, false)
 }
 
 // chromeReadCookiesExpression 经主窗口 Services.cookies.cookies 导出指定 userContextId 的全部 Cookie
@@ -389,28 +393,23 @@ const chromeReadCookiesExpression = `(() => {
 func (worker *Worker) StorageCookies(ctx context.Context) ([]byte, error) {
 	worker.mu.Lock()
 	if worker.closed {
+		err := worker.closedErrorLocked()
 		worker.mu.Unlock()
-		return nil, errors.New("Camoufox runtime 已关闭")
+		return nil, err
 	}
 	client := worker.client
 	order := worker.cookieOrder
-	useChrome := chromeSystemAccess(worker.options)
 	ucid := worker.userContextID
 	userContext := worker.userContext
 	worker.mu.Unlock()
 	var cookies []storageCookie
-	if useChrome {
-		if res, err := worker.chromeEvaluate(ctx, fmt.Sprintf(chromeReadCookiesExpression, ucid)); err == nil {
-			if raw, ok := res["value"].(string); ok && raw != "" {
-				if err := json.Unmarshal([]byte(raw), &cookies); err != nil {
-					return nil, fmt.Errorf("解析浏览器 Cookie: %w", err)
-				}
+	if res, err := worker.chromeEvaluate(ctx, fmt.Sprintf(chromeReadCookiesExpression, ucid)); err == nil {
+		if raw, ok := res["value"].(string); ok && raw != "" {
+			if err := json.Unmarshal([]byte(raw), &cookies); err != nil {
+				return nil, fmt.Errorf("解析浏览器 Cookie: %w", err)
 			}
-		} else {
-			useChrome = false
 		}
-	}
-	if !useChrome {
+	} else {
 		partitionContext := userContext
 		if partitionContext == "" {
 			partitionContext = "default"
@@ -452,6 +451,27 @@ func (worker *Worker) StorageCookies(ctx context.Context) ([]byte, error) {
 	return json.Marshal(cookies)
 }
 
+// reportCookies 在后台把浏览器当前的 Cookie 交给 options.CookiesChanged，进行中又有变化时结束后再交一次
+func (worker *Worker) reportCookies() {
+	if worker.options.CookiesChanged == nil || worker.cookieChanges.Add(1) > 1 {
+		return
+	}
+	go func() {
+		for {
+			pending := worker.cookieChanges.Load()
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			// 浏览器已结束时读取失败，此前的变化已经交出
+			if cookies, err := worker.StorageCookies(ctx); err == nil {
+				worker.options.CookiesChanged(cookies)
+			}
+			cancel()
+			if worker.cookieChanges.CompareAndSwap(pending, 0) {
+				return
+			}
+		}
+	}()
+}
+
 type protectedResponseBody struct {
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -465,17 +485,65 @@ type protectedResponseBody struct {
 	stop func() error
 	// release 在关闭时结束请求所在的标签页使用，参数表示正文已正常读完与正文中出现了函数调用；为空时按受保护请求结束
 	release func(completed, call bool)
-	// call 表示正文中出现了函数调用 Part，tail 是已读正文末尾不足一个标记长度的字节
+
+	// mu 保护其后各字段
+	mu sync.Mutex
+	responseChunks
+	consumed int
+	closed   bool
+}
+
+// responseChunks 是页面经 BiDi 通道分块送出的响应正文，由所在正文的 mu 保护
+type responseChunks struct {
+	// buffer 是已解码、尚未读走的正文
+	buffer []byte
+	// call 表示正文中出现了函数调用 Part，tail 是已解码正文末尾不足一个标记长度的字节
 	call bool
 	tail []byte
-
-	// mu 保护 call、tail 与其后各字段
-	mu        sync.Mutex
-	buffer    []byte
-	consumed  int
+	// done 表示页面已送出全部正文或报错，completed 表示正文完整
 	done      bool
 	completed bool
-	closed    bool
+}
+
+// decode 解码一个 base64 响应块并检查其中是否出现函数调用
+func (chunks *responseChunks) decode(value string) error {
+	start := len(chunks.buffer)
+	var err error
+	if chunks.buffer, err = base64.StdEncoding.AppendDecode(chunks.buffer, []byte(value)); err != nil {
+		return fmt.Errorf("解码浏览器响应块: %w", err)
+	}
+	if !chunks.call {
+		window := append(chunks.tail, chunks.buffer[start:]...)
+		chunks.call = bytes.Contains(window, FunctionCallMarker)
+		chunks.tail = window[max(len(window)-len(FunctionCallMarker)+1, 0):]
+	}
+	return nil
+}
+
+// control 处理页面送出的结束或出错消息，返回页面报告的错误
+func (chunks *responseChunks) control(value string) error {
+	var message protectedMessage
+	if err := json.Unmarshal([]byte(value), &message); err != nil {
+		return fmt.Errorf("解析浏览器响应消息: %w", err)
+	}
+	if message.Error != "" {
+		chunks.done = true
+		return errors.New(message.Error)
+	}
+	chunks.done, chunks.completed = message.Done, message.Done
+	return nil
+}
+
+// take 读走已解码的正文，没有剩余时返回 io.EOF
+func (chunks *responseChunks) take(target []byte) (int, error) {
+	if len(chunks.buffer) == 0 {
+		return 0, io.EOF
+	}
+	n := copy(target, chunks.buffer)
+	if chunks.buffer = chunks.buffer[n:]; len(chunks.buffer) == 0 {
+		chunks.buffer = nil
+	}
+	return n, nil
 }
 
 func (body *protectedResponseBody) Read(target []byte) (int, error) {
@@ -494,15 +562,8 @@ func (body *protectedResponseBody) Read(target []byte) (int, error) {
 			return 0, errors.Join(err, body.worker.cancelProtectedRequest(body.contextID, body.page, body.requestID))
 		}
 		if !strings.HasPrefix(value, "{") {
-			start := len(body.buffer)
-			body.buffer, err = base64.StdEncoding.AppendDecode(body.buffer, []byte(value))
-			if err != nil {
-				return 0, fmt.Errorf("解码浏览器响应块: %w", err)
-			}
-			if !body.call {
-				window := append(body.tail, body.buffer[start:]...)
-				body.call = bytes.Contains(window, FunctionCallMarker)
-				body.tail = window[max(len(window)-len(FunctionCallMarker)+1, 0):]
+			if err := body.decode(value); err != nil {
+				return 0, err
 			}
 			if body.consumed++; body.consumed == protectedGrantBatch {
 				body.consumed = 0
@@ -512,25 +573,15 @@ func (body *protectedResponseBody) Read(target []byte) (int, error) {
 			}
 			continue
 		}
-		var message protectedMessage
-		if err := json.Unmarshal([]byte(value), &message); err != nil {
-			return 0, fmt.Errorf("解析浏览器响应消息: %w", err)
-		}
-		if message.Error != "" || message.Done {
-			body.done = true
-			body.completed = message.Done && message.Error == ""
+		err = body.control(value)
+		if body.done {
 			body.worker.client.closeChannel(body.requestID)
 		}
-		if message.Error != "" {
-			return 0, errors.New(message.Error)
+		if err != nil {
+			return 0, err
 		}
 	}
-	if len(body.buffer) == 0 {
-		return 0, io.EOF
-	}
-	n := copy(target, body.buffer)
-	body.buffer = body.buffer[n:]
-	return n, nil
+	return body.take(target)
 }
 
 func (body *protectedResponseBody) Close() error {

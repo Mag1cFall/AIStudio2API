@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"sync"
 	"time"
 )
 
@@ -11,9 +12,9 @@ import (
 type Role string
 
 const (
-	RoleUser Role = "user"
+	RoleUser      Role = "user"
 	RoleAssistant Role = "assistant"
-	RoleTool Role = "tool"
+	RoleTool      Role = "tool"
 )
 
 // Blob 表示内联二进制内容；经 NewLazyBlob 创建的大附件延迟到 Bytes 调用时才从已校验标准 Base64 解码
@@ -52,6 +53,26 @@ type VideoMetadata struct {
 	StartOffset string   `json:"start_offset,omitempty"`
 	EndOffset   string   `json:"end_offset,omitempty"`
 	FPS         *float64 `json:"fps,omitempty"`
+}
+
+// DocumentMetadata 是文档 Part 的页码范围与内容层：页码从 1 起，含两端；内容层取 Gemini API 枚举名
+type DocumentMetadata struct {
+	StartPage     int64    `json:"start_page,omitempty"`
+	EndPage       int64    `json:"end_page,omitempty"`
+	ContentLayers []string `json:"content_layers,omitempty"`
+}
+
+// SpreadsheetMetadata 是电子表格 Part 的单元格范围、工作表序号与内容层：范围为 A1 表示法，序号从 1 起；内容层取 Gemini API 枚举名
+type SpreadsheetMetadata struct {
+	VisibleCells  string   `json:"visible_cells,omitempty"`
+	SheetIndex    int64    `json:"sheet_index,omitempty"`
+	ContentLayers []string `json:"content_layers,omitempty"`
+}
+
+// AudioMetadata 是音频 Part 的截取起止，取 Duration 字符串
+type AudioMetadata struct {
+	StartOffset string `json:"start_offset,omitempty"`
+	EndOffset   string `json:"end_offset,omitempty"`
 }
 
 // ServerToolStep 是上游服务端工具的一次调用或其结果，Type 为 Gemini API ToolType 枚举名，Data 为调用参数或结果
@@ -119,12 +140,14 @@ type GroundingChunk struct {
 	ReferenceID string `json:"reference_id,omitempty"`
 }
 
-// GroundingSegment 表示正文中由来源支撑的片段
+// GroundingSegment 表示正文中由来源支撑的片段，StartIndex 与 EndIndex 为片段在所属文字 Part 中的字节位置
 type GroundingSegment struct {
 	PartIndex  int    `json:"part_index,omitempty"`
 	StartIndex int    `json:"start_index,omitempty"`
 	EndIndex   int    `json:"end_index,omitempty"`
 	Text       string `json:"text,omitempty"`
+	// TextOffset 是所属文字 Part 在全部正文中的起始字节位置
+	TextOffset int `json:"-"`
 }
 
 // GroundingSupport 表示正文片段与来源下标的关联
@@ -171,7 +194,10 @@ type Part struct {
 	ThoughtSignature    string               `json:"thought_signature,omitempty"`
 	SpeechMetadata      *SpeechMetadata      `json:"speech_metadata,omitempty"`
 	VideoMetadata       *VideoMetadata       `json:"video_metadata,omitempty"`
-	// MediaProcessing 为视频处理方式 STATIC 或 AGENTIC
+	DocumentMetadata    *DocumentMetadata    `json:"document_metadata,omitempty"`
+	SpreadsheetMetadata *SpreadsheetMetadata `json:"spreadsheet_metadata,omitempty"`
+	AudioMetadata       *AudioMetadata       `json:"audio_metadata,omitempty"`
+	// MediaProcessing 为视频处理方式 STATIC、AGENTIC 或 AUTO
 	MediaProcessing string          `json:"media_processing,omitempty"`
 	ToolCall        *ServerToolStep `json:"tool_call,omitempty"`
 	ToolResponse    *ServerToolStep `json:"tool_response,omitempty"`
@@ -292,7 +318,7 @@ type Tools struct {
 type ResponseModality string
 
 const (
-	ResponseModalityText ResponseModality = "TEXT"
+	ResponseModalityText  ResponseModality = "TEXT"
 	ResponseModalityImage ResponseModality = "IMAGE"
 	ResponseModalityAudio ResponseModality = "AUDIO"
 )
@@ -312,10 +338,10 @@ type ImageConfig struct {
 
 // VideoConfig 是 Omni 视频输出设置：宽高比、时长秒数、分辨率与任务，未设置的项使用模型默认值
 type VideoConfig struct {
-	AspectRatio     string `json:"aspect_ratio,omitempty"`
-	DurationSeconds int64  `json:"duration_seconds,omitempty"`
-	Resolution      string `json:"resolution,omitempty"`
-	Task            string `json:"task,omitempty"`
+	AspectRatio     string  `json:"aspect_ratio,omitempty"`
+	DurationSeconds float64 `json:"duration_seconds,omitempty"`
+	Resolution      string  `json:"resolution,omitempty"`
+	Task            string  `json:"task,omitempty"`
 }
 
 // SafetySetting 表示一个安全类别的拦截阈值，取 Gemini API 枚举名
@@ -442,8 +468,8 @@ type GenerateRequest struct {
 	// Store 设置上游是否记录本次请求
 	Store *bool `json:"store,omitempty"`
 	// Labels 是请求的计费标签
-	Labels map[string]string `json:"labels,omitempty"`
-	AgentConfig *AgentConfig `json:"agent_config,omitempty"`
+	Labels      map[string]string `json:"labels,omitempty"`
+	AgentConfig *AgentConfig      `json:"agent_config,omitempty"`
 	// Environment 是 agent 的远程环境，nil 时为官网默认的新环境
 	Environment *AgentEnvironment `json:"environment,omitempty"`
 	// PreviousInteractionID 是上一轮 agent 后台任务的上游 interaction ID，有值时只发送上一模型轮之后的输入
@@ -464,6 +490,8 @@ type GenerateRequest struct {
 	UserMessageRewrite string `json:"-"`
 	// ThinkingGuard 表示引导思考阶段保持简洁抽象不复述敏感词并将思考上限收敛到低档，以减轻思考阶段触发上游过滤截断
 	ThinkingGuard bool `json:"-"`
+	// QuotaHits 是一次请求撞限的账户，同时生成多个回答的各路共用，见 AccountSelection.QuotaHits
+	QuotaHits *sync.Map `json:"-"`
 	// continuationStep 是自动续写每轮的输出 token 数，0 表示按官网每轮 32768
 	continuationStep int64
 	// continuationRound 为自动续写的轮次，首轮为 0
@@ -478,6 +506,8 @@ type GenerateRequest struct {
 	turnToken string
 	// turnChain 为恢复历史后的对话与其末尾一组轮次的累积摘要
 	turnChain turnChain
+	// enumText 表示客户端要求 text/x.enum，上游按 JSON 字符串生成后还原为枚举值
+	enumText bool
 	// assistantSystemResolved 表示已用追加内部约束前的原始 System 完成 -build 首轮系统提示续接判定
 	assistantSystemResolved bool
 	// requiredTools 是 tool choice 要求本轮调用的工具名，前 requiredFunctions 个为函数原名
@@ -755,7 +785,7 @@ type Event struct {
 	FinishFrame bool `json:"finish_frame,omitempty"`
 	// MediaStep 是 Interactions 媒体事件所在的生成步骤序号（从 1 起算），0 表示来源无步骤边界
 	MediaStep int64 `json:"-"`
-	Err         error `json:"-"`
+	Err       error `json:"-"`
 	// TrailingError 是上游在函数调用之后结束生成的错误，结束事件仍按正常完成输出给客户端
 	TrailingError error `json:"-"`
 	// OutputStepLimited 表示自动续写经多轮后仍以 max_tokens 结束

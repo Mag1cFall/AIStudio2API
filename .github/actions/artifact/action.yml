@@ -1,0 +1,24 @@
+name: Artifact
+description: 等待同一次运行中其他任务上传的 artifact 并下载，任务之间不必整个互等
+inputs:
+  name:
+    description: artifact 名
+    required: true
+  path:
+    description: 下载到的目录
+    required: true
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        GH_REPO: ${{ github.repository }}
+        NAME: ${{ inputs.name }}
+        DIR: ${{ inputs.path }}
+      run: |
+        deadline=$((SECONDS + 300))
+        until gh run download "$GITHUB_RUN_ID" -n "$NAME" -D "$DIR" 2> /dev/null; do
+          [[ $SECONDS -lt $deadline ]] || { echo "::error::没有等到 artifact $NAME"; exit 1; }
+          sleep 3
+        done

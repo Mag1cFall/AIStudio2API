@@ -733,7 +733,7 @@ func (s *server) writeGeminiLiveEvents(
 			if !ok {
 				continue
 			}
-			payload, err := json.Marshal(officialOrder("gemini", message))
+			payload, err := officialOrder("gemini", message).MarshalJSON()
 			if err == nil {
 				err = connection.SetWriteDeadline(time.Now().Add(bidiWriteTimeout))
 			}

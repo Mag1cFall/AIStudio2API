@@ -1,4 +1,4 @@
-import { computed, reactive } from 'vue'
+import { computed, reactive, watch } from 'vue'
 import { useConsole } from '@/console'
 import { keepPage } from '@/desktop'
 import { useI18n, type TranslationKey } from '@/i18n'
@@ -6,12 +6,19 @@ import type { Model } from '@/types'
 import { failureText } from '../request'
 import { newTurnID } from '../session'
 import { audioBlob, generateContent, responseText, type InlineImage } from './api'
-import { modelMatches } from '../catalog'
+import { Capability, hasCode, modelMatches } from '../catalog'
+import type { Part } from '../types'
 import { pageKindOf } from './kinds'
 import { requestTitle } from '../title'
 
-interface MusicImage extends InlineImage {
+interface MusicAttachment extends InlineImage {
   name: string
+}
+
+// SourceSong 是正在修改的歌：parts 是模型返回的整轮内容，带签名放回请求时模型保留原曲；prompt 是最初生成它的提示词
+interface SourceSong {
+  parts: Part[]
+  prompt: string
 }
 
 // MusicAudio 是播放栏中的音频，sample 表示官网示例音频
@@ -48,9 +55,6 @@ interface MusicSection {
 
 // maxSections 是官网分段编排的段落上限
 export const maxSections = 10
-
-// defaultModel 是官网音乐页的默认模型
-const defaultModel = 'lyria-3-pro-preview'
 
 const { t } = useI18n()
 
@@ -116,7 +120,8 @@ const state = reactive({
   view: 'text' as MusicView,
   prompt: '',
   sections: [] as MusicSection[],
-  images: [] as MusicImage[],
+  attachments: [] as MusicAttachment[],
+  source: undefined as SourceSong | undefined,
   audio: undefined as MusicAudio | undefined,
   title: '',
   lyrics: '',
@@ -129,16 +134,43 @@ let controller: AbortController | undefined
 keepPage(() => state.running || state.audio?.url.startsWith('blob:') === true)
 // sessionEpoch 在每次回到空态时递增，标识标题请求所属的会话
 let sessionEpoch = 0
+// autoTitle 是最近一次自动写入的歌名，用户改过歌名后与 state.title 不同
+let autoTitle = ''
 
 const currentModel = computed(() => models().find((model) => model.id === state.model))
+// accepts 是当前模型接受的附件类型
+const accepts = computed(() => ({
+  image: hasCode(currentModel.value, Capability.ImageInput),
+  audio: hasCode(currentModel.value, Capability.AudioInput),
+}))
+// source 是下一次生成要修改的歌，与官网一致以模型接受音频为能修改；分段编排生成新歌
+const source = computed(() =>
+  accepts.value.audio && state.view === 'text' ? state.source : undefined,
+)
 
-// ensureModel 选定模型：地址中的模型优先，其次保留当前模型，再次为官网默认模型
+// acceptsFile 判断当前模型是否接受一种类型的附件
+function acceptsFile(mimeType: string): boolean {
+  return (
+    (accepts.value.image && mimeType.startsWith('image/')) ||
+    (accepts.value.audio && mimeType.startsWith('audio/'))
+  )
+}
+
+// 与官网一致，换模型后去掉它不接受的附件
+watch(
+  () => state.model,
+  () => {
+    if (currentModel.value)
+      state.attachments = state.attachments.filter((item) => acceptsFile(item.mimeType))
+  },
+)
+
+// ensureModel 选定模型：地址中的模型优先，其次保留当前模型，再次与官网一致取目录中第一个音乐模型
 function ensureModel(requested?: string): void {
   const list = models()
   const wanted = list.find((model) => modelMatches(model, requested))
   if (wanted) state.model = wanted.id
-  else if (!list.some((model) => model.id === state.model))
-    state.model = (list.find((model) => model.id === defaultModel) ?? list[0])?.id ?? ''
+  else if (!list.some((model) => model.id === state.model)) state.model = list[0]?.id ?? ''
 }
 
 function setAudio(audio: MusicAudio | undefined): void {
@@ -162,13 +194,20 @@ function newSession(): void {
     view: 'text',
     prompt: '',
     sections: [],
-    images: [],
+    attachments: [],
+    source: undefined,
     title: '',
     lyrics: '',
     running: false,
     error: '',
   })
   setAudio(undefined)
+}
+
+// detachSource 不再修改当前歌曲，输入框为空时放回最初的提示词
+function detachSource(): void {
+  if (state.prompt.trim() === '') state.prompt = state.source!.prompt
+  state.source = undefined
 }
 
 // openComposer 与官网一致切换到分段编排：能解析的提示词拆成分段，其余作为一段 Intro
@@ -219,15 +258,16 @@ function removeSection(index: number): void {
   syncSections()
 }
 
-// requestBody 按官网运行请求组合 generateContent：图片在前，提示词在后，输出音频
+// requestBody 按官网运行请求组合 generateContent：要修改的歌作为模型轮在前，用户轮中附件在前、提示词在后，输出音频
 function requestBody(model: Model): Record<string, unknown> {
   return {
     contents: [
+      ...(source.value ? [{ role: 'model', parts: source.value.parts }] : []),
       {
         role: 'user',
         parts: [
-          ...state.images.map((image) => ({
-            inlineData: { mimeType: image.mimeType, data: image.data },
+          ...state.attachments.map((item) => ({
+            inlineData: { mimeType: item.mimeType, data: item.data },
           })),
           { text: state.prompt },
         ],
@@ -247,13 +287,22 @@ async function generateTitle(model: string, prompt: string): Promise<void> {
     owner: sessionEpoch,
     title: state.title,
   }))
-  if (title !== '') state.title = title
+  if (title !== '') state.title = autoTitle = title
+}
+
+// songTitle 与官网一致取回复中首个一级标题作歌名，没有起名时为空
+function songTitle(text: string): string {
+  const title = /^#[ \t]+(.+)$/m.exec(text)?.[1]?.trim() ?? ''
+  return title.toLowerCase() === 'untitled' ? '' : title
 }
 
 async function run(): Promise<void> {
   const model = currentModel.value
   if (state.running || model === undefined || state.prompt.trim() === '') return
-  if (state.title === '') void generateTitle(model.id, state.prompt)
+  const prompt = state.prompt
+  const first = source.value?.prompt ?? prompt
+  const editable = accepts.value.audio
+  if (state.title === '' && !editable) void generateTitle(model.id, prompt)
   state.running = true
   state.error = ''
   controller = new AbortController()
@@ -270,6 +319,16 @@ async function run(): Promise<void> {
     } else {
       const extension = blob.type.includes('wav') ? 'wav' : 'mp3'
       setAudio({ url: URL.createObjectURL(blob), name: `${model.id}.${extension}` })
+      state.source = undefined
+      if (editable) {
+        const title = songTitle(state.lyrics)
+        if (title !== '' && (state.title === '' || state.title === autoTitle))
+          state.title = autoTitle = title
+        else if (state.title === '') void generateTitle(model.id, prompt)
+        // 与官网一致，文字视图中生成后接着修改这首歌，输入框与附件清空
+        if (state.view === 'text')
+          Object.assign(state, { source: { parts, prompt: first }, prompt: '', attachments: [] })
+      }
     }
   } catch (error) {
     if (!signal.aborted) state.error = failureText(error, t('pg.musicUnreachable'))
@@ -288,7 +347,11 @@ export function useMusic() {
     state,
     models: computed(models),
     currentModel,
+    accepts,
+    acceptsFile,
+    source,
     ensureModel,
+    detachSource,
     edit,
     newSession,
     setView,

@@ -83,7 +83,7 @@ func TestEncodeFLACVerbatimFormatAndLosslessPCM(t *testing.T) {
 				sample := int16((i*31337 ^ (i >> 3)) & 0xffff)
 				binary.LittleEndian.PutUint16(pcm[i*2:], uint16(sample))
 			}
-			got, err := encodeFLAC(audioPCM{Data: pcm, SampleRate: tc.sampleRate, Channels: tc.channels})
+			got, err := encodeFLACVerbatim(audioPCM{Data: pcm, SampleRate: tc.sampleRate, Channels: tc.channels})
 			if err != nil {
 				t.Fatalf("encodeFLAC failed: %v", err)
 			}

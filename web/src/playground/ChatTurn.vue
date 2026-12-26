@@ -34,17 +34,13 @@ import UiCollapse from '@/components/UiCollapse.vue'
 import { useConsole } from '@/console'
 import type { IconName } from '@/playground/ui/icons'
 import UiIcon from '@/playground/ui/UiIcon.vue'
-import {
-  attachmentName,
-  attachmentURL,
-  downloadAttachment,
-  useAttachmentPreview,
-} from './attachment'
+import { attachmentURL, conversationMedia, isImage, viewAttachment } from './attachment'
 import { copyToClipboard } from './clipboard'
 import { useRunningClock } from '@/elapsed'
 import CodeExecutionChunk from './CodeExecutionChunk.vue'
 import FileChunk from './FileChunk.vue'
 import FunctionCallChunk from './FunctionCallChunk.vue'
+import ImageChunk from './ImageChunk.vue'
 import { driveNames } from './drive'
 import LoadingIndicator from './LoadingIndicator.vue'
 import MarkdownView from './MarkdownView.vue'
@@ -53,7 +49,6 @@ import ServerToolChunk from './ServerToolChunk.vue'
 import ThoughtChunk from './ThoughtChunk.vue'
 import TurnActionsMenu from './TurnActionsMenu.vue'
 import ThoughtStep from './ThoughtStep.vue'
-import MediaViewDialog from './media/MediaViewDialog.vue'
 import VideoResult from './media/VideoResult.vue'
 import { isAgent } from './catalog'
 import { insertCitations } from './markdown'
@@ -104,6 +99,7 @@ const hasNonStreamPart = computed(() =>
       part.codeExecutionResult ||
       part.toolResponse ||
       part.inlineData ||
+      part.deletedMedia ||
       part.fileData,
     ),
   ),
@@ -187,7 +183,9 @@ const shownSegments = computed(() => {
 function isMedia(segment: Segment): boolean {
   return (
     segment.kind === 'part' &&
-    (segment.part.inlineData !== undefined || segment.part.fileData !== undefined)
+    (isImage(segment.part) ||
+      segment.part.inlineData !== undefined ||
+      segment.part.fileData !== undefined)
   )
 }
 function isStep(segment: Segment): boolean {
@@ -236,20 +234,17 @@ const lastSearch = computed(() =>
     .lastIndexOf(true),
 )
 // stepImages 返回 index 处代码运行步骤输出的图片：执行结果之后连续的内联图片
-function stepImages(index: number): NonNullable<Part['inlineData']>[] {
-  const images: NonNullable<Part['inlineData']>[] = []
+function stepImages(index: number): Part[] {
+  const images: Part[] = []
   let position = answerParts.value[index]?.codeExecutionResult === undefined ? index + 2 : index + 1
   if (answerParts.value[position - 1]?.codeExecutionResult === undefined) return images
-  while (answerParts.value[position]?.inlineData?.mimeType.startsWith('image/')) {
-    images.push(answerParts.value[position]!.inlineData!)
-    position++
-  }
+  while (isImage(answerParts.value[position])) images.push(answerParts.value[position++]!)
   return images
 }
 // stepImage 判断 index 处的图片是否紧跟在代码执行结果（含连续输出图片）之后
 function stepImage(index: number): boolean {
   let position = index
-  while (answerParts.value[position]?.inlineData?.mimeType.startsWith('image/')) position--
+  while (isImage(answerParts.value[position])) position--
   return position !== index && answerParts.value[position]?.codeExecutionResult !== undefined
 }
 // folded 表示 Agent 模式轮次完成后过程已折叠，代码运行生成的图片显示在过程标题之后
@@ -571,9 +566,10 @@ onMounted(() => {
   )
   observe()
 })
-const { preview, show: showAttachment, release: releasePreview } = useAttachmentPreview()
+function preview(part: Part): void {
+  void viewAttachment(conversationMedia(session.turns, part), part)
+}
 onUnmounted(disconnect)
-onUnmounted(releasePreview)
 onDeactivated(disconnect)
 onActivated(observe)
 </script>
@@ -716,42 +712,33 @@ onActivated(observe)
                         turn.role === 'user' && (segment.part.inlineData || segment.part.fileData)
                       "
                     >
-                      <button
-                        v-if="segment.part.inlineData?.mimeType.startsWith('image/')"
-                        type="button"
-                        class="image-chunk"
+                      <ImageChunk
+                        v-if="isImage(segment.part)"
+                        :part="segment.part"
                         :class="{ 'chunk-gap': segment.index < answerParts.length - 1 }"
-                        :aria-label="t('pg.preview')"
-                        @click="showAttachment(segment.part)"
-                      >
-                        <img
-                          class="loaded-image"
-                          :src="attachmentURL(segment.part)"
-                          :alt="attachmentName(segment.part)"
-                        />
-                      </button>
+                      />
                       <FileChunk
                         v-else
                         :part="segment.part"
                         :class="{ 'chunk-gap': segment.index < answerParts.length - 1 }"
-                        @preview="showAttachment(segment.part)"
+                        @preview="preview(segment.part)"
                       />
+                      <!-- upscale-action 写明提高分辨率的用户轮次的目标档位，显示在原图下方 -->
+                      <div v-if="turn.upscale" class="upscale-action">
+                        <UiIcon name="upscale" :size="16" class="upscale-action-icon" />
+                        {{ t('pg.upscaleTo').replace('{size}', turn.upscale) }}
+                      </div>
                     </template>
+                    <ImageChunk v-else-if="isImage(segment.part)" :part="segment.part" generated />
                     <template v-else-if="segment.part.inlineData || segment.part.fileData">
-                      <img
-                        v-if="segment.part.inlineData?.mimeType.startsWith('image/')"
-                        class="media-image"
-                        :src="attachmentURL(segment.part)"
-                        alt=""
-                      />
                       <audio
-                        v-else-if="segment.part.inlineData?.mimeType.startsWith('audio/')"
+                        v-if="segment.part.inlineData?.mimeType.startsWith('audio/')"
                         controls
                         :src="attachmentURL(segment.part)"
                       ></audio>
                       <VideoResult
                         v-else-if="segment.part.inlineData?.mimeType.startsWith('video/')"
-                        :src="attachmentURL(segment.part)"
+                        :part="segment.part"
                       />
                       <a
                         v-else-if="
@@ -904,15 +891,6 @@ onActivated(observe)
         </div>
       </div>
     </template>
-    <MediaViewDialog
-      v-if="turn.role === 'user'"
-      v-model:open="preview.open"
-      :title="preview.part ? attachmentName(preview.part) : ''"
-      :kind="preview.kind"
-      :src="preview.src"
-      :text="preview.text"
-      @download="preview.part && downloadAttachment(preview.part)"
-    />
   </div>
 </template>
 
@@ -1007,10 +985,21 @@ onActivated(observe)
   transition: opacity 0.3s ease-in-out;
 }
 
+/* 触屏上按钮条一直显示，随轮次滚动，没有作者一行时正文下移到按钮条之下 */
 @media (hover: none) {
   .hover-or-edit {
     opacity: 1;
     pointer-events: auto;
+  }
+
+  .actions-container,
+  .chat-turn-container.has-code > .actions-container {
+    position: relative;
+    top: 0;
+  }
+
+  .chat-turn-container:not(:has(> .turn-content > .author-label)) > .turn-content {
+    margin-top: 12px;
   }
 }
 
@@ -1203,6 +1192,10 @@ onActivated(observe)
   color: var(--color-error);
 }
 
+.model-error > span {
+  min-width: 0;
+}
+
 .finish-reason {
   margin-top: 8px;
   color: var(--color-v3-text-var);
@@ -1309,32 +1302,22 @@ onActivated(observe)
   background-color: var(--color-search-entry-point-chip-hover-background-color);
 }
 
-.media-image {
-  max-width: 100%;
-  max-height: min(30vh, 358px);
-  object-fit: cover;
-  margin: 4px 0 8px;
-  border-radius: 8px;
-}
-
-/* image-chunk 与官网 ms-image-chunk 一致：带 1 px 边框与 4 px 圆角的图片，点击打开预览 */
-.image-chunk {
-  display: inline-block;
-  max-width: 100%;
-  padding: 0;
-  overflow: clip;
+.upscale-action {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  width: fit-content;
+  margin-top: 8px;
+  padding: 4px 12px;
   border: 1px solid var(--color-v3-outline-var);
-  border-radius: 4px;
-  background: none;
-  vertical-align: top;
+  border-radius: 16px;
+  background: var(--color-v3-surface-container-high);
+  font-size: 12px;
+  line-height: 16px;
 }
 
-.loaded-image {
-  display: block;
-  max-width: 100%;
-  max-height: min(30vh, 358px);
-  cursor: pointer;
-  object-fit: cover;
+.upscale-action-icon {
+  color: var(--color-v3-text-var);
 }
 
 /* chunk-gap 为官网相邻两个用户轮次之间的间距：下内边距 24 px、上外边距 8 px、上内边距 8 px 与两条 1 px 边框 */

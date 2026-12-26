@@ -4,10 +4,23 @@ import "strings"
 
 const searchModelAliasSuffix = "-search"
 
-// ResolveSearchModelAlias 解析模型名末尾或思考后缀之前的搜索后缀，思考后缀保留在返回的型号上
+// oneMillionContextSuffix 是 Claude Code 1M 上下文模式加在模型名末尾的标记
+const oneMillionContextSuffix = "[1m]"
+
+// CutOneMillionContext 去掉模型名末尾不区分大小写的 [1m]，返回其余部分与是否带有该标记
+func CutOneMillionContext(model string) (string, bool) {
+	base := len(model) - len(oneMillionContextSuffix)
+	if base < 0 || !strings.EqualFold(model[base:], oneMillionContextSuffix) {
+		return model, false
+	}
+	return model[:base], true
+}
+
+// ResolveSearchModelAlias 解析模型名末尾或思考后缀、[1m] 之前的搜索后缀，思考后缀与 [1m] 保留在返回的型号上
 func ResolveSearchModelAlias(model string) (baseModel string, enableSearch bool) {
-	name, suffix := model, ""
-	if open := strings.LastIndex(model, "("); open >= 0 && strings.HasSuffix(model, ")") {
+	name, _ := CutOneMillionContext(model)
+	suffix := model[len(name):]
+	if open := strings.LastIndex(name, "("); open >= 0 && strings.HasSuffix(name, ")") {
 		name, suffix = strings.TrimSpace(model[:open]), model[open:]
 	}
 	if !strings.HasSuffix(name, searchModelAliasSuffix) {

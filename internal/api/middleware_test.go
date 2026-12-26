@@ -146,3 +146,56 @@ func TestDynamicAPIKeyHotReload(t *testing.T) {
 		t.Fatalf("cleared key cross-origin: code=%d want 401", code)
 	}
 }
+
+// TestSameOriginRequests 验证管理接口只放行同源页面与非浏览器请求，反向代理改写 Host 时以浏览器写明的来源为准
+func TestSameOriginRequests(t *testing.T) {
+	handler := sameOriginMiddleware(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) }))
+	for _, item := range []struct {
+		name, host, origin, site string
+		want                     int
+	}{
+		{"直接访问", "127.0.0.1:2048", "http://127.0.0.1:2048", "same-origin", http.StatusNoContent},
+		{"没有来源头", "127.0.0.1:2048", "", "", http.StatusNoContent},
+		{"代理改写 Host", "127.0.0.1:2048", "https://example.com", "same-origin", http.StatusNoContent},
+		{"代理保留 Host", "example.com", "https://example.com", "", http.StatusNoContent},
+		{"其他站点", "example.com", "https://attacker.example", "cross-site", http.StatusForbidden},
+		{"同一主域名的其他站点", "a.example.com", "https://b.example.com", "same-site", http.StatusForbidden},
+		{"旧浏览器中的其他站点", "example.com", "https://attacker.example", "", http.StatusForbidden},
+	} {
+		request := httptest.NewRequest(http.MethodPost, "http://"+item.host+"/api/config", nil)
+		if item.origin != "" {
+			request.Header.Set("Origin", item.origin)
+		}
+		if item.site != "" {
+			request.Header.Set("Sec-Fetch-Site", item.site)
+		}
+		recorder := httptest.NewRecorder()
+		handler.ServeHTTP(recorder, request)
+		if recorder.Code != item.want {
+			t.Errorf("%s 返回 %d，应为 %d", item.name, recorder.Code, item.want)
+		}
+	}
+}
+
+// TestRequestOrigin 验证返回给客户端的绝对地址带上反向代理声明的协议与子目录
+func TestRequestOrigin(t *testing.T) {
+	for _, item := range [][3]string{
+		{"", "", "http://example.com"},
+		{"https", "", "https://example.com"},
+		{"https", "/ais", "https://example.com/ais"},
+		{"https", "/ais/", "https://example.com/ais"},
+		{"https", "/", "https://example.com"},
+		{"https", "/outer, /inner", "https://example.com/outer"},
+	} {
+		request := httptest.NewRequest(http.MethodGet, "http://example.com/v1beta/files", nil)
+		if item[0] != "" {
+			request.Header.Set("X-Forwarded-Proto", item[0])
+		}
+		if item[1] != "" {
+			request.Header.Set("X-Forwarded-Prefix", item[1])
+		}
+		if got := requestOrigin(request); got != item[2] {
+			t.Errorf("X-Forwarded-Proto %q、X-Forwarded-Prefix %q 得到 %s，应为 %s", item[0], item[1], got, item[2])
+		}
+	}
+}

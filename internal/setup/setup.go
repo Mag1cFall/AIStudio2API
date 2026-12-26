@@ -242,11 +242,10 @@ func readPairingToken(input *bufio.Reader, output io.Writer) (string, error) {
 	return token, nil
 }
 
-// remoteOrigin 校验远程实例地址只含协议与主机，非本机地址必须使用 HTTPS
+// remoteOrigin 校验远程实例地址只含协议、主机与反向代理的子目录，不以 / 结尾，非本机地址必须使用 HTTPS
 func remoteOrigin(raw string) (string, error) {
 	parsed, err := url.Parse(strings.TrimSpace(raw))
-	if err != nil || parsed.Host == "" || parsed.User != nil ||
-		parsed.Path != "" && parsed.Path != "/" || parsed.RawQuery != "" || parsed.Fragment != "" {
+	if err != nil || parsed.Host == "" || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
 		return "", fmt.Errorf("--remote 必须是远程实例的 origin，例如 https://example.com")
 	}
 	ip := net.ParseIP(parsed.Hostname())
@@ -254,7 +253,7 @@ func remoteOrigin(raw string) (string, error) {
 	if parsed.Scheme != "https" && (parsed.Scheme != "http" || !loopback) {
 		return "", fmt.Errorf("--remote 必须使用 HTTPS；只有本机地址可以使用 HTTP")
 	}
-	return parsed.Scheme + "://" + parsed.Host, nil
+	return parsed.Scheme + "://" + parsed.Host + strings.TrimRight(parsed.EscapedPath(), "/"), nil
 }
 
 var verifyAuthUser = chromeauth.VerifyAuthUser

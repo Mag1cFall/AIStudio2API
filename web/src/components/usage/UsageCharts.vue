@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, reactive, ref, useTemplateRef, watch } from 'vue'
+import { computed, onMounted, onUnmounted, reactive, useTemplateRef } from 'vue'
 import { useI18n } from '@/i18n'
 import { useTheme } from '@/theme'
 import type { UsageDimension, UsageReport } from '@/types'
@@ -11,7 +11,7 @@ import UsageChart, {
   type ChartTooltipData,
 } from './UsageChart.vue'
 import { useUsageFormat } from './format'
-import { readPreference, writePreference } from '@/preference'
+import { preference } from '@/preference'
 import { assignColors, otherColor, successRate } from './model'
 
 const props = defineProps<{
@@ -40,12 +40,9 @@ onMounted(() => {
   root.value!.querySelectorAll('[data-chart]').forEach((figure) => observer.observe(figure))
 })
 onUnmounted(() => observer.disconnect())
-const metric = ref<'requests' | 'tokens'>(
-  readPreference('usage.trafficMetric', 'requests', (value) =>
-    ['requests', 'tokens'].includes(value as string),
-  ),
+const metric = preference<'requests' | 'tokens'>('usage.trafficMetric', 'requests', (value) =>
+  ['requests', 'tokens'].includes(value as string),
 )
-watch(metric, (value) => writePreference('usage.trafficMetric', value))
 
 type ChartKey = 'traffic' | 'outcomes' | 'latency'
 const hidden = reactive<Record<ChartKey, string[]>>({
@@ -413,11 +410,7 @@ const latencySpec = computed<ChartSpec>(() => {
                 >{{ row.label }}</span
               >
             </th>
-            <td
-              v-for="(value, index) in row.values"
-              :key="index"
-              class="py-1 pl-2 text-right whitespace-nowrap"
-            >
+            <td v-for="(value, index) in row.values" :key="index" class="py-1 pl-2 text-right">
               {{ value === null ? '' : duration(value) }}
             </td>
           </tr>

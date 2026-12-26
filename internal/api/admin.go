@@ -63,6 +63,8 @@ type AdminStatus struct {
 	Accounts       AdminAccountCounts         `json:"accounts"`
 	Camoufox       camoufoxnative.Preparation `json:"camoufox"`
 	ChromeImport   bool                       `json:"chrome_import"`
+	// Android 表示程序是安卓版，管理页据此检查手机系统有没有暂停 Termux
+	Android bool `json:"android"`
 	// Transition 是生成服务正在进行的启动或停止步骤，没有时省略
 	// 启动：probe_proxies 检测代理池，wait_camoufox 等待 Camoufox 下载
 	// 启动续：wait_catalog 等待首个账户读取模型目录，start_prewarm 开始预热 WAA Worker
@@ -167,6 +169,7 @@ type AccessLog struct {
 	NonStream              bool
 	TrailingError          string
 	QueueWait              time.Duration
+	AttemptStart           time.Duration
 	Proof                  ProofTiming
 	UpstreamBytes          int64
 	Usage                  *aistudio.Usage
@@ -254,6 +257,8 @@ type AdminAccount struct {
 	// DeviceBoundSession 表示账户处于无本地 Chrome OAuth 与远程配对续签材料的设备绑定会话，约 2 小时内失效
 	// 判定依据为已持久化 device_bound 标记，或含 __Secure-1PSIDRTS、DBSC 载荷长度的 __Secure-1PSIDTS / __Secure-3PSIDTS
 	DeviceBoundSession bool `json:"device_bound_session,omitempty"`
+	// LoginExpiring 表示账户仍可使用，但续签材料已被 Google 拒绝，当前会话到期后需要重新登录
+	LoginExpiring bool `json:"login_expiring,omitempty"`
 	// MigratedModels 是账户目录中被 Google 迁移到任务接口的模型 ID，没有时省略
 	MigratedModels []string `json:"migrated_models,omitempty"`
 	// CallableModels 是账户按选号的同一判定可以调用的模型 ID，不看账户的启用、状态与冷却
@@ -897,7 +902,7 @@ func writeAdminUpstreamError(w http.ResponseWriter, err error) {
 	writeAdminError(w, statusFromError(err), codeFromError(err, "upstream_error"), err.Error())
 }
 
-// handleI18nMessages 只读返回指定语言的服务文案翻译表，按内容 ETag 支持 304 条件缓存，接受 gzip 时直接透传内嵌压缩字节
+// handleI18nMessages 只读返回指定语言的服务文案翻译表，按内容 ETag 支持 304 条件缓存
 func (s *server) handleI18nMessages(w http.ResponseWriter, r *http.Request) {
 	locale := r.PathValue("locale")
 	header := w.Header()
@@ -915,12 +920,12 @@ func (s *server) handleI18nMessages(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte("{}"))
 		return
 	}
-	gz, ok := i18n.MessagesGzip(locale)
+	raw, ok := i18n.Messages(locale)
 	if !ok {
 		http.NotFound(w, r)
 		return
 	}
-	etag := webui.WeakETag(gz)
+	etag := webui.WeakETag(raw)
 	header.Add("Vary", "Accept-Encoding")
 	header.Set("ETag", etag)
 	if webui.ETagMatches(r.Header.Get("If-None-Match"), etag) {
@@ -928,16 +933,8 @@ func (s *server) handleI18nMessages(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if webui.AcceptsEncoding(r.Header.Get("Accept-Encoding"), "gzip") {
+		raw, _ = i18n.MessagesGzip(locale)
 		header.Set("Content-Encoding", "gzip")
-		header.Set("Content-Length", strconv.Itoa(len(gz)))
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write(gz)
-		return
-	}
-	raw, ok := i18n.Messages(locale)
-	if !ok {
-		http.NotFound(w, r)
-		return
 	}
 	header.Set("Content-Length", strconv.Itoa(len(raw)))
 	w.WriteHeader(http.StatusOK)

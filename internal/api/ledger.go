@@ -147,7 +147,9 @@ type UsageReport struct {
 
 // RequestAttempt 记录一次未成功的上游尝试
 type RequestAttempt struct {
-	Account    string `json:"account"`
+	Account string `json:"account"`
+	// Tier 是尝试时账户的权益档位
+	Tier       string `json:"tier,omitempty"`
 	Model      string `json:"model,omitempty"`
 	Channel    string `json:"channel"`
 	Error      string `json:"error"`
@@ -164,6 +166,8 @@ type UpstreamCall struct {
 	Channel     string `json:"channel"`
 	State       string `json:"state,omitempty"`
 	RateLimited bool   `json:"rate_limited,omitempty"`
+	// Search 表示调用声明了 Google 搜索工具
+	Search bool `json:"search,omitempty"`
 }
 
 // FirstEventLatency 是一个模型与通道近期原请求首事件等待的 p95 与样本数
@@ -269,76 +273,53 @@ type RequestBody struct {
 	ResponseSize int64     `json:"response_size"`
 }
 
-// QuotaReport 是按太平洋配额日汇总的号池额度趋势、单账号当日用量与预估依据
+// QuotaReport 是按太平洋配额日汇总的各模型用量、每日限额观测与当日搜索次数
 type QuotaReport struct {
 	TodayQDay  string              `json:"today_qday"`
 	QuotaStart time.Time           `json:"quota_start"`
 	NextReset  time.Time           `json:"next_reset"`
 	Models     []QuotaModelSummary `json:"models"`
-	Accounts   []QuotaAccountUsage `json:"accounts"`
+	Limits     []QuotaLimit        `json:"limits"`
+	Searches   []QuotaSearchUsage  `json:"searches"`
 }
 
-// QuotaModelSummary 是一个模型在历史有效配额日的撞限基线、波动状态与当日用量
+// QuotaSearchUsage 是一个账号在当前配额日声明了 Google 搜索的上游成功调用次数，每次都计入上游的每日搜索限额
+// Limit 是历史撞限报文给出的每日搜索限额，没有撞过时为 0
+type QuotaSearchUsage struct {
+	Account  string `json:"account"`
+	Requests int64  `json:"requests"`
+	Limit    int64  `json:"limit"`
+}
+
+// QuotaModelSummary 是一个模型的历史用量、最近一小时用量与当日用量，只计成功的生成请求
 type QuotaModelSummary struct {
-	ID               string          `json:"id"`
-	ActiveDays       int             `json:"active_days"`
-	TPDDays          int             `json:"tpd_days"`
-	TotalOK          int64           `json:"total_ok"`
-	TotalInTokens    int64           `json:"total_in_tokens"`
-	AvgDayOK         int64           `json:"avg_day_ok"`
-	AvgDayInTokens   int64           `json:"avg_day_in_tokens"`
-	BaselineTPDIn    int64           `json:"baseline_tpd_in"`
-	BaselineOKMed    int64           `json:"baseline_ok_med"`
-	ObservedRPDLimit int64           `json:"observed_rpd_limit"`
-	LatestTPDIn      int64           `json:"latest_tpd_in"`
-	LatestTPDQDay    string          `json:"latest_tpd_qday"`
-	LatestTPDAccts   int             `json:"latest_tpd_accts"`
-	LatestTPDMedOK   int64           `json:"latest_tpd_med_ok"`
-	LatestTPDMinOK   int64           `json:"latest_tpd_min_ok"`
-	LatestTPDMaxOK   int64           `json:"latest_tpd_max_ok"`
-	DeltaPct         *float64        `json:"delta_pct,omitempty"`
-	Verdict          string          `json:"verdict"`
-	RecentHourOK     int64           `json:"recent_hour_ok"`
-	RecentHourIn     int64           `json:"recent_hour_in"`
-	Today            QuotaDailyModel `json:"today"`
+	ID             string `json:"id"`
+	ActiveDays     int    `json:"active_days"`
+	TPDDays        int    `json:"tpd_days"`
+	TotalOK        int64  `json:"total_ok"`
+	TotalInTokens  int64  `json:"total_in_tokens"`
+	AvgDayOK       int64  `json:"avg_day_ok"`
+	AvgDayInTokens int64  `json:"avg_day_in_tokens"`
+	RecentHourOK   int64  `json:"recent_hour_ok"`
+	RecentHourIn   int64  `json:"recent_hour_in"`
+	TodayOK        int64  `json:"today_ok"`
+	TodayInTokens  int64  `json:"today_in_tokens"`
 }
 
-// QuotaAccountUsage 是一个账号在一个模型上当前配额日的已用量、撞限计数与该账号历史观测上限
-type QuotaAccountUsage struct {
-	Account       string `json:"account"`
-	Model         string `json:"model"`
-	Requests      int64  `json:"requests"`
-	InputTokens   int64  `json:"input_tokens"`
-	CachedTokens  int64  `json:"cached_tokens"`
-	OutputTokens  int64  `json:"output_tokens"`
-	TPDHits       int64  `json:"tpd_hits"`
-	RPDHits       int64  `json:"rpd_hits"`
-	RPDLimit      int64  `json:"rpd_limit"`
-	ObservedTPDIn int64  `json:"observed_tpd_in,omitempty"`
-}
-
-// QuotaDailyModel 是一个模型在单个太平洋配额日的用量与撞限分布
-type QuotaDailyModel struct {
-	QDay           string   `json:"qday"`
-	Model          string   `json:"model"`
-	OK             int64    `json:"ok"`
-	Reqs           int64    `json:"reqs"`
-	ZeroTokOK      int64    `json:"zero_tok_ok"`
-	InTokens       int64    `json:"in_tokens"`
-	UncachedTokens int64    `json:"uncached_tokens"`
-	CachedTokens   int64    `json:"cached_tokens"`
-	OutTokens      int64    `json:"out_tokens"`
-	AcctsUsed      int      `json:"accts_used"`
-	TPDAccts       int      `json:"tpd_accts"`
-	RPDAccts       int      `json:"rpd_accts"`
-	TPDMedIn       int64    `json:"tpd_med_in"`
-	TPDMinIn       int64    `json:"tpd_min_in"`
-	TPDMaxIn       int64    `json:"tpd_max_in"`
-	TPDMedOK       int64    `json:"tpd_med_ok"`
-	TPDMinOK       int64    `json:"tpd_min_ok"`
-	TPDMaxOK       int64    `json:"tpd_max_ok"`
-	VsBasePct      *float64 `json:"vs_base_pct,omitempty"`
-	StatusFlag     string   `json:"status_flag"`
+// QuotaLimit 是一个账号在一个配额日撞到一个模型每日限额的观测
+type QuotaLimit struct {
+	Account string `json:"account"`
+	Model   string `json:"model"`
+	// Time 是当日最后一次撞限的时刻
+	Time time.Time `json:"time"`
+	// Tier 是撞限时账号的权益档位，没有记录档位的请求为空
+	Tier string `json:"tier,omitempty"`
+	// Requests 是报文写明的每日次数上限，没有撞到次数上限时为 0
+	Requests int64 `json:"requests,omitempty"`
+	// InputTokens 是撞到每日 Token 上限当日的输入 Token 用量，没有撞到 Token 上限时为 0
+	InputTokens int64 `json:"input_tokens,omitempty"`
+	// Old 表示这是估算窗口之外、该账号自己最近一次的记录
+	Old bool `json:"old,omitempty"`
 }
 
 func (s *server) registerLedger(mux *http.ServeMux) {

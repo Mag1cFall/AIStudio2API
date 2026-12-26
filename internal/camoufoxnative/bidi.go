@@ -11,7 +11,6 @@ import (
 	"math"
 	"net/http"
 	"net/url"
-	"path"
 	"slices"
 	"strconv"
 	"strings"
@@ -33,8 +32,7 @@ type bidiClient struct {
 	// actionsMu 仅串行化共享浏览器内并发的“写剪贴板加 Ctrl+V”临界区，防止跨窗口覆盖系统剪贴板，不包前导停顿、普通按键与鼠标点击，不与 mu 嵌套
 	actionsMu sync.Mutex
 	// mu 保护连接可变状态：nextID、pending、channels、failure、denials、listener、pointerPos、
-	// contextRhythms、contextPointerStyles、pageHandles、loads、localStoragePreloads、
-	// intercepts、removingIntercepts 与 writeErr
+	// contextRhythms、contextPointerStyles、pageHandles、loads、localStoragePreloads、writeErr 与 tabClosed
 	mu       sync.Mutex
 	nextID   int
 	pending  map[int]bidiPending
@@ -68,22 +66,18 @@ type bidiClient struct {
 	loads map[string]*pageLoad
 	// localStoragePreloads 是各标签页载入前安装的 localStorage preload 脚本 ID，在 endLoad 时移除
 	localStoragePreloads map[string]string
-	// intercepts 是 addRequestIntercept 登记的 beforeRequestSent 回调，键为 BiDi intercept ID
-	intercepts map[string]func(context.Context, interceptedRequest) requestContinue
-	// removingIntercepts 是正在移除的 intercept ID，期间到达的阻塞请求直接原样放行
-	removingIntercepts map[string]struct{}
 	// browser 是提供这条连接的 Camoufox 进程，连接断开时据它判断浏览器是否已退出
 	browser *browserProcess
 	// writeErr 是第一次写出失败的原因，连接因此关闭时作为连接断开的原因
 	writeErr error
+	// tabClosed 是有头窗口中各标签页被用户关掉时的处理，键为标签页的 context；服务自己关闭标签页前先移除
+	tabClosed map[string]func()
 }
 
-// pageLoad 是一个标签页载入官网页面期间从网络事件记下的状态
+// pageLoad 是一个标签页载入官网页面期间由主窗口桥送达的网络状态
 type pageLoad struct {
 	notify chan struct{}
-	// responses 是目录 RPC 响应完成时的请求 ID，键为 RPC 方法名；由主窗口桥直接送达正文时值为 "bridge"
-	responses map[string]string
-	// rpcBodies 是主窗口桥直接解压缩并送达的目录 RPC 响应正文，键为 RPC 方法名
+	// rpcBodies 是解压缩后的目录 RPC 响应正文，键为 RPC 方法名
 	rpcBodies map[string][]byte
 	// headers 是页面第一个带 x-aistudio-visit-id 的 MakerSuite 请求的请求头，键为小写名称
 	headers map[string]string
@@ -91,12 +85,10 @@ type pageLoad struct {
 	image bool
 	// bundle 是页面载入的官网前端主程序（boq-makersuite 的 m=_b 模块）地址
 	bundle string
-	// accessTokenRequest、accessTokenBody、accessTokenStatus 与 accessTokenAt 记录冷启动
-	// GenerateAccessToken 的请求 ID、响应正文、状态码与完成时刻
-	accessTokenRequest string
-	accessTokenBody    []byte
-	accessTokenStatus  int
-	accessTokenAt      time.Time
+	// accessTokenBody、accessTokenStatus 与 accessTokenAt 是冷启动 GenerateAccessToken 的响应正文、状态码与完成时刻
+	accessTokenBody   []byte
+	accessTokenStatus int
+	accessTokenAt     time.Time
 }
 
 type bidiPending struct {
@@ -104,10 +96,12 @@ type bidiPending struct {
 	response chan bidiResponse
 }
 
+// bidiCommandError 是 BiDi 命令返回的错误，windowClosed 表示有头窗口中的标签页已不存在，即用户关掉了窗口
 type bidiCommandError struct {
-	method  string
-	code    string
-	message string
+	method       string
+	code         string
+	message      string
+	windowClosed bool
 }
 
 func commandErrorContains(err error, text string) bool {
@@ -116,6 +110,9 @@ func commandErrorContains(err error, text string) bool {
 }
 
 func (err *bidiCommandError) Error() string {
+	if err.windowClosed {
+		return errWindowClosed.Error()
+	}
 	return fmt.Sprintf("BiDi %s 失败: %s", err.method, err.code+": "+err.message)
 }
 
@@ -133,8 +130,6 @@ func newBiDiClient(connection *websocket.Conn, browser *browserProcess) *bidiCli
 		pageHandles:          make(map[string]pageHandle),
 		loads:                make(map[string]*pageLoad),
 		localStoragePreloads: make(map[string]string),
-		intercepts:           make(map[string]func(context.Context, interceptedRequest) requestContinue),
-		removingIntercepts:   make(map[string]struct{}),
 		browser:              browser,
 	}
 	go client.read()
@@ -146,11 +141,10 @@ type bidiResponse struct {
 	err    error
 }
 
-// isCleanupCommand 判断 method 是否属于关闭或资源回收命令，页面触发拒绝跳转后仍须放行以释放拦截器、收集器、标签页与浏览器
+// isCleanupCommand 判断 method 是否属于关闭或资源回收命令，页面触发拒绝跳转后仍须放行以释放预载脚本、标签页与浏览器
 func isCleanupCommand(method string, params map[string]any) bool {
 	switch method {
-	case "network.removeDataCollector", "network.removeIntercept",
-		"script.removePreloadScript", "session.unsubscribe",
+	case "script.removePreloadScript",
 		"browsingContext.close", "browser.removeUserContext", "browser.close", "session.end":
 		return true
 	case "browsingContext.navigate":
@@ -298,7 +292,7 @@ func (client *bidiClient) respond(id int, message map[string]any) {
 	if message["type"] != "success" {
 		code, _ := message["error"].(string)
 		detail, _ := message["message"].(string)
-		pending.response <- bidiResponse{err: &bidiCommandError{method: pending.method, code: code, message: detail}}
+		pending.response <- bidiResponse{err: &bidiCommandError{method: pending.method, code: code, message: detail, windowClosed: client.headed && code == "no such frame"}}
 		return
 	}
 	result, _ := message["result"].(map[string]any)
@@ -312,8 +306,10 @@ func (client *bidiClient) fail(err error) {
 		err = client.writeErr
 	}
 	client.mu.Unlock()
-	failure := client.browser.exitFailure(browserExitWait)
-	if failure == nil {
+	var failure error
+	if errors.Is(err, errWindowClosed) || errors.Is(err, errBrowserNotResponding) {
+		failure = err
+	} else if failure = client.browser.exitFailure(browserExitWait); failure == nil {
 		failure = fmt.Errorf("BiDi 连接已断开: %w", err)
 	}
 	client.mu.Lock()
@@ -330,14 +326,40 @@ func (client *bidiClient) fail(err error) {
 	}
 }
 
+// abandon 以 reason 关闭连接，等待中的命令与通道立即以它结束
+func (client *bidiClient) abandon(reason error) {
+	client.mu.Lock()
+	client.writeErr = reason
+	client.mu.Unlock()
+	_ = client.connection.Close()
+}
+
+// watchTab 在用户关掉标签页时调用 closed，closed 在读取连接的协程中运行，不得阻塞
+func (client *bidiClient) watchTab(contextID string, closed func()) {
+	client.mu.Lock()
+	if client.tabClosed == nil {
+		client.tabClosed = make(map[string]func())
+	}
+	client.tabClosed[contextID] = closed
+	client.mu.Unlock()
+}
+
+// unwatchTab 取出并移除标签页被用户关掉时的处理，没有登记时返回 nil
+func (client *bidiClient) unwatchTab(contextID string) func() {
+	client.mu.Lock()
+	defer client.mu.Unlock()
+	closed := client.tabClosed[contextID]
+	delete(client.tabClosed, contextID)
+	return closed
+}
+
 func (client *bidiClient) setListener(listener func(map[string]any)) {
 	client.mu.Lock()
 	client.listener = listener
 	client.mu.Unlock()
 }
 
-// observe 在读取协程中分发 BiDi 事件：通知 listener、路由 script.message 与阻塞拦截请求
-// 同时记录载入中标签页的目录 RPC、公共请求头、WAA 图片、GenerateAccessToken 状态与页面拒绝跳转
+// observe 在读取协程中分发 BiDi 事件：通知 listener、路由 script.message，记录页面拒绝跳转与登录窗口中 GenerateAccessToken 的状态
 func (client *bidiClient) observe(message map[string]any) {
 	client.mu.Lock()
 	listener := client.listener
@@ -348,6 +370,12 @@ func (client *bidiClient) observe(message map[string]any) {
 	method, _ := message["method"].(string)
 	params, _ := message["params"].(map[string]any)
 	switch {
+	case method == "browsingContext.contextDestroyed":
+		contextID, _ := params["context"].(string)
+		if closed := client.unwatchTab(contextID); closed != nil {
+			closed()
+		}
+		return
 	case method == "script.message":
 		name, _ := params["channel"].(string)
 		client.mu.Lock()
@@ -393,84 +421,17 @@ func (client *bidiClient) observe(message map[string]any) {
 				client.mu.Unlock()
 			}
 		}
-		return
-	case !strings.HasPrefix(method, "network."):
-		return
-	}
-	request, _ := params["request"].(map[string]any)
-	rawURL, _ := request["url"].(string)
-	requestMethod, _ := request["method"].(string)
-	parsed, err := url.Parse(rawURL)
-	if err != nil {
-		return
-	}
-	contextID, _ := params["context"].(string)
-	if method == "network.beforeRequestSent" {
-		if blocked, _ := params["isBlocked"].(bool); blocked {
-			client.maybeDispatchIntercept(contextID, params, request, rawURL, requestMethod)
+	case method == "network.responseCompleted":
+		request, _ := params["request"].(map[string]any)
+		rawURL, _ := request["url"].(string)
+		parsed, err := url.Parse(rawURL)
+		if err != nil || request["method"] != http.MethodPost || parsed.Path != accessTokenPath || !strings.EqualFold(parsed.Hostname(), "alkalimakersuite-pa.clients6.google.com") {
+			return
 		}
-	}
-	client.mu.Lock()
-	defer client.mu.Unlock()
-	load := client.loads[contextID]
-	signalLoad := func(l *pageLoad) {
-		if l != nil && l.notify != nil {
-			select {
-			case l.notify <- struct{}{}:
-			default:
-			}
-		}
-	}
-	if load != nil && (method == "network.responseCompleted" || method == "network.fetchError") && strings.EqualFold(parsed.Hostname(), "aistudio.google.com") && path.Base(parsed.Path) == "generate_204" {
-		load.image = true
-		signalLoad(load)
-		return
-	}
-	if load != nil && method == "network.responseCompleted" && load.bundle == "" && FrontendBundle(parsed) {
-		load.bundle = rawURL
-		return
-	}
-	if !strings.EqualFold(parsed.Hostname(), "alkalimakersuite-pa.clients6.google.com") || requestMethod != http.MethodPost {
-		return
-	}
-	if parsed.Path == accessTokenPath {
 		response, _ := params["response"].(map[string]any)
-		if status, ok := number(response["status"]); ok && method == "network.responseCompleted" {
-			code := int(status)
-			client.accessTokenStatus.Store(int64(code))
-			if load != nil {
-				load.accessTokenStatus = code
-				load.accessTokenAt = time.Now()
-				if code == http.StatusOK {
-					load.accessTokenRequest, _ = request["request"].(string)
-				} else {
-					load.accessTokenRequest = ""
-				}
-			}
+		if status, ok := number(response["status"]); ok {
+			client.accessTokenStatus.Store(int64(status))
 		}
-	}
-	if load == nil {
-		return
-	}
-	if name := path.Base(parsed.Path); method == "network.responseCompleted" && slices.Contains(pageCatalogRPCs, name) {
-		load.responses[name], _ = request["request"].(string)
-		signalLoad(load)
-	}
-	if method != "network.beforeRequestSent" || load.headers != nil {
-		return
-	}
-	headers := make(map[string]string)
-	items, _ := request["headers"].([]any)
-	for _, item := range items {
-		header, _ := item.(map[string]any)
-		name, _ := header["name"].(string)
-		if name != "" {
-			headers[strings.ToLower(name)] = remoteBytesValue(header["value"])
-		}
-	}
-	if headers["x-aistudio-visit-id"] != "" {
-		load.headers = headers
-		signalLoad(load)
 	}
 }
 
@@ -548,11 +509,6 @@ func (client *bidiClient) closeChannel(name string) {
 
 // installCookies 按 storage state 的顺序与分区逐个恢复 Cookie
 func (client *bidiClient) installCookies(ctx context.Context, cookies []storageCookie) error {
-	return client.installCookiesForContext(ctx, cookies, "")
-}
-
-// installCookiesForContext 按 storage state 的顺序与分区逐个恢复 Cookie，userContext 非空时限定写入该账户容器
-func (client *bidiClient) installCookiesForContext(ctx context.Context, cookies []storageCookie, userContext string) error {
 	for _, item := range cookies {
 		cookie := map[string]any{
 			"name":     item.Name,
@@ -570,10 +526,6 @@ func (client *bidiClient) installCookiesForContext(ctx context.Context, cookies 
 			cookie["sameSite"] = sameSite
 		}
 		params := map[string]any{"cookie": cookie}
-		var partition map[string]any
-		if userContext != "" {
-			partition = map[string]any{"type": "storageKey", "userContext": userContext}
-		}
 		if item.PartitionKey != "" {
 			sourceOrigin := item.PartitionKey
 			if strings.HasPrefix(sourceOrigin, "(") && strings.HasSuffix(sourceOrigin, ")") {
@@ -589,13 +541,7 @@ func (client *bidiClient) installCookiesForContext(ctx context.Context, cookies 
 			} else if parsed, err := url.Parse(sourceOrigin); err == nil && (parsed.Scheme == "http" || parsed.Scheme == "https") && parsed.Host != "" {
 				sourceOrigin = parsed.Scheme + "://" + parsed.Host
 			}
-			if partition == nil {
-				partition = map[string]any{"type": "storageKey"}
-			}
-			partition["sourceOrigin"] = sourceOrigin
-		}
-		if partition != nil {
-			params["partition"] = partition
+			params["partition"] = map[string]any{"type": "storageKey", "sourceOrigin": sourceOrigin}
 		}
 		if _, err := client.command(ctx, "storage.setCookie", params); err != nil {
 			if item.PartitionKey != "" {
@@ -907,7 +853,6 @@ func (client *bidiClient) startLoad(contextID string) {
 	client.mu.Lock()
 	client.loads[contextID] = &pageLoad{
 		notify:    make(chan struct{}, 1),
-		responses: make(map[string]string),
 		rpcBodies: make(map[string][]byte),
 	}
 	client.mu.Unlock()
@@ -959,11 +904,7 @@ func (client *bidiClient) applyBridgeLoadEvent(contextID, payload string) {
 	}
 	if event.RPC != "" && slices.Contains(pageCatalogRPCs, event.RPC) {
 		if decoded, err := base64.StdEncoding.DecodeString(event.BodyB64); err == nil {
-			if load.rpcBodies == nil {
-				load.rpcBodies = make(map[string][]byte)
-			}
 			load.rpcBodies[event.RPC] = decoded
-			load.responses[event.RPC] = "bridge"
 			signal()
 		}
 	}
@@ -973,11 +914,9 @@ func (client *bidiClient) applyBridgeLoadEvent(contextID, payload string) {
 		if event.AccessTokenStatus == http.StatusOK && event.AccessTokenBodyB64 != "" {
 			if decoded, err := base64.StdEncoding.DecodeString(event.AccessTokenBodyB64); err == nil {
 				load.accessTokenBody = decoded
-				load.accessTokenRequest = "bridge"
 			}
 		} else {
 			load.accessTokenBody = nil
-			load.accessTokenRequest = ""
 		}
 	}
 }
@@ -1038,33 +977,14 @@ func (client *bidiClient) waitLoad(ctx context.Context, contextID string, timeou
 	}
 }
 
-// pageCatalog 等页面目录 RPC 的响应都完成后返回它们的正文，主窗口桥已送达的正文直接使用，其余经 collector 读取
-func (client *bidiClient) pageCatalog(ctx context.Context, contextID, collector string, timeout time.Duration) (PageCatalog, error) {
-	if err := client.waitLoad(ctx, contextID, timeout, "完成目录 RPC", func(load *pageLoad) bool { return len(load.responses) == len(pageCatalogRPCs) }); err != nil {
-		client.mu.Lock()
-		completed := slices.Sorted(maps.Keys(client.loads[contextID].responses))
-		client.mu.Unlock()
-		return PageCatalog{}, fmt.Errorf("%w，已完成 %v", err, completed)
-	}
+// pageCatalog 等页面目录 RPC 的响应都送达后返回它们的正文
+func (client *bidiClient) pageCatalog(ctx context.Context, contextID string, timeout time.Duration) (PageCatalog, error) {
+	err := client.waitLoad(ctx, contextID, timeout, "完成目录 RPC", func(load *pageLoad) bool { return len(load.rpcBodies) == len(pageCatalogRPCs) })
 	client.mu.Lock()
-	requests := maps.Clone(client.loads[contextID].responses)
-	preloaded := maps.Clone(client.loads[contextID].rpcBodies)
-	bundle := client.loads[contextID].bundle
+	bodies, bundle := maps.Clone(client.loads[contextID].rpcBodies), client.loads[contextID].bundle
 	client.mu.Unlock()
-	bodies := make(map[string][]byte, len(requests))
-	for name, requestID := range requests {
-		if body, ok := preloaded[name]; ok {
-			bodies[name] = body
-			continue
-		}
-		data, err := client.command(ctx, "network.getData", map[string]any{"request": requestID, "dataType": "response", "collector": collector})
-		if err != nil {
-			return PageCatalog{}, fmt.Errorf("读取页面 %s 响应: %w", name, err)
-		}
-		bodies[name], err = remoteBytes(data["bytes"])
-		if err != nil {
-			return PageCatalog{}, fmt.Errorf("解码页面 %s 响应: %w", name, err)
-		}
+	if err != nil {
+		return PageCatalog{}, fmt.Errorf("%w，已完成 %v", err, slices.Sorted(maps.Keys(bodies)))
 	}
 	return PageCatalog{Logging: bodies["GetLoggingContext"], Tier: bodies["GetAiStudioBenefitTier"], Models: bodies["ListModels"], Bundle: bundle}, nil
 }
@@ -1082,300 +1002,30 @@ func parseAccessToken(body []byte) string {
 	return strings.TrimSpace(token)
 }
 
-// pageAccessToken 读取冷启动期间已完成的 GenerateAccessToken 响应，401 返回 denied=true，未完成或读取失败返回空值
-func (client *bidiClient) pageAccessToken(ctx context.Context, contextID, collector string) (string, time.Time, bool) {
+// pageAccessToken 返回冷启动期间已完成的 GenerateAccessToken 的令牌与完成时刻，401 返回 denied=true，未完成或无法解析时返回空值
+func (client *bidiClient) pageAccessToken(contextID string) (string, time.Time, bool) {
 	client.mu.Lock()
+	defer client.mu.Unlock()
 	load := client.loads[contextID]
-	var status int
-	var requestID string
-	var raw []byte
-	var at time.Time
-	if load != nil {
-		status, requestID, raw, at = load.accessTokenStatus, load.accessTokenRequest, load.accessTokenBody, load.accessTokenAt
-	}
-	client.mu.Unlock()
-	if status == http.StatusUnauthorized {
-		return "", at, true
-	}
-	if status != http.StatusOK {
+	switch {
+	case load == nil:
+		return "", time.Time{}, false
+	case load.accessTokenStatus == http.StatusUnauthorized:
+		return "", load.accessTokenAt, true
+	case load.accessTokenStatus != http.StatusOK:
 		return "", time.Time{}, false
 	}
-	if len(raw) == 0 {
-		if requestID == "" || collector == "" {
-			return "", time.Time{}, false
-		}
-		data, err := client.command(ctx, "network.getData", map[string]any{"request": requestID, "dataType": "response", "collector": collector})
-		if err != nil {
-			return "", time.Time{}, false
-		}
-		var errDecode error
-		raw, errDecode = remoteBytes(data["bytes"])
-		if errDecode != nil {
-			return "", time.Time{}, false
-		}
-	}
-	token := parseAccessToken(raw)
+	token := parseAccessToken(load.accessTokenBody)
 	if token == "" {
 		return "", time.Time{}, false
 	}
-	return token, at, false
-}
-
-// remoteBytes 按 Firefox network.getData 的编码还原响应正文
-// Firefox 先按 UTF-8 解码正文，base64 为其逐字符 Latin-1 编码；含 U+00FF 以上字符时直接返回原文本
-func remoteBytes(value any) ([]byte, error) {
-	item, _ := value.(map[string]any)
-	raw, _ := item["value"].(string)
-	if item["type"] != "base64" || strings.ContainsFunc(raw, func(code rune) bool { return code > 0xFF }) {
-		return []byte(raw), nil
-	}
-	latin1, err := base64.StdEncoding.DecodeString(raw)
-	if err != nil {
-		return nil, err
-	}
-	text := make([]rune, len(latin1))
-	for index, code := range latin1 {
-		text[index] = rune(code)
-	}
-	return []byte(string(text)), nil
+	return token, load.accessTokenAt, false
 }
 
 func remoteBytesValue(value any) string {
 	item, _ := value.(map[string]any)
 	raw, _ := item["value"].(string)
 	return raw
-}
-
-// interceptedRequest 是 BiDi network.beforeRequestSent 阶段拦下的请求
-type interceptedRequest struct {
-	RequestID string
-	ContextID string
-	URL       string
-	Method    string
-	Headers   [][2]string
-}
-
-// requestContinue 是放行或中止被拦截请求时的选项，零值字段保持原样
-type requestContinue struct {
-	URL     string
-	Method  string
-	Headers [][2]string
-	// Body 非 nil 时以 base64 替换请求正文，未显式传 Headers 时原地更新 Content-Length 以保持原头顺序
-	Body []byte
-	// Fail 为 true 时以 network.failRequest 取消该请求而不发往上游
-	Fail bool
-}
-
-// interceptPattern 是 network.addIntercept 的 urlPatterns 匹配项，空字段不限制
-type interceptPattern struct {
-	Protocol string
-	Hostname string
-	Port     string
-	Pathname string
-}
-
-// addRequestIntercept 拦截 contexts 上匹配 patterns 的 beforeRequestSent 请求并在独立协程调用 handle
-// 返回的清理函数幂等移除拦截器与对应的事件订阅
-func (client *bidiClient) addRequestIntercept(
-	ctx context.Context,
-	contexts []string,
-	patterns []interceptPattern,
-	handle func(context.Context, interceptedRequest) requestContinue,
-) (func(context.Context) error, error) {
-	subParams := map[string]any{"events": []string{"network.beforeRequestSent"}}
-	if len(contexts) > 0 {
-		subParams["contexts"] = contexts
-	}
-	subscription, err := client.command(ctx, "session.subscribe", subParams)
-	if err != nil {
-		return nil, fmt.Errorf("订阅网络拦截事件: %w", err)
-	}
-	subID, _ := subscription["subscription"].(string)
-	interceptParams := map[string]any{"phases": []string{"beforeRequestSent"}}
-	if len(contexts) > 0 {
-		interceptParams["contexts"] = contexts
-	}
-	if len(patterns) > 0 {
-		urlPatterns := make([]map[string]any, 0, len(patterns))
-		for _, item := range patterns {
-			pattern := map[string]any{"type": "pattern"}
-			if item.Protocol != "" {
-				pattern["protocol"] = item.Protocol
-			}
-			if item.Hostname != "" {
-				pattern["hostname"] = item.Hostname
-			}
-			if item.Port != "" {
-				pattern["port"] = item.Port
-			}
-			if item.Pathname != "" {
-				pattern["pathname"] = item.Pathname
-			}
-			urlPatterns = append(urlPatterns, pattern)
-		}
-		interceptParams["urlPatterns"] = urlPatterns
-	}
-	added, err := client.command(ctx, "network.addIntercept", interceptParams)
-	if err != nil {
-		if subID != "" {
-			_, _ = client.command(context.WithoutCancel(ctx), "session.unsubscribe", map[string]any{"subscriptions": []string{subID}})
-		}
-		return nil, fmt.Errorf("安装网络请求拦截: %w", err)
-	}
-	interceptID, _ := added["intercept"].(string)
-	if interceptID == "" {
-		if subID != "" {
-			_, _ = client.command(context.WithoutCancel(ctx), "session.unsubscribe", map[string]any{"subscriptions": []string{subID}})
-		}
-		return nil, errors.New("BiDi network.addIntercept 未返回拦截 ID")
-	}
-	client.mu.Lock()
-	if client.intercepts == nil {
-		client.intercepts = make(map[string]func(context.Context, interceptedRequest) requestContinue)
-	}
-	client.intercepts[interceptID] = handle
-	client.mu.Unlock()
-	var once sync.Once
-	remove := func(removeCtx context.Context) error {
-		var removeErr error
-		once.Do(func() {
-			client.mu.Lock()
-			delete(client.intercepts, interceptID)
-			if client.removingIntercepts == nil {
-				client.removingIntercepts = make(map[string]struct{})
-			}
-			client.removingIntercepts[interceptID] = struct{}{}
-			client.mu.Unlock()
-			defer func() {
-				client.mu.Lock()
-				delete(client.removingIntercepts, interceptID)
-				client.mu.Unlock()
-			}()
-			_, err1 := client.command(removeCtx, "network.removeIntercept", map[string]any{"intercept": interceptID})
-			var err2 error
-			if subID != "" {
-				_, err2 = client.command(removeCtx, "session.unsubscribe", map[string]any{"subscriptions": []string{subID}})
-			}
-			removeErr = errors.Join(err1, err2)
-		})
-		return removeErr
-	}
-	return remove, nil
-}
-
-// maybeDispatchIntercept 把命中本客户端拦截器的阻塞请求派发到独立协程处理，避免阻塞 BiDi 读取协程
-func (client *bidiClient) maybeDispatchIntercept(contextID string, params, request map[string]any, rawURL, requestMethod string) {
-	ids, _ := params["intercepts"].([]any)
-	if len(ids) == 0 {
-		return
-	}
-	var handle func(context.Context, interceptedRequest) requestContinue
-	matched := false
-	client.mu.Lock()
-	for _, raw := range ids {
-		id, _ := raw.(string)
-		if fn, ok := client.intercepts[id]; ok {
-			handle = fn
-			matched = true
-			break
-		}
-		if _, removing := client.removingIntercepts[id]; removing {
-			matched = true
-			break
-		}
-	}
-	client.mu.Unlock()
-	if !matched {
-		return
-	}
-	requestID, _ := request["request"].(string)
-	if requestID == "" {
-		return
-	}
-	items, _ := request["headers"].([]any)
-	headers := make([][2]string, 0, len(items))
-	for _, item := range items {
-		header, _ := item.(map[string]any)
-		name, _ := header["name"].(string)
-		if name != "" {
-			headers = append(headers, [2]string{name, remoteBytesValue(header["value"])})
-		}
-	}
-	req := interceptedRequest{
-		RequestID: requestID,
-		ContextID: contextID,
-		URL:       rawURL,
-		Method:    requestMethod,
-		Headers:   headers,
-	}
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-		var options requestContinue
-		if handle != nil {
-			options = handle(ctx, req)
-		}
-		if options.Fail {
-			_, _ = client.command(ctx, "network.failRequest", map[string]any{"request": req.RequestID})
-			return
-		}
-		_ = client.continueRequest(ctx, req.RequestID, req.Headers, options)
-	}()
-}
-
-func (client *bidiClient) continueRequest(ctx context.Context, requestID string, origHeaders [][2]string, options requestContinue) error {
-	params := map[string]any{"request": requestID}
-	if options.URL != "" {
-		params["url"] = options.URL
-	}
-	if options.Method != "" {
-		params["method"] = options.Method
-	}
-	if options.Body != nil {
-		params["body"] = map[string]any{
-			"type":  "base64",
-			"value": base64.StdEncoding.EncodeToString(options.Body),
-		}
-		if options.Headers == nil {
-			// 替换正文时原地更新 Content-Length 以保持原请求头顺序（删头重算会将其追加到 sec-fetch-site 之后）
-			params["headers"] = bidiRequestHeaders(origHeaders, len(options.Body))
-		}
-	}
-	if options.Headers != nil {
-		params["headers"] = bidiRequestHeaders(options.Headers, -1)
-	}
-	_, err := client.command(ctx, "network.continueRequest", params)
-	return err
-}
-
-func (client *bidiClient) requestData(ctx context.Context, requestID, collector string) ([]byte, error) {
-	data, err := client.command(ctx, "network.getData", map[string]any{
-		"request":   requestID,
-		"dataType":  "request",
-		"collector": collector,
-	})
-	if err != nil {
-		return nil, err
-	}
-	return remoteBytes(data["bytes"])
-}
-
-func bidiRequestHeaders(headers [][2]string, contentLength int) []map[string]any {
-	result := make([]map[string]any, 0, len(headers))
-	for _, pair := range headers {
-		if pair[0] == "" || strings.HasPrefix(pair[0], ":") {
-			continue
-		}
-		value := pair[1]
-		if contentLength >= 0 && strings.EqualFold(pair[0], "content-length") {
-			value = strconv.Itoa(contentLength)
-		}
-		result = append(result, map[string]any{
-			"name":  pair[0],
-			"value": map[string]any{"type": "string", "value": value},
-		})
-	}
-	return result
 }
 
 type pointerPoint struct {

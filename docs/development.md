@@ -9,7 +9,7 @@ AIStudio2API 使用 Go 直接调用 Google AI Studio 的 MakerSuite 私有协议
 | 场景 | 必需组件 | 说明 |
 | --- | --- | --- |
 | Release 运行 | `aistudio2api` | 需要时在后台自动下载 Camoufox，不需要 Python、Node.js 或 Playwright |
-| 源码运行 | Go 1.27.4+、Node.js 22.18+、24.11+ 或 26+、配套 npm | Node.js 只用于构建 Vue 管理端 |
+| 源码运行 | Go 1.27.5+、Node.js 22.18+、24.11+ 或 26+、配套 npm | Node.js 只用于构建 Vue 管理端 |
 | Windows Chrome 导入 | Windows amd64、稳定版 Chrome | Go 程序直接读取本机 Profile 的 OAuth/DBSC 材料 |
 
 Windows 用户解压发布包后双击 `aistudio2api.exe`。程序启动后自动打开管理页面，生成服务初始保持停止；账户登录、日志查看和生成服务启停均在该页面完成。
@@ -25,6 +25,28 @@ Windows 用户解压发布包后双击 `aistudio2api.exe`。程序启动后自�
 - 数据目录：Windows 为可执行文件所在目录，macOS 为 `~/Library/Application Support/AIStudio2API/`，Linux 为 `~/.config/AIStudio2API/`（设置 `XDG_CONFIG_HOME` 时为其中的 `AIStudio2API/`）；`.env`、`auth/` 与 `runtime/` 都在数据目录中
 - Windows 桌面版以 `cmd /c start /wait aistudio2api.exe setup` 的形式运行命令时在该控制台中输入输出，命令行等程序结束后返回
 - Windows 在替换运行中的输出文件时可能留下 `aistudio2api.exe~`，它是旧进程占用目标文件期间产生的构建副本
+
+安卓版从源码编译有两种方式，静态库都用 `android-arm64` 目标。
+
+第一种是在 Linux x86_64 电脑上用 NDK r30 交叉编译，编译器为 `aarch64-linux-android26-clang` 或更高的 API 级别。先按 README 的方式三克隆项目并在 `web` 中构建前端，再在项目目录执行，得到的 `aistudio2api` 复制到手机：
+
+```bash
+curl -LO https://dl.google.com/android/repository/android-ndk-r30-linux.zip
+unzip -q android-ndk-r30-linux.zip -d ~
+mkdir -p spidermonkey libwebp
+curl -L https://github.com/Mag1cFall/firefox/releases/download/v159.0-aistudio2api.7/spidermonkey-v159.0-aistudio2api.7-android-arm64.tar.gz | tar -xz -C spidermonkey
+curl -L https://github.com/Mag1cFall/libwebp/releases/download/v1.6.0-aistudio2api.1/libwebp-v1.6.0-aistudio2api.1-android-arm64.tar.gz | tar -xz -C libwebp
+export CGO_CPPFLAGS="-I$PWD/spidermonkey/include -I$PWD/libwebp/include" CGO_LDFLAGS="-L$PWD/spidermonkey/lib -L$PWD/libwebp/lib"
+export CC=~/android-ndk-r30/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang
+CXX=$CC++ CGO_ENABLED=1 GOOS=android GOARCH=arm64 go build -o aistudio2api ./cmd/aistudio2api
+```
+
+第二种是在手机的 Termux 中直接编译：
+
+1. 执行 `pkg upgrade` 与 `pkg install clang golang git`
+2. 克隆项目，把电脑上构建好的前端 `internal/webui/dist/` 复制到同一位置
+3. 解压两个静态库并设置 `CGO_CPPFLAGS`、`CGO_LDFLAGS`
+4. 执行 `CC=clang CXX=clang++ go build -o aistudio2api ./cmd/aistudio2api`
 
 源码首次启动：
 
@@ -79,7 +101,7 @@ Google 要求验证账户时，登录窗口与验证账户的窗口停在验证�
 | `--proxy <URL>` | 固定到账户初始化、WAA 与业务请求 |
 | `--locale <LOCALE>` | 设置账户语言，省略时按出口位置 |
 | `--timezone <IANA_ZONE>` | 设置账户时区，省略时按出口位置 |
-| `--remote <origin>` | 账户上传到该远程实例，非本机地址必须使用 HTTPS |
+| `--remote <origin>` | 账户上传到该远程实例，放在子目录下时带上子目录，非本机地址必须使用 HTTPS |
 | `--token <TOKEN>` | 远程实例的配对令牌，省略时从标准输入读取 |
 | `--renew` | 在前台为本机上传到 `--remote` 实例的 Chrome 导入账户按时续签，用于重启电脑后恢复续签；不带 `--token` 与导入参数 |
 
@@ -120,7 +142,11 @@ Google 要求验证账户时，登录窗口与验证账户的窗口停在验证�
 
 Camoufox 按以下顺序定位：
 
-1. `CAMOUFOX_PATH`（`.env` 或进程环境变量），可填可执行文件本体或安装目录（macOS 支持 `.app` 目录）；同时填了 `CAMOUFOX_VERSION` 时以路径为准；路径不存在或读不出 `application.ini` 版本时报错，版本与内置版本不同时照常使用并在服务日志与管理端提示不一致及缺失的自建改动
+1. `CAMOUFOX_PATH`（`.env` 或进程环境变量），可填可执行文件本体或安装目录（macOS 支持 `.app` 目录）
+   - 以 `camoufox` 或 `camoucat` 命名的发行包都能识别
+   - 同时填了 `CAMOUFOX_VERSION` 时以路径为准
+   - 路径不存在或读不出 `application.ini` 版本时报错
+   - 版本与内置版本不同时照常使用，服务日志与管理端提示版本不一致与缺失的自建改动
 2. `CAMOUFOX_VERSION`（`.env` 或进程环境变量），定位 `runtime/camoufox-versions/<版本>/`（及可执行文件旁的同名目录）中同版本构建，缺失时经服务代理从 `Mag1cFall/camoufox` Releases 下载；内置版本用代码内置校验值，其他版本用 Release 自带的校验文件，没有校验文件时记录提示并照常使用；标签不存在或该平台没有安装包时报错并列出可用标签
 3. 未指定上述两项时，定位 `runtime/camoufox/` 及可执行文件旁的同名目录，只使用 `application.ini` 中 `Version` 与程序内置版本相同的构建，版本不符的候选被跳过
 
@@ -170,6 +196,7 @@ go run ./cmd/aistudio2api --listen 127.0.0.1:2048 --open-ui
 ```text
 cmd/aistudio2api/        薄入口，只调用 internal/app 的 app.Run
 internal/app/            配置、账户装配、认证续签、信号、生成服务实例、调度和服务生命周期
+internal/bindelta/       在线更新差分补丁的还原，更新程序与 build/delta 共用
 internal/setup/          Chrome 导入、storage-state 导入、Cookie 导入与隔离登录命令
 internal/aistudio/       账户、MakerSuite、WAA、模型、工具、上传、媒体和规范事件
 internal/api/            OpenAI、Responses、Anthropic、Gemini 与管理端 HTTP 路由
@@ -294,9 +321,13 @@ profile、缓存与进程：
 
 - 每个 runtime 使用关闭时删除的临时 profile；创建临时 profile 的进程在 profile 内持有锁文件，运行时装配时删除锁已释放的遗留 profile
 - HTTP 磁盘缓存写入账户目录的 `camoufox-cache/`，同一账户重启时复用官网静态资源；同一账户同时存在的第二个 runtime 使用临时 profile 内的缓存；账户缓存由后台关闭中的旧 Worker 占用时，新 runtime 在载入页面前等它释放
-- Firefox 启动缓存（`startupCache` 与 `compatibility.ini`）按 Camoufox 的版本、BuildID 与界面语言保存在 `auth/.camoufox-startup-cache/<版本>-<BuildID>-<语言>/`，新 profile 从中硬链接（跨卷时复制），浏览器干净退出后写回，Camoufox 升级后删除旧版本的目录
+- Firefox 启动缓存（`startupCache` 与 `compatibility.ini`）按 Camoufox 的版本、BuildID 与界面语言保存在 `auth/.camoufox-startup-cache/<版本>-<BuildID>-<语言>/`：
+  - 新 profile 从中硬链接（跨卷时复制），浏览器干净退出后写回
+  - Camoufox 换了安装目录时，由下一次干净退出的浏览器重新写入；Camoufox 升级后删除旧版本的目录
+  - 缺少 `startupCache.8.little` 时启动前放入占位文件，Firefox 改在退出时写缓存，磁盘忙时启动不等待写盘
 - Windows 上服务启动时在后台删除精确指向本产品 Camoufox（通过版本校验的 `CAMOUFOX_PATH` 与 `runtime/camoufox/` 中已安装的各版本）的跳转列表与通知中心注册项以及目标为其中 `private_browsing.exe` 的开始菜单快捷方式；解析不到本产品的 Camoufox 时不清理
 - Windows 上每个 Camoufox 进程树加入服务进程持有的 Job，服务进程退出时由系统一并结束
+- Camoufox 启动后 30 秒没有回应 WebDriver BiDi 连接或 `session.new` 时，服务结束该进程并重新启动，直到本次 Worker 启动超时
 
 每个 runtime 以临时对话打开官网新对话页 `/prompts/new_chat?model=<模型>&temporary=true`：
 
@@ -316,7 +347,9 @@ profile、缓存与进程：
 
 一轮结束后标签页上的对话：
 
-- 一轮返回 200、响应正文读完且回答不是函数调用时，服务在后台点击 New chat 并丢弃该对话（临时对话中新开的对话仍是临时对话），下一轮在空白对话中直接输入，期间到达的请求等待该标签页
+- 一轮返回 200、响应正文读完且回答不是函数调用时，服务在后台点击 New chat 并丢弃该对话（临时对话中新开的对话仍是临时对话），下一轮在空白对话中直接输入
+  - 新开对话期间到达的请求等待该标签页
+  - 同一账户另有空白标签页或有请求正在操作界面时，先让请求操作界面，新开对话最多推迟 3 秒
 - 回答是函数调用时，标签页留在当前对话等待函数结果
 - 上游返回 200 以外的状态时，下一轮在当前对话中直接输入
 - 其余情况下标签页保留该对话：下一轮与上一轮的对话相同时点击该轮的 Rerun，在其后追加 model 与 user 两轮时在当前对话中继续，其余对话先点击 New chat 并丢弃当前对话
@@ -353,7 +386,10 @@ Camoufox 运行中与服务的 WebDriver BiDi 连接断开时，服务最多等 
 | 续写轮 | 原生与自动续写无界面变化；改写续写显示续写片段 | 原生与自动续写走页面后台请求；改写续写经 Run 发送 |
 | 截断与网址 | 达到输出上限时正常结束；新开对话后网址去掉 `temporary=true` | 浏览器桥按真实结束块收尾页面续写，对话保持临时状态 |
 | 页面已吐字但客户端未收到 | 页面先出现思考或正文 | 服务实时转发，差异来自思考配置或非流式 |
+| 窗口标题 | 账户与当前状态，标签栏右侧同步显示 | 不进入页面与请求 |
 | 换号、并发与窗口尺寸 | 按账户分窗铺满显示；同账户多路开多标签页 | 每账户独立容器、Cookie、存储、指纹与代理 |
+| 最小化或关闭窗口 | 最小化后页面照常运行；关闭后窗口消失 | 最小化不影响请求；关闭后该账户的下一次请求重新打开窗口，浏览器 3 秒内没有退完时由服务结束它；共用浏览器时其他账户的窗口与请求照常 |
+| 窗口没有回应 | 画面停住 | 每账户一个浏览器时，新请求等 10 秒仍没有回应就结束这个浏览器并重建；共用浏览器时继续等待 |
 | 非界面请求 | 聊天区无变化 | 后台 `XMLHttpRequest` 或 Go HTTP 发出 |
 | 两个 WAA 后端 | SpiderMonkey 无窗口；Camoufox 无界面时回退无头 | 仅 Camoufox 启动浏览器进程 |
 
@@ -363,6 +399,7 @@ Camoufox 运行中与服务的 WebDriver BiDi 连接断开时，服务最多等 
 - **历史、提示词与附件**：输入框仅粘贴最后一轮用户文本开头（上限 25000 个 UTF-16 码元，含 Google 文档、云端硬盘、YouTube 或 Figma 链接时按 Ctrl+Shift+V 保留纯文本），纯附件轮次写入 `.` 以启用 Run 按钮；返回 200 且非函数调用结束后，后台点击 New chat 回到空白临时对话供下一轮复用。
 - **续写轮、截断与网址**：支持原生续写的模型收到以 assistant 轮结尾的请求，以及长输出触发的多轮自动续写，均经页面后台 `XMLHttpRequest` 直接发出；改写续写（`CONTINUATION_REWRITE`）按文本轮次粘贴续写提示词片段触发 Run。上游达到输出上限返回 `MAX_TOKENS` 与续写游标时，页面自行发出的续写请求由浏览器网络桥按上一轮真实结束块结构返回正常结束响应（HTTP 200），页面保持正常完成状态。后台点击 New chat 后网址由 `new_chat?temporary=true` 变为 `new_chat`，页面保持临时对话状态（可见临时对话标识）。
 - **页面已吐字但客户端尚未收到**：服务收到上游流式分块后立即转发；当客户端关闭思考输出（`includeThoughts: false`）、忽略 `reasoning_content` 或发起非流式请求时，页面会先渲染思考摘要或流式正文，客户端则等到正式正文首块或整轮结束后才显示。
+- **窗口标题**：显示账户邮箱与状态：载入 AI Studio、空闲、正在生成的模型、同时处理的请求数，或上一次请求失败的 HTTP 状态；`shared` 下地址栏右侧的容器名也是账户邮箱。登录与验证窗口显示 Google 页面自己的标题。
 - **换号、多路并发与窗口尺寸**：`isolated` 下每账户独立进程与窗口，`shared` 下共用单浏览器进程、每账户独立顶层窗口；窗口按账户指纹的外框尺寸打开，页面铺满窗口内容区；同一账户并发多个界面请求时在同一窗口内增开标签页，空闲后回收多余标签页。
 - **非界面请求与后端差异**：`CountTokens` 与无界面文本轮次的受保护生成由页面在后台借可信 Pause 键触发 `XMLHttpRequest` 发出，模型目录、文件上传等控制面请求经 Go HTTP 发出。`WAA_BACKEND=spidermonkey` 在服务进程内执行 WAA 与 Go HTTP 请求，只有 `WAA_BACKEND=camoufox` 启动浏览器窗口。
 
@@ -379,7 +416,8 @@ Camoufox 运行中与服务的 WebDriver BiDi 连接断开时，服务最多等 
 
 - 页面子资源与解释器按 Firefox HTTP 缓存的新鲜度与条件请求规则发送，缓存元数据写入账户目录的 `spidermonkey-cache.json`
 - 带页面提示词的 GenerateContent 先在宿主页面的输入框填入提示词并点击 Run，再生成 proof
-- 受保护请求携带 Firefox 请求头与账户 Cookie，由账户固定出口的 Go HTTP transport 发送，响应 Cookie 写回账户状态
+- 受保护请求携带 Firefox 请求头与账户 Cookie，由账户固定出口的 Go HTTP transport 发送
+- 收到响应头后，在后台把页面当前的 Cookie 写回账户；回答的结束不等写回，关闭 Worker 前等写回完成，最多 3 秒
 
 ### 数据目录以外的落盘
 
@@ -435,6 +473,8 @@ Camoufox 运行中与服务的 WebDriver BiDi 连接断开时，服务最多等 
 | `ROUTING_STRATEGY` | 账户选择策略 | `round-robin` |
 | `ACCOUNT_ORDER` | `fill-first` 的账户顺序 | 空 |
 | `MAX_ACCOUNT_SWITCHES` | 非额度失败的换号次数上限 | `3` |
+| `ACCOUNT_SWITCH_INTERVAL` | 换号前从上次失败起等待的最短秒数 | `off` |
+| `MAX_QUOTA_SWITCHES` | 额度用尽（429）后的换号次数上限 | `off` |
 | `MAX_HIGH_DEMAND_SWITCHES` | 上游 503 后的换号次数上限，`shared` 为与 `MAX_ACCOUNT_SWITCHES` 共用 | `shared` |
 | `UPSTREAM_CHANNELS` | 生成请求的上游通道 | `playground` |
 | `MODEL_MAPPING` | 模型别名映射 | 空 |
@@ -460,6 +500,10 @@ Camoufox 运行中与服务的 WebDriver BiDi 连接断开时，服务最多等 
 | `GOOGLE_SEARCH` | 全模型启用 Google 搜索 | `false` |
 | `CONTINUATION_REWRITE` | 末尾 assistant 轮改写为续写 | `true` |
 | `CONTINUATION_PROMPT` | 续写提示词 | 内置英文续写句 |
+| `REPLY_TOOL` | 角色扮演场景以内部工具一次交付完整正文 | `false` |
+| `THINKING_GUARD` | 角色扮演场景降低思考被上游截断的概率 | `false` |
+| `SILLYTAVERN_API_KEYS` | 上两项与 `USER_MESSAGE_REWRITE` 生效的本地 API key | 空 |
+| `USER_MESSAGE_REWRITE` | 用户消息中的中文改写为繁体或火星文 | `off` |
 | `FIRST_EVENT_HEDGE` | 首字超时备用请求阈值 | `off` |
 | `FIRST_EVENT_HEDGE_MODELS` | 发起备用请求的模型 | 空（目录能力含 `output_continuation` 的模型） |
 | `FIRST_EVENT_TIMEOUT` | 单次尝试首字超时换号阈值 | `off` |
@@ -505,19 +549,28 @@ Camoufox 运行中与服务的 WebDriver BiDi 连接断开时，服务最多等 
 - `FAKE_STREAM`：流式请求按非流式取得完整结果后再以流式输出
 - `OUTPUT_CONTINUATION_STEP`：每轮最多输出的 token 数，1 到 1048576，默认 32768 与官网相同，规则见 [协议规范](protocol.md)「自动续写」；保存后下一次请求生效
 - `YOUTUBE_LINKS`：用户消息文本中的 YouTube 链接作为视频外部媒体发送
-- `STRIP_THOUGHT_SIGNATURES`：发往上游前去掉对话历史中的思考签名，函数调用带 `skip_thought_signature_validator`；保存后停止再启动生成服务生效
+- `STRIP_THOUGHT_SIGNATURES`：发往上游前去掉对话历史中的思考签名，函数调用带 `skip_thought_signature_validator`；保存后立即生效
 - `SEARCH_MODEL_ALIASES`：为支持搜索的模型提供 `-search` 型号，使用该型号时启用 Google 搜索；保存后立即作用于新请求
-- `DISCOVER_HIDDEN_MODELS`：同步账户模型目录时读取账户页面载入的官网前端主程序，找出推荐模型页指向、`ListModels` 没有列出的模型，经上游 `CountTokens` 确认可用后加入该账户目录；条目复制自同类已列出的推荐模型，ID 与名称为模型 ID 并带 `hidden: true`；被 `ListModels` 列出后使用官方条目；保存后停止再启动生成服务生效
+- `DISCOVER_HIDDEN_MODELS`：把官网推荐模型页指向而 `ListModels` 没有列出的模型加入账户目录；保存后立即生效
+  - 同步账户模型目录时，从账户页面载入的官网前端主程序中找出这些模型，经上游 `CountTokens` 确认可用后加入
+  - 条目复制自同类已列出的推荐模型，ID 与名称为模型 ID，并带 `hidden: true`
+  - 模型被 `ListModels` 列出后使用官方条目
 - `GOOGLE_SEARCH`：为 OpenAI、Anthropic、Gemini 与 Interactions 的生成请求启用 Google 搜索，包含普通型号与携带函数工具的请求；保存后立即作用于新请求
-- `CONTINUATION_REWRITE`：以 assistant 轮结尾的请求在不支持原生续写的模型上改写为续写请求，规则见 [协议规范](protocol.md)；保存后停止再启动生成服务生效
-- `CONTINUATION_PROMPT`：改写时与末尾 assistant 正文一起写入系统指令；键存在且为空时，末尾 assistant 正文作为最后一轮 user；保存后停止再启动生成服务生效
+  - Google 按账户限制每天声明 Google 搜索的请求次数（常见为 100 次），各模型合计，模型没有实际搜索也算一次；管理页面“号池额度”按账户展开后，列出当日已用的次数，用完时写明恢复时间
+  - 用完的账户当天只跳过带搜索的请求，不带搜索的请求照常使用该账户
+  - 带搜索的请求换到其他账户，不会去掉搜索再发；模型组中带搜索的模型在用完的账户上都跳过
+  - 所有账户都用完时返回 429，并写明是搜索额度
+- `CONTINUATION_REWRITE`：以 assistant 轮结尾的请求在不支持原生续写的模型上改写为续写请求，规则见 [协议规范](protocol.md)；保存后立即生效
+- `CONTINUATION_PROMPT`：改写时与末尾 assistant 正文一起写入系统指令；键存在且为空时，末尾 assistant 正文作为最后一轮 user；保存后立即生效
 - `FIRST_EVENT_HEDGE`：`off`、`auto`（各模型与通道近 24 小时原请求首字等待的 p95）或正整数秒
 - `FIRST_EVENT_HEDGE_MODELS`：模型 ID，逗号分隔；留空时为目录能力含 `output_continuation` 的模型
-- `FIRST_EVENT_TIMEOUT`：`off` 或正整数秒，每次尝试从取得账户起到首个语义事件的上限；保存后停止再启动生成服务生效
+- `FIRST_EVENT_TIMEOUT`：`off` 或正整数秒，每次尝试从取得账户起到首个语义事件的上限；保存后立即生效
 - `WAA_BACKEND`：`spidermonkey` 或 `camoufox`
 - `CAMOUFOX_HEADED`：`true` 或 `false`（默认 `false`），仅 `WAA_BACKEND=camoufox` 时生效；开启后以可见窗口启动 Worker，可与 `isolated` 或 `shared` 自由组合，无图形界面（无 `DISPLAY`/`WAYLAND_DISPLAY` 或容器环境）时记录日志并按无头运行；保存后下一次请求生效，账户有在途请求时待在途请求结束后切换
 - `CAMOUFOX_BROWSER_MODE`：`isolated`（默认，每个账户独立浏览器）或 `shared`（多个账户共用一个浏览器进程，每个账户独立容器、独立指纹、独立代理与独立窗口），仅 `WAA_BACKEND=camoufox` 时生效；保存后下一次请求生效，账户有在途请求时待在途请求结束后切换
-- `CAMOUFOX_PATH`：可执行文件本体或安装目录（留空使用托管目录），与 `CAMOUFOX_VERSION` 同时填写时以路径为准；管理端可经 `GET /api/camoufox/local` 自动识别本机安装（托管目录、`CAMOUFOX_INSTALL_DIR`、Python `camoufox` 与 Playwright 常见缓存目录及 `PATH`），也可复用 `POST /api/paths/pick`（桌面版）或 `GET /api/paths?kind=camoufox`（浏览器端）浏览选择；保存后停止再启动生成服务生效
+- `CAMOUFOX_PATH`：可执行文件本体或安装目录，留空使用托管目录，规则见 [Camoufox 的定位顺序](#1-环境首次配置与启动)；保存后停止再启动生成服务生效
+  - 管理端经 `GET /api/camoufox/local` 自动识别本机安装：托管目录、`CAMOUFOX_INSTALL_DIR`、Python 与 npm 包 `camoufox`、`camoucat` 的下载目录、Playwright 缓存目录及 `PATH`
+  - 也可以浏览选择：桌面版用 `POST /api/paths/pick`，浏览器端用 `GET /api/paths?kind=camoufox`
 - `CAMOUFOX_VERSION`：`Mag1cFall/camoufox` 的浏览器 Release 标签（可带或不带前导 `v`，留空使用内置版本），下载到 `runtime/camoufox-versions/<版本>/`；管理端经 `GET /api/camoufox/versions` 获取全部浏览器 Release 标签并标记是否与内置主版本一致；保存后停止再启动生成服务生效
 - `MEDIA_OUTPUT`：Chat Completions 与 Messages 正文中生成媒体的引用方式，`inline` 或 `url`
 - `MEDIA_BASE_URL`：`http` 或 `https`；留空时取请求的协议与 Host
@@ -578,6 +631,14 @@ Camoufox 运行中与服务的 WebDriver BiDi 连接断开时，服务最多等 
 
 `PROXY` 含多个代理时组成代理池。账户出口的优先级为账户代理、代理池绑定、系统代理、直连。
 
+`PROXY` 留空时跟随系统代理的变化：
+
+- 启动预热到首个 Worker 就绪前，每秒读取一次系统代理；之后在请求遇到网络错误时重新读取
+- 读到的代理与正在使用的不同时换用，并重建受影响账户的 Worker；正在预热的 Worker 立即以新出口重新启动
+- 系统代理被清空时，直连能连上 AI Studio 才换成直连，否则留在原代理上
+
+启动时网络不通使整轮预热失败后，服务每 5 秒检查一次出口，连通后继续预热。
+
 分配：
 
 - 启动生成服务时，在载入页面与预热 Worker 之前，先经每个代理建立到 `aistudio.google.com:443` 的隧道检测（15 秒超时），检测失败的代理不参与分配
@@ -604,6 +665,13 @@ Camoufox 运行中与服务的 WebDriver BiDi 连接断开时，服务最多等 
 - 退出登录撤销会话并结束它的管理 SSE 订阅
 
 登录关闭时，管理 API 使用回环来源与回环 Host 校验，带 `Forwarded`、`X-Forwarded-For` 或 `X-Real-IP` 头的请求按远程访问拒绝。不加转发头并把 `Host` 改写为回环地址的反向代理（nginx `proxy_pass http://127.0.0.1:2048;` 的默认配置）与本机访问无法区分，这样部署时开启管理登录。远程管理通过 HTTPS 反向代理，代理保留 `Host` 并设置 `X-Forwarded-Proto: https`。生成 API 的访问密钥独立配置。
+
+反向代理去掉子目录后转发时，服务可以放在任意子目录下（nginx 示例见 README）：
+
+- 入口页的 `<base>` 由服务按请求路径写成回到根目录的相对地址，资源以相对地址构建
+- `web/src/base.ts` 从 `document.baseURI` 取得子目录，接口、WebSocket、路由与“接入”页的地址都经它拼接；`localStorage` 的键名带上子目录，根路径的键名不带前缀
+- 返回给客户端的绝对地址（`X-Goog-Upload-URL`、视频下载地址、`MEDIA_BASE_URL` 为空时的媒体地址）与登录 Cookie 的 Path 带上 `X-Forwarded-Prefix` 的值
+- 子目录下的管理页面自己带这个头，代理没有设置时登录与页面内的媒体照常可用；外部客户端的上传与下载地址需要代理设置它
 
 生成服务启动顺序如下。源码中的 `generation` 表示一次 Stop/Start 创建的生成服务实例：
 
@@ -644,7 +712,7 @@ POST /api/control/start
 | 文件 | 内容 | 生命周期 |
 | --- | --- | --- |
 | `account.json` | label、enabled、proxy、locale、timezone、auth_user | 创建或编辑账户时写入 |
-| `storage-state.json` | Cookie、localStorage 与可选 Chrome OAuth/DBSC 续签材料 | 合并 `Set-Cookie`、DBSC 刷新或认证续签后原子写回 |
+| `storage-state.json` | Cookie、localStorage 与可选 Chrome OAuth/DBSC 续签材料 | 合并 `Set-Cookie`、Camoufox 中登录 Cookie 变化、DBSC 刷新或认证续签后原子写回 |
 | `camoufox-fingerprint.json` | 账户固定的浏览器指纹、语言、时区与点击和粘贴的事件节奏 | 首次运行生成，空值、窗口几何与字体按 Camoufox 官方启动器规则规范化，语音、WebGL 与媒体设备按真实 Windows 用户的分布生成，事件节奏按官网页面上可信点击与粘贴的事件间隔分布生成；重新登录和 WAA runtime 继续复用 |
 | `runtime-state.json` | 权益等级、模型资格、冷却与资源账户绑定 | 权益同步、首次模型结果或资源变化后原子写回 |
 | `catalog.json` | 最近一次同步的 ListModels 响应、Build 模型目录、官网隐藏模型与同步时刻 | 每次目录刷新成功后原子写回 |
@@ -678,9 +746,12 @@ POST /api/control/start
 
 - `ROUTING_STRATEGY=round-robin` 按最久未用在可用账户之间轮转，只有请求指定账户、Drive 文件绑定（`ResourceID`）与 `-build` 对话续接固定账户；策略为轮询且启用账户多于常驻数时，没载入的账户会在后台启动并加入轮转，同时载入的数量以峰值上限为限（峰值已满且存在空闲长冷却 Worker 时替换冷却 Worker）
 - `fill-first` 持续使用 `ACCOUNT_ORDER` 顺序（未列出的账户在后并按 ID 排序）中的首个可用账户，在该账户并发槽位用满、冷却或不可用时切换到下一个；需同步上传到 Drive 的大附件（单图超过 6 MiB、非图片超过 4 MiB、整批超过 6 MiB，或 Interactions 模型的非图片附件）优先选择已持有对应 Drive 缓存的账户，该账户并发槽位用满、冷却或不可用时再按策略选择
+- 会话粘性没有指定账户时，先在有空闲页面的账户中选择，都没有空闲页面时在全部有空槽位的账户中选择；`fill-first` 只在首选账户正在后台新开页面的几秒内先用下一个账户，其余时候留在首选账户
 - 已有生成请求在等待或生成 WAA proof（Camoufox 后端界面运行时到页面发出请求为止）的账户排在其余已就绪账户之后：会话粘性没有指定账户时，请求按策略先在没有 proof 排队的账户中选择，都在排队时再在全部有空槽位的账户中选择
 - 附件总量超过 8 MiB 时，同组账户依次先选已授权 Drive、状态未知、没有 Drive 的账户
-- 只能经 Drive 发送的附件（总量超过 200 MiB，或在该账户上经 Interactions 发送的模型的非图片附件，`GENERATE_CONTENT_ACCOUNTS` 中改走 GenerateContent 的账户不在此列）只选 Drive 可用的账户，引用文件所属账户 Drive 不可用时同样换到 Drive 可用的账户，全都不可用时直接返回需要 Drive 的错误
+- 只能经 Drive 发送的附件只选 Drive 可用的账户，引用文件所属账户 Drive 不可用时同样换到 Drive 可用的账户，全都不可用时直接返回需要 Drive 的错误。这类附件为：
+  - 总量超过 200 MiB 的附件
+  - 在该账户上经 Interaction 接口发送而上游不接受内联的类型，如压缩包；`GENERATE_CONTENT_ACCOUNTS` 中改走 GenerateContent 的账户不在此列
 - 账户的 Drive 授权状态写在账户目录的 `runtime-state.json`（`drive` 为 `granted` 或 `denied`），每次页面载入按 `GenerateAccessToken` 的结果更新（取得令牌为已授权，401 为未授权），附件上传成功或因缺少授权被拒时同样更新
 - Drive 空间已满在 15 分钟内视为不可用，其间该账户上传成功时恢复
 - 后台启动失败的账户 1 分钟内不再后台启动
@@ -697,6 +768,10 @@ POST /api/control/start
 
 - 并发槽位、Worker 与 WAA 按账户共享
 - 每个账号最多同时租用 `PER_ACCOUNT_CONCURRENCY` 个请求槽位；首个请求获取跨进程文件锁，最后一个请求释放
+- 同一账户同时进行的请求各用一个页面
+- 请求发完后，轮询的可用账户（`fill-first` 为该请求的账户）都没有空闲页面时，后台为该账户再开一页留给下一个请求
+- SpiderMonkey 每账户至多 `PER_ACCOUNT_CONCURRENCY` 加 1 页，Camoufox 至多 `PER_ACCOUNT_CONCURRENCY` 个标签页且不少于 2 个
+- 多开的页面空闲 30 分钟后关闭，Camoufox 为 5 分钟；只有一个启用账户时，SpiderMonkey 就绪后即开好第二页并一直保留
 - WAA proof 由账号 worker 串行生成，`GenerateContent` 由同一 Camoufox Worker 的页面并发发送并流式读取（`WAA_BACKEND=spidermonkey` 时由账户 runtime 的 Go HTTP 发送）
 - 请求前使用 Worker 当前 Cookie 生成 Authorization，响应头到达后把 Worker Cookie 原子同步到账户持久状态；其他 MakerSuite HTTP 响应的 Cookie 在响应头到达时与最新账户状态合并
 
@@ -705,6 +780,10 @@ POST /api/control/start
 - 未固定账户的请求遇到可重试的 401、403、404、429、5xx、收到响应前的连接断开或单账户初始化超时时，可以在首个上游语义事件前继续切换尚未尝试的同能力账户；额度以外的失败最多换 `MAX_ACCOUNT_SWITCHES` 次，额度失败不计入
 - 上游对生成请求返回 404、协议错误码 5（WAA 运行态与续接上游 interaction 的 404 除外）时，同时重新载入该账户与其余启用、空闲、仍列出该模型且本次请求还没试过的账户的页面刷新目录，正忙与已试过的账户在后台刷新，停用与需要重新登录的账户不刷新；同一账户已有重新载入在进行时等它完成。任一账户刷新后仍列出该模型、或有正忙的可用账户仍列出它时照常换号，空闲账户刷新后都不再列出时以模型不存在结束
 - 上游以 403、协议错误码 7 拒绝账户（官网不跳转拒绝页的情形）时，自上次成功后第一次被拒只换号；没有其他账户可换时在该账户上重试一次；连续第二次被拒起，该账户在该模型上冷却 1、5、15、30、60 分钟，成功一次后重新计数
+- `WAA_BACKEND=spidermonkey` 时，生成请求在收到响应头前连接断开的处理：
+  - 等待响应头不到 5 秒时在原账户重放一次，不计入 `MAX_ACCOUNT_SWITCHES`
+  - 等满 5 秒后断开的换号并计入，没有其他账户可换时在原账户上重试一次
+- `WAA_BACKEND=spidermonkey` 时，本机网络变化或电脑睡眠醒来后，之后的请求新建上游连接；此时正在等响应头的请求若所用连接已断开，约 10 秒内按上一条重放
 - Drive 引用随需要临时复制到生成账户，显式账户和视频任务保持账户绑定
 - Chrome 导入状态保留续签材料，HTTP `401` 时在同一固定出口续签一次、重建该账户 WAA runtime 并重放请求
 
@@ -722,8 +801,14 @@ Worker 容量由热池目标、活动上限和单账户并发共同约束。
 排队：
 
 - 请求只在取得容量槽位时占用冷账户；没有可立即使用的槽位时释放该账户并重新分类，由任一空闲的热 Worker 或新释放的槽位接收
-- 存在可调度账户但暂时没有空闲槽位的请求按相同选择条件排队，可用账户先按 API key 绑定、指定账户与模型绑定收窄：与前面等待中的请求共用的账户先到先服务，前面的请求用不到的账户直接使用；在租约释放或 Worker 状态变化时唤醒，直到请求超时
+- 存在可调度账户但暂时没有空闲槽位的请求按相同选择条件排队，在租约释放或 Worker 状态变化时唤醒，直到请求超时：
+  - 可用账户先按 API key 绑定、指定账户与模型绑定收窄
+  - 与前面等待中的请求共用的账户先到先服务，前面的请求用不到的账户直接使用
+  - 前面的请求只占着它此刻能用的账户，即空闲、被占用、正在启动，或它在等冷却恢复的账户；因限额、账户状态、权益、搜索额度或 Drive 等原因接不了它的不算
 - 候选账户全部处于冷却时，最早恢复时间在 1 分钟内且不晚于请求期限的请求排队等待恢复，更晚的请求直接返回 429，错误信息给出最早恢复时间
+- 本次请求自己撞限的账户等同于已经试过，不排队等它恢复；没有其他账户可用时立即返回 429 与其中最早恢复的时间
+  - 同时生成多个回答时各路共用这份记录（`GenerateRequest.QuotaHits`），一路撞限的账户其余各路也不等
+  - 已经输出正文的回答在续写轮换账户时仍排队等待
 - 有 Worker 的账户在某模型上进入超过 1 分钟的冷却时，若活动与启动中的 Worker 少于 `MAX_ACTIVE_WORKERS`，后台为一个对该模型未冷却、还没有 Worker 的候选账户启动 Worker，冷却账户的 Worker 保留
 
 回收与容量设置：
@@ -748,12 +833,14 @@ Worker 容量由热池目标、活动上限和单账户并发共同约束。
 
 - 先用 Worker 已就绪且没有活动请求的其他账户，没有时用原账户的其余并发槽位
 - 引用已上传文件或指定账户的请求只用原账户的其余并发槽位
+- 用原账户时，原请求在等响应头的内联附件重新上传，不引用同一个文件
 - 都没有时每秒复查；同时进行的备用请求最多 4 个
 - 后台 Responses 与 Interaction、Deep Research 与 Antigravity 等 agent（`interaction_agent`）与 `-build` 写代码助手请求不发起备用请求
 
 结果：
 
 - 先出首事件的一方继续，另一方取消上游请求、清理临时文件并释放租约
+- 备用请求失败时原请求继续等待；原请求先以可重试的错误失败时，备用请求随后被上游拒绝不结束整个请求，照常换号重试；两者的失败都计入换号次数，用完时结束
 - 被取消的请求同样计入上游的每日与每分钟请求额度
 - 账本的 `attempts` 以 `hedge` 标记备用请求，以 `superseded` 标记被取代的一方
 
@@ -776,6 +863,7 @@ Worker 容量由热池目标、活动上限和单账户并发共同约束。
 | 没有重试时间的套餐限额 | 按连续次数 1、5、15、30、60 分钟 |
 | 通用 429 | 按连续次数 1、5、15、30、60 分钟 |
 
+- 分钟窗口已结束而上游仍按它拒绝时冷却 10 秒
 - 写明恢复时间的套餐限额形如 `You've reached your usage limit for this model (resets in 10 hours, 2 minutes)`；没有重试时间的套餐限额为 `You've reached your usage limit`，或 Build 写代码助手步骤带每用户额度标记
 - 按连续次数冷却的错误按同一账户同一 scope 计数，该 scope 成功一次后从 1 分钟重新开始；没有重试时间的套餐限额在冷却未结束时的并发失败沿用当前期限
 - `RetryInfo` 与 `Retry-After` 提供的重试时间优先；同范围已有更晚恢复的冷却时保留它
@@ -786,10 +874,16 @@ Worker 容量由热池目标、活动上限和单账户并发共同约束。
 全部候选账户都在冷却，且本请求累计排队已到 1 分钟、最早恢复晚于剩余时长或最早恢复的是权限拒绝冷却时，套餐限额、每日限额与权限拒绝冷却中的账户仍接收请求。上游按每个请求判定是否放行：额度用尽后较短的请求仍可能完成，权限拒绝也是间歇出现。
 
 - 同一请求依次发往这些账户、每个账户一次，上游放行即完成
-- 被拒的账户按上游原因更新冷却，套餐限额的恢复时间只精确到分钟，再次被拒算出的恢复时刻与已有冷却相差不到 1 分钟时沿用已有的恢复时刻；全部拒绝时按最后一次的原因返回 429 或 503
-- 套餐限额与每日限额冷却中的账户被拒后，记下被拒请求的输入字节数（系统指令、各轮文本、函数参数与结果、内联附件）；记录有效期为 5 分钟，失效后同一账户同一模型再次被拒时依次为 15、30、60 分钟，成功一次后从 5 分钟重新开始，有效期内再次被拒只把记下的字节数改为较小的一个；有效期内输入字节数不小于它的请求跳过该账户，更小的请求照常发送，记下的字节数越大的账户越先使用；被跳过的账户按记录失效与冷却恢复中较早的时刻计入重试时间
+- 被拒的账户按上游原因更新冷却。套餐限额的恢复时间只精确到分钟，再次被拒算出的恢复时刻与已有冷却相差不到 1 分钟时，沿用已有的恢复时刻
+- 全部拒绝时按最后一次的原因返回 429 或 503。429 的原因与恢复时间取自本次请求中撞限的账户里最早恢复的一个
+- 套餐限额与每日限额冷却中的账户被拒后，服务记下这次请求的输入字节数（系统指令、各轮文本、函数参数与结果、内联附件），按它决定之后的请求是否再发给该账户：
+  - 输入字节数不小于记录的请求跳过该账户，更小的请求照常发送
+  - 几个账户都有记录时，先用字节数较大的账户
+  - 记录 5 分钟后失效；失效后同一账户的同一模型再次被拒时重新记录，有效期依次为 15、30、60 分钟，成功一次后从 5 分钟重新开始
+  - 有效期内再次被拒时，有效期不变，字节数取较小的一个
+  - 被跳过的账户按冷却恢复时刻计入重试时间；冷却没有写明恢复时间、按次数递增时，取记录失效与冷却恢复中较早的时刻
 - 冷却中的账户在这类发送中收到恢复更早的其他额度错误（如不带细节的 429）时，该错误另记为回退冷却，按连续次数 1、5、15、30、60 分钟递增，原冷却不变；回退冷却未结束的账户不再接收这类发送
-- 没有可发的账户时直接返回 429 与最早恢复时间
+- 没有可发的账户时直接返回 429 与最早恢复时间，不排队等拒绝记录失效
 
 账户状态：
 
@@ -837,10 +931,10 @@ Worker 容量由热池目标、活动上限和单账户并发共同约束。
 
 请求的模型不在任何账户的目录中时：
 
-- 目录读取正在进行（启动期同步或巡检的一轮）时，请求等到该模型出现在某个账户的目录中或这一轮读完
-- 没有进行中的一轮且距上一轮开始已超过 10 分钟时，巡检立即开始一轮，请求同样等到该模型出现或这一轮读完再查找模型
-- 没有进行中的一轮且距上一轮开始不到 10 分钟时，重新载入权益最高的一个可调度账户的页面读取目录，读到该模型即继续请求并让巡检为其余账户读一轮；同一模型名 10 分钟内只这样读取一次
-- 等待最长为 `REQUEST_TIMEOUT`
+- 服务重新载入一个权益最高的账户的页面读取目录；同权益的账户中先选有空闲槽位的，都没有时等第一个空闲
+- 请求等到该模型出现或这个账户读完再查找模型，仍没有时返回模型不存在；等待最长为 `REQUEST_TIMEOUT`
+- 同一模型名 10 分钟内只这样读取一次，读完后的同名请求直接查找模型；1 分钟内已为其他模型名开始的读取直接共用
+- 读到该模型或距上一轮巡检开始已满 10 分钟时，巡检在后台为其余账户读一轮，下一轮巡检从这一轮开始时计时
 
 `modelRevision` 跟踪账户和配置变化，生成服务开始接收请求前会确认已应用当前 revision。
 
@@ -887,7 +981,7 @@ Worker 容量由热池目标、活动上限和单账户并发共同约束。
 
 - OpenAI Responses 的 `previous_response_id` 与 Gemini Interactions 的 `previous_interaction_id` 共用最多 256 个响应节点，用于重建下一轮完整 contents；生成期间上一轮节点被淘汰时，新响应保存请求开始时读取的完整上下文
 - 已结束的节点写入 `runtime/states.db`；服务启动时读回节点 ID 与续接起点，节点正文在续接或查询时载入，重启前的 ID 仍可续接与查询
-- 节点写入在释放节点表的锁之后按顺序提交，提交期间其他续接与查询照常进行
+- 节点写入在后台按顺序提交，响应不等提交完成，提交期间其他续接与查询照常进行；关闭时等排队的写入提交
 - 对话库与续接状态库在服务就绪后交还空闲页，请求账本在后台清理过期记录后交还
 - Drive 文件、视频任务和产物文件的账户绑定写入 `runtime-state.json`，重启后仍可轮询和下载
 
@@ -946,7 +1040,7 @@ Vite+ 将生产产物写入 `internal/webui/dist`，静态资源以 zstd 压缩�
 
 输出语言：
 
-- 管理端各语言的界面文案 `web/src/locales/<语言>.ts` 引入同一语言的翻译表，两者打包在同一个文件中，按界面语言显示服务文案
+- 管理端按界面语言显示服务文案，翻译表由 `GET /api/i18n/{locale}` 返回，简体中文不需要翻译表
 - 控制台与命令行按操作系统语言输出，日志文件保持简体中文
 
 `internal/webui/embed.go` 使用 `//go:embed dist`，Go 构建前必须生成当前前端产物。管理端的静态文件与 `/api` 响应：
@@ -965,12 +1059,18 @@ API 试用页位于 `web/src/playground/`，路由与官网相同（`/prompts/ne
 - `protocols.ts` 把同一请求转换为 OpenAI Chat、OpenAI Responses、Anthropic Messages 或 OpenAI Images，并以 `eventsource-parser` 读取各协议的 SSE，以各协议完成事件结束请求；流内错误与提前断流显示为失败
 - 服务端的响应头、正文和心跳的刷新错误沿 HTTP 写入路径返回，事件转发在取消时释放账户租约
 - 停止后可继续提交；运行快捷键在 User settings 中选择 Ctrl + Enter（默认）或 Enter
+- 删除一轮或从较早的一轮重新运行时，被移除的轮次可以在提示中撤销
+- 重新运行的回答没有生成完（失败、断网或点了停止）时，撤销提示保留到用户处理，对话库中仍是重新运行之前的对话，刷新页面、切换对话或关闭对比模式的左侧后回到那时的内容；继续发送或关闭提示后以当前的对话为准
+- 生成的图片按 `upscale.ts` 列出可选的 2K、4K、8K 档位，提高分辨率的请求只含原图一轮，它与结果不进入后续请求的上下文
 - 回复正文由 `markdown-it` 按 Markdown 渲染，原始 HTML 按文本显示
 
 对话保存：
 
 - 对话保存在 `runtime/prompts.db`，经 `/api/prompts` 读写，在轮次、标题或运行设置变化后合并保存
 - 历史页的重命名经 `PATCH /api/prompts/{id}` 只改写标题与描述，复制经 `POST /api/prompts/{id}/copy` 在服务端完成
+- 附件与生成的媒体按内容的 SHA-256 存为 `runtime/prompt-media/<ID>`，对话中只记 `mediaId`；`GET /api/prompts/media/{id}` 返回原文件，加 `?thumbnail` 返回短边不超过 480 像素的 WebP
+- `/library/images` 列出 `GET /api/prompts/media` 返回的全部生成图片，同一张图片只列一次
+- `DELETE /api/prompts/media/{id}` 把各对话模型轮次中的这张图片换成 `deletedMedia` 标记，显示为“图片已删除”，不再发给上游；用户附件中的同一张图片与文件保留
 - 与官网一样，标题经 `POST /api/prompts/title`（`GenerateTitle`）生成：对话页在未命名时于运行结束后以最后一轮用户文本与模型回答生成，视频、音乐与 Imagen 页在提交时以提示词生成；失败时保持 Untitled prompt
 
 运行设置按模型目录的能力字段显示，只发送界面上可见且已填写的参数，未填写的数值参数由模型默认值决定；所选协议无法表达的设置（`protocols.ts` 的 `protocolSupports`）在该协议下隐藏。
@@ -982,9 +1082,12 @@ API 试用页位于 `web/src/playground/`，路由与官网相同（`/prompts/ne
 | 图片 | Gemini `generateContent` 或 OpenAI Images |
 | 视频 | Gemini `predictLongRunning` 或 OpenAI Videos |
 | 语音 | `/v1/audio/speech` 或 Gemini 端点 |
+| 音乐 | Gemini `generateContent` |
 | 实时对话 | `/v1/live` WebSocket |
 
-Gemini 端点返回的语音 `audio/L16` 在页面封装为 WAV。
+语音页与官网一致边生成边播放：两种协议都以 SSE 取得 24 kHz PCM，每收到一段就接着播放，全部收完后封装为 WAV 供下载；单段试听收完后播放。
+
+音乐页在地址没有指定模型时使用目录中第一个音乐模型。模型接受音频输入时，文字视图中生成的歌可以接着修改：上一首的模型轮连同 `thoughtSignature` 放在新描述之前；移除这首歌后生成新歌。
 
 日志页保留最近 10000 条事件，按请求与运行阶段合并后先显示最近 200 行。关闭自动滚动时，当前首行保持固定，新日志追加在末尾。请求详情与阶段步骤在首次展开时渲染。
 
@@ -1109,29 +1212,42 @@ Camoufox 在首次浏览器登录时准备；`WAA_BACKEND=camoufox` 时在管理
 
 GitHub Actions：
 
-- `checks.yml` 对 Pull Request 与 `main` 推送执行前端类型检查、lint 与格式检查，以及 `go.mod` 最低版本的 Go 单元测试与 vet
-- `build.yml` 在 `v*` 标签上先运行同一组检查，再并行构建 Linux 两个架构的命令行版、Windows 版与各桌面版，以最高压缩级别打包，并发布 Release 与 Docker 镜像；手动触发时只编译与链接
+- `checks.yml` 对 Pull Request 与 `main` 推送执行前端类型检查、lint、格式检查与构建，以及 Go 单元测试与 vet
+- `build.yml` 在 `v*` 标签的推送上并行构建 Linux 两个架构与安卓 arm64 的命令行版、Windows 版与各桌面版
+  - 各任务把发布包与在线更新包直接上传到该版本的 Release
+  - 全部上传完且同一提交的 `checks.yml` 通过后公开 Release，再推送 Docker 镜像
+- 每个平台的任务在打包的同时由 `build/delta/target.sh` 从最近三个正式版本的发行包生成二进制差分，`release` 任务合并各平台的清单为 `update-manifest.json`
+  - 差分在“与旧文件某处相减”和“照抄新内容”之间按估计的压缩后大小选取
+  - 整体平移的地址表按条目之间的差找到旧文件中的对应位置
 - 前端产物由单独的构建任务产出并在各 Go 任务间共享；各任务经 `.github/actions/static-libraries` 下载对应目标的 SpiderMonkey 与 libwebp 静态库
-- 前端任务由 `actions/setup-node` 按 `web/package-lock.json` 缓存 npm 下载
-- Go 模块与编译缓存的键由检查项或构建目标、Go 版本、`go.sum` 哈希与提交号组成，恢复时按去掉提交号的前缀取最近的缓存；SQLite、SpiderMonkey 与 libwebp 绑定的 C/C++ 编译产物随 Go 编译缓存复用
-- 检查任务只在 `main` 上保存缓存，Pull Request 与标签构建中的检查恢复 `main` 的缓存
-- 构建任务每次运行后保存缓存，同一标签重新构建时恢复，标签构建也可恢复 `main` 上手动触发的构建保存的缓存
-- Docker 镜像构建的层缓存按平台写入 GitHub Actions 缓存
+- Go 模块与编译缓存的键由检查项、Go 版本与 `go.sum` 哈希组成，恢复时取最近的缓存
+  - 只有 `checks.yml` 在 `main` 上运行时写缓存，标签与 Pull Request 恢复 `main` 的缓存
+  - SQLite、SpiderMonkey 与 libwebp 绑定的 C/C++ 编译产物随 Go 编译缓存复用
 
-发布包使用当前稳定版 Go 构建：
+检查与发布包使用 `go.mod` 指定的 Go 版本：
 
 - Windows amd64：桌面版 zip，只含 `aistudio2api.exe`
 - macOS：arm64 与 amd64 合并的桌面版，ad-hoc 签名的 `AIStudio2API.app` 打成 zip 与 LZMA 压缩的 dmg
 - Linux amd64：桌面版 AppImage 与 deb
-- Linux amd64/arm64 与 macOS amd64/arm64：命令行版 tar.gz，只含 `aistudio2api`
+- Linux amd64/arm64、macOS amd64/arm64 与安卓 arm64：命令行版 tar.gz，只含 `aistudio2api`
 
-Linux 命令行版与 Docker 镜像中的程序由 `zig cc` 以 musl 静态链接，不依赖系统 C 库；从源码构建镜像时 npm、Go 模块与编译缓存经 BuildKit 缓存挂载在多次构建间复用；Windows 版在 Ubuntu 上经 llvm-mingw 交叉编译；macOS 各包在 macOS 构建机上编译，两个架构并行。
+各平台的编译方式：
+
+| 平台 | 编译方式 |
+| --- | --- |
+| Linux 命令行版与 Docker 镜像 | `zig cc` 以 musl 静态链接，不依赖系统 C 库 |
+| Windows | 在 Ubuntu 上经 llvm-mingw 交叉编译 |
+| 安卓 | NDK 编译，最低 API 级别 26，静态链接 C++ 运行库，只依赖安卓系统库 |
+| macOS | 在 macOS 构建机上编译，两个架构并行 |
+
+- 从源码构建镜像时，npm、Go 模块与编译缓存经 BuildKit 缓存挂载在多次构建间复用
+- 安卓版的本地时区取 `TZ` 或系统设置（`getprop persist.sys.timezone`）
+- macOS 各包中不含 cgo 的 Go 包先在 Linux 上编译，由 macOS 构建机复用
 
 发布流程：
 
 - 推送 `v*` 版本标签后自动创建 Release 并附上这些发布包；含 `-` 的标签发布为预发布版本
 - 同一标签的 linux/amd64 与 linux/arm64 镜像以 Dockerfile 的 `release` 目标装入该标签的 Linux 命令行版程序，推送到 `ghcr.io/mag1cfall/aistudio2api`，正式版本同时更新 `latest`
-- 标签构建的发布包在 Actions 中保留七天，Release 附件长期保留
 
 管理端“版本”页的在线更新由 `internal/app/update.go` 实现：
 
@@ -1139,7 +1255,7 @@ Linux 命令行版与 Docker 镜像中的程序由 `zig cc` 以 musl 静态链�
 | --- | --- |
 | 读取版本 | `GET /api/update` 经 `https://github.com/Mag1cFall/AIStudio2API/releases/latest` 跳转提取最新正式版本号，再读取 `https://github.com/Mag1cFall/AIStudio2API/releases.atom` 获取更新说明与发布时间，结果缓存一小时，`?refresh=1` 立即重新读取；请求经 `PROXY` 的第一个代理，未设置时经系统代理 |
 | 更新方式 | 链接时写入更新管理方的构建为 `managed`；当前版本为正式版本号时为 `binary`；源码构建的伪版本、`(devel)` 与带 `+dirty` 的版本为 `development`；存在 `/.dockerenv` 或 `/run/.containerenv` 时为 `container` |
-| 下载 | `POST /api/update` 只在 `binary` 且有更新版本时执行，经 `https://github.com/Mag1cFall/AIStudio2API/releases/download/<版本>/<文件名>` 下载当前系统与架构的发布包；命令行版与 Windows 桌面版从中取出可执行文件，macOS 桌面版将 zip 交给 Wails 更新器，Linux 桌面版直接使用下载的 AppImage 或 deb |
+| 下载 | `POST /api/update` 只在 `binary` 且有更新版本时执行，下载当前系统与架构的差分或发布包，见表下 |
 | 替换 | `replaceExecutable` 先解析符号链接定位真实可执行文件，在同目录写出 `.<文件名>.new`，把原文件改名为 `.<文件名>.old` 后换入新文件，失败时恢复原文件；Windows 上原文件改名为 `.aistudio2api.exe.old` 并隐藏，重启后由 `removeReplacedExecutables` 清理 |
 | 重启 | 返回 202 后按收到 SIGTERM 的顺序停止 HTTP 服务、生成服务与 Camoufox（HTTP 服务最多等待进行中的连接 10 秒，之后断开），再以原参数加 `-open-ui=false` 启动新程序：Windows 上新进程沿用当前控制台，其他系统以 exec 替换当前进程 |
 | 桌面版替换与重启 | Windows 与 macOS 桌面版经 Wails 更新器把新版本暂存到系统临时目录，返回 202 后启动更新辅助进程并按上一行的顺序退出；辅助进程等待原进程结束（最多 30 秒），替换可执行文件或 `AIStudio2API.app`，启动新版本后删除备份与暂存文件 |
@@ -1147,6 +1263,8 @@ Linux 命令行版与 Docker 镜像中的程序由 `zig cc` 以 musl 静态链�
 
 `managed`、`development`、`container` 与已是最新版本时 `POST /api/update` 返回 409；页面每秒读取 `/api/status`，版本变化或返回 401 时刷新。
 
+- 命令行版、Windows 桌面版与 AppImage 先从更新用的公开仓库（地址为 `internal/app/delta.go` 的 `deltaReleaseURL`）读取 `update-manifest.json`。它的 `tag` 是目标版本且列有来自当前版本的差分时只下载差分，否则下载发布包
+- 发布包从 `https://github.com/Mag1cFall/AIStudio2API/releases/download/<版本>/<文件名>` 下载。命令行版与 Windows 桌面版从中取出可执行文件，macOS 桌面版将 zip 交给 Wails 更新器，Linux 桌面版直接使用下载的 AppImage 或 deb
 - 下载的发布包按当前系统与架构为 `aistudio2api-<版本>-<系统>-<架构>.zip`（Windows）或 `.tar.gz`，macOS 桌面版为 `aistudio2api-<版本>-darwin-universal.zip`，Linux 桌面版为 `aistudio2api-<版本>-linux-<架构>.AppImage` 或 `.deb`
 - Linux 桌面版返回 202 后启动等待原进程结束的 `sh`，按收到 SIGTERM 的顺序退出，原进程结束后以无参数启动 AppImage 文件或 `/usr/bin/aistudio2api`，与 Windows 和 macOS 一样显示主窗口
 

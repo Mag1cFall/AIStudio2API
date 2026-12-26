@@ -220,3 +220,29 @@ func TestCamoufoxAdvancedConfigLoadSaveAndInvalid(t *testing.T) {
 		t.Fatalf("invalid = %v", invalidKeys)
 	}
 }
+
+// TestExampleEnvMatchesDefaults 核对 .env.example 列出全部配置键，原样用作 .env 时没有无效项且各项等于默认值
+func TestExampleEnvMatchesDefaults(t *testing.T) {
+	path := filepath.Join("..", "..", ".env.example")
+	content := "\n" + strings.ReplaceAll(readTestEnv(t, path), "\r\n", "\n")
+	for _, field := range configFields {
+		if !strings.Contains(content, "\n"+field.key+"=") && !strings.Contains(content, "\n# "+field.key+"=") {
+			t.Errorf(".env.example 没有 %s", field.key)
+		}
+		t.Setenv(field.key, "")
+		os.Unsetenv(field.key)
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, invalid := range cfg.Invalid {
+		t.Errorf("%s=%s 无效: %s", invalid.Key, invalid.Value, invalid.Reason)
+	}
+	values, defaults := cfg.envValues(), Default().envValues()
+	for _, field := range configFields {
+		if values[field.key] != defaults[field.key] {
+			t.Errorf("%s=%q，默认值为 %q", field.key, values[field.key], defaults[field.key])
+		}
+	}
+}

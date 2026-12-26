@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"math/rand/v2"
 	"net/http"
 	"net/url"
@@ -72,8 +73,6 @@ type analyticsTag struct {
 	signals bool
 	// flags 是命中的 gaf，0 时不带
 	flags int
-	// iseea 表示事件参数带 iseea
-	iseea bool
 	// conversion 表示 run_prompt 为转化事件，随即连同攒下的事件发出
 	conversion bool
 	// rewritten 表示 user_engagement 的 dl 取 GTM 改写主机名后的页面地址
@@ -85,8 +84,14 @@ type analyticsTag struct {
 // analyticsTags 是官网 GTM 容器为 aistudio.google.com 依次载入的 GA4 目标
 var analyticsTags = []analyticsTag{
 	{id: "G-RJSPDF5Y0Q", usage: "EA", redact: true, signals: true, conversion: true, rewritten: true, clickLast: true},
-	{id: "G-P1DBVKWT6V", euid: true, usage: "EAAAAGA", google: true, redact: true, flags: 2, iseea: true, conversion: true},
-	{id: "G-7ZL2Y67NVH", signals: true, iseea: true},
+	{id: "G-P1DBVKWT6V", euid: true, usage: "EAAAAGA", google: true, redact: true, flags: 2, conversion: true},
+	{id: "G-7ZL2Y67NVH", signals: true},
+}
+
+// tagParams 是 GTM 容器为一个 GA4 目标附加的参数名，Config 用于该目标的全部命中，Event 用于 GTM 标签触发的事件，各按发出的先后排列
+type tagParams struct {
+	Config []string `json:"config"`
+	Event  []string `json:"event"`
 }
 
 // tagStudy 是 gtag 脚本中的一项实验研究，Arms 依次为实验组、对照组与第二对照组，Shared 的研究在页面上的各个 gtag 之间共用一次分组
@@ -103,6 +108,10 @@ type tagScript struct {
 	Build string `json:"build"`
 	// Container 是 GTM 容器内部编号
 	Container string `json:"container,omitempty"`
+	// Release 是 GTM 容器的发布版本号
+	Release string `json:"release,omitempty"`
+	// Params 是 GTM 容器为各 GA4 目标附加的参数名，按衡量 ID 索引，容器没有其标签的目标不在其中
+	Params map[string]tagParams `json:"params,omitempty"`
 	// EEA 是 GTM 按访问地区判定的欧洲经济区标记
 	EEA bool `json:"eea,omitempty"`
 	// HostSuffix 是 GTM 改写 google.com 主机名时插入的后缀
@@ -134,7 +143,90 @@ func tagBlob(body []byte) (map[string]json.RawMessage, string, error) {
 	return blob, build, nil
 }
 
-// parseContainerScript 从 GTM 容器脚本提取构建号、内部编号、主机改写后缀与 blob 22 欧洲经济区标记
+// containerResource 是 GTM 容器脚本的 resource：宏、标签与发布版本号
+type containerResource struct {
+	Version json.RawMessage  `json:"version"`
+	Macros  []map[string]any `json:"macros"`
+	Tags    []map[string]any `json:"tags"`
+}
+
+// macro 返回 value（["macro", 下标]）引用的宏，不是宏引用时返回 nil
+func (resource containerResource) macro(value any) map[string]any {
+	reference, _ := value.([]any)
+	if len(reference) != 2 || reference[0] != "macro" {
+		return nil
+	}
+	index, ok := reference[1].(float64)
+	if !ok || int(index) >= len(resource.Macros) {
+		return nil
+	}
+	return resource.Macros[int(index)]
+}
+
+// yields 判断 value 本身或它经默认值与映射表引用的宏能否取值为衡量 ID id
+func (resource containerResource) yields(value any, id string) bool {
+	if value == id {
+		return true
+	}
+	if macro := resource.macro(value); macro != nil {
+		return resource.yields(macro["vtp_value"], id) || resource.yields(macro["vtp_defaultValue"], id) || resource.yields(macro["vtp_map"], id)
+	}
+	list, _ := value.([]any)
+	return len(list) > 0 && list[0] != "macro" && slices.ContainsFunc(list[1:], func(item any) bool { return resource.yields(item, id) })
+}
+
+// settings 把 names 接上参数表 tables 中尚未出现的参数名，参数表可以是引用设置变量的宏
+func (resource containerResource) settings(names []string, tables ...any) []string {
+	for _, table := range tables {
+		if macro := resource.macro(table); macro != nil {
+			names = resource.settings(names, macro["vtp_eventSettingsTable"], macro["vtp_configSettingsTable"])
+			continue
+		}
+		rows, _ := table.([]any)
+		for _, row := range rows {
+			cells, _ := row.([]any)
+			if len(cells) < 3 || cells[1] != "parameter" {
+				continue
+			}
+			if name, _ := cells[2].(string); name != "" && !slices.Contains(names, name) {
+				names = append(names, name)
+			}
+		}
+	}
+	return names
+}
+
+// params 返回容器为衡量 ID id 附加的参数名：先取它的配置标签，GTM 事件再接上 page_view 标签引用的公共事件参数
+func (resource containerResource) params(id string) (tagParams, bool) {
+	var params tagParams
+	config, event := false, false
+	for _, tag := range resource.Tags {
+		if tag["function"] == "__googtag" && !config && resource.yields(tag["vtp_tagId"], id) {
+			params.Config = resource.settings(nil, tag["vtp_eventSettingsVariable"], tag["vtp_configSettingsVariable"], tag["vtp_configSettingsTable"])
+			config = true
+		}
+	}
+	for _, tag := range resource.Tags {
+		if tag["function"] == "__gaawe" && tag["vtp_eventName"] == "page_view" && !event && resource.yields(tag["vtp_measurementIdOverride"], id) {
+			params.Event = resource.settings(slices.Clone(params.Config), tag["vtp_eventSettingsVariable"])
+			event = true
+		}
+	}
+	return params, config && event
+}
+
+// parseContainerResource 读出 GTM 容器脚本的 resource
+func parseContainerResource(body []byte) (containerResource, error) {
+	var resource containerResource
+	index := bytes.Index(body, []byte(`"resource":`))
+	if index < 0 {
+		return resource, errors.New("GTM 容器脚本缺少 resource")
+	}
+	err := json.NewDecoder(bytes.NewReader(body[index+len(`"resource":`):])).Decode(&resource)
+	return resource, err
+}
+
+// parseContainerScript 从 GTM 容器脚本提取构建号、发布版本号、各目标的参数名、内部编号、主机改写后缀与 blob 22 欧洲经济区标记
 // 同时按 gtag 脚本规则解析容器版本、固定实验、实验研究与诊断抽样概率
 func parseContainerScript(body []byte) (tagScript, error) {
 	blob, _, err := tagBlob(body)
@@ -150,6 +242,17 @@ func parseContainerScript(body []byte) (tagScript, error) {
 		return tagScript{}, err
 	}
 	script.Container = string(match[1])
+	resource, err := parseContainerResource(body)
+	if err != nil {
+		return tagScript{}, err
+	}
+	script.Release = strings.Trim(string(resource.Version), `"`)
+	script.Params = map[string]tagParams{}
+	for _, tag := range analyticsTags {
+		if params, ok := resource.params(tag.id); ok {
+			script.Params[tag.id] = params
+		}
+	}
 	if host := tagHostPattern.FindSubmatch(body); host != nil {
 		script.HostSuffix = string(host[1])
 	}
@@ -242,6 +345,8 @@ type analyticsEvent struct {
 // analyticsTarget 是页面上一个已载入的 gtag 目标，全部可变字段由所属 pageAnalytics.mu 保护
 type analyticsTarget struct {
 	tag analyticsTag
+	// params 是 GTM 为该目标附加的参数名
+	params tagParams
 	// build、version 与 container 拼成命中的 gtm 参数
 	build     string
 	version   string
@@ -254,9 +359,9 @@ type analyticsTarget struct {
 	seq       int
 	last      time.Time
 	// gazAt 是上次经 analytics.google.com 发送命中时附带 _gaz=1 的时刻
-	gazAt     time.Time
-	queue     []analyticsEvent
-	timer     *time.Timer
+	gazAt time.Time
+	queue []analyticsEvent
+	timer *time.Timer
 	// script 是目标的 gtag 脚本地址，cached 表示它取自页面缓存
 	script string
 	cached bool
@@ -279,18 +384,20 @@ type pageAnalytics struct {
 	screen   string
 	language string
 
-	mu      sync.Mutex
-	start   time.Time
-	closed  bool
-	eea     bool
+	mu     sync.Mutex
+	start  time.Time
+	closed bool
+	eea    bool
 	// granted 表示 2a.json 返回不需要提示条且账户无本地选择记录，广告与统计存储均为 granted
 	granted bool
+	// release 是 GTM 容器的 ID 与发布版本号，形如 GTM-TT9C75WP:64
+	release string
 	// rewritten 是 GTM 改写主机名后的页面地址
 	rewritten  string
 	cid        string
 	firstVisit bool
 	shared     map[int]int64
-	targets   []*analyticsTarget
+	targets    []*analyticsTarget
 	// loaded 表示 GTM 容器与各 gtag 脚本的载入已结束，此后事件只交给已载入的目标
 	loaded bool
 	// waiting 是载入结束前页面发生、载入结束后补记的事件
@@ -328,12 +435,16 @@ func (analytics *pageAnalytics) load(ctx context.Context) {
 	analytics.mu.Unlock()
 	pauseContext(ctx, 100*time.Millisecond+rand.N(100*time.Millisecond))
 	containerCached := runtime.pageCache.notes(analytics.container).Tags != nil
-	if runtime.fetchCached(ctx, analytics.container, subresourceHeaders(analytics.container, "*/*", "script", "")) != nil {
+	if err := runtime.fetchCached(ctx, analytics.container, subresourceHeaders(analytics.container, "*/*", "script", "")); err != nil {
+		if ctx.Err() == nil {
+			slog.Warn("载入官网统计脚本失败，本次页面不发统计上报，不影响使用", "error", err)
+		}
 		return
 	}
 	container := runtime.pageCache.notes(analytics.container).Tags
 	analytics.mu.Lock()
 	analytics.eea = container.EEA
+	analytics.release = strings.TrimPrefix(analytics.container, tagManagerOrigin+"/gtm.js?id=") + ":" + container.Release
 	if container.HostSuffix != "" {
 		analytics.rewritten = strings.Replace(analytics.location, ".google.com/", ".google"+container.HostSuffix+".com/", 1) + "/"
 	}
@@ -353,6 +464,10 @@ func (analytics *pageAnalytics) load(ctx context.Context) {
 		})
 	}
 	for index, tag := range analyticsTags {
+		if _, ok := container.Params[tag.id]; !ok {
+			slog.Warn("官网统计脚本中没有该统计目标，跳过它的上报，不影响使用", "target", tag.id)
+			continue
+		}
 		group.Go(func() {
 			pauseContext(ctx, time.Duration(index)*(10*time.Millisecond+rand.N(20*time.Millisecond)))
 			if ctx.Err() != nil {
@@ -416,7 +531,7 @@ func (analytics *pageAnalytics) ready(tag analyticsTag, container *tagScript, sc
 		firstVisit = analytics.firstVisit
 	}
 	target := &analyticsTarget{
-		tag: tag, build: container.Build, version: script.Version, container: container.Container, tagExp: analytics.experiments(script),
+		tag: tag, params: container.Params[tag.id], build: container.Build, version: script.Version, container: container.Container, tagExp: analytics.experiments(script),
 		rcb: rand.IntN(20), ecid: rand.Uint32() >> 1, sid: sid, sct: sct, last: now, script: address, cached: cached,
 	}
 	if tagSample() >= 1-script.Diagnostics {
@@ -434,7 +549,7 @@ func (analytics *pageAnalytics) ready(tag analyticsTag, container *tagScript, sc
 	if sessionStart {
 		params = append(params, "_ss=1")
 	}
-	params = append(params, analytics.eventParams(tag, "ep.percent_scrolled=0", "ep.scroll_increment=0", "ep.scroll_instance=1")...)
+	params = append(params, analytics.pageParams(target.params.Event, "ep.percent_scrolled=0", "ep.scroll_increment=0", "ep.scroll_instance=1")...)
 	view := analyticsEvent{name: "page_view", gtm: true, at: now, params: params}
 	analytics.send(target, []analyticsEvent{view}, now)
 }
@@ -462,15 +577,19 @@ func (analytics *pageAnalytics) experiments(script *tagScript) string {
 	return strings.Join(slices.Compact(experiments), "~")
 }
 
-// eventParams 返回 GTM 为事件附加的页面参数，后接 extra；调用方持有 mu
-func (analytics *pageAnalytics) eventParams(tag analyticsTag, extra ...string) []string {
-	eea := strconv.FormatBool(analytics.eea)
-	storage := strconv.FormatBool(analytics.granted)
-	params := []string{"ep.page_locale=default", "ep.is_eea=" + eea}
-	if tag.iseea {
-		params = append(params, "ep.iseea="+eea)
+// pageParams 返回 names 中页面有取值的 GA4 参数，后接 extra；调用方持有 mu
+func (analytics *pageAnalytics) pageParams(names []string, extra ...string) []string {
+	eea, storage := strconv.FormatBool(analytics.eea), strconv.FormatBool(analytics.granted)
+	values := map[string]string{
+		"page_locale": "default", "signed_in": "true", "is_eea": eea, "iseea": eea,
+		"ads_storage": storage, "analytics_storage": storage, "container_id_and_version": url.QueryEscape(analytics.release),
 	}
-	params = append(params, "ep.ads_storage="+storage, "ep.analytics_storage="+storage, "ep.signed_in=true")
+	params := make([]string, 0, len(values)+len(extra))
+	for _, name := range names {
+		if value := values[name]; value != "" {
+			params = append(params, "ep."+name+"="+value)
+		}
+	}
 	return append(params, extra...)
 }
 
@@ -495,8 +614,8 @@ func (analytics *pageAnalytics) rejected(at time.Time) {
 	defer analytics.mu.Unlock()
 	analytics.record(func() {
 		for _, target := range analytics.targets {
-			consent := analyticsEvent{name: "user_consent", gtm: true, at: at, params: analytics.eventParams(target.tag, "ep.full_event_name=user_consent", "ep.text=No%20thanks")}
-			click := analyticsEvent{name: "all_content_click", gtm: true, page: true, at: at, params: analytics.eventParams(target.tag, "ep.event=user_consent", "ep.click_text=No%20thanks")}
+			consent := analyticsEvent{name: "user_consent", gtm: true, at: at, params: analytics.pageParams(target.params.Event, "ep.full_event_name=user_consent", "ep.text=No%20thanks")}
+			click := analyticsEvent{name: "all_content_click", gtm: true, page: true, at: at, params: analytics.pageParams(target.params.Event, "ep.event=user_consent", "ep.click_text=No%20thanks")}
 			events := []analyticsEvent{click, consent}
 			if target.tag.clickLast {
 				events = []analyticsEvent{consent, click}
@@ -516,8 +635,8 @@ func (analytics *pageAnalytics) clicked(at time.Time) {
 	defer analytics.mu.Unlock()
 	analytics.record(func() {
 		for _, target := range analytics.targets {
-			prompt := analyticsEvent{name: "run_prompt", gtm: true, conversion: target.tag.conversion, at: at, params: analytics.eventParams(target.tag, "ep.full_event_name=run_prompt", "ep.text=Run")}
-			click := analyticsEvent{name: "all_content_click", gtm: true, page: true, at: at, params: analytics.eventParams(target.tag, "ep.event_action=Run%20Prompt", "ep.event_category=RUN", "ep.event=RUN%20-%20Run%20Prompt", "ep.click_text=Run")}
+			prompt := analyticsEvent{name: "run_prompt", gtm: true, conversion: target.tag.conversion, at: at, params: analytics.pageParams(target.params.Event, "ep.full_event_name=run_prompt", "ep.text=Ctrl")}
+			click := analyticsEvent{name: "all_content_click", gtm: true, page: true, at: at, params: analytics.pageParams(target.params.Event, "ep.event_action=Run%20Prompt", "ep.event_category=RUN", "ep.event=RUN%20-%20Run%20Prompt", "ep.click_text=Ctrl")}
 			events := []analyticsEvent{click, prompt}
 			if target.tag.clickLast {
 				events = []analyticsEvent{prompt, click}
@@ -536,7 +655,7 @@ func (analytics *pageAnalytics) newChat(at time.Time) {
 	defer analytics.mu.Unlock()
 	analytics.record(func() {
 		for _, target := range analytics.targets {
-			analytics.queue(target, analyticsEvent{name: "page_view", gtm: true, at: at, params: analytics.eventParams(target.tag, "ep.percent_scrolled=0", "ep.scroll_increment=25", "ep.scroll_instance=1")})
+			analytics.queue(target, analyticsEvent{name: "page_view", gtm: true, at: at, params: analytics.pageParams(target.params.Event, "ep.percent_scrolled=0", "ep.scroll_increment=0", "ep.scroll_instance=1")})
 		}
 	})
 }
@@ -598,7 +717,7 @@ func (analytics *pageAnalytics) close() {
 	now := time.Now()
 	for _, target := range analytics.targets {
 		analytics.flush(target, now)
-		engagement := analyticsEvent{name: "user_engagement", at: now, params: analytics.eventParams(target.tag)}
+		engagement := analyticsEvent{name: "user_engagement", at: now, params: analytics.pageParams(target.params.Config)}
 		if target.tag.rewritten {
 			engagement.location = analytics.rewritten
 		}

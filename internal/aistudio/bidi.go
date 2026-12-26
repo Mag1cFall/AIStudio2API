@@ -627,11 +627,7 @@ func EncodeBidiActivityEndRequest() ([]byte, int, string, error) {
 	return body, proofAt, "", nil
 }
 
-// EncodeBidiToolResponseRequest 编码客户端函数响应帧（wire[3] toolResponse field 2）
-func EncodeBidiToolResponseRequest(results []FunctionResult) ([]byte, int, string, error) {
-	return encodeBidiToolResponseRequestWithNames(results, nil)
-}
-
+// encodeBidiToolResponseRequestWithNames 编码客户端函数响应帧（wire[3] toolResponse field 2），函数名按 names 换为上游名称
 func encodeBidiToolResponseRequestWithNames(results []FunctionResult, names map[string]string) ([]byte, int, string, error) {
 	if err := validateBidiToolResponses(results); err != nil {
 		return nil, 0, "", err
@@ -1139,29 +1135,17 @@ func parseBidiTranscription(raw json.RawMessage, evidence json.RawMessage) (Bidi
 		return BidiTranscription{}, withBidiMethod(err)
 	}
 	transcription := BidiTranscription{}
-	if text := rawAt(values, 0); !isJSONNull(text) {
-		transcription.Text, err = rawString(text, "$transcription[0]", evidence)
-		if err != nil {
-			return BidiTranscription{}, withBidiMethod(err)
-		}
+	if transcription.Text, err = optionalStringField(values, 0, "$transcription", evidence); err != nil {
+		return BidiTranscription{}, withBidiMethod(err)
 	}
-	if finished := rawAt(values, 1); !isJSONNull(finished) {
-		transcription.Finished, err = rawBool(finished, "$transcription[1]", evidence)
-		if err != nil {
-			return BidiTranscription{}, withBidiMethod(err)
-		}
+	if transcription.Finished, err = optionalField(values, 1, "$transcription", evidence, rawBool); err != nil {
+		return BidiTranscription{}, withBidiMethod(err)
 	}
-	if duration := rawAt(values, 2); !isJSONNull(duration) {
-		transcription.DurationMS, err = rawInt64(duration, "$transcription[2]", evidence)
-		if err != nil {
-			return BidiTranscription{}, withBidiMethod(err)
-		}
+	if transcription.DurationMS, err = optionalIntField(values, 2, "$transcription", evidence); err != nil {
+		return BidiTranscription{}, withBidiMethod(err)
 	}
-	if language := rawAt(values, 3); !isJSONNull(language) {
-		transcription.LanguageCode, err = rawString(language, "$transcription[3]", evidence)
-		if err != nil {
-			return BidiTranscription{}, withBidiMethod(err)
-		}
+	if transcription.LanguageCode, err = optionalStringField(values, 3, "$transcription", evidence); err != nil {
+		return BidiTranscription{}, withBidiMethod(err)
 	}
 	return transcription, nil
 }
@@ -1218,17 +1202,11 @@ func parseBidiSessionResumption(raw json.RawMessage, evidence json.RawMessage) (
 		return BidiEvent{}, withBidiMethod(err)
 	}
 	event := BidiEvent{Kind: BidiEventSessionResumption}
-	if token := rawAt(values, 0); !isJSONNull(token) {
-		event.SessionToken, err = rawString(token, "$message[7][0]", evidence)
-		if err != nil {
-			return BidiEvent{}, withBidiMethod(err)
-		}
+	if event.SessionToken, err = optionalStringField(values, 0, "$message[7]", evidence); err != nil {
+		return BidiEvent{}, withBidiMethod(err)
 	}
-	if resumable := rawAt(values, 1); !isJSONNull(resumable) {
-		event.Resumable, err = rawBool(resumable, "$message[7][1]", evidence)
-		if err != nil {
-			return BidiEvent{}, withBidiMethod(err)
-		}
+	if event.Resumable, err = optionalField(values, 1, "$message[7]", evidence, rawBool); err != nil {
+		return BidiEvent{}, withBidiMethod(err)
 	}
 	return event, nil
 }

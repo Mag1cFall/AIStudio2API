@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { serviceURL } from '@/base'
 import { showTooltip } from '@/tooltip'
 import { computed, nextTick, onDeactivated, onUnmounted, reactive, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
@@ -135,7 +136,10 @@ const statusText = computed(() => {
   if (state.status === 'live') return t('pg.streamLive')
   return state.error ? logText(state.error) : t('pg.streamStart')
 })
-const canRun = computed(() => state.draft.trim() !== '' && state.status !== 'connecting')
+const canRun = computed(
+  () =>
+    currentModel.value !== undefined && state.draft.trim() !== '' && state.status !== 'connecting',
+)
 
 function failed(source: LiveSource): boolean {
   return state.denied.includes(source) && !state.sources.includes(source)
@@ -171,11 +175,12 @@ function videoLocked(source: LiveSource): boolean {
   )
 }
 
-function submit(): void {
+// submit 发送输入框文字，会话没有连上时把文字放回输入框
+async function submit(): Promise<void> {
   if (live.requireDisclaimer()) return
   const text = state.draft
   state.draft = ''
-  void live.sendText(text)
+  if (!(await live.sendText(text)) && state.draft === '') state.draft = text
 }
 
 function setTool(id: 'functionCalling' | 'googleSearch', enabled: boolean): void {
@@ -198,7 +203,7 @@ function responseTip(part: Extract<LivePart, { type: 'call' }>): string {
 
 function code(language: LiveCodeLanguage): string {
   const { session_token: _token, ...setup } = live.setupFrame()
-  return liveCode(language, { baseURL: window.location.origin, setup, prompt: state.draft })
+  return liveCode(language, { baseURL: serviceURL, setup, prompt: state.draft })
 }
 
 // videoBox 是视频浮窗相对默认位置的偏移与拖动缩放后的宽度，width 为 0 时使用默认宽度
@@ -1185,21 +1190,6 @@ onUnmounted(() => live.disconnect())
   padding: 0;
 }
 
-.live-tools-dialog {
-  position: relative;
-  z-index: 1000;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  width: 360px;
-  max-width: 100vw;
-  padding: 16px;
-  border: 1px solid var(--color-v3-outline-var);
-  border-radius: 12px;
-  background-color: var(--color-v3-surface-container);
-  box-shadow: var(--shadow-v3-dropdown);
-}
-
 .tool-item {
   display: flex;
   align-items: center;
@@ -1341,5 +1331,22 @@ onUnmounted(() => live.disconnect())
   .footer.zero-state .streaming-buttons-container {
     display: none;
   }
+}
+</style>
+
+<style>
+.live-tools-dialog {
+  position: relative;
+  z-index: 1000;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 360px;
+  max-width: 100vw;
+  padding: 16px;
+  border: 1px solid var(--color-v3-outline-var);
+  border-radius: 12px;
+  background-color: var(--color-v3-surface-container);
+  box-shadow: var(--shadow-v3-dropdown);
 }
 </style>

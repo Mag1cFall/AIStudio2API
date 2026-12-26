@@ -501,15 +501,9 @@ const profileLockName = ".aistudio2api-profile.lock"
 
 // CreateLoginTempDir 创建带进程锁的隔离登录临时目录，返回目录路径与清理函数；异常退出后由 RemoveStaleProfiles 清理
 func CreateLoginTempDir() (string, func() error, error) {
-	dir, err := os.MkdirTemp("", loginTempDirPrefix+"*")
+	dir, lock, err := createLockedTempDir(loginTempDirPrefix)
 	if err != nil {
 		return "", nil, fmt.Errorf("创建隔离登录目录: %w", err)
-	}
-	lock := flock.New(filepath.Join(dir, profileLockName))
-	locked, err := lock.TryLock()
-	if err != nil || !locked {
-		_ = os.RemoveAll(dir)
-		return "", nil, errors.Join(fmt.Errorf("锁定隔离登录目录"), err)
 	}
 	return dir, func() error {
 		return removeProfile(dir, lock)
@@ -517,22 +511,38 @@ func CreateLoginTempDir() (string, func() error, error) {
 }
 
 func createProfile() (string, *flock.Flock, error) {
-	profile, err := os.MkdirTemp("", profilePrefix+"*")
+	profile, lock, err := createLockedTempDir(profilePrefix)
 	if err != nil {
 		return "", nil, fmt.Errorf("创建 Camoufox profile: %w", err)
-	}
-	lock := flock.New(filepath.Join(profile, profileLockName))
-	locked, err := lock.TryLock()
-	if err != nil || !locked {
-		_ = os.RemoveAll(profile)
-		return "", nil, errors.Join(fmt.Errorf("锁定 Camoufox profile"), err)
 	}
 	return profile, lock, nil
 }
 
+// createLockedTempDir 新建名称以 prefix 开头的临时目录并锁定；上锁前被另一个进程的 RemoveStaleProfiles 当作遗留目录锁走时换一个目录
+func createLockedTempDir(prefix string) (string, *flock.Flock, error) {
+	for {
+		dir, err := os.MkdirTemp("", prefix+"*")
+		if err != nil {
+			return "", nil, err
+		}
+		lock := flock.New(filepath.Join(dir, profileLockName))
+		locked, err := lock.TryLock()
+		if err != nil {
+			_ = os.RemoveAll(dir)
+			return "", nil, fmt.Errorf("锁定 %s: %w", dir, err)
+		}
+		if locked {
+			return dir, lock, nil
+		}
+	}
+}
+
+// profileRemoveTimeout 是文件仍被占用时重试删除 profile 的时长
+const profileRemoveTimeout = 2 * time.Second
+
 // removeProfile 先删除目录内除锁文件外的全部内容，确认清理成功后再释放并删除锁文件与目录，防止 Windows 文件占用报错时先删锁文件造成遗留僵尸目录
 func removeProfile(profile string, lock *flock.Flock) error {
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(profileRemoveTimeout)
 	for {
 		entries, err := os.ReadDir(profile)
 		if errors.Is(err, fs.ErrNotExist) {

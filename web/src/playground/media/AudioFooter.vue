@@ -1,9 +1,10 @@
 <script setup lang="ts">
-import { ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { useI18n } from '@/i18n'
 import UiIcon from '@/playground/ui/UiIcon.vue'
 import RunKeyHint from '../RunKeyHint.vue'
 import { useRunTooltip } from '../run-keys'
+import type { SpeechStream } from './speech'
 
 const props = defineProps<{
   audio: string
@@ -12,8 +13,10 @@ const props = defineProps<{
   runTooltip?: string
   runLabel?: string
   fileName: string
+  // stream 是边生成边播放的状态，没有时播放 audio
+  stream?: SpeechStream | undefined
 }>()
-const emit = defineEmits<{ run: []; stop: [] }>()
+const emit = defineEmits<{ run: []; stop: []; toggle: []; seek: [progress: number] }>()
 const { t } = useI18n()
 // defaultTooltip 是运行按钮的悬停提示，带自定文字的按钮（音乐页 Generate）与官网一样不显示提示
 const defaultTooltip = useRunTooltip(() => props.running)
@@ -21,6 +24,18 @@ const element = ref<HTMLAudioElement>()
 const playing = ref(false)
 const current = ref(0)
 const duration = ref(0)
+// shown 是播放栏显示的状态，progress 为进度条比例；file 是可下载的完整文件，生成中没有
+const shown = computed(() =>
+  props.stream
+    ? { ...props.stream, current: props.stream.played, duration: props.stream.buffered }
+    : {
+        playing: playing.value,
+        current: current.value,
+        duration: duration.value,
+        progress: duration.value ? current.value / duration.value : 0,
+        file: props.audio,
+      },
+)
 
 function clock(seconds: number): string {
   const value = Number.isFinite(seconds) ? Math.floor(seconds) : 0
@@ -28,13 +43,19 @@ function clock(seconds: number): string {
 }
 
 function toggle(): void {
+  if (props.stream) {
+    emit('toggle')
+    return
+  }
   const audio = element.value!
   if (audio.paused) void audio.play()
   else audio.pause()
 }
 
 function seek(event: Event): void {
-  element.value!.currentTime = Number((event.target as HTMLInputElement).value)
+  const value = Number((event.target as HTMLInputElement).value)
+  if (props.stream) emit('seek', value / props.stream.buffered)
+  else element.value!.currentTime = value
 }
 
 function submit(): void {
@@ -43,12 +64,14 @@ function submit(): void {
 }
 
 watch(
-  () => props.audio,
-  (audio) => {
+  () => [props.audio, props.stream !== undefined] as const,
+  ([audio, streaming], [previous, streamed]) => {
+    if (audio === previous) return
     current.value = 0
     duration.value = 0
     playing.value = false
-    if (audio.startsWith('blob:'))
+    // 边生成边播放的语音已经播过，换成完整文件时不再自动播放
+    if (audio.startsWith('blob:') && !streaming && !streamed)
       void Promise.resolve().then(() => element.value?.play().catch(() => undefined))
   },
 )
@@ -58,10 +81,10 @@ watch(
   <div class="footer">
     <div class="footer-controls">
       <slot name="title" />
-      <div v-if="audio" class="player-container">
+      <div v-if="audio || stream" class="player-container">
         <audio
           ref="element"
-          :src="audio"
+          :src="audio || undefined"
           preload="auto"
           @play="playing = true"
           @pause="playing = false"
@@ -72,31 +95,32 @@ watch(
         <button
           type="button"
           class="play-pause-button"
-          :aria-label="playing ? t('pg.pause') : t('pg.play')"
+          :aria-label="shown.playing ? t('pg.pause') : t('pg.play')"
           @click="toggle"
         >
-          <UiIcon :name="playing ? 'pauseCircleFill' : 'playCircleFill'" :size="40" />
+          <UiIcon :name="shown.playing ? 'pauseCircleFill' : 'playCircleFill'" :size="40" />
         </button>
         <div class="progress-container">
-          <span class="time">{{ clock(current) }}</span>
+          <span class="time">{{ clock(shown.current) }}</span>
           <input
             class="seek-slider"
             type="range"
             min="0"
-            :max="duration"
+            :max="shown.duration"
             step="0.01"
-            :value="current"
+            :value="shown.progress * shown.duration"
             :aria-label="t('pg.seek')"
-            :style="{ '--progress': `${duration ? (current / duration) * 100 : 0}%` }"
+            :style="{ '--progress': `${shown.progress * 100}%` }"
             @input="seek"
           />
-          <span class="time">{{ clock(duration) }}</span>
+          <span class="time">{{ clock(shown.duration) }}</span>
         </div>
         <a
           v-tooltip="t('pg.download')"
           ms-button
           class="ms-button-borderless ms-button-icon download-button"
-          :href="audio"
+          :href="shown.file || undefined"
+          :aria-disabled="!shown.file"
           :download="fileName"
           :aria-label="t('pg.download')"
         >

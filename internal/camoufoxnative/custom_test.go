@@ -387,6 +387,41 @@ func TestDetectLocalInstallations(t *testing.T) {
 	}
 }
 
+// TestCamoucatPackagesAreLocated 验证各平台以 camoucat 命名的发行包选文件夹即可定位，并照常提示版本与内置版本不同
+func TestCamoucatPackagesAreLocated(t *testing.T) {
+	for _, layout := range []struct{ hostOS, executable, ini string }{
+		{"windows", "camoucat.exe", "application.ini"},
+		{"linux", "camoucat-bin", "application.ini"},
+		{"darwin", "Camoucat.app/Contents/MacOS/camoucat", "Camoucat.app/Contents/Resources/application.ini"},
+	} {
+		t.Run(layout.hostOS, func(t *testing.T) {
+			dir := t.TempDir()
+			want := filepath.Join(dir, filepath.FromSlash(layout.executable))
+			for path, body := range map[string]string{
+				want: "stub-camoucat",
+				filepath.Join(dir, filepath.FromSlash(layout.ini)): "[App]\nVendor=Camoucat\nName=Camoucat\nVersion=159.0-beta.52\nBuildID=20261221082641\n",
+			} {
+				if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, []byte(body), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			got, build, err := validateExecutablePathForOS(dir, layout.hostOS)
+			if err != nil || got != want {
+				t.Fatalf("选文件夹得到 %q（%v），期望 %q", got, err, want)
+			}
+			if build.Version != "159.0-beta.52" || build.Builtin || build.Warning == "" {
+				t.Fatalf("版本信息 = %+v，期望 159.0-beta.52 且带版本提醒", build)
+			}
+			if !IsCamoufoxExecutableName(filepath.Base(want)) {
+				t.Fatalf("文件选择器不列出 %s", filepath.Base(want))
+			}
+		})
+	}
+}
+
 // TestPrepareSwitchesSourceWhileDownloadInFlight 验证版本 A 下载未结束时切换来源到 B，新调用立即取得 B 且不受 A 结束影响
 func TestPrepareSwitchesSourceWhileDownloadInFlight(t *testing.T) {
 	work := t.TempDir()
@@ -462,8 +497,8 @@ func TestMissingExecutableNotTreatedAsInstalled(t *testing.T) {
 	if installedVersionSet()[ver] {
 		t.Fatalf("installedVersionSet reported %s despite missing executable", ver)
 	}
-	if _, err := InspectBuild(exe); err == nil {
-		t.Fatal("InspectBuild should fail when executable does not exist")
+	if _, err := inspectBuild(exe, runtime.GOOS); err == nil {
+		t.Fatal("inspectBuild should fail when executable does not exist")
 	}
 }
 

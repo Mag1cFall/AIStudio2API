@@ -734,14 +734,14 @@ func (state *agent) statefulNatives() map[string]hostNative {
 			return nil
 		}},
 	}
-	if state.loadImage != nil {
-		natives["loadImage"] = hostNative{2, func(call *mozjs.Call) error {
+	// load 在后台以 fetch 载入地址，完成回调排在发出时的 VM 时刻加真实网络耗时处
+	load := func(fetch func(string) bool) hostNative {
+		return hostNative{2, func(call *mozjs.Call) error {
 			address, id := call.ArgString(0), call.ArgNumber(1)
 			state.pending++
-			// 完成回调排在发出时的 VM 时刻加真实网络耗时处
 			issued, started := state.loop.now(), time.Now()
 			go func() {
-				loaded := state.loadImage(address)
+				loaded := fetch(address)
 				state.loop.push(&task{at: issued + milliseconds(time.Since(started)), job: func() {
 					state.dispatch(state.top, id, mozjs.Bool(loaded))
 					state.loaded()
@@ -750,20 +750,11 @@ func (state *agent) statefulNatives() map[string]hostNative {
 			return nil
 		}}
 	}
+	if state.loadImage != nil {
+		natives["loadImage"] = load(state.loadImage)
+	}
 	if state.loadFrame != nil {
-		natives["loadFrame"] = hostNative{2, func(call *mozjs.Call) error {
-			address, id := call.ArgString(0), call.ArgNumber(1)
-			state.pending++
-			issued, started := state.loop.now(), time.Now()
-			go func() {
-				loaded := state.loadFrame(address)
-				state.loop.push(&task{at: issued + milliseconds(time.Since(started)), job: func() {
-					state.dispatch(state.top, id, mozjs.Bool(loaded))
-					state.loaded()
-				}})
-			}()
-			return nil
-		}}
+		natives["loadFrame"] = load(state.loadFrame)
 	}
 	return natives
 }

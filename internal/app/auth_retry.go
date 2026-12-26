@@ -4,8 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"io"
 	"net/http"
+	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -302,18 +305,32 @@ func authGeneration(ctx context.Context) uint64 {
 	return lease.AuthGeneration()
 }
 
-// Recover 为 generation 下失效的认证恢复一次登录并保留最终失败原因
+// renewalInterrupted 判断续签失败是否只因网络、代理、Google 登录服务或账户正忙，再试可能成功；Google 拒绝登录材料与本机不能续签时返回 false
+func renewalInterrupted(err error) bool {
+	if errors.Is(err, chromeauth.ErrCredentialsRejected) {
+		return false
+	}
+	var request *url.Error
+	return errors.As(err, &request) || slices.ContainsFunc([]error{
+		camoufoxnative.ErrProxyUnreachable, aistudio.ErrSignInUnavailable, aistudio.ErrAccountLeased, context.Canceled, context.DeadlineExceeded,
+	}, func(cause error) bool { return errors.Is(err, cause) })
+}
+
+// Recover 为 generation 下失效的认证恢复一次登录，因 renewalInterrupted 所列原因没有完成时返回 ErrRenewalUnfinished，其余失败确认账户需要重新登录
 func (refresher *authRuntimeRefresher) Recover(ctx context.Context, cause error, generation uint64) error {
 	var startup *accountWorkerInitError
 	if errors.As(cause, &startup) && startup.authHandled {
 		return cause
 	}
 	if refresher.Available(ctx) {
-		if err := refresher.Refresh(ctx, generation); err == nil {
+		err := refresher.Refresh(ctx, generation)
+		if err == nil {
 			return nil
-		} else {
-			cause = errors.Join(cause, err)
 		}
+		if renewalInterrupted(err) {
+			return fmt.Errorf("%w: %w", aistudio.ErrRenewalUnfinished, err)
+		}
+		cause = errors.Join(cause, err)
 	}
 	return refresher.markAuthenticationRequired(ctx, cause)
 }
@@ -417,7 +434,7 @@ func (refresher *authRuntimeRefresher) do(ctx context.Context, method string, se
 		if !workerRecovered {
 			recovered, recoverErr := refresher.recoverWorkerFromDisk(ctx, generation, workerGen, hadWorker)
 			if recoverErr != nil {
-				return nil, refresher.markAuthenticationRequired(ctx, errors.Join(err, recoverErr))
+				return nil, fmt.Errorf("%w: %w", aistudio.ErrRenewalUnfinished, recoverErr)
 			}
 			if recovered {
 				workerRecovered = true
@@ -493,7 +510,7 @@ func (transport *authRetryProtectedTransport) OpenBidiProtected(
 		if !workerRecovered {
 			recovered, recoverErr := transport.refresher.recoverWorkerFromDisk(ctx, generation, workerGen, hadWorker)
 			if recoverErr != nil {
-				return nil, transport.refresher.markAuthenticationRequired(ctx, errors.Join(err, recoverErr))
+				return nil, fmt.Errorf("%w: %w", aistudio.ErrRenewalUnfinished, recoverErr)
 			}
 			if recovered {
 				workerRecovered = true
@@ -631,13 +648,17 @@ func (refresher *authRuntimeRefresher) Refresh(ctx context.Context, generation u
 			}
 			logRenewal("INFO", api.LogStage{}, "更新 Chrome 来源材料")
 			updated, importErr := refresher.importCurrent(ctx, extension.Source, *extension.OAuth, proxy)
-			if importErr != nil {
+			var request *url.Error
+			switch {
+			case errors.As(importErr, &request):
+				return fmt.Errorf("更新 Chrome 来源材料: %w", importErr)
+			case importErr != nil:
 				return errors.Join(err, importErr)
 			}
 			current, exists, importErr := updated.AuthExtension()
 			if importErr != nil || !exists || current.OAuth == nil || !strings.EqualFold(current.Source.Email, account.ID) ||
 				current.OAuth.GaiaID != extension.OAuth.GaiaID {
-				return fmt.Errorf("Chrome 更新结果与账户 %s 不匹配", account.ID)
+				return errors.Join(fmt.Errorf("Chrome 更新结果与账户 %s 不匹配", account.ID), err)
 			}
 			extension = current
 			cookies, err = updated.Cookies, nil
@@ -801,8 +822,7 @@ func (refresher *authRuntimeRefresher) resetUnboundSchedule(accountID string) {
 	refresher.unboundMu.Unlock()
 }
 
-// renewUnboundWorker 在 SpiderMonkey 非绑定页面到期时经该 Worker 传输执行一次 RotateCookies
-// 持账户级 boundLocks 串行化，仅在认证代际未变时写回账户池并推进下次轮换计划
+// renewUnboundWorker 在 SpiderMonkey 非绑定页面到期时经该 Worker 传输执行一次 RotateCookies，并推进下次轮换计划
 func (refresher *authRuntimeRefresher) renewUnboundWorker(
 	ctx context.Context,
 	accountID string,
@@ -813,52 +833,64 @@ func (refresher *authRuntimeRefresher) renewUnboundWorker(
 	if refresher == nil || refresher.pool == nil || rotate == nil {
 		return nil
 	}
-	cached, authGen, ok := refresher.pool.StorageStateSnapshot(accountID)
-	if !ok || cached.DeviceBoundSession() || !cached.HasUnboundSIDTSCookie() {
+	state, authGen, ok := refresher.pool.StorageStateSnapshot(accountID)
+	if !ok || state.DeviceBoundSession() || !state.HasUnboundSIDTSCookie() {
 		return nil
 	}
-	if extension, _, err := cached.AuthExtension(); err != nil || extension.Bound != nil || extension.OAuth != nil {
+	if extension, _, err := state.AuthExtension(); err != nil || extension.Bound != nil || extension.OAuth != nil {
 		return nil
 	}
-	now := time.Now()
-	if !refresher.unboundRotateDue(accountID, authGen, workerGen, pageLoadedAt, now) {
+	if !refresher.unboundRotateDue(accountID, authGen, workerGen, pageLoadedAt, time.Now()) {
 		return nil
 	}
 	value, _ := refresher.boundLocks.LoadOrStore(accountID, &sync.Mutex{})
 	mu := value.(*sync.Mutex)
 	mu.Lock()
 	defer mu.Unlock()
-
-	cached, authGen, ok = refresher.pool.StorageStateSnapshot(accountID)
-	if !ok || cached.DeviceBoundSession() || !cached.HasUnboundSIDTSCookie() {
-		return nil
-	}
-	if extension, _, err := cached.AuthExtension(); err != nil || extension.Bound != nil || extension.OAuth != nil {
-		return nil
-	}
 	rotateCtx, cancel := context.WithTimeout(ctx, backgroundRenewTimeout)
 	result, err := rotate(rotateCtx)
 	cancel()
+	if err == nil {
+		err = refresher.saveCookies(accountID, authGen, result.Batches)
+	}
 	if err != nil {
 		refresher.recordUnboundFailure(accountID, authGen, workerGen, err, time.Now())
+		if errors.Is(err, aistudio.ErrSessionSignedOut) {
+			return errors.Join(camoufoxnative.ErrAuthenticationRequired, err)
+		}
 		return err
 	}
-	mergeAt := time.Now()
-	for _, batch := range result.Batches {
-		if len(batch.Headers) == 0 {
-			continue
-		}
-		applied, err := refresher.pool.MergeSetCookieHeadersForGeneration(accountID, authGen, batch.Headers, batch.RequestURL, mergeAt)
-		if err != nil {
-			refresher.recordUnboundFailure(accountID, authGen, workerGen, err, time.Now())
-			return fmt.Errorf("保存账户 %s 轮换 Cookie: %w", accountID, err)
-		}
-		if !applied {
-			return nil
-		}
+	refresher.recordUnboundSuccess(accountID, authGen, workerGen, time.Now().Add(max(result.Interval, unboundMinRotateInterval)))
+	return nil
+}
+
+// sessionAging 报告账户由 Chrome OAuth 材料签发的非绑定会话是否已签发满 12 至 16 天，天数按账户错开
+// 签发时间由 SID 的到期时间减去 chromeauth.MaxCookieAge 得出，依据见 docs/protocol.md「提前续签」
+func (refresher *authRuntimeRefresher) sessionAging(accountID string, now time.Time) bool {
+	state, _, ok := refresher.pool.StorageStateSnapshot(accountID)
+	if !ok {
+		return false
 	}
-	wait := max(result.Interval, unboundMinRotateInterval)
-	refresher.recordUnboundSuccess(accountID, authGen, workerGen, time.Now().Add(wait))
+	if extension, _, err := state.AuthExtension(); err != nil || extension.OAuth == nil || extension.Bound != nil {
+		return false
+	}
+	hash := fnv.New32a()
+	_, _ = hash.Write([]byte(accountID))
+	age := time.Duration(12+hash.Sum32()%5) * 24 * time.Hour
+	return slices.ContainsFunc(state.Cookies, func(cookie aistudio.StateCookie) bool {
+		issued := time.Unix(int64(cookie.Expires), 0).Add(-chromeauth.MaxCookieAge)
+		return cookie.Name == "SID" && cookie.Domain == ".google.com" && now.Sub(issued) >= age
+	})
+}
+
+// saveCookies 把页面或轮换收到的 Cookie 按顺序写回账户，认证版本号已不是 authGen 时丢弃
+func (refresher *authRuntimeRefresher) saveCookies(accountID string, authGen uint64, batches []aistudio.CookieBatch) error {
+	if len(batches) == 0 {
+		return nil
+	}
+	if _, err := refresher.pool.MergeCookieBatches(accountID, authGen, batches, time.Now()); err != nil {
+		return fmt.Errorf("保存账户 %s 的 Cookie: %w", accountID, err)
+	}
 	return nil
 }
 

@@ -25,6 +25,7 @@ import UiGradientSpinner from '@/playground/ui/UiGradientSpinner.vue'
 import UiIcon from '@/playground/ui/UiIcon.vue'
 import LibraryPaginator from './LibraryPaginator.vue'
 import LibraryRowMenu from './LibraryRowMenu.vue'
+import LibraryTabs from './LibraryTabs.vue'
 import SavePromptDialog from './SavePromptDialog.vue'
 import { useMediaQuery } from './media-query'
 import { newTurnID, usePlayground } from './session'
@@ -296,7 +297,7 @@ onBeforeUnmount(() => {
   <div ref="scroller" class="library-page">
     <div class="lib-view">
       <div class="header-container">
-        <h2 class="header">{{ t('pg.history') }}</h2>
+        <LibraryTabs />
         <div class="header-actions">
           <label class="search-bar">
             <UiIcon name="search" :size="20" class="prefix-icon" />
@@ -617,15 +618,6 @@ onBeforeUnmount(() => {
   justify-content: space-between;
   align-items: center;
   margin-bottom: 32px;
-}
-
-.header {
-  margin: 3px 0;
-  font-family: var(--font-heading);
-  font-size: 24px;
-  font-weight: 600;
-  line-height: 32px;
-  white-space: nowrap;
 }
 
 .header-actions {

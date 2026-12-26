@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/api"
 	"github.com/Mag1cFall/AIStudio2API/internal/sqlitedb"
@@ -18,10 +19,14 @@ CREATE TABLE IF NOT EXISTS nodes (
  seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, parent TEXT NOT NULL, data BLOB NOT NULL);`
 
 // Store 读写续接状态库
+// 约束：mu 保护 saved
 type Store struct {
 	db    *sql.DB
 	log   func(level, message string, attrs ...any)
 	index []api.StateNode
+	mu    sync.Mutex
+	// saved 在最近一次排队的写入提交后关闭
+	saved chan struct{}
 }
 
 // Open 打开或创建续接状态库，按保存顺序读出全部节点的 ID 与续接起点，读写失败时经 log 记录
@@ -37,7 +42,9 @@ func Open(path string, log func(level, message string, attrs ...any)) (*Store, e
 	if err != nil {
 		return nil, errors.Join(fmt.Errorf("读取续接状态库: %w", err), db.Close())
 	}
-	return &Store{db: db, log: log, index: index}, nil
+	saved := make(chan struct{})
+	close(saved)
+	return &Store{db: db, log: log, index: index, saved: saved}, nil
 }
 
 func readIndex(db *sql.DB) ([]api.StateNode, error) {
@@ -57,8 +64,12 @@ func readIndex(db *sql.DB) ([]api.StateNode, error) {
 	return index, rows.Err()
 }
 
-// Close 关闭续接状态库
+// Close 等已排队的写入提交后关闭续接状态库
 func (s *Store) Close() error {
+	s.mu.Lock()
+	saved := s.saved
+	s.mu.Unlock()
+	<-saved
 	return s.db.Close()
 }
 
@@ -86,13 +97,21 @@ func (s *Store) Read(id string) ([]byte, bool) {
 	return data, true
 }
 
-// Save 在一个事务中写入节点并删除已移除的节点，已有节点保留原保存顺序
-func (s *Store) Save(saved []api.SavedState, removed []string) error {
-	if err := s.save(saved, removed); err != nil {
-		s.log("WARN", "保存续接状态失败", "error", err)
-		return err
-	}
-	return nil
+// Save 排队写入节点并删除已移除的节点，按调用顺序各在一个事务中提交，已有节点保留原保存顺序
+func (s *Store) Save(saved []api.SavedState, removed []string, done func(error)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	previous, current := s.saved, make(chan struct{})
+	s.saved = current
+	go func() {
+		defer close(current)
+		<-previous
+		err := s.save(saved, removed)
+		if err != nil {
+			s.log("WARN", "保存续接状态失败", "error", err)
+		}
+		done(err)
+	}()
 }
 
 func (s *Store) save(saved []api.SavedState, removed []string) error {

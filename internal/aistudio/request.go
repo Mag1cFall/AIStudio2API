@@ -1,7 +1,6 @@
 package aistudio
 
 import (
-	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -35,7 +34,7 @@ func EncodeCountTokensRequest(request TokenCountRequest) ([]byte, error) {
 	if len(contents) == 0 && len(request.System) == 0 {
 		return nil, fmt.Errorf("CountTokens contents 不能为空")
 	}
-	resolution, err := encodeMediaResolution(cmp.Or(request.MediaResolution, partMediaResolution(request.Contents)))
+	resolution, err := encodeMediaResolution(request.MediaResolution)
 	if err != nil {
 		return nil, err
 	}
@@ -184,6 +183,7 @@ func (c *Client) CountTokensForAccount(ctx context.Context, accountID string, re
 	if listed && entry.model.Capabilities["assistant_route"] {
 		request.Model = assistantBaseModelID(request.Model)
 	}
+	request.Contents, request.MediaResolution = modelMediaSettings(request.Contents, request.MediaResolution, entry.defaults)
 	body, err := EncodeCountTokensRequest(request)
 	if err != nil {
 		return TokenCount{}, fmt.Errorf("%w: %v", ErrInvalidArgument, err)
@@ -385,7 +385,7 @@ func encodePartWithNames(part Part, names map[string]string) ([]any, error) {
 			blob = append(blob, nil, nil, nil, part.DisplayName)
 		}
 		wire := []any{nil, nil, blob}
-		return encodeVideoPart(wire, part)
+		return encodeMediaPart(wire, part)
 	}
 	if part.ExternalMedia != nil {
 		if part.ExternalMedia.MIME == "" || part.ExternalMedia.URL == "" {
@@ -397,20 +397,20 @@ func encodePartWithNames(part Part, names map[string]string) ([]any, error) {
 			// FileData field 6 为文件显示名
 			wire[6] = []any{part.ExternalMedia.MIME, part.ExternalMedia.URL, nil, nil, nil, part.DisplayName}
 		}
-		return encodeVideoPart(wire, part)
+		return encodeMediaPart(wire, part)
 	}
 	if part.File != nil {
 		wire, err := encodeFilePart(part.File)
 		if err != nil {
 			return nil, err
 		}
-		return encodeVideoPart(wire, part)
+		return encodeMediaPart(wire, part)
 	}
 	if upload := part.Upload; upload != nil {
 		// Part field 18 上传附件：MIME、上传路径、文件名、字节数
 		wire := make([]any, 18)
 		wire[17] = []any{upload.MIME, upload.Path, upload.Name, upload.Size}
-		return encodeVideoPart(wire, part)
+		return encodeMediaPart(wire, part)
 	}
 	if part.FunctionCall != nil {
 		if err := validateFunctionCall(part.FunctionCall); err != nil {

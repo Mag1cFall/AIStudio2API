@@ -112,7 +112,11 @@ func (e *AllCoolingError) Error() string {
 	if e.Reason == "" {
 		return message
 	}
-	return message + "；" + e.Reason
+	parts := []string{message}
+	if strings.HasPrefix(e.Reason, SearchLimitKind) {
+		parts = append(parts, "每日搜索额度只限制带 Google 搜索的请求，关闭 GOOGLE_SEARCH 或改用不带 -search 的型号后仍可使用")
+	}
+	return strings.Join(append(parts, e.Reason), "；")
 }
 
 // RetryAt 返回最早恢复的时刻，最早恢复的是权限拒绝冷却且在一分钟之后时返回零值
@@ -373,10 +377,12 @@ type Account struct {
 	buildModels   []Model
 	cachedCatalog modelCatalog
 	// cachedModelIDs 与 cachedMigrated 缓存按 ID 排序的模型列表，仅在 Models 切片指针或长度变化时重算，由 pool.mu 保护
-	cachedModelsPtr  *Model
-	cachedModelsLen  int
-	cachedModelIDs   []string
-	cachedMigrated   []string
+	cachedModelsPtr *Model
+	cachedModelsLen int
+	cachedModelIDs  []string
+	cachedMigrated  []string
+	// loginExpiringAt 是提前续签被 Google 拒绝时的认证版本号加 1，零值表示没有被拒，由 pool.mu 保护
+	loginExpiringAt uint64
 	// cachedDeviceBound 缓存 DeviceBoundSession 判定，仅在认证代数或 Cookies/扩展切片变化时重算，由 pool.mu 保护
 	cachedDeviceBoundValid bool
 	cachedDeviceBound      bool
@@ -401,6 +407,11 @@ type Account struct {
 	quotaDayStart time.Time
 	// quotaDayRequests 是账户在当前配额日内的请求数
 	quotaDayRequests int64
+
+	// cookieSaving 在后台写回 Cookie 期间非空，全部写完时关闭
+	cookieSaving chan struct{}
+	// nextCookieSave 是写回期间再次要求的写回，只保留最后一次
+	nextCookieSave func() error
 }
 
 // AccountStatus 表示管理界面使用的脱敏账户状态
@@ -443,6 +454,8 @@ type AccountStatus struct {
 	VerificationRequired bool `json:"verification_required,omitempty"`
 	// DeviceBoundSession 表示账户会话带 __Secure-1PSIDRTS 且缺少本地续签材料，约 2 小时内失效
 	DeviceBoundSession bool `json:"device_bound_session,omitempty"`
+	// LoginExpiring 表示账户会话仍有效，但提前续签时 Google 拒绝了续签材料，会话到期后需要重新登录
+	LoginExpiring bool `json:"-"`
 	// MigratedModels 是账户目录中被迁移到任务接口（ListModels field 79 为后台任务与模型目标）的模型 ID
 	MigratedModels []string `json:"-"`
 	// CallableModels 是账户按选号的同一判定可以调用的模型 ID，只有 AdminStatus 填写
@@ -507,7 +520,9 @@ type AccountSelection struct {
 	PreferDrive bool
 	// RequireDrive 为 true 时未指定账户的选号跳过 Drive 不可用的账户，全部不可用或按资源选到的所属账户不可用时返回 ErrNoDriveAccount
 	RequireDrive bool
-	// RequireInteractionDrive 为 true 时未指定账户的选号同样跳过 Drive 不可用的账户，只针对在该账户上经 Interaction 发送 ModelID 的账户
+	// CopyResourceID 是要从所属账户复制到选中账户的文件，非空时未指定账户的选号跳过 Drive 不可用的账户，文件所属账户除外
+	CopyResourceID string
+	// RequireInteractionDrive 为 true 时未指定账户的选号同样跳过 Drive 不可用的账户，只针对经 Interaction 接口发送 ModelID 的账户
 	RequireInteractionDrive bool
 	PlaygroundOnly          bool
 	Channel                 Channel
@@ -516,7 +531,9 @@ type AccountSelection struct {
 	// 拒绝记录有效期内曾拒绝过不大于 RequestSize 的请求的账户除外
 	IgnoreQuotaCooldown bool
 	// RequestSize 是请求输入正文的字节数，0 表示未知
-	RequestSize  int64
+	RequestSize int64
+	// QuotaHits 以账户 ID 为键记录本次请求撞限的账户，它们冷却期间等同于已经试过，不等其恢复；nil 表示没有记录
+	QuotaHits    *sync.Map
 	anyTier      bool
 	anyState     bool
 	accountModel *Model
@@ -540,7 +557,15 @@ type AccountCandidateGroups struct {
 	StandbyReady     []string
 	StandbyBusy      []string
 	EarliestCooldown CooldownState
-	Eligible         bool
+	// Cooling 是支持请求、只因冷却接不了的账户与各自的冷却，不含本次请求撞限的账户
+	Cooling  []AccountCooling
+	Eligible bool
+}
+
+// AccountCooling 是一个账户对请求生效的冷却
+type AccountCooling struct {
+	AccountID string
+	Cooldown  CooldownState
 }
 
 // AccountCandidateState 表示账户候选的模型资格状态
@@ -713,7 +738,7 @@ func (p *AccountPool) SetShortQuotaObserver(fn func(string)) {
 
 // AccountLease 表示账户的一个并发请求槽位或管理独占租约
 // 锁归属：operation 保护 released、holds、releaseDeferred、afterRelease 与租约期持久化写回；
-// proofPending、assistantDone 与账户槽位计数由 pool.mu 保护；sessionOnce 保证单租约只做一次会话检查
+// proofPending、afterSend、assistantDone 与账户槽位计数由 pool.mu 保护；sessionOnce 保证单租约只做一次会话检查
 // 锁序：operation -> account.storageMu -> pool.fileBindMu -> account.runtimeMu -> pool.mu
 type AccountLease struct {
 	pool                  *AccountPool
@@ -735,6 +760,8 @@ type AccountLease struct {
 	requestSize int64
 	// proofPending 表示生成租约还没有取完 proof，计入账户的 pendingProofs
 	proofPending bool
+	// afterSend 是受保护请求发完后在后台执行一次的函数
+	afterSend func()
 	// assistantDone 表示本租约的写代码助手生成已结束，账户已可接其他 -build 请求
 	assistantDone bool
 	operation     sync.Mutex
@@ -1923,6 +1950,13 @@ func (l *AccountLease) ModelID() string {
 	return l.modelID
 }
 
+// BenefitTier 返回账户当前的权益档位
+func (l *AccountLease) BenefitTier() BenefitTier {
+	l.pool.mu.Lock()
+	defer l.pool.mu.Unlock()
+	return l.account.BenefitTier
+}
+
 // ModelAccessGeneration 返回租约开始时的模型资格目录版本号
 func (l *AccountLease) ModelAccessGeneration() uint64 {
 	return l.modelAccessGeneration
@@ -2049,6 +2083,11 @@ func (l *AccountLease) SaveStorageState(state StorageState) error {
 	}
 	l.account.storageMu.Lock()
 	defer l.account.storageMu.Unlock()
+	return l.commitStorageState(state)
+}
+
+// commitStorageState 原子写回认证状态并递增认证版本号，调用方持有 operation 与账户的 storageMu
+func (l *AccountLease) commitStorageState(state StorageState) error {
 	if err := WriteStorageState(l.account.StoragePath, state); err != nil {
 		return err
 	}
@@ -2077,7 +2116,7 @@ func (l *AccountLease) StorageState() StorageState {
 	return l.account.StorageState
 }
 
-// CachedStorageState 在磁盘 storage-state.json 未变化时返回内存缓存，磁盘变化或尚未缓存时从磁盘重新加载
+// CachedStorageState 在磁盘 storage-state.json 未变化时返回内存缓存，磁盘变化或尚未缓存时从磁盘重新加载，不等后台的 Cookie 写回
 func (l *AccountLease) CachedStorageState() (StorageState, error) {
 	l.operation.Lock()
 	defer l.operation.Unlock()
@@ -2128,6 +2167,24 @@ func (l *AccountLease) RefreshStorageState(
 	update func(*StorageState) error,
 	prepareCommit func() error,
 ) error {
+	return l.atGeneration(generation, func() error {
+		state, err := LoadStorageState(l.account.StoragePath)
+		if err != nil {
+			return err
+		}
+		if err := update(&state); err != nil {
+			return err
+		}
+		if err := prepareCommit(); err != nil {
+			return err
+		}
+		return l.commitStorageState(state)
+	})
+}
+
+// atGeneration 在认证版本号仍为 generation 时独占执行 apply，已有更新的版本时直接沿用
+func (l *AccountLease) atGeneration(generation uint64, apply func() error) error {
+	l.pool.WaitCookieSaves(l.account.ID)
 	l.operation.Lock()
 	defer l.operation.Unlock()
 	if l.released {
@@ -2142,56 +2199,23 @@ func (l *AccountLease) RefreshStorageState(
 		l.authGeneration = currentGeneration
 		return nil
 	}
-	state, err := LoadStorageState(l.account.StoragePath)
-	if err != nil {
-		return err
-	}
-	if err := update(&state); err != nil {
-		return err
-	}
-	if err := prepareCommit(); err != nil {
-		return err
-	}
-	if err := WriteStorageState(l.account.StoragePath, state); err != nil {
-		return err
-	}
-	info, _ := os.Stat(l.account.StoragePath)
-	l.pool.mu.Lock()
-	l.account.StorageState = state
-	l.account.storageStatInfo = info
-	l.account.authGeneration++
-	l.authGeneration = l.account.authGeneration
-	l.account.authCheckedAt = time.Time{}
-	l.pool.mu.Unlock()
-	return nil
+	return apply()
 }
 
 // RecoverRuntime 在 generation 未变时执行 recover 并递增认证版本号，使同时等待恢复的同账户请求结束等待并复用恢复后的运行时
 func (l *AccountLease) RecoverRuntime(generation uint64, recover func() error) error {
-	l.operation.Lock()
-	defer l.operation.Unlock()
-	if l.released {
-		return fmt.Errorf("账户租约已释放")
-	}
-	l.account.storageMu.Lock()
-	defer l.account.storageMu.Unlock()
-	l.pool.mu.Lock()
-	currentGeneration := l.account.authGeneration
-	l.pool.mu.Unlock()
-	if generation != currentGeneration {
-		l.authGeneration = currentGeneration
+	return l.atGeneration(generation, func() error {
+		if err := recover(); err != nil {
+			return err
+		}
+		l.pool.mu.Lock()
+		defer l.pool.mu.Unlock()
+		l.account.authGeneration++
+		l.authGeneration = l.account.authGeneration
+		l.account.authCheckedAt = time.Time{}
+		l.pool.notifyLocked()
 		return nil
-	}
-	if err := recover(); err != nil {
-		return err
-	}
-	l.pool.mu.Lock()
-	l.account.authGeneration++
-	l.authGeneration = l.account.authGeneration
-	l.account.authCheckedAt = time.Time{}
-	l.pool.notifyLocked()
-	l.pool.mu.Unlock()
-	return nil
+	})
 }
 
 // BeginAuthRefresh 进入账户认证刷新阶段并阻止分配新的普通槽位，返回退出函数
@@ -2356,6 +2380,7 @@ func (p *AccountPool) ReloadStorageStateWithGeneration(accountID string) (Storag
 	if err != nil {
 		return StorageState{}, 0, err
 	}
+	p.WaitCookieSaves(account.ID)
 	return p.reloadStorageStateWithGeneration(account)
 }
 
@@ -2423,8 +2448,9 @@ func (p *AccountPool) reloadStorageStateWithGeneration(account *Account) (Storag
 	return state, generation, nil
 }
 
-// ReloadStorageState 在租约内重新读取认证状态
+// ReloadStorageState 在后台的 Cookie 写回完成后重新读取租约内的认证状态
 func (l *AccountLease) ReloadStorageState() (StorageState, error) {
+	l.pool.WaitCookieSaves(l.account.ID)
 	l.operation.Lock()
 	defer l.operation.Unlock()
 	if l.released {
@@ -2446,26 +2472,106 @@ func (l *AccountLease) ReplaceCookies(cookies []StateCookie) error {
 	if l.released {
 		return fmt.Errorf("账户租约已释放")
 	}
-	l.account.storageMu.Lock()
-	defer l.account.storageMu.Unlock()
-	l.pool.mu.Lock()
-	stale := l.pool.byID[l.account.ID] != l.account || l.authGeneration != l.account.authGeneration
-	l.pool.mu.Unlock()
+	return l.pool.replaceCookies(l.account, l.authGeneration, cookies)
+}
+
+// CookieSaveWait 是读取最新账户 Cookie 与关闭 Worker 前等后台写回完成的上限，长于文件被占用时的重试
+// 约束：续签在持有 storageMu 时关闭旧 Worker，写回等的是同一把锁，因此等待必须有上限
+const CookieSaveWait = 3 * time.Second
+
+// SaveCookies 在后台把 read 读出的 Cookie 写回租约所属账户，规则见 AccountPool.SaveCookies，取得租约之后账户重新登录过时丢弃
+func (l *AccountLease) SaveCookies(read func() (StorageState, error)) {
+	l.operation.Lock()
+	generation := l.authGeneration
+	l.operation.Unlock()
+	l.pool.SaveCookies(l.account.ID, generation, read)
+}
+
+// SaveCookies 在后台把 read 读出的 Cookie 写回账户，规则见 ReplaceCookiesForGeneration，失败时记日志
+// 同一账户的写回依次进行，进行期间再次要求时写完后只再写最后一次；read 在轮到写回时才读，旧 Cookie 不会盖掉新的
+func (p *AccountPool) SaveCookies(accountID string, generation uint64, read func() (StorageState, error)) {
+	save := func() error {
+		state, err := read()
+		if err != nil {
+			return err
+		}
+		return p.ReplaceCookiesForGeneration(accountID, generation, state.Cookies)
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	account := p.byID[accountID]
+	if account == nil {
+		return
+	}
+	if account.cookieSaving != nil {
+		account.nextCookieSave = save
+		return
+	}
+	saving := make(chan struct{})
+	account.cookieSaving = saving
+	go func() {
+		defer close(saving)
+		for save != nil {
+			if err := save(); err != nil {
+				slog.Warn("页面 Cookie 写回失败", "account", accountID, "error", err)
+			}
+			p.mu.Lock()
+			if save, account.nextCookieSave = account.nextCookieSave, nil; save == nil {
+				account.cookieSaving = nil
+			}
+			p.mu.Unlock()
+		}
+	}()
+}
+
+// WaitCookieSaves 等账户正在后台进行的 Cookie 写回完成，最多 CookieSaveWait
+func (p *AccountPool) WaitCookieSaves(accountID string) {
+	p.mu.Lock()
+	account := p.byID[accountID]
+	if account == nil || account.cookieSaving == nil {
+		p.mu.Unlock()
+		return
+	}
+	saving := account.cookieSaving
+	p.mu.Unlock()
+	select {
+	case <-saving:
+	case <-time.After(CookieSaveWait):
+	}
+}
+
+// ReplaceCookiesForGeneration 与租约的 ReplaceCookies 相同，用于在没有租约时写回浏览器中变化的 Cookie，认证版本号已不是 generation 时丢弃
+func (p *AccountPool) ReplaceCookiesForGeneration(accountID string, generation uint64, cookies []StateCookie) error {
+	p.mu.Lock()
+	account := p.byID[accountID]
+	p.mu.Unlock()
+	if account == nil || len(cookies) == 0 {
+		return nil
+	}
+	return p.replaceCookies(account, generation, cookies)
+}
+
+// replaceCookies 在 storageMu 内以 cookies 替换账户持久状态中的 Cookie，规则见 AccountLease.ReplaceCookies
+// 先更新内存再写盘，写盘失败时之后的读取仍为新 Cookie
+func (p *AccountPool) replaceCookies(account *Account, generation uint64, cookies []StateCookie) error {
+	account.storageMu.Lock()
+	defer account.storageMu.Unlock()
+	p.mu.Lock()
+	stale := p.byID[account.ID] != account || generation != account.authGeneration
+	cachedState := account.StorageState
+	cachedInfo := account.storageStatInfo
+	p.mu.Unlock()
 	if stale {
 		return nil
 	}
-	info, statErr := os.Stat(l.account.StoragePath)
-	l.pool.mu.Lock()
-	cachedState := l.account.StorageState
-	cachedInfo := l.account.storageStatInfo
-	l.pool.mu.Unlock()
+	info, statErr := os.Stat(account.StoragePath)
 	var state StorageState
 	loadedFromDisk := false
 	if statErr == nil && len(cachedState.Cookies) > 0 && storageStatMatches(cachedInfo, info) {
 		state = cachedState
 	} else {
 		var err error
-		state, err = LoadStorageState(l.account.StoragePath)
+		state, err = LoadStorageState(account.StoragePath)
 		if err != nil {
 			return err
 		}
@@ -2478,12 +2584,12 @@ func (l *AccountLease) ReplaceCookies(cookies []StateCookie) error {
 	if !state.needsMarkDeviceBound() && onlyRotatingCookiesChanged(state.Cookies, cookies) {
 		if statErr == nil && time.Since(info.ModTime()) < rotatingCookieWriteInterval {
 			if loadedFromDisk {
-				l.pool.mu.Lock()
-				if !storageStatMatches(l.account.storageStatInfo, info) {
-					l.account.StorageState = state
-					l.account.storageStatInfo = info
+				p.mu.Lock()
+				if !storageStatMatches(account.storageStatInfo, info) {
+					account.StorageState = state
+					account.storageStatInfo = info
 				}
-				l.pool.mu.Unlock()
+				p.mu.Unlock()
 			}
 			return nil
 		}
@@ -2493,14 +2599,17 @@ func (l *AccountLease) ReplaceCookies(cookies []StateCookie) error {
 	if hadBound || state.HasBoundSessionCookie() {
 		state.MarkDeviceBound()
 	}
-	if err := WriteStorageState(l.account.StoragePath, state); err != nil {
+	p.mu.Lock()
+	account.StorageState = state
+	account.storageStatInfo = info
+	p.mu.Unlock()
+	if err := WriteStorageState(account.StoragePath, state); err != nil {
 		return err
 	}
-	writtenInfo, _ := os.Stat(l.account.StoragePath)
-	l.pool.mu.Lock()
-	l.account.StorageState = state
-	l.account.storageStatInfo = writtenInfo
-	l.pool.mu.Unlock()
+	writtenInfo, _ := os.Stat(account.StoragePath)
+	p.mu.Lock()
+	account.storageStatInfo = writtenInfo
+	p.mu.Unlock()
 	return nil
 }
 
@@ -2567,23 +2676,28 @@ func (p *AccountPool) MergeSetCookieHeaders(accountID string, headers []string, 
 	if err != nil {
 		return err
 	}
-	_, err = p.mergeSetCookieHeadersFor(account, false, 0, headers, requestURL, now)
+	_, err = p.mergeCookiesFor(account, false, 0, []CookieBatch{{RequestURL: requestURL, Headers: headers}}, now)
 	return err
 }
 
 // MergeSetCookieHeadersForGeneration 仅在账户认证版本号仍等于 expectedGeneration 时把响应 Cookie 合并到账户状态，返回是否已应用
 func (p *AccountPool) MergeSetCookieHeadersForGeneration(accountID string, expectedGeneration uint64, headers []string, requestURL string, now time.Time) (bool, error) {
+	return p.MergeCookieBatches(accountID, expectedGeneration, []CookieBatch{{RequestURL: requestURL, Headers: headers}}, now)
+}
+
+// MergeCookieBatches 与 MergeSetCookieHeadersForGeneration 相同，按顺序合并多个响应的 Cookie 并至多写一次盘
+func (p *AccountPool) MergeCookieBatches(accountID string, expectedGeneration uint64, batches []CookieBatch, now time.Time) (bool, error) {
 	account, err := p.Account(accountID)
 	if err != nil {
 		return false, err
 	}
-	return p.mergeSetCookieHeadersFor(account, true, expectedGeneration, headers, requestURL, now)
+	return p.mergeCookiesFor(account, true, expectedGeneration, batches, now)
 }
 
-// mergeSetCookieHeadersFor 在 storageMu 内合并响应 Set-Cookie 并按需落盘
+// mergeCookiesFor 在 storageMu 内按顺序合并响应 Set-Cookie 并按需落盘
 // 仅轮换 SIDCC 类 Cookie 且距上次落盘不足 rotatingCookieWriteInterval（30s）时仅更新内存，磁盘未变时复用内存状态
 // checkGeneration 为真且账户已替换或认证代次落后时跳过写回并返回 applied=false
-func (p *AccountPool) mergeSetCookieHeadersFor(account *Account, checkGeneration bool, expectedGeneration uint64, headers []string, requestURL string, now time.Time) (bool, error) {
+func (p *AccountPool) mergeCookiesFor(account *Account, checkGeneration bool, expectedGeneration uint64, batches []CookieBatch, now time.Time) (bool, error) {
 	account.storageMu.Lock()
 	defer account.storageMu.Unlock()
 	if checkGeneration {
@@ -2596,7 +2710,6 @@ func (p *AccountPool) mergeSetCookieHeadersFor(account *Account, checkGeneration
 	}
 	info, statErr := os.Stat(account.StoragePath)
 	var state StorageState
-	var before []StateCookie
 	var cachedInfo os.FileInfo
 	p.mu.Lock()
 	if statErr == nil && storageStatMatches(account.storageStatInfo, info) {
@@ -2604,23 +2717,22 @@ func (p *AccountPool) mergeSetCookieHeadersFor(account *Account, checkGeneration
 		cachedInfo = account.storageStatInfo
 	}
 	p.mu.Unlock()
-	if cachedInfo != nil {
-		before = state.Cookies
-		state.Cookies = append([]StateCookie(nil), before...)
-	} else {
+	if cachedInfo == nil {
 		loaded, err := LoadStorageState(account.StoragePath)
 		if err != nil {
 			return false, err
 		}
 		state = loaded
-		before = append([]StateCookie(nil), state.Cookies...)
 		if statErr == nil {
 			cachedInfo = info
 		}
 	}
+	before := state.Cookies
 	hadBound := state.HasBoundSessionCookie()
-	if err := state.MergeSetCookieHeaders(headers, requestURL, now); err != nil {
-		return false, err
+	for _, batch := range batches {
+		if err := state.MergeSetCookieHeaders(batch.Headers, batch.RequestURL, now); err != nil {
+			return false, err
+		}
 	}
 	markedBound := (hadBound || state.HasBoundSessionCookie()) && state.MarkDeviceBound()
 	writeDisk := true
@@ -2648,6 +2760,7 @@ func (p *AccountPool) StorageStateSnapshot(accountID string) (StorageState, uint
 	if err != nil {
 		return StorageState{}, 0, false
 	}
+	p.WaitCookieSaves(account.ID)
 	_, _ = p.cachedStorageState(account)
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -2708,7 +2821,7 @@ func (l *AccountLease) MergeSetCookieHeadersChecked(headers []string, requestURL
 	if l.released {
 		return false, fmt.Errorf("账户租约已释放")
 	}
-	return l.pool.mergeSetCookieHeadersFor(l.account, true, l.authGeneration, headers, requestURL, now)
+	return l.pool.mergeCookiesFor(l.account, true, l.authGeneration, []CookieBatch{{RequestURL: requestURL, Headers: headers}}, now)
 }
 
 // Release 归还账户槽位并按需释放文件锁，存在未结束的 Retain 时推迟到最后一次释放生效
@@ -2728,6 +2841,24 @@ func (l *AccountLease) ProofDone() {
 	l.pool.mu.Lock()
 	l.finishProofLocked()
 	l.pool.mu.Unlock()
+}
+
+// AfterSend 登记租约的受保护请求发完后在后台执行一次的 run，没有发出就归还时不执行
+func (l *AccountLease) AfterSend(run func()) {
+	l.pool.mu.Lock()
+	l.afterSend = run
+	l.pool.mu.Unlock()
+}
+
+// Sent 在租约的受保护请求发完时由运行时调用，在后台执行 AfterSend 登记的 run，只执行一次
+func (l *AccountLease) Sent() {
+	l.pool.mu.Lock()
+	run := l.afterSend
+	l.afterSend = nil
+	l.pool.mu.Unlock()
+	if run != nil {
+		go run()
+	}
 }
 
 // finishProofLocked 结束租约对账户 pendingProofs 的计数，调用方持有 pool.mu
@@ -3305,7 +3436,7 @@ func (p *AccountPool) MarkCooldownIfGeneration(
 
 // MarkQuotaCooldownIfGeneration 保存当前目录版本下 checkedAt 时刻的额度冷却，返回生效恢复时刻与是否变化
 // 规则：递增冷却基于同范围上次冷却计算；同范围已有更晚恢复或相差不足 1 分钟的套餐限额冷却时保留原冷却
-// 套餐或每日限额冷却期间收到其他额度失败时仅写入 Fallback 以冷却回退选号；记录早于已存检查时间时返回零值时刻
+// 套餐或每日限额冷却期间收到其他额度失败时仅写入 Fallback 以冷却回退选号；已存检查时间不早于 checkedAt 时不改变冷却，返回同范围仍有效的恢复时刻
 func (p *AccountPool) MarkQuotaCooldownIfGeneration(
 	accountID string,
 	modelAccessScope string,
@@ -3330,9 +3461,6 @@ func (p *AccountPool) MarkQuotaCooldownIfGeneration(
 		}
 		modelAccessScope = canonicalAccountModelID(account, modelAccessScope)
 		currentAccess := runtimeState.ModelAccess[modelAccessScope]
-		if !currentAccess.CheckedAt.Before(checkedAt) {
-			return false, nil, nil
-		}
 		now := time.Now()
 		previous, exists := runtimeState.Cooldowns[modelAccessScope]
 		// layered 表示回退选号在套餐限额或每日限额冷却期间收到其他额度失败，按 previous.Fallback 计算回退选号的冷却
@@ -3343,6 +3471,12 @@ func (p *AccountPool) MarkQuotaCooldownIfGeneration(
 			if baseExists {
 				base = *previous.Fallback
 			}
+		}
+		if !currentAccess.CheckedAt.Before(checkedAt) {
+			if baseExists && base.Active(now) {
+				until = base.Until
+			}
+			return false, nil, nil
 		}
 		next := CooldownState{Until: cooldown.Until.UTC(), Reason: cooldown.Reason}
 		switch {
@@ -3854,6 +3988,7 @@ func (p *AccountPool) status(filterID string, withCallable bool) []AccountStatus
 			HiddenModels:         len(account.hiddenModels),
 			VerificationRequired: state == AccountRestricted && verificationRestriction(account.runtime.Restricted),
 			DeviceBoundSession:   account.deviceBoundLocked(),
+			LoginExpiring:        account.loginExpiringAt == account.authGeneration+1,
 			MigratedModels:       migrated,
 			CallableModels:       callable[account.ID],
 		}
@@ -3866,6 +4001,18 @@ func (p *AccountPool) status(filterID string, withCallable bool) []AccountStatus
 		statuses = append(statuses, status)
 	}
 	return statuses
+}
+
+// PeekCandidates 按内存中的账户状态分类已收窄账户范围的选择的候选账户，不区分有无 Worker、不读取磁盘，选择无效时没有候选
+func (p *AccountPool) PeekCandidates(selection AccountSelection) AccountCandidateGroups {
+	selection.ModelID = strings.TrimPrefix(strings.TrimSpace(selection.ModelID), "models/")
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	groups, err := p.classifyCandidatesLocked(selection, nil)
+	if err != nil {
+		return AccountCandidateGroups{}
+	}
+	return groups
 }
 
 // ClassifyCandidates 按 warm 集合分类目标请求的候选账户
@@ -3949,9 +4096,15 @@ func (p *AccountPool) classifyCandidatesLocked(
 		}
 		groups.Eligible = true
 		if cooldown, active := p.accountChannelCooldownLocked(account, selection, now); active {
+			if selection.QuotaHits != nil {
+				if _, hit := selection.QuotaHits.Load(account.ID); hit {
+					continue
+				}
+			}
 			if groups.EarliestCooldown.Until.IsZero() || cooldown.Until.Before(groups.EarliestCooldown.Until) {
 				groups.EarliestCooldown = cooldown
 			}
+			groups.Cooling = append(groups.Cooling, AccountCooling{AccountID: account.ID, Cooldown: cooldown})
 			continue
 		}
 		_, isWarm := warm[account.ID]
@@ -3993,24 +4146,9 @@ func (p *AccountPool) tryAcquireLocked(selection AccountSelection, now time.Time
 			return p.driveRankLocked(p.accounts[candidates[left].index], now) < p.driveRankLocked(p.accounts[candidates[right].index], now)
 		})
 	}
-	preferred := selection.PreferredAccountIDs
-	if len(preferred) == 0 && selection.PreferredAccountID != "" {
-		preferred = []string{selection.PreferredAccountID}
-	}
-	if len(preferred) > 0 {
-		rankOf := func(account *Account) int {
-			for index, accountID := range preferred {
-				if account.ID == accountID {
-					if selection.PreferIdlePage && !accountHasIdlePageLocked(account) {
-						return len(preferred)
-					}
-					return index
-				}
-			}
-			return len(preferred)
-		}
+	if len(selection.PreferredAccountIDs) > 0 || selection.PreferredAccountID != "" {
 		sort.SliceStable(candidates, func(left, right int) bool {
-			return rankOf(p.accounts[candidates[left].index]) < rankOf(p.accounts[candidates[right].index])
+			return preferredRankLocked(p.accounts[candidates[left].index], selection) < preferredRankLocked(p.accounts[candidates[right].index], selection)
 		})
 	}
 	for _, candidate := range candidates {
@@ -4104,24 +4242,6 @@ func (p *AccountPool) tryAcquireGroupLocked(indices []int, selection AccountSele
 		return nil, earliest, waitable, nil
 	}
 	if len(eligible) > 1 {
-		preferredRank := func(account *Account, opt AccountSelection) int {
-			preferred := opt.PreferredAccountIDs
-			if len(preferred) == 0 && opt.PreferredAccountID != "" {
-				preferred = []string{opt.PreferredAccountID}
-			}
-			if len(preferred) == 0 {
-				return len(p.accounts) + 1
-			}
-			for i, id := range preferred {
-				if account.ID == id {
-					if opt.PreferIdlePage && !accountHasIdlePageLocked(account) {
-						return len(preferred)
-					}
-					return i
-				}
-			}
-			return len(preferred)
-		}
 		sort.SliceStable(eligible, func(left, right int) bool {
 			l, r := eligible[left], eligible[right]
 			if l.opt.IgnoreQuotaCooldown && r.opt.IgnoreQuotaCooldown {
@@ -4137,11 +4257,7 @@ func (p *AccountPool) tryAcquireGroupLocked(indices []int, selection AccountSele
 					return ld < rd
 				}
 			}
-			lr, rr := preferredRank(l.account, l.opt), preferredRank(r.account, r.opt)
-			if lr != rr {
-				return lr < rr
-			}
-			return false
+			return preferredRankLocked(l.account, l.opt) < preferredRankLocked(r.account, r.opt)
 		})
 	}
 	for _, cand := range eligible {
@@ -4154,6 +4270,22 @@ func (p *AccountPool) tryAcquireGroupLocked(indices []int, selection AccountSele
 		}
 	}
 	return nil, earliest, waitable, nil
+}
+
+// preferredRankLocked 返回账户在 selection 偏好账户中的次序，不在其中或 PreferIdlePage 时没有空闲页面的账户排在偏好账户之后，selection 没有偏好账户时排在最后
+func preferredRankLocked(account *Account, selection AccountSelection) int {
+	preferred := selection.PreferredAccountIDs
+	if len(preferred) == 0 && selection.PreferredAccountID != "" {
+		preferred = []string{selection.PreferredAccountID}
+	}
+	if len(preferred) == 0 {
+		return math.MaxInt
+	}
+	index := slices.Index(preferred, account.ID)
+	if index < 0 || selection.PreferIdlePage && !accountHasIdlePageLocked(account) {
+		return len(preferred)
+	}
+	return index
 }
 
 // checkoutLeaseLocked 占用账户并发槽位与文件租约并返回 AccountLease，外部占用冲突时更新 earliest 并返回 nil
@@ -4204,6 +4336,21 @@ func accountHasIdlePageLocked(account *Account) bool {
 		return worker.HasIdlePage(account.active)
 	}
 	return account.active == 0
+}
+
+// WithIdlePage 返回 accountIDs 中有空闲页面的账户，保持原顺序，没有登记页面的账户视为有空闲页面
+// opening 为 true 时没有空闲页面的账户只在正在新开页面期间排除
+func (p *AccountPool) WithIdlePage(accountIDs []string, opening bool) []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	idle := make([]string, 0, len(accountIDs))
+	for _, accountID := range accountIDs {
+		account, worker := p.byID[accountID], pageWorker(accountID)
+		if account == nil || worker == nil || worker.HasIdlePage(account.active) || opening && !worker.OpeningPage() {
+			idle = append(idle, accountID)
+		}
+	}
+	return idle
 }
 
 // HasPreferredIdlePage 判断 selection 的偏好账户中是否有任一账户位于 candidates 内且当前有空闲页面
@@ -4313,12 +4460,12 @@ func verificationModelEligible(account *Account, model Model) bool {
 		!model.Capabilities["chat_model"] || model.Capabilities["assistant_route"] {
 		return false
 	}
-	for _, excluded := range []string{"image_route", "video_route", "speech_route", "music_route", "transcription_output", "interactions_api"} {
+	for _, excluded := range []string{"image_route", "video_route", "speech_route", "music_route", "transcription_output"} {
 		if model.Capabilities[excluded] {
 			return false
 		}
 	}
-	return true
+	return !interactionRouting(model, GenerationDefaults{}, ChannelPlayground).IsAgent()
 }
 
 func accountBootstrapModels(account *Account) []string {
@@ -4350,6 +4497,12 @@ func waaBootstrapModelEligible(account *Account, modelID string) bool {
 		return true
 	}
 	return false
+}
+
+// needsDriveLocked 判断 selection 在 account 上生成时要写入 Drive，调用方持有 p.mu
+func (p *AccountPool) needsDriveLocked(account *Account, selection AccountSelection) bool {
+	return selection.RequireDrive || selection.CopyResourceID != "" && p.resources[selection.CopyResourceID] != account.ID ||
+		selection.RequireInteractionDrive && p.interactionRouteLocked(account, selection.ModelID)
 }
 
 func (p *AccountPool) selectionIndicesLocked(selection AccountSelection) ([]int, error) {
@@ -4398,7 +4551,7 @@ func (p *AccountPool) selectionIndicesLocked(selection AccountSelection) ([]int,
 				continue
 			}
 		}
-		if len(selection.Models) == 0 && (selection.RequireDrive || selection.RequireInteractionDrive && p.interactionModelRouteLocked(account, selection.ModelID)) && p.driveRankLocked(account, now) == driveRankUnavailable {
+		if len(selection.Models) == 0 && p.needsDriveLocked(account, selection) && p.driveRankLocked(account, now) == driveRankUnavailable {
 			withoutDrive++
 			continue
 		}
@@ -4584,11 +4737,21 @@ func (p *AccountPool) EnabledAccounts() []string {
 	return ids
 }
 
-// InteractionModel 判断模型目录中该模型是否经 CreateInteractionStream 发送（图片保持内联）
+// MarkLoginExpiring 标记账户当前认证的续签材料已被 Google 拒绝，写入新认证后标记失效
+func (p *AccountPool) MarkLoginExpiring(accountID string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if account := p.byID[accountID]; account != nil {
+		account.loginExpiringAt = account.authGeneration + 1
+		p.notifyLocked()
+	}
+}
+
+// InteractionModel 判断是否有账户按自己的目录与发送方式设置经 Interaction 接口发送该模型或 agent（图片保持内联）
 func (p *AccountPool) InteractionModel(modelID string) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.modelCapabilityLocked(modelID, "interaction_model") || p.modelCapabilityLocked(modelID, "interaction_stream")
+	return slices.ContainsFunc(p.accounts, func(account *Account) bool { return p.interactionRouteLocked(account, modelID) })
 }
 
 // SlotBusy 表示账户此刻没有空闲的普通槽位，取槽位的操作要等在途请求结束；账户不存在时为 false
@@ -5441,7 +5604,7 @@ func (p *AccountPool) quotaHeadroomLocked(candidate channelCandidate, selection 
 // selectionCooldown 返回账户在全局或 scope 上对 selection 生效的冷却
 // GoogleSearch 为真时同时检查账户级搜索额度冷却键
 // IgnoreQuotaCooldown 为真时忽略权限拒绝、套餐限额与每日限额冷却，仅保留非权限拒绝 Fallback 与大小匹配的有效拒绝记录
-// 拒绝记录取 RejectedUntil 与冷却恢复的较早者；与 Fallback 并存时取较晚结束者
+// 拒绝过同样大小请求的账户取冷却恢复时刻，递增冷却的恢复时刻是估计值，取它与 RejectedUntil 的较早者；与 Fallback 并存时取较晚结束者
 func selectionCooldown(account *Account, scope string, selection AccountSelection, now time.Time) (CooldownState, bool) {
 	var selected CooldownState
 	keys := []string{globalCooldownKey, scope}
@@ -5460,7 +5623,7 @@ func selectionCooldown(account *Account, scope string, selection AccountSelectio
 			blocking := CooldownState{}
 			if cooldown.rejects(selection.RequestSize, now) {
 				blocking = cooldown
-				if cooldown.RejectedUntil.Before(cooldown.Until) {
+				if cooldown.Level > 0 && cooldown.RejectedUntil.Before(cooldown.Until) {
 					blocking.Until = cooldown.RejectedUntil
 				}
 			}

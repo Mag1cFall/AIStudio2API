@@ -24,12 +24,12 @@ const (
 	speedStallSpanRatio      = 0.35
 )
 
-// RequestSpeedInput 是计算单次请求平均输出速度所需的耗时、块数与 token 字段，时长单位均为毫秒
+// RequestSpeedInput 是计算单次请求平均输出速度所需的耗时、块数与 token 字段，时长单位均为毫秒，AttemptStartMS 是收到请求到最后一次尝试开始的时长
 type RequestSpeedInput struct {
 	DurationMS        float64
 	FirstEventMS      float64
 	LastOutputMS      float64
-	QueueMS           float64
+	AttemptStartMS    float64
 	ProofMS           float64
 	AttemptCount      int
 	ReasoningTokens   int64
@@ -62,10 +62,10 @@ func ComputeRequestSpeed(in RequestSpeedInput) RequestSpeedResult {
 		endMS = in.LastOutputMS
 	}
 	upstreamMS := endMS
-	if in.QueueMS > 0 && in.QueueMS < endMS {
-		upstreamMS = endMS - in.QueueMS
+	if in.AttemptStartMS > 0 && in.AttemptStartMS < endMS {
+		upstreamMS = endMS - in.AttemptStartMS
 	}
-	// 仅在无换号重试时扣除 ProofMS；多尝试请求的 ProofMS 跨尝试累计，已含在 QueueMS 之前
+	// 仅在无换号重试时扣除 ProofMS；多尝试请求的 ProofMS 跨尝试累计，已含在 AttemptStartMS 之前
 	if in.AttemptCount == 0 && in.ProofMS > 0 && in.ProofMS < upstreamMS {
 		upstreamMS -= in.ProofMS
 	}

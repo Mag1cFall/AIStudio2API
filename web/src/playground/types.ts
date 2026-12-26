@@ -1,6 +1,7 @@
 import type { ThinkingLevel } from '@/types'
 import type { Tool } from './catalog'
 import type { Protocol } from './protocols'
+import type { ImageUpscale } from './upscale'
 
 // Part 是 Gemini API 的内容片段
 // fileName 在请求中写为 inlineData.displayName；tokenCount 仅用于界面显示，不随请求发送
@@ -10,6 +11,8 @@ export interface Part {
   thoughtSignature?: string
   inlineData?: { mimeType: string; data: string; mediaId?: string; displayName?: string }
   fileData?: { mimeType?: string; fileUri: string }
+  // deletedMedia 是已在图片页删除的生成图片的 MIME 类型，片段不再含 inlineData
+  deletedMedia?: string
   functionCall?: { name: string; args?: Record<string, unknown>; id?: string }
   functionResponse?: { name: string; response: Record<string, unknown>; id?: string }
   executableCode?: { language: string; code: string }
@@ -59,6 +62,8 @@ export interface Turn {
   error?: string
   agent?: boolean
   interactionId?: string
+  // upscale 是提高图片分辨率的用户轮次的目标档位，该轮只含原图
+  upscale?: ImageUpscale
 }
 
 export type SafetyCategory =
@@ -82,6 +87,9 @@ export type MediaResolution =
   | 'MEDIA_RESOLUTION_HIGH'
 
 export type ImageOutput = 'IMAGE_TEXT' | 'IMAGE'
+
+// ImageBackground 是生成图片的背景，空字符串由模型决定
+export type ImageBackground = '' | 'opaque' | 'transparent'
 
 export type ImageQuality = 'auto' | 'low' | 'medium' | 'high'
 
@@ -135,6 +143,7 @@ export interface RunSettings {
   imageOutput: ImageOutput
   aspectRatio: string
   imageSize: string
+  imageBackground: ImageBackground
   videoAspectRatio: string
   videoDuration: number | null
   videoResolution: string

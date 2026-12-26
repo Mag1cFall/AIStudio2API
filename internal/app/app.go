@@ -452,11 +452,11 @@ func listenAfter(address string) (net.Listener, string, error) {
 }
 
 // autoStartService 在管理服务就绪后按配置自动启动生成服务
-// 账户或配置类错误（adminOperationError）立即停止，其余失败以 5s 起倍增至 5m 重试，直到手动启停
+// 账户或配置类错误（adminOperationError）立即停止，其余失败以 5s 起倍增至 prewarmRetryLimit 重试，直到手动启停
 func autoStartService(ctx context.Context, manager *runtimeManager) {
 	ctx = manager.autoStartContext(ctx)
 	manager.requests.log("service", "INFO", "自动启动生成服务")
-	for delay := 5 * time.Second; ; delay = min(2*delay, 5*time.Minute) {
+	for delay := 5 * time.Second; ; delay = min(2*delay, prewarmRetryLimit) {
 		_, err := manager.startService(ctx)
 		if err == nil || ctx.Err() != nil {
 			return

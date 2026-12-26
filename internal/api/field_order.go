@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
 	"github.com/Mag1cFall/AIStudio2API/internal/jsonscan"
@@ -87,7 +88,7 @@ type anthropicStartUsage struct {
 }
 
 // officialOrder 把响应中的动态对象按 protocol 的官方字段顺序编码
-func officialOrder(protocol string, value any) any {
+func officialOrder(protocol string, value any) orderedValue {
 	return orderedValue{value: value, order: fieldOrders[protocol]}
 }
 
@@ -131,23 +132,26 @@ func (o orderedValue) WriteJSONTo(w io.Writer) error {
 	return err
 }
 
-// writeSSETo 将 orderedValue 按官方字段顺序直接编码为单段 SSE 帧写出，避免 MarshalJSON 与 json.Marshal 二次拷贝
+// writeSSETo 将 orderedValue 编码为单段 SSE 帧写出
 func (o orderedValue) writeSSETo(w http.ResponseWriter, event string) error {
 	bp := getOrderedBuf()
-	buf := (*bp)[:0]
-	if event != "" {
-		buf = append(append(append(buf, "event: "...), event...), '\n')
-	}
-	buf = append(buf, "data: "...)
-	sw := orderedWriter{buf: buf}
-	err := sw.writeValue(o.order, o.value, o.parent)
+	frame, err := o.appendSSE(*bp, event)
 	if err == nil {
-		sw.buf = append(sw.buf, "\n\n"...)
-		err = writeSSEFrame(w, sw.buf)
+		err = writeSSEFrame(w, frame)
 	}
-	*bp = sw.buf
+	*bp = frame
 	putOrderedBuf(bp)
 	return err
+}
+
+// appendSSE 把 orderedValue 按官方字段顺序直接编码为一段 SSE 帧追加到 dst，避免 MarshalJSON 与 json.Marshal 二次拷贝
+func (o orderedValue) appendSSE(dst []byte, event string) ([]byte, error) {
+	if event != "" {
+		dst = append(append(append(dst, "event: "...), event...), '\n')
+	}
+	sw := orderedWriter{buf: append(dst, "data: "...)}
+	err := sw.writeValue(o.order, o.value, o.parent)
+	return append(sw.buf, "\n\n"...), err
 }
 
 // MarshalJSON 复用 orderedWriter 按官方字段顺序编码为单段 JSON 字节切片
@@ -174,6 +178,30 @@ func (sw *orderedWriter) flush() error {
 	return err
 }
 
+// orderedStringChunk 是流式直写时每次转义的字符串字节数
+const orderedStringChunk = 32 << 10
+
+// writeLongString 分段转义并写出长字符串，在 UTF-8 字符边界切分
+func (sw *orderedWriter) writeLongString(text string) error {
+	sw.buf = append(sw.buf, '"')
+	for len(text) > 0 {
+		end := min(orderedStringChunk, len(text))
+		for end < len(text) && end > orderedStringChunk-utf8.UTFMax && !utf8.RuneStart(text[end]) {
+			end--
+		}
+		start := len(sw.buf)
+		sw.buf = jsonscan.AppendString(sw.buf, text[:end])
+		// 去掉这一段自带的首尾引号
+		sw.buf = append(sw.buf[:start], sw.buf[start+1:len(sw.buf)-1]...)
+		if err := sw.flush(); err != nil {
+			return err
+		}
+		text = text[end:]
+	}
+	sw.buf = append(sw.buf, '"')
+	return nil
+}
+
 func (sw *orderedWriter) maybeFlush() error {
 	if sw.w != nil && len(sw.buf) >= 3584 {
 		return sw.flush()
@@ -198,6 +226,9 @@ func (sw *orderedWriter) writeValue(order *fieldOrder, value any, parent string)
 	case orderedValue:
 		return sw.writeValue(v.order, v.value, v.parent)
 	case string:
+		if sw.w != nil && len(v) > orderedStringChunk {
+			return sw.writeLongString(v)
+		}
 		sw.buf = jsonscan.AppendString(sw.buf, v)
 		return sw.maybeFlush()
 	case int:

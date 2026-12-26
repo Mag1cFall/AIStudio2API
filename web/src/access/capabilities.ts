@@ -223,7 +223,7 @@ export const capabilities: Capability[] = [
         baseURL: input.origin,
         model: input.modelID,
         prompt: '',
-        images: [],
+        attachments: [],
       }),
   },
   {

@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"errors"
@@ -167,10 +168,11 @@ func downloadRemoteMedia(ctx context.Context, url string, declared string) (*ais
 	if response.ContentLength > openAIFileMaxBytes {
 		return nil, fmt.Errorf("content exceeds %d bytes", openAIFileMaxBytes)
 	}
-	data, err := io.ReadAll(io.LimitReader(response.Body, openAIFileMaxBytes+1))
-	if err != nil {
+	buffer := bytes.NewBuffer(make([]byte, 0, max(response.ContentLength, 0)+bytes.MinRead))
+	if _, err := buffer.ReadFrom(io.LimitReader(response.Body, openAIFileMaxBytes+1)); err != nil {
 		return nil, err
 	}
+	data := buffer.Bytes()
 	if int64(len(data)) > openAIFileMaxBytes {
 		return nil, fmt.Errorf("content exceeds %d bytes", openAIFileMaxBytes)
 	}

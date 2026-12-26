@@ -370,82 +370,58 @@ func screenPointToClientPacked(hwnd w32.HWND, screenPt uintptr) uintptr {
 	return uintptr(uint32(int32(cx))) | uintptr(uint32(int32(cy)))<<32
 }
 
+// dropTargetHost 返回拖放目标所属的窗口，窗口已关闭时返回 nil
+func dropTargetHost(this *comHeader) *webview2Host {
+	entry := lookupCOMEntry(this)
+	if entry == nil {
+		return nil
+	}
+	h := entry.value.(*webview2Host)
+	if h.closed || h.compCtrl3 == nil {
+		return nil
+	}
+	return h
+}
+
+// forwardDrop 把系统拖放事件换算成窗口坐标后交给 WebView2，effect 传入允许的操作并写回 WebView2 选定的操作
+func forwardDrop(this *comHeader, screenPt uintptr, effect *uint32, call func(*comObj, *wvCompController3Vtbl, uintptr, *uint32) uintptr) uintptr {
+	const eInvalidArg = 0x80070057
+	if effect == nil {
+		return eInvalidArg
+	}
+	h := dropTargetHost(this)
+	if h == nil {
+		*effect = 0
+		return 0
+	}
+	outEffect := *effect
+	hr := call(h.compCtrl3, (*wvCompController3Vtbl)(h.compCtrl3.vtbl), screenPointToClientPacked(h.hwnd, screenPt), &outEffect)
+	if int32(hr) < 0 {
+		outEffect = 0
+	}
+	*effect = outEffect
+	return hr
+}
+
 var dropTargetVtbl = [7]uintptr{
 	cbQueryInterface,
 	cbAddRef,
 	cbRelease,
 	windows.NewCallback(func(this *comHeader, dataObj, keyState, screenPt uintptr, effect *uint32) uintptr {
-		const eInvalidArg = 0x80070057
-		if effect == nil {
-			return eInvalidArg
-		}
-		entry := lookupCOMEntry(this)
-		if entry == nil {
-			*effect = 0
-			return 0
-		}
-		h := entry.value.(*webview2Host)
-		if h.closed || h.compCtrl3 == nil {
-			*effect = 0
-			return 0
-		}
-		clientPt := screenPointToClientPacked(h.hwnd, screenPt)
-		cv3 := (*wvCompController3Vtbl)(h.compCtrl3.vtbl)
-		outEffect := *effect
-		hr, _, _ := syscall.SyscallN(
-			cv3.DragEnter,
-			uintptr(unsafe.Pointer(h.compCtrl3)),
-			dataObj,
-			uintptr(uint32(keyState)),
-			clientPt,
-			uintptr(unsafe.Pointer(&outEffect)),
-		)
-		if int32(hr) < 0 {
-			*effect = 0
+		return forwardDrop(this, screenPt, effect, func(controller *comObj, methods *wvCompController3Vtbl, point uintptr, effect *uint32) uintptr {
+			hr, _, _ := syscall.SyscallN(methods.DragEnter, uintptr(unsafe.Pointer(controller)), dataObj, uintptr(uint32(keyState)), point, uintptr(unsafe.Pointer(effect)))
 			return hr
-		}
-		*effect = outEffect
-		return hr
+		})
 	}),
 	windows.NewCallback(func(this *comHeader, keyState, screenPt uintptr, effect *uint32) uintptr {
-		const eInvalidArg = 0x80070057
-		if effect == nil {
-			return eInvalidArg
-		}
-		entry := lookupCOMEntry(this)
-		if entry == nil {
-			*effect = 0
-			return 0
-		}
-		h := entry.value.(*webview2Host)
-		if h.closed || h.compCtrl3 == nil {
-			*effect = 0
-			return 0
-		}
-		clientPt := screenPointToClientPacked(h.hwnd, screenPt)
-		cv3 := (*wvCompController3Vtbl)(h.compCtrl3.vtbl)
-		outEffect := *effect
-		hr, _, _ := syscall.SyscallN(
-			cv3.DragOver,
-			uintptr(unsafe.Pointer(h.compCtrl3)),
-			uintptr(uint32(keyState)),
-			clientPt,
-			uintptr(unsafe.Pointer(&outEffect)),
-		)
-		if int32(hr) < 0 {
-			*effect = 0
+		return forwardDrop(this, screenPt, effect, func(controller *comObj, methods *wvCompController3Vtbl, point uintptr, effect *uint32) uintptr {
+			hr, _, _ := syscall.SyscallN(methods.DragOver, uintptr(unsafe.Pointer(controller)), uintptr(uint32(keyState)), point, uintptr(unsafe.Pointer(effect)))
 			return hr
-		}
-		*effect = outEffect
-		return hr
+		})
 	}),
 	windows.NewCallback(func(this *comHeader) uintptr {
-		entry := lookupCOMEntry(this)
-		if entry == nil {
-			return 0
-		}
-		h := entry.value.(*webview2Host)
-		if h.closed || h.compCtrl3 == nil {
+		h := dropTargetHost(this)
+		if h == nil {
 			return 0
 		}
 		cv3 := (*wvCompController3Vtbl)(h.compCtrl3.vtbl)
@@ -453,37 +429,10 @@ var dropTargetVtbl = [7]uintptr{
 		return hr
 	}),
 	windows.NewCallback(func(this *comHeader, dataObj, keyState, screenPt uintptr, effect *uint32) uintptr {
-		const eInvalidArg = 0x80070057
-		if effect == nil {
-			return eInvalidArg
-		}
-		entry := lookupCOMEntry(this)
-		if entry == nil {
-			*effect = 0
-			return 0
-		}
-		h := entry.value.(*webview2Host)
-		if h.closed || h.compCtrl3 == nil {
-			*effect = 0
-			return 0
-		}
-		clientPt := screenPointToClientPacked(h.hwnd, screenPt)
-		cv3 := (*wvCompController3Vtbl)(h.compCtrl3.vtbl)
-		outEffect := *effect
-		hr, _, _ := syscall.SyscallN(
-			cv3.Drop,
-			uintptr(unsafe.Pointer(h.compCtrl3)),
-			dataObj,
-			uintptr(uint32(keyState)),
-			clientPt,
-			uintptr(unsafe.Pointer(&outEffect)),
-		)
-		if int32(hr) < 0 {
-			*effect = 0
+		return forwardDrop(this, screenPt, effect, func(controller *comObj, methods *wvCompController3Vtbl, point uintptr, effect *uint32) uintptr {
+			hr, _, _ := syscall.SyscallN(methods.Drop, uintptr(unsafe.Pointer(controller)), dataObj, uintptr(uint32(keyState)), point, uintptr(unsafe.Pointer(effect)))
 			return hr
-		}
-		*effect = outEffect
-		return hr
+		})
 	}),
 }
 

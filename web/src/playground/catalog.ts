@@ -5,6 +5,8 @@ import type { Model, ModelPrice, ThinkingLevel } from '@/types'
 // 编号与服务端 internal/aistudio/models.go 的 capabilityNames 一致
 export const Capability = {
   Chat: 1,
+  ImageInput: 3,
+  AudioInput: 5,
   StructuredOutput: 6,
   SystemInstruction: 8,
   CodeExecution: 9,
@@ -40,6 +42,8 @@ export const Capability = {
   LiveScreen: 68,
   ProactiveVideo: 72,
   InterimTranscription: 78,
+  ImageBackground: 102,
+  ImageUpscale: 103,
   UpdateInstructions: 100,
   UpdateTools: 101,
 } as const
@@ -95,8 +99,11 @@ export const categoryOrder: ModelCategory[] = [
   3,
 ]
 
-// familyOrder 是模型所属的官网产品分类，按模型选择面板的顺序，一个模型归入第一个所属的分类
-const familyOrder = [17, 18, 15, 14, 13, 16, 19, 3]
+// imageCategory 是官网的图片分类，生图模型都属于它
+export const imageCategory = 15
+
+// familyOrder 是模型归类时依次核对的官网产品分类，一个模型归入第一个所属的分类；生图模型同时属于 Gemini 分类，先归入图片
+const familyOrder = [imageCategory, 17, 18, 14, 13, 16, 19, 3]
 
 export function modelFamily(model: Model): number | undefined {
   return familyOrder.find((code) => hasCategory(model, code))

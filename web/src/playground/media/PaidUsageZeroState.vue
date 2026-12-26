@@ -99,7 +99,7 @@ onUnmounted(() => observer.disconnect())
   flex: 1;
   flex-direction: column;
   align-items: center;
-  justify-content: center;
+  justify-content: safe center;
   min-height: 0;
   overflow: auto;
   padding-inline: 20px;

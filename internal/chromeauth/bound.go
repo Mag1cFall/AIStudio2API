@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/url"
 	"regexp"
 	"strings"
@@ -34,9 +33,8 @@ var boundRefreshHeaderOrder = []string{"content-length", "sec-fetch-mode", "sec-
 var openBoundBindingKey = openDeviceBindingKey
 
 // RotateBoundCookies 按 Chromium RegistrationFetcher 流程以设备绑定密钥刷新 google.com 的 DBSC 会话
-// 返回各轮响应的 Set-Cookie（首轮返回 403 且带挑战时，签名后发起第二轮）
+// 返回各轮响应的 Set-Cookie（首轮返回 403 且带挑战时，签名后发起第二轮），途中连接断开时换新连接重发当前这一轮，最多一次
 // 优先级对齐 Chrome：绑定 Cookie 仍有效时用 IDLE（主动刷新），缺失或过期时用 HIGHEST（挂起请求触发）
-// 收到完整响应前遭遇对端断连或重置时，重建客户端立即重试一次
 func RotateBoundCookies(ctx context.Context, state aistudio.StorageState, extension aistudio.AuthExtension, proxy string) ([]string, error) {
 	identity, proxyURL, err := sourceIdentity(extension.Source, proxy)
 	if err != nil {
@@ -47,78 +45,47 @@ func RotateBoundCookies(ctx context.Context, state aistudio.StorageState, extens
 	if state.BoundCookieLifetime(session, time.Now()) == 0 {
 		priority = chromeHighest
 	}
-	client, err := newOAuthClient(proxyURL, priority)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { client.CloseIdleConnections() }()
-	status, header, err := requestBoundRefreshWithRetry(ctx, &client, proxyURL, identity, &state, session, "", priority)
-	setCookies := header.Values("Set-Cookie")
-	if err != nil || status == http.StatusOK {
-		return setCookies, err
-	}
-	challenge := boundChallenge(header.Get("Secure-Session-Challenge"), session.ID)
-	if status != http.StatusForbidden || challenge == "" {
-		return nil, boundRefreshStatusError(status, header.Get("Location"))
-	}
-	if extension.OAuth == nil || len(extension.OAuth.WrappedBindingKey) == 0 {
-		return nil, fmt.Errorf("%w: 缺少设备绑定密钥", ErrBoundSessionRejected)
-	}
-	key, err := openBoundBindingKey(extension.OAuth.WrappedBindingKey)
-	if err != nil {
-		return nil, err
-	}
-	defer key.Close()
-	signed, err := signBoundRefresh(key, challenge)
-	if err != nil {
-		return nil, err
-	}
-	status, header, err = requestBoundRefreshWithRetry(ctx, &client, proxyURL, identity, &state, session, signed, priority)
-	if err != nil {
-		return nil, err
-	}
-	if status != http.StatusOK {
-		return nil, boundRefreshStatusError(status, header.Get("Location"))
-	}
-	return append(setCookies, header.Values("Set-Cookie")...), nil
-}
-
-// requestBoundRefreshWithRetry 发出 DBSC 刷新请求；遇对端断连或重置时重建客户端并回写 *client 后重发一次
-func requestBoundRefreshWithRetry(
-	ctx context.Context,
-	client **http.Client,
-	proxyURL string,
-	identity chromeIdentity,
-	state *aistudio.StorageState,
-	session aistudio.BoundSession,
-	signed string,
-	priority chromePriority,
-) (int, http.Header, error) {
-	status, header, err := requestBoundRefresh(ctx, *client, identity, state, session, signed, priority)
-	if !isBoundRefreshTransportClose(ctx, err) {
+	var setCookies []string
+	// send 发送一轮刷新请求，累计响应的 Set-Cookie
+	send := func(client *http.Client, signed string) (int, http.Header, error) {
+		status, header, err := requestBoundRefresh(ctx, client, identity, &state, session, signed, priority)
+		setCookies = append(setCookies, header.Values("Set-Cookie")...)
 		return status, header, err
 	}
-	retryClient, clientErr := newOAuthClient(proxyURL, priority)
-	if clientErr != nil {
-		return 0, nil, err
+	// signed 是对挑战的签名，取得后重发只发带签名的一轮
+	signed := ""
+	err = withReconnect(ctx, proxyURL, priority, func(client *http.Client) error {
+		if signed == "" {
+			status, header, err := send(client, "")
+			if err != nil || status == http.StatusOK {
+				return err
+			}
+			challenge := boundChallenge(header.Get("Secure-Session-Challenge"), session.ID)
+			if status != http.StatusForbidden || challenge == "" {
+				return boundRefreshStatusError(status, header.Get("Location"))
+			}
+			if extension.OAuth == nil || len(extension.OAuth.WrappedBindingKey) == 0 {
+				return fmt.Errorf("%w: 缺少设备绑定密钥", ErrBoundSessionRejected)
+			}
+			key, err := openBoundBindingKey(extension.OAuth.WrappedBindingKey)
+			if err != nil {
+				return err
+			}
+			defer key.Close()
+			if signed, err = signBoundRefresh(key, challenge); err != nil {
+				return err
+			}
+		}
+		status, header, err := send(client, signed)
+		if err == nil && status != http.StatusOK {
+			err = boundRefreshStatusError(status, header.Get("Location"))
+		}
+		return err
+	})
+	if err != nil {
+		return nil, err
 	}
-	(*client).CloseIdleConnections()
-	*client = retryClient
-	return requestBoundRefresh(ctx, *client, identity, state, session, signed, priority)
-}
-
-func isBoundRefreshTransportClose(ctx context.Context, err error) bool {
-	if err == nil || ctx.Err() != nil {
-		return false
-	}
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-		return false
-	}
-	var netErr net.Error
-	if errors.As(err, &netErr) && netErr.Timeout() {
-		return false
-	}
-	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || isConnResetError(err)
+	return setCookies, nil
 }
 
 // requestBoundRefresh 向 session.RefreshURL 发起一次 DBSC 刷新（signed 非空时附带挑战响应），并将响应 Set-Cookie 合并回 state
@@ -151,7 +118,7 @@ func requestBoundRefresh(ctx context.Context, client *http.Client, identity chro
 	}
 	defer response.Body.Close()
 	if _, err := io.Copy(io.Discard, response.Body); err != nil {
-		return 0, nil, fmt.Errorf("读取 DBSC 刷新响应: %w", err)
+		return 0, nil, fmt.Errorf("读取 DBSC 刷新响应: %w", &url.Error{Op: "Post", URL: session.RefreshURL, Err: err})
 	}
 	if err := state.MergeSetCookieHeaders(response.Header.Values("Set-Cookie"), session.RefreshURL, time.Now()); err != nil {
 		return 0, nil, err

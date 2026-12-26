@@ -23,7 +23,7 @@ import (
 
 // NativeWorker 将单个账户的 Camoufox 或 SpiderMonkey WAA runtime 适配为受保护请求 preparer
 // 锁归属：reloadMu 串行化 Reload；operationMu 串行化主页面界面操作与关闭；openingMu 串行化后台新开页
-// tabsMu 保护 tabs、onPage、spare、openErr、tabsChanged 及各 pageTab 字段；runtimeMu 保护 runtime
+// tabsMu 保护 tabs、onPage、openErr、tabsChanged 及各 pageTab 字段，spare 的写入也由它保护、读取无锁；runtimeMu 保护 runtime
 // stateMu 保护 state；锁序：reloadMu -> operationMu -> openingMu -> tabsMu
 // tabsMu 之下可按需获取 runtimeMu、stateMu、lease.operation 或 lease.pool.mu
 type NativeWorker struct {
@@ -43,9 +43,9 @@ type NativeWorker struct {
 	onPage map[*AccountLease][]func(context.Context, workerRuntime)
 	// readyPages 是 SpiderMonkey 后端当前未退役的可用页面数（0 表示仅主页面，-1 表示已关闭），供选号路径无锁读取
 	readyPages atomic.Int32
-	// openingMu 串行化后台新开页；spare、openErr 与 tabsChanged（页面状态变化广播）由 tabsMu 保护
+	// openingMu 串行化后台新开页；openErr 与 tabsChanged（页面状态变化广播）由 tabsMu 保护，spare 的写入由 tabsMu 保护、读取无锁
 	openingMu   sync.Mutex
-	spare       bool
+	spare       atomic.Bool
 	openErr     error
 	tabsChanged chan struct{}
 }
@@ -453,13 +453,17 @@ func pageCountTokensDelay() time.Duration {
 	return pageCountTokensDelayMin + rand.N(pageCountTokensDelaySpan)
 }
 
-// pageSubmitCountDelay 是提交函数结果后伴随 CountTokens 的最短时延，实际在 [250, 400) ms 内抽样
-const pageSubmitCountDelay = 250 * time.Millisecond
+// pageSubmitCountDelay 是提交函数结果后伴随 CountTokens 的最短时延，实际在 [1800, 1950) ms 内抽样
+// 官网在粘贴结果约 2.25 s 后统计，页面粘贴后约 0.35 s 发出 GenerateContent
+const pageSubmitCountDelay = 1800 * time.Millisecond
 
 // SendProtected 经账户 WAA runtime 流式发送已准备的请求，响应带实际写入的 proof
 // Camoufox 后端未带 proof 的 GenerateContent 在页面界面运行，请求头、proof 与随后的 CountTokens 由页面应用产生
 // 其余 GenerateContent 发出 pageCountTokensDelay 后由 runtime 以相同请求头统计页面提示词的 token
 func (worker *NativeWorker) SendProtected(ctx context.Context, request ProtectedRequest) (*RPCResponse, error) {
+	if lease, ok := AccountLeaseFromContext(ctx); ok {
+		ctx = worker.reportSent(ctx, lease)
+	}
 	if generator, ok := worker.generator(ctx, request); ok {
 		return worker.generate(ctx, generator, request)
 	}
@@ -495,6 +499,20 @@ func (worker *NativeWorker) SendProtected(ctx context.Context, request Protected
 		Body:       response.Body,
 		Proof:      request.Proof,
 	}, nil
+}
+
+// reportSent 让 ctx 中的受保护请求发完时调用 lease.Sent：SpiderMonkey 为 HTTP/2 正文写完，Camoufox 为页面已发出请求
+func (worker *NativeWorker) reportSent(ctx context.Context, lease *AccountLease) context.Context {
+	if worker.camoufox == nil {
+		return withRequestSent(ctx, lease.Sent)
+	}
+	onSent := camoufoxnative.ProtectedSent(ctx)
+	return camoufoxnative.WithProtectedSent(ctx, func() {
+		if onSent != nil {
+			onSent()
+		}
+		lease.Sent()
+	})
 }
 
 // generate 在页面界面运行 GenerateContent，proof 绑定 request.Digest 或 request.Prompt 的 SHA-256
@@ -640,6 +658,14 @@ func (worker *NativeWorker) RotateSessionCookies(ctx context.Context) (RotateCoo
 	return RotateCookiesResult{}, nil
 }
 
+// TakeReceivedCookies 取走 SpiderMonkey 页面收到而尚未写回账户的 Cookie，Camoufox 后端没有
+func (worker *NativeWorker) TakeReceivedCookies() []CookieBatch {
+	if rt, ok := worker.current().(*goWAARuntime); ok {
+		return rt.session.takeReceived()
+	}
+	return nil
+}
+
 // pageModelProvider 返回页面当前选中的模型短名（不含 models/ 前缀）
 type pageModelProvider interface {
 	PageModel() string
@@ -696,10 +722,15 @@ func (worker *NativeWorker) Reload(ctx context.Context) error {
 }
 
 // State 返回账户 WAA runtime 状态
+// 有头窗口已被用户关掉或浏览器没有回应而结束时阶段为 WorkerFailed
 func (worker *NativeWorker) State() WorkerState {
 	worker.stateMu.RLock()
-	defer worker.stateMu.RUnlock()
-	return worker.state
+	state := worker.state
+	worker.stateMu.RUnlock()
+	if worker.camoufox != nil && (state.Phase == WorkerReady || state.Phase == WorkerBusy) && worker.camoufox.Abandoned() {
+		state.Phase = WorkerFailed
+	}
+	return state
 }
 
 // Retire 仅对 Camoufox 后端生效，在后台离开页面并关闭浏览器，使后续 Close 无需等待
@@ -709,14 +740,19 @@ func (worker *NativeWorker) Retire() {
 	}
 }
 
-// Close 持 operationMu 关闭全部额外页与当前主页面，将阶段置为 WorkerClosing（无错时置为 WorkerClosed）
+// Close 持 operationMu 同时关闭全部额外页与当前主页面，将阶段置为 WorkerClosing（无错时置为 WorkerClosed）
 func (worker *NativeWorker) Close() error {
 	worker.operationMu.Lock()
 	defer worker.operationMu.Unlock()
 	pageWorkers.CompareAndDelete(worker.accountID, worker)
 	worker.setPhase(WorkerClosing)
 	worker.readyPages.Store(-1)
-	err := errors.Join(worker.closeExtraPages(), worker.current().Close())
+	var extraErr error
+	var closing sync.WaitGroup
+	closing.Go(func() { extraErr = worker.closeExtraPages() })
+	err := worker.current().Close()
+	closing.Wait()
+	err = errors.Join(extraErr, err)
 	if err == nil {
 		worker.setPhase(WorkerClosed)
 	}

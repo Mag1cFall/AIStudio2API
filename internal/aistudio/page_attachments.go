@@ -110,26 +110,7 @@ func (runtime *goWAARuntime) beforeUploadNonBlocking(ctx context.Context, rerun 
 		runtime.skippedInserts.Add(2)
 		return
 	}
-	dialog := !runtime.mediaAcknowledged.Load() && !acknowledgedMedia(runtime.preferences)
-	menu, picker := insertPause(), insertPause()
-	var reading time.Duration
-	steps := 2
-	if dialog {
-		reading, steps = insertPause(), 3
-	}
-	finished := time.Now()
-	opened := finished.Add(-menu - picker - reading)
-	if opened.Before(runtime.elements.lastRecorded()) {
-		runtime.skippedInserts.Add(int64(steps))
-	} else {
-		runtime.elements.insertClicked(opened)
-		runtime.elements.insertClicked(opened.Add(menu))
-		if dialog {
-			runtime.mediaAcknowledged.Store(true)
-			runtime.elements.disclaimer(opened.Add(menu+picker), finished)
-			runtime.acknowledgeMedia(ctx, finished)
-		}
-	}
+	runtime.recordInsert(ctx)
 }
 
 // markAppFolderCalled 按官网 shareReplay(1) 标记对应页面已发出过 GetAppFolder

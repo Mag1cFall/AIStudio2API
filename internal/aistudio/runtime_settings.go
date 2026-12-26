@@ -14,8 +14,16 @@ import (
 type pageSettings struct {
 	// system 与 tools 是上次写入页面的系统指令与工具声明的 GenerateContent 编码
 	system, tools json.RawMessage
+	// systemCount 是随下一次 GenerateContent 安排的系统指令 CountTokens：请求正文与发出时刻
+	systemCount systemCount
 	// groundingOff 表示已关闭 Grounding with Google Search，functions 表示已打开 Function calling
 	groundingOff, functions bool
+}
+
+// systemCount 是一次待发出的系统指令 CountTokens，没有时 body 为 nil
+type systemCount struct {
+	body []byte
+	due  time.Time
 }
 
 // 官网用户在运行设置中两次操作之间的间隔，从上一次抬起或粘贴到指针移向下一处
@@ -36,12 +44,20 @@ const (
 	dialogPause = 5900 * time.Millisecond
 )
 
-// settingSteps 返回点击 Run 之前把页面运行设置改成 body 所需的各组可信界面操作
-// 各步点击时记录官网界面元素事件并更新页面状态，放不进空闲区间的组不做，页面状态不变
-func (runtime *goWAARuntime) settingSteps(body []byte) [][]waa.SettingStep {
-	return runtime.settingStepsMeta(body, nil)
+// 官网以 CountTokens 统计系统指令的时机：编辑后停留 systemCountDelay，沿用系统指令的新对话在主体渲染 systemKeptDelay 后
+const (
+	systemCountDelay = 2000 * time.Millisecond
+	systemKeptDelay  = 1500 * time.Millisecond
+)
+
+// countSystem 安排在 due 统计 model 下系统指令 text 的 token，取代还没有发出的上一次；调用方持有 vmMu
+func (settings *pageSettings) countSystem(due time.Time, text string, model string) {
+	body, _ := json.Marshal([]any{model, []any{[]any{[]any{[]any{nil, text}}, "user"}}})
+	settings.systemCount = systemCount{body, due}
 }
 
+// settingStepsMeta 返回点击 Run 之前把页面运行设置改成 body 所需的各组可信界面操作
+// 各步点击时记录官网界面元素事件并更新页面状态，放不进空闲区间的组不做，页面状态不变
 func (runtime *goWAARuntime) settingStepsMeta(body []byte, meta *GenerateBodyMeta) [][]waa.SettingStep {
 	elements := runtime.elements
 	if elements == nil {
@@ -94,7 +110,10 @@ func (runtime *goWAARuntime) settingStepsMeta(body []byte, meta *GenerateBodyMet
 		if text := systemText(system); text != "" {
 			groups = append(groups, []waa.SettingStep{
 				{Wait: wait(), To: "system", Clicked: elements.openSystem},
-				{Wait: systemPause, To: "instructions", Text: text, Clicked: elements.editSystem},
+				{Wait: systemPause, To: "instructions", Text: text, Clicked: func(at time.Time) {
+					elements.editSystem(at, text)
+					runtime.settings.countSystem(at.Add(systemCountDelay), text, elements.pageModel())
+				}},
 				{Wait: closePause, To: "close", Clicked: func(time.Time) { runtime.settings.system = bytes.Clone(system) }},
 			})
 		}
@@ -117,9 +136,12 @@ func (runtime *goWAARuntime) settingStepsMeta(body []byte, meta *GenerateBodyMet
 			pause = togglePause
 		}
 		groups = append(groups, append(group,
-			waa.SettingStep{Wait: pause, To: "edit", Clicked: func(at time.Time) { elements.toggle(at, veFunctionsEdit) }},
-			waa.SettingStep{Wait: dialogPause, To: "declarations", Text: string(tools)},
-			waa.SettingStep{Wait: closePause, To: "save", Clicked: func(time.Time) { runtime.settings.tools = bytes.Clone(tools) }},
+			waa.SettingStep{Wait: pause, To: "edit", Clicked: elements.openDeclarations},
+			waa.SettingStep{Wait: dialogPause, To: "declarations", Text: string(tools), Clicked: elements.editDeclarations},
+			waa.SettingStep{Wait: closePause, To: "save", Clicked: func(at time.Time) {
+				elements.toggle(at, veDeclarationsSave)
+				runtime.settings.tools = bytes.Clone(tools)
+			}},
 		))
 	}
 	return groups

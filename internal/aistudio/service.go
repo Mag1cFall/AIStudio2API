@@ -1,6 +1,7 @@
 package aistudio
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -294,7 +295,7 @@ func (t *WorkerProtectedTransport) doPreparedDigest(
 			if chosen := lease.ModelID(); chosen != "" {
 				callModel = chosen
 			}
-			settle = beginUpstreamCall(ctx, lease.Account().Config.Label, callModel, string(lease.Channel()))
+			settle = beginUpstreamCall(ctx, lease, callModel)
 			callMu.Unlock()
 		}
 		if counted {
@@ -316,7 +317,7 @@ func (t *WorkerProtectedTransport) doPreparedDigest(
 			if chosen := lease.ModelID(); chosen != "" {
 				callModel = chosen
 			}
-			settle = beginUpstreamCall(ctx, lease.Account().Config.Label, callModel, string(lease.Channel()))
+			settle = beginUpstreamCall(ctx, lease, callModel)
 		}
 		sendDone = true
 		callSettle := settle
@@ -336,45 +337,28 @@ func (t *WorkerProtectedTransport) doPreparedDigest(
 		break
 	}
 	if response.StatusCode != http.StatusUnauthorized {
-		saving := &cookieSavingBody{ReadCloser: response.Body, done: make(chan struct{}), ctx: ctx, finish: response.finishCall}
-		go func() {
-			defer close(saving.done)
-			browserState, err := worker.BrowserStorageState(ctx)
-			if err != nil {
-				saving.err = fmt.Errorf("导出浏览器 Cookie: %w", err)
-				return
-			}
-			if err := lease.ReplaceCookies(browserState.Cookies); err != nil {
-				saving.err = fmt.Errorf("保存浏览器 Cookie: %w", err)
-			}
-		}()
-		response.Body = saving
+		saveCtx := context.WithoutCancel(ctx)
+		lease.SaveCookies(func() (StorageState, error) { return worker.BrowserStorageState(saveCtx) })
+	}
+	if response.finishCall != nil {
+		response.Body = &settlingBody{ReadCloser: response.Body, ctx: ctx, finish: response.finishCall}
 	}
 	reportRequestPhase(ctx, RequestPhaseStreaming)
 	return response, nil
 }
 
-// cookieSavingBody 是在后台写回响应 Cookie 的上游正文，关闭时等待写回完成并返回其错误
-type cookieSavingBody struct {
+// settlingBody 是关闭时结算上游调用终态的上游正文
+type settlingBody struct {
 	io.ReadCloser
-	done   chan struct{}
-	err    error
 	ctx    context.Context
 	finish func(error)
 }
 
-// Close 关闭上游正文并返回 Cookie 写回的结果
-func (body *cookieSavingBody) Close() error {
-	closeErr := body.ReadCloser.Close()
-	if body.finish != nil {
-		if body.ctx != nil && body.ctx.Err() != nil {
-			body.finish(body.ctx.Err())
-		} else {
-			body.finish(closeErr)
-		}
-	}
-	<-body.done
-	return errors.Join(closeErr, body.err)
+// Close 关闭上游正文，请求已取消时以取消原因结算
+func (body *settlingBody) Close() error {
+	err := body.ReadCloser.Close()
+	body.finish(cmp.Or(body.ctx.Err(), err))
+	return err
 }
 
 func (t *WorkerProtectedTransport) prepareProtectedRequest(
@@ -857,13 +841,13 @@ func modelBoundRPCMethod(method string) bool {
 	}
 }
 
-// markRetryableFailure 记录可换号的失败：认证失败时确认账户会话，其余失败以收到失败的时刻为检查时刻按额度或 30 秒冷却该账户
+// markRetryableFailure 记录可换号的失败：认证失败时确认账户会话，发送前冷却与续签没有完成时账户状态不变，其余失败以收到失败的时刻为检查时刻按额度或 30 秒冷却该账户
 func (s *PooledService) markRetryableFailure(ctx context.Context, lease *AccountLease, modelAccessScope string, err error) error {
 	accountID := lease.Account().ID
 	if DefinitiveAuthenticationFailure(err) {
 		return lease.ConfirmAuthenticationFailure(ctx, err)
 	}
-	if errors.Is(err, ErrAccountCoolingDown) {
+	if errors.Is(err, ErrAccountCoolingDown) || errors.Is(err, ErrRenewalUnfinished) {
 		return nil
 	}
 	now := time.Now()
@@ -968,6 +952,9 @@ func (s *PooledService) CountTokens(ctx context.Context, request TokenCountReque
 	}
 	var droppedMedia *assistantMediaCountMap
 	request.Contents, droppedMedia = dropUnsupportedAssistantMedia(request.Contents, true)
+	if err := validateMediaParts(request.Contents); err != nil {
+		return TokenCount{}, fmt.Errorf("%w: %v", ErrInvalidArgument, err)
+	}
 	systemOnly := len(request.Contents) == 0
 	if systemOnly {
 		if strings.TrimSpace(SystemText(request.System)) == "" {
@@ -977,9 +964,6 @@ func (s *PooledService) CountTokens(ctx context.Context, request TokenCountReque
 	}
 	modelAccessScope := ModelAccessKey("count-tokens", modelID)
 	selection := AccountSelection{ModelID: modelID, ModelAccessScope: modelAccessScope, Method: "countTokens"}
-	if mixedMediaResolution(request.MediaResolution, request.Contents) {
-		selection.Channel = ChannelBuild
-	}
 	count, err := withAccountAttempts(ctx, s, selection, modelAccessScope, func(ctx context.Context, accountID string) (TokenCount, error) {
 		return s.client.CountTokensForAccount(ctx, accountID, request)
 	})
@@ -1169,7 +1153,7 @@ func retryableAccountError(err error) bool {
 	if driveAuthorizationMissing(err) {
 		return false
 	}
-	if errors.Is(err, ErrAccountCoolingDown) {
+	if errors.Is(err, ErrAccountCoolingDown) || errors.Is(err, ErrRenewalUnfinished) {
 		return true
 	}
 	var readError *ResponseReadError

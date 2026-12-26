@@ -7,7 +7,7 @@ import (
 	"io/fs"
 )
 
-//go:embed messages/*.json.gz
+//go:embed messages/*.json
 var embeddedMessages embed.FS
 
 func messagesFS() fs.FS { return embeddedMessages }

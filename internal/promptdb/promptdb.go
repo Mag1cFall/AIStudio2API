@@ -286,7 +286,7 @@ func (s *Store) Prompt(ctx context.Context, id string) (api.Prompt, error) {
 	return prompt, nil
 }
 
-// SavePrompt 创建或覆盖一份对话，保留首次创建时间并同步对话的媒体引用
+// SavePrompt 创建或覆盖一份对话，保留首次创建时间并同步对话的媒体引用；模型生成的图片已被删除时换成已删除标记
 func (s *Store) SavePrompt(ctx context.Context, prompt api.Prompt) (api.PromptSummary, error) {
 	mediaIDs, err := promptMediaRefs(prompt.Data)
 	if err != nil {
@@ -294,6 +294,31 @@ func (s *Store) SavePrompt(ctx context.Context, prompt api.Prompt) (api.PromptSu
 	}
 	s.mediaMu.Lock()
 	defer s.mediaMu.Unlock()
+	missing := map[string]bool{}
+	for _, id := range mediaIDs {
+		var exists bool
+		if err := s.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM media WHERE id = ?)`, id).Scan(&exists); err != nil {
+			return api.PromptSummary{}, err
+		}
+		if !exists {
+			missing[id] = true
+		}
+	}
+	if len(missing) > 0 {
+		data, _, err := markDeletedImages(prompt.Data, func(id string) bool { return missing[id] })
+		if err != nil {
+			return api.PromptSummary{}, err
+		}
+		prompt.Data = data
+		if mediaIDs, err = promptMediaRefs(data); err != nil {
+			return api.PromptSummary{}, err
+		}
+		for _, id := range mediaIDs {
+			if missing[id] {
+				return api.PromptSummary{}, fmt.Errorf("%w: media %s", api.ErrPromptNotFound, id)
+			}
+		}
+	}
 	previous, err := s.promptMediaIDs(ctx, prompt.ID)
 	if err != nil {
 		return api.PromptSummary{}, err
@@ -303,14 +328,6 @@ func (s *Store) SavePrompt(ctx context.Context, prompt api.Prompt) (api.PromptSu
 		return api.PromptSummary{}, err
 	}
 	defer func() { _ = tx.Rollback() }()
-	for _, id := range mediaIDs {
-		var exists int
-		if err := tx.QueryRowContext(ctx, `SELECT 1 FROM media WHERE id = ?`, id).Scan(&exists); errors.Is(err, sql.ErrNoRows) {
-			return api.PromptSummary{}, fmt.Errorf("%w: media %s", api.ErrPromptNotFound, id)
-		} else if err != nil {
-			return api.PromptSummary{}, err
-		}
-	}
 	now := time.Now().UnixMilli()
 	summary, err := scanSummary(tx.QueryRowContext(ctx, `INSERT INTO prompts (id, title, model, description, created, updated, data, turns, tokens) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(id) DO UPDATE SET title = excluded.title, model = excluded.model, description = excluded.description, updated = excluded.updated, data = excluded.data,
@@ -340,21 +357,15 @@ RETURNING `+summaryColumns,
 			}
 		}
 	}
-	var removed []string
 	for _, id := range previous {
 		if _, kept := next[id]; kept {
 			continue
 		}
-		removed = append(removed, id)
 		if _, err := tx.ExecContext(ctx, `DELETE FROM prompt_media WHERE prompt_id = ? AND media_id = ?`, prompt.ID, id); err != nil {
 			return api.PromptSummary{}, err
 		}
 	}
-	if err := tx.Commit(); err != nil {
-		return api.PromptSummary{}, err
-	}
-	s.deleteUnreferencedMediaLocked(ctx, removed, time.Now().Add(-orphanMediaGrace).UnixMilli())
-	return summary, nil
+	return summary, tx.Commit()
 }
 
 // RenamePrompt 改写一份对话的标题与描述，不存在时返回 api.ErrPromptNotFound

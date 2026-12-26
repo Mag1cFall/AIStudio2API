@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
+	"github.com/Mag1cFall/AIStudio2API/internal/camoufoxnative"
 	"github.com/Mag1cFall/AIStudio2API/internal/chromeauth"
 )
 
@@ -298,31 +299,16 @@ func (s *server) handleCreateAccount(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *server) handleLoginAccount(w http.ResponseWriter, r *http.Request) {
-	var input struct {
-		View string `json:"view"`
-	}
-	if r.ContentLength != 0 {
-		if err := decodeJSON(r, &input); err != nil {
-			writeAdminError(w, http.StatusBadRequest, "invalid_request", err.Error())
-			return
-		}
-	}
-	id := r.PathValue("id")
-	view, release := s.loginView(r, input.View)
-	task := AccountTask{Kind: "relogin", Items: []AccountTaskItem{{Label: id, State: "pending"}}}
-	if view != nil {
-		task.View = input.View
-	}
-	s.startAccountTask(w, r, task, func(ctx context.Context, update accountTaskUpdate) {
-		defer release()
-		runAccountTaskItems(ctx, update, 1, func(ctx context.Context, _ int) (AdminAccount, error) {
-			return s.config.Admin.LoginAccount(ctx, id, view)
-		})
-	})
+	s.startBrowserTask(w, r, "relogin", s.config.Admin.LoginAccount)
 }
 
 // handleVerifyAccount 在账户任务中打开浏览器停在验证页供用户完成验证，验证后自动核对
 func (s *server) handleVerifyAccount(w http.ResponseWriter, r *http.Request) {
+	s.startBrowserTask(w, r, "verify", s.config.Admin.VerifyAccount)
+}
+
+// startBrowserTask 以账户任务执行需要用户在账户浏览器中操作的 run，请求正文的 view 指定显示浏览器画面的页面
+func (s *server) startBrowserTask(w http.ResponseWriter, r *http.Request, kind string, run func(context.Context, string, *camoufoxnative.LiveView) (AdminAccount, error)) {
 	var input struct {
 		View string `json:"view"`
 	}
@@ -334,14 +320,14 @@ func (s *server) handleVerifyAccount(w http.ResponseWriter, r *http.Request) {
 	}
 	id := r.PathValue("id")
 	view, release := s.loginView(r, input.View)
-	task := AccountTask{Kind: "verify", Items: []AccountTaskItem{{Label: id, State: "pending"}}}
+	task := AccountTask{Kind: kind, Items: []AccountTaskItem{{Label: id, State: "pending"}}}
 	if view != nil {
 		task.View = input.View
 	}
 	s.startAccountTask(w, r, task, func(ctx context.Context, update accountTaskUpdate) {
 		defer release()
 		runAccountTaskItems(ctx, update, 1, func(ctx context.Context, _ int) (AdminAccount, error) {
-			return s.config.Admin.VerifyAccount(ctx, id, view)
+			return run(ctx, id, view)
 		})
 	})
 }

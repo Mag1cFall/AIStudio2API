@@ -4,8 +4,11 @@ package jsonscan
 import (
 	"bytes"
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"strconv"
+	"unicode/utf16"
 	"unicode/utf8"
+	"unsafe"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/base64simd"
 )
@@ -142,6 +145,73 @@ func FirstString(raw []byte) (string, bool) {
 		return "", false
 	}
 	return value, true
+}
+
+// onceOptions 与 encoding/json 的默认选项相同，只是解码前不先扫描一遍整份输入核对语法
+var onceOptions = jsonv2.JoinOptions(json.DefaultOptionsV1(), json.ReportErrorsWithLegacySemantics(false))
+
+// Unmarshal 一遍扫描解码 raw，成功时结果与 json.Unmarshal 相同
+// 失败时 target 可能已写入一部分，需要 json.Unmarshal 的错误时由调用方重新解码
+func Unmarshal(raw []byte, target any) error {
+	return jsonv2.Unmarshal(raw, target, onceOptions)
+}
+
+// String 返回 JSON 字符串 raw 的值，与 json.Unmarshal 到 string 相同；raw 不是字符串时返回 false
+// raw 须是已通过语法校验、首尾没有空白的单个 JSON 值
+func String(raw []byte) (string, bool) {
+	if len(raw) < 2 || raw[0] != '"' {
+		return "", false
+	}
+	body := raw[1 : len(raw)-1]
+	if !utf8.Valid(body) {
+		var value string
+		return value, json.Unmarshal(raw, &value) == nil
+	}
+	escape := bytes.IndexByte(body, '\\')
+	if escape < 0 {
+		return string(body), true
+	}
+	value := make([]byte, 0, len(body))
+	for ; escape >= 0; escape = bytes.IndexByte(body, '\\') {
+		value = append(value, body[:escape]...)
+		char := body[escape+1]
+		body = body[escape+2:]
+		switch char {
+		case 'b':
+			char = '\b'
+		case 'f':
+			char = '\f'
+		case 'n':
+			char = '\n'
+		case 'r':
+			char = '\r'
+		case 't':
+			char = '\t'
+		case 'u':
+			r := hexRune(body)
+			body = body[4:]
+			if utf16.IsSurrogate(r) {
+				pair := rune(utf8.RuneError)
+				if len(body) >= 6 && body[0] == '\\' && body[1] == 'u' {
+					pair = utf16.DecodeRune(r, hexRune(body[2:]))
+				}
+				if r = pair; r != utf8.RuneError {
+					body = body[6:]
+				}
+			}
+			value = utf8.AppendRune(value, r)
+			continue
+		}
+		value = append(value, char)
+	}
+	value = append(value, body...)
+	return unsafe.String(unsafe.SliceData(value), len(value)), true
+}
+
+// hexRune 返回 digits 开头 4 位十六进制数字表示的 UTF-16 码元
+func hexRune(digits []byte) rune {
+	value, _ := strconv.ParseUint(string(digits[:4]), 16, 16)
+	return rune(value)
 }
 
 // ValidArray 校验 JSON 字节合法性，与 json.Valid 等价

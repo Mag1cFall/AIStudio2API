@@ -1,16 +1,18 @@
 package app
 
 import (
+	"context"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
 )
 
 // dispatchQueue 按到达先后协调取号请求，可用账户重叠的同条件请求按 FIFO 取用共同账户
-// mu 保护 waiters 切片及各 dispatchWaiter.starting 字段
+// mu 保护 waiters 切片及各 dispatchWaiter 的 starting 与 demand 字段
 type dispatchQueue struct {
 	mu      sync.Mutex
 	waiters []*dispatchWaiter
@@ -20,11 +22,23 @@ type dispatchQueue struct {
 type dispatchWaiter struct {
 	// key 是请求的模型、方法、能力、资源与是否只用 Playground，相同时请求可以互相替代
 	key string
-	// accounts 是请求按指定账户、API key 与模型绑定收窄后可用的账户，nil 表示全部账户
+	// accounts 是请求按指定账户、API key 与模型绑定收窄后可用的账户，nil 表示全部账户，空切片表示没有账户可用、不排队
 	accounts []string
 	wake     chan struct{}
 	// starting 表示请求已取得账户、正在等它的 Worker 启动，排在后面的请求不必等它（受 queue.mu 保护）
 	starting bool
+	// demand 是判断请求此刻能用哪些账户的条件，修改时整体替换（受 queue.mu 保护）
+	demand *dispatchDemand
+}
+
+// dispatchDemand 是一个取号请求当前的账户条件，建立后只读
+type dispatchDemand struct {
+	ctx       context.Context
+	selection aistudio.AccountSelection
+	// failed 是 Worker 启动失败、本请求不再使用的账户
+	failed map[string]struct{}
+	// cooled 是本请求已等待冷却恢复的时长
+	cooled time.Duration
 }
 
 func newDispatchQueue() *dispatchQueue {
@@ -39,10 +53,16 @@ func dispatchKey(selection aistudio.AccountSelection) string {
 }
 
 // join 把已收窄账户范围的请求排到末尾
-func (queue *dispatchQueue) join(selection aistudio.AccountSelection) *dispatchWaiter {
-	waiter := &dispatchWaiter{key: dispatchKey(selection), accounts: selection.AllowedAccountIDs, wake: make(chan struct{}, 1)}
+func (queue *dispatchQueue) join(ctx context.Context, selection aistudio.AccountSelection, cooled time.Duration) *dispatchWaiter {
+	waiter := &dispatchWaiter{
+		key: dispatchKey(selection), accounts: selection.AllowedAccountIDs, wake: make(chan struct{}, 1),
+		demand: &dispatchDemand{ctx: ctx, selection: selection, cooled: cooled},
+	}
 	if selection.AccountID != "" {
-		waiter.accounts = []string{selection.AccountID}
+		waiter.accounts = []string{}
+		if selection.AllowedAccountIDs == nil || slices.Contains(selection.AllowedAccountIDs, selection.AccountID) {
+			waiter.accounts = []string{selection.AccountID}
+		}
 	}
 	queue.mu.Lock()
 	defer queue.mu.Unlock()
@@ -50,38 +70,49 @@ func (queue *dispatchQueue) join(selection aistudio.AccountSelection) *dispatchW
 	return waiter
 }
 
-// turn 返回请求这一轮要让给前面请求的账户；ok 为 false 表示它可用的账户都要先让给前面的请求
-func (queue *dispatchQueue) turn(waiter *dispatchWaiter) (reserved map[string]struct{}, ok bool) {
+// update 修改请求的账户条件
+func (queue *dispatchQueue) update(waiter *dispatchWaiter, change func(*dispatchDemand)) {
 	queue.mu.Lock()
 	defer queue.mu.Unlock()
-	return queue.turnLocked(waiter)
+	demand := *waiter.demand
+	change(&demand)
+	waiter.demand = &demand
 }
 
-// turnLocked 收集排在前面、条件相同、未在等 Worker 启动且账户重叠的请求所占账户，调用方须持有 queue.mu
-func (queue *dispatchQueue) turnLocked(waiter *dispatchWaiter) (map[string]struct{}, bool) {
-	var reserved map[string]struct{}
-	for _, ahead := range queue.waiters {
-		if ahead == waiter {
+// demands 返回请求自己与排在它前面、条件相同、未在等 Worker 启动且账户范围重叠的请求的账户条件
+func (queue *dispatchQueue) demands(waiter *dispatchWaiter) (own *dispatchDemand, ahead []*dispatchDemand) {
+	queue.mu.Lock()
+	defer queue.mu.Unlock()
+	for _, other := range queue.waiters {
+		if other == waiter {
 			break
 		}
-		if ahead.key != waiter.key || ahead.starting || !accountsOverlap(ahead.accounts, waiter.accounts) {
-			continue
-		}
-		if ahead.accounts == nil {
-			return nil, false
-		}
-		if reserved == nil {
-			reserved = make(map[string]struct{})
-		}
-		for _, accountID := range ahead.accounts {
-			reserved[accountID] = struct{}{}
+		if other.key == waiter.key && !other.starting && accountsOverlap(other.accounts, waiter.accounts) {
+			ahead = append(ahead, other.demand)
 		}
 	}
-	if len(reserved) > 0 && waiter.accounts != nil && !slices.ContainsFunc(waiter.accounts, func(accountID string) bool {
-		_, taken := reserved[accountID]
-		return !taken
-	}) {
-		return nil, false
+	return waiter.demand, ahead
+}
+
+// turn 返回请求这一轮要让给前面请求的账户；ok 为 false 表示它此刻能用的账户都要先让给前面的请求
+// usable 返回一个请求此刻能用的账户，请求自己没有能用的账户时不排队
+func (queue *dispatchQueue) turn(waiter *dispatchWaiter, usable func(*dispatchDemand) []string) (reserved map[string]struct{}, ok bool) {
+	own, ahead := queue.demands(waiter)
+	if len(ahead) == 0 {
+		return nil, true
+	}
+	free := usable(own)
+	if len(free) == 0 {
+		return nil, true
+	}
+	reserved = make(map[string]struct{})
+	for _, demand := range ahead {
+		for _, accountID := range usable(demand) {
+			reserved[accountID] = struct{}{}
+		}
+		if free = excludeAccountIDs(free, reserved); len(free) == 0 {
+			return nil, false
+		}
 	}
 	return reserved, true
 }
@@ -120,8 +151,8 @@ func (queue *dispatchQueue) wakeHeads() {
 	queue.wakeTurnLocked("")
 }
 
-// wakeTurnLocked 唤醒条件为 key（为空表示全部条件）且轮到取号的请求，调用方须持有 queue.mu
-// 按队列顺序单遍扫描，判定结果与逐个调用 turnLocked 一致
+// wakeTurnLocked 唤醒条件为 key（为空表示全部条件）、按账户范围轮到取号的请求，调用方须持有 queue.mu
+// 只比较账户范围、单遍扫描；前面的请求此刻用不了共同账户的，由请求自己每隔 schedulingRecheck 的复查发现
 func (queue *dispatchQueue) wakeTurnLocked(key string) {
 	// claim 按条件记录排在前面、不在等 Worker 启动的请求：anyAccount 表示其中有请求可用全部账户，reserved 是其余请求可用的账户
 	type claim struct {

@@ -1,3 +1,4 @@
+import { socketURL } from '@/base'
 import { apiKey } from '../request'
 
 // LiveServerMessage 是本服务 /v1/live 的服务端帧
@@ -16,8 +17,7 @@ export interface LiveServerMessage {
 }
 
 export function openLiveSocket(): WebSocket {
-  const url = new URL('/v1/live', window.location.href)
-  url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:'
+  const url = socketURL('/v1/live')
   const key = apiKey()
   if (key !== '') url.searchParams.set('key', key)
   return new WebSocket(url)

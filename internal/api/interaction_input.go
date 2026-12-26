@@ -5,7 +5,6 @@ import (
 	"cmp"
 	"encoding/json"
 	"fmt"
-	"math"
 	"mime"
 	"slices"
 	"strconv"
@@ -249,7 +248,7 @@ type interactionFormat struct {
 	AspectRatio string          `json:"aspect_ratio"`
 	ImageSize   string          `json:"image_size"`
 	Background  string          `json:"background"`
-	Duration    string          `json:"duration"`
+	Duration    json.RawMessage `json:"duration"`
 	Resolution  string          `json:"resolution"`
 }
 
@@ -374,7 +373,7 @@ func (request interactionRequest) toGenerateRequest(id string) (aistudio.Generat
 		switch format.Type {
 		case "text":
 			generate.Config.ResponseModalities = append(generate.Config.ResponseModalities, aistudio.ResponseModalityText)
-			if format.MIME == "" && len(format.Schema) > 0 {
+			if len(format.Schema) > 0 {
 				format.MIME = "application/json"
 			}
 			if format.MIME != "" && format.MIME != "text/plain" && format.MIME != "application/json" {
@@ -382,9 +381,6 @@ func (request interactionRequest) toGenerateRequest(id string) (aistudio.Generat
 			}
 			generate.Config.ResponseMIMEType = format.MIME
 			generate.Config.ResponseJSONSchema = format.Schema
-			if len(format.Schema) > 0 && format.MIME != "application/json" {
-				return generate, fmt.Errorf("response_format.schema requires application/json")
-			}
 		case "", "object", "array", "string", "number", "integer", "boolean", "null":
 			generate.Config.ResponseModalities = append(generate.Config.ResponseModalities, aistudio.ResponseModalityText)
 			generate.Config.ResponseMIMEType = "application/json"
@@ -398,8 +394,8 @@ func (request interactionRequest) toGenerateRequest(id string) (aistudio.Generat
 			}
 			generate.Config.ResponseModalities = append(generate.Config.ResponseModalities, aistudio.ResponseModalityAudio)
 		case "image":
-			if format.MIME != "" && format.MIME != "image/jpeg" && format.MIME != "image/png" {
-				return generate, fmt.Errorf("image mime_type must be image/jpeg or image/png")
+			if format.MIME != "" && format.MIME != "image/jpeg" && format.MIME != "image/png" && format.MIME != "image/webp" {
+				return generate, fmt.Errorf("image mime_type must be image/jpeg, image/png or image/webp")
 			}
 			background, err := imageBackground(format.Background)
 			if err != nil {
@@ -408,9 +404,9 @@ func (request interactionRequest) toGenerateRequest(id string) (aistudio.Generat
 			generate.Config.ResponseModalities = append(generate.Config.ResponseModalities, aistudio.ResponseModalityImage)
 			generate.Config.ImageConfig = &aistudio.ImageConfig{OutputMIME: format.MIME, AspectRatio: format.AspectRatio, ImageSize: format.ImageSize, Background: background}
 		case "video":
-			seconds, err := videoDurationSeconds(format.Duration)
+			seconds, err := videoDuration(format.Duration, "response_format")
 			if err != nil {
-				return generate, fmt.Errorf("response_format: %w", err)
+				return generate, err
 			}
 			generate.Config.VideoConfig = &aistudio.VideoConfig{AspectRatio: format.AspectRatio, DurationSeconds: seconds, Resolution: format.Resolution}
 		default:
@@ -762,7 +758,7 @@ func (content interactionInput) parts() ([]aistudio.Part, error) {
 	}
 	if rawJSONConfigured(content.Processing) {
 		var err error
-		if part.VideoMetadata, part.MediaProcessing, err = interactionVideoProcessing(content.Processing); err != nil {
+		if err = part.setInteractionProcessing(content.Type, content.Processing); err != nil {
 			return nil, err
 		}
 	}
@@ -822,17 +818,9 @@ func (content interactionInput) parts() ([]aistudio.Part, error) {
 				}
 			}
 			mediaType, data := normalizeImagePayload(attachmentMIME(content.audioMIME(mimeType), content.Name, data), data)
-			resolution := ""
-			if part.MediaResolution != nil {
-				resolution = part.MediaResolution.Level
-			}
-			return appendRole([]aistudio.Part{{
-				InlineData:      aistudio.NewBlob(mediaType, data),
-				VideoMetadata:   (*aistudio.VideoMetadata)(part.VideoMetadata),
-				MediaProcessing: part.MediaProcessing,
-				DisplayName:     content.Name,
-				MediaResolution: resolution,
-			}}), nil
+			media := part.media()
+			media.InlineData, media.DisplayName = aistudio.NewBlob(mediaType, data), content.Name
+			return appendRole([]aistudio.Part{media}), nil
 		}
 		part.FileData = &geminiFilePart{MIMEType: content.audioMIME(content.MIME), FileURI: content.URI, DisplayName: content.Name}
 	default:
@@ -1011,8 +999,8 @@ func (audio outputAudioFormat) streams(media aistudio.Blob) bool {
 	return false
 }
 
-// videoDurationSeconds 把 "4s" 或 "4" 形式的视频时长四舍五入为秒数，空值为 0
-func videoDurationSeconds(value string) (int64, error) {
+// videoDurationSeconds 把 "4s"、"4.5s" 或 "4" 形式的视频时长转为秒数，空值为 0
+func videoDurationSeconds(value string) (float64, error) {
 	value = strings.TrimSpace(value)
 	if value == "" {
 		return 0, nil
@@ -1021,5 +1009,5 @@ func videoDurationSeconds(value string) (int64, error) {
 	if err != nil || seconds < 0 {
 		return 0, fmt.Errorf("duration %q must be a non-negative number of seconds such as \"4s\"", value)
 	}
-	return int64(math.Round(seconds)), nil
+	return seconds, nil
 }

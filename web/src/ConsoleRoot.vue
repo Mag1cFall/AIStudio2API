@@ -1,5 +1,6 @@
 <script lang="ts">
 import { api, type AdminSession } from '@/api'
+import { pagePath } from '@/base'
 import { studioLayoutLoader } from '@/playground/preload'
 import { router } from '@/router'
 import { pauseWarmup } from '@/warmup'
@@ -7,7 +8,7 @@ import { pauseWarmup } from '@/warmup'
 // initialSession 是页面载入时与路由分块、界面文案同时发出的会话请求
 const initialSession = api.session()
 // 首个页面属于 API 试用页时与路由分块同时开始加载布局
-if (router.resolve(location.pathname).meta.studio) void studioLayoutLoader.prefetch()
+if (router.resolve(pagePath()).meta.studio) void studioLayoutLoader.prefetch()
 router.beforeEach((to, from) => {
   if (from.matched.length > 0) pauseWarmup(450)
   if (to.meta.studio) void studioLayoutLoader.prefetch()
@@ -67,7 +68,7 @@ function setSession(value: AdminSession): void {
   session.value = value
   if (!value.authenticated) {
     if (route.path === '/login') return
-    const target = safeRedirect(location.pathname + location.search)
+    const target = safeRedirect(pagePath())
     void router.replace(
       target && target !== '/' ? { path: '/login', query: { redirect: target } } : '/login',
     )

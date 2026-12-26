@@ -8,7 +8,9 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net"
 	"net/http"
+	"net/url"
 	"regexp"
 	"slices"
 	"strconv"
@@ -69,7 +71,7 @@ func decodeJSON(r *http.Request, target any) error {
 
 // decodeJSONBody 把已读出的请求正文解码为一个 JSON 值，readErr 是读取正文时的错误
 func decodeJSONBody(body []byte, readErr error, target any) error {
-	if readErr == nil && json.Unmarshal(body, target) == nil {
+	if readErr == nil && jsonscan.Unmarshal(body, target) == nil {
 		return nil
 	}
 	reader := io.Reader(bytes.NewReader(body))
@@ -382,6 +384,9 @@ func publicErrorMessage(status int, message string) string {
 // rpcFailurePrefix 匹配冷却原因中上游错误的方法、HTTP 状态与协议错误码前缀
 var rpcFailurePrefix = regexp.MustCompile(`AI Studio \S+ \p{Han}+ [^:]+: `)
 
+// upstreamWaitPattern 匹配上游额度错误中从收到该错误时起算的等待时长
+var upstreamWaitPattern = regexp.MustCompile(`\s*Please retry in [\d.hms]+s\.?|\s*\(resets in [^)]*\)`)
+
 var emailPattern = regexp.MustCompile(`[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}`)
 
 // publicText 返回写给 API 客户端的错误文案：中文按英文翻译表译为英文，邮箱地址换成 [account]
@@ -389,23 +394,30 @@ func publicText(message string) string {
 	return emailPattern.ReplaceAllString(i18n.Translate("en", message), "[account]")
 }
 
-// publicReason 返回请求失败写给 API 客户端的英文原因：上游错误取上游原始消息，账户都不可调度时按状态给出账户数，其余 5xx 只取最内层原因
+// publicReason 返回请求失败写给 API 客户端的英文原因：上游错误取上游原始消息，账户都在冷却时写明最早恢复时间与该冷却的原因，略去原因中上游当时给出的等待时长，账户都不可调度时按状态给出账户数，网络错误写出连接的地址与原因，其余 5xx 只取最内层原因
 func publicReason(err error) string {
 	var (
 		notReady *aistudio.AccountsNotReadyError
 		cooling  *aistudio.AllCoolingError
 		stream   *aistudio.StreamInterruptedError
 		rpc      *aistudio.RPCError
+		network  *url.Error
 	)
 	switch {
 	case errors.As(err, &notReady):
 		return notReadyReason(notReady)
 	case errors.As(err, &cooling):
-		return publicText(rpcFailurePrefix.ReplaceAllString(cooling.Error(), ""))
+		return publicText(upstreamWaitPattern.ReplaceAllString(rpcFailurePrefix.ReplaceAllString(cooling.Error(), ""), ""))
 	case errors.As(err, &stream):
 		return "Upstream stream interrupted: " + publicText(innermostError(stream.Err).Error())
 	case errors.As(err, &rpc) && rpc.Message != "":
 		return publicText(rpc.Message)
+	case errors.As(err, &network):
+		var connection *net.OpError
+		if errors.As(network.Err, &connection) {
+			return "Network error: " + connection.Error()
+		}
+		return "Network error: " + publicText(innermostError(network.Err).Error())
 	case statusFromError(err) >= http.StatusInternalServerError:
 		return publicText(innermostError(err).Error())
 	}
@@ -688,7 +700,7 @@ var geminiErrorStatuses = map[int]string{
 
 func geminiErrorStatus(err error) string {
 	var driveRequired *aistudio.InlineMediaDriveRequiredError
-	if errors.As(err, &driveRequired) && driveRequired.InlineUnsupported {
+	if errors.As(err, &driveRequired) && driveRequired.DriveOnlyMIME != "" {
 		return "FAILED_PRECONDITION"
 	}
 	if status, ok := geminiErrorStatuses[statusFromError(err)]; ok {

@@ -445,12 +445,12 @@ function modelSummary(model: Model): string {
         @scroll.passive="onListScroll"
       >
         <div
-          class="sticky top-0 z-10 hidden items-center gap-3 border-b border-line bg-panel px-4 py-2 text-xs text-gray-500 sm:flex"
+          class="sticky top-0 z-10 hidden items-center gap-3 border-b border-line bg-panel px-4 py-2 text-xs text-gray-500 @2xl:flex"
         >
           <span class="min-w-0 flex-1">{{ t('models.model') }}</span>
-          <span class="w-40 shrink-0">{{ t('models.channels') }}</span>
-          <span class="w-28 shrink-0 text-right">{{ t('models.context') }}</span>
-          <span class="w-28 shrink-0 text-right">{{ t('models.output') }}</span>
+          <span class="w-24 shrink-0 @4xl:w-40">{{ t('models.channels') }}</span>
+          <span class="w-22 shrink-0 text-right @4xl:w-28">{{ t('models.context') }}</span>
+          <span class="w-22 shrink-0 text-right @4xl:w-28">{{ t('models.output') }}</span>
           <span class="w-3.5 shrink-0" aria-hidden="true"></span>
           <span
             v-if="config"
@@ -506,7 +506,7 @@ function modelSummary(model: Model): string {
                 model.id
               }}</code>
             </div>
-            <div class="hidden w-40 shrink-0 gap-1 sm:flex">
+            <div class="hidden w-24 shrink-0 flex-wrap gap-1 @2xl:flex @4xl:w-40">
               <span
                 v-for="channel in model.channels ?? []"
                 :key="channel"
@@ -516,12 +516,12 @@ function modelSummary(model: Model): string {
               </span>
             </div>
             <span
-              class="hidden w-28 shrink-0 text-right text-xs text-gray-300 tabular-nums sm:block"
+              class="hidden w-22 shrink-0 text-right text-xs text-gray-300 tabular-nums @2xl:block @4xl:w-28"
             >
               {{ tokenLimit(model.input_token_limit, locale) }}
             </span>
             <span
-              class="hidden w-28 shrink-0 text-right text-xs text-gray-300 tabular-nums sm:block"
+              class="hidden w-22 shrink-0 text-right text-xs text-gray-300 tabular-nums @2xl:block @4xl:w-28"
             >
               {{ tokenLimit(outputLimit(model), locale) }}
             </span>

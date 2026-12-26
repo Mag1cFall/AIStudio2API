@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onDeactivated, onUnmounted, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
+import { serviceURL } from '@/base'
 import { useConsole } from '@/console'
 import { useI18n } from '@/i18n'
 import ThinkingOrb from '@/playground/ui/ThinkingOrb.vue'
@@ -87,7 +88,7 @@ function onBlockKeydown(event: KeyboardEvent): void {
 
 function code(language: MediaCodeLanguage): string {
   return speechCode(language, {
-    baseURL: window.location.origin,
+    baseURL: serviceURL,
     model: state.settings.model,
     prompt: speech.codePrompt(),
     temperature: speech.temperature.value,
@@ -115,11 +116,11 @@ watch(
 onDeactivated(() => {
   createOpen.value = false
   stopSample()
-  speech.stopPreview()
+  speech.leave()
 })
 onUnmounted(() => {
   stopSample()
-  speech.stopPreview()
+  speech.leave()
 })
 </script>
 
@@ -281,12 +282,15 @@ onUnmounted(() => {
     <AudioFooter
       v-if="!zero"
       :audio="state.audio"
+      :stream="state.stream"
       :running="state.running"
       :can-run="canRun"
       :run-tooltip="openAIMulti ? t('pg.openAISpeechSingle') : ''"
       file-name="speech.wav"
       @run="speech.run()"
       @stop="speech.stop()"
+      @toggle="speech.togglePlay()"
+      @seek="speech.seek($event)"
     />
 
     <template #settings="{ open, narrow, close }">
@@ -333,6 +337,7 @@ onUnmounted(() => {
   box-sizing: border-box;
   display: flex;
   flex-direction: column;
+  flex-shrink: 0;
   justify-content: center;
   width: 100%;
   max-width: 100%;

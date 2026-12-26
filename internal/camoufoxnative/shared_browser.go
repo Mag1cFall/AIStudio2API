@@ -360,24 +360,9 @@ func launchBrowserHost(ctx context.Context, key sharedHostKey, options Options, 
 	}
 	process.startupCacheOnly = true
 	options.reportStartup(StartupConnectingBiDi)
-	dialer := websocket.Dialer{HandshakeTimeout: 30 * time.Second}
-	connection, _, err := dialer.DialContext(ctx, endpoint, nil)
+	connection, client, err := openBrowserSession(ctx, endpoint, process, account, profile)
 	if err != nil {
 		_ = process.Close()
-		return nil, fmt.Errorf("连接 Camoufox BiDi: %w", err)
-	}
-	client := newBiDiClient(connection, process)
-	client.headed = !options.Headless
-	client.rhythm = account
-	client.pointerStyle = profile.Pointer
-	sessionCtx, cancel := context.WithTimeout(ctx, browserStartupTimeout)
-	defer cancel()
-	if _, err := client.command(sessionCtx, "session.new", map[string]any{"capabilities": map[string]any{}}); err != nil {
-		_ = connection.Close()
-		_ = process.Close()
-		if ctx.Err() == nil && errors.Is(err, context.DeadlineExceeded) {
-			return nil, errBrowserStartupStalled
-		}
 		return nil, err
 	}
 	host := &browserHost{
@@ -389,21 +374,22 @@ func launchBrowserHost(ctx context.Context, key sharedHostKey, options Options, 
 		client:     client,
 	}
 	if runtime.GOOS != "windows" && options.Headless {
-		if err := placeWindow(sessionCtx, host.client); err != nil {
+		if err := placeWindow(ctx, host.client); err != nil {
 			_ = connection.Close()
 			_ = process.Close()
 			return nil, err
 		}
 	}
-	// 记录启动时自带的默认空白标签页，待首个账户窗口建立后关闭，避免单账户多出一个顶层窗口与空白内容进程
-	if tree, err := client.command(sessionCtx, "browsingContext.getTree", map[string]any{"maxDepth": 0}); err == nil {
-		if contexts, _ := tree["contexts"].([]any); len(contexts) > 0 {
-			if first, _ := contexts[0].(map[string]any); first != nil {
-				if id, _ := first["context"].(string); id != "" {
-					host.initialBlankCtxID = id
-				}
-			}
-		}
+	// 启动时自带的空白标签页由首个账户在同一窗口中替换，不另开窗口
+	tree, err := client.command(ctx, "browsingContext.getTree", map[string]any{"maxDepth": 0})
+	if err != nil {
+		_ = connection.Close()
+		_ = process.Close()
+		return nil, fmt.Errorf("启动 Camoufox: %w", err)
+	}
+	if contexts, _ := tree["contexts"].([]any); len(contexts) > 0 {
+		first, _ := contexts[0].(map[string]any)
+		host.initialBlankCtxID, _ = first["context"].(string)
 	}
 	return host, nil
 }
@@ -1064,45 +1050,29 @@ func containerRenderStateExpr(ucid uint32, contextID string, active bool, contai
 	}
 	fmt.Fprintf(&b, "    def.setStringPref(\"idle_throttle_ms_%d\", \"%d\");\n", ucid, throttle)
 	if contextID != "" {
+		layers := `      for (const tab of targetWin?.gBrowser?.tabs ?? []) {
+        if (tab.linkedBrowser) tab.linkedBrowser.renderLayers = false;
+      }
+`
 		if active {
-			fmt.Fprintf(&b, `    try {
-      const { NavigableManager } = ChromeUtils.importESModule("chrome://remote/content/shared/NavigableManager.sys.mjs");
-      let targetWin = null;
-      if (typeof gBrowser !== "undefined" && gBrowser?.tabs.some(t => NavigableManager.getIdForBrowser(t.linkedBrowser) === %q)) {
-        targetWin = window;
-      } else {
-        for (const win of Services.wm.getEnumerator("navigator:browser")) {
-          if (win.gBrowser?.tabs.some(t => NavigableManager.getIdForBrowser(t.linkedBrowser) === %q)) {
-            targetWin = win;
-            break;
-          }
-        }
-      }
-      if (targetWin?.gBrowser?.selectedBrowser) targetWin.gBrowser.selectedBrowser.renderLayers = true;
-    } catch {}
-`, contextID, contextID)
-		} else {
-			fmt.Fprintf(&b, `    try {
-      const { NavigableManager } = ChromeUtils.importESModule("chrome://remote/content/shared/NavigableManager.sys.mjs");
-      let targetWin = null;
-      if (typeof gBrowser !== "undefined" && gBrowser?.tabs.some(t => NavigableManager.getIdForBrowser(t.linkedBrowser) === %q)) {
-        targetWin = window;
-      } else {
-        for (const win of Services.wm.getEnumerator("navigator:browser")) {
-          if (win.gBrowser?.tabs.some(t => NavigableManager.getIdForBrowser(t.linkedBrowser) === %q)) {
-            targetWin = win;
-            break;
-          }
-        }
-      }
-      if (targetWin?.gBrowser) {
-        for (const tab of targetWin.gBrowser.tabs) {
-          if (tab.linkedBrowser) tab.linkedBrowser.renderLayers = false;
-        }
-      }
-    } catch {}
-`, contextID, contextID)
+			layers = `      if (targetWin?.gBrowser?.selectedBrowser) targetWin.gBrowser.selectedBrowser.renderLayers = true;
+`
 		}
+		fmt.Fprintf(&b, `    try {
+      const { NavigableManager } = ChromeUtils.importESModule("chrome://remote/content/shared/NavigableManager.sys.mjs");
+      let targetWin = null;
+      if (typeof gBrowser !== "undefined" && gBrowser?.tabs.some(t => NavigableManager.getIdForBrowser(t.linkedBrowser) === %q)) {
+        targetWin = window;
+      } else {
+        for (const win of Services.wm.getEnumerator("navigator:browser")) {
+          if (win.gBrowser?.tabs.some(t => NavigableManager.getIdForBrowser(t.linkedBrowser) === %q)) {
+            targetWin = win;
+            break;
+          }
+        }
+      }
+`, contextID, contextID)
+		b.WriteString(layers + "    } catch {}\n")
 	}
 	if workerSeq > 0 {
 		b.WriteString("  }\n")

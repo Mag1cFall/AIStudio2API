@@ -416,7 +416,7 @@ func groundingCitations(metadata aistudio.GroundingMetadata) []aistudio.Citation
 			}
 			citations = append(citations, aistudio.Citation{
 				URL: chunk.URI, Title: chunk.Title,
-				Start: support.Segment.StartIndex, End: support.Segment.EndIndex,
+				Start: support.Segment.TextOffset + support.Segment.StartIndex, End: support.Segment.TextOffset + support.Segment.EndIndex,
 			})
 		}
 	}

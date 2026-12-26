@@ -1,4 +1,5 @@
 import { ref } from 'vue'
+import { serviceFetch } from '@/base'
 import { apiKey, errorMessage } from '../request'
 
 // CustomVoice 是本服务 /v1beta/voices 保存的一个自定义声音：描述（prompted）或由录音得出的描述（replicated）、生成时使用的预置音色与可选的试听音频
@@ -24,7 +25,7 @@ function headers(): Headers {
 }
 
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
-  const response = await fetch(`/v1beta/voices${path}`, { ...init, headers: headers() })
+  const response = await serviceFetch(`/v1beta/voices${path}`, { ...init, headers: headers() })
   if (!response.ok) throw new Error(await errorMessage(response))
   return (await response.json()) as T
 }

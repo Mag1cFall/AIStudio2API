@@ -1,5 +1,6 @@
 import { createRouter, createWebHistory, type RouteRecordRaw } from 'vue-router'
 import App from './App.vue'
+import { basePath } from './base'
 import { afterTask } from './lazy'
 import { libraryPageLoader, playgroundPageLoader } from './playground/preload'
 
@@ -61,6 +62,12 @@ const routes: RouteRecordRaw[] = [
     meta: studio,
   },
   {
+    path: '/library/images',
+    name: 'images',
+    component: () => import('@/playground/LibraryImages.vue').then(afterTask),
+    meta: studio,
+  },
+  {
     path: '/prompts/:id',
     name: 'saved',
     component: () => import('@/playground/PromptRoute.vue').then(afterTask),
@@ -69,4 +76,4 @@ const routes: RouteRecordRaw[] = [
   { path: '/:pathMatch(.*)*', redirect: '/' },
 ]
 
-export const router = createRouter({ history: createWebHistory(), routes })
+export const router = createRouter({ history: createWebHistory(basePath), routes })

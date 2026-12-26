@@ -51,7 +51,8 @@ const heading = computed(() => {
 const toggleText = computed(() =>
   expanded.value ? t('pg.collapseThoughts') : t('pg.expandThoughts'),
 )
-const showHeading = computed(() => !expanded.value && heading.value !== '')
+// showHeading 与官网一致：思考进行中且未展开时底栏显示当前这一步的标题
+const showHeading = computed(() => props.streaming && !expanded.value && heading.value !== '')
 const meta = computed(() =>
   [
     props.duration === undefined ? '' : formatDuration(props.duration / 1000),
@@ -130,7 +131,7 @@ function onKey(event: KeyboardEvent): void {
 .thought-panel {
   overflow: hidden;
   border: 1px solid var(--color-v3-outline-var);
-  border-radius: 12px;
+  border-radius: 8px;
   background: var(--color-v3-surface-container);
   box-shadow: var(--shadow-v3-xs);
 }
@@ -172,12 +173,11 @@ function onKey(event: KeyboardEvent): void {
   justify-content: space-between;
   min-height: 38px;
   padding: 0 16px;
-  border-top: 1px solid var(--color-v3-outline-var);
+  border-top: 2px solid var(--color-v3-outline-var);
   color: var(--color-v3-text);
   cursor: pointer;
-  font-size: 14px;
-  font-weight: 500;
-  line-height: 21px;
+  font-size: 13px;
+  line-height: 18px;
   outline: none;
 }
 

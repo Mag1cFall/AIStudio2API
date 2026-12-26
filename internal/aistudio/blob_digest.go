@@ -372,7 +372,8 @@ func bodyMetaFrom(ctx context.Context) *GenerateBodyMeta {
 }
 
 // buildGenerateBodyMeta 在编码 GenerateContent 时直接从结构体构造轻量元数据，不扫描或保留大媒体 Base64 字节
-func buildGenerateBodyMeta(request GenerateRequest, wire []any) *GenerateBodyMeta {
+// turns 是各轮在已编码正文中的字节，不含附件的轮次直接引用，为 nil 时逐轮编码
+func buildGenerateBodyMeta(request GenerateRequest, wire []any, turns []json.RawMessage) *GenerateBodyMeta {
 	meta := &GenerateBodyMeta{
 		Model: wireModelName(request.Model),
 		Turns: make([]generateTurnMeta, 0, len(request.Contents)),
@@ -410,7 +411,11 @@ func buildGenerateBodyMeta(request GenerateRequest, wire []any) *GenerateBodyMet
 				srcContent = &request.Contents[srcIdx]
 				srcIdx++
 			}
-			contentsRaw = append(contentsRaw, compactContentFingerprint(srcContent, item))
+			if turns != nil && srcContent != nil && !slices.ContainsFunc(srcContent.Parts, func(part Part) bool { return part.InlineData != nil || part.File != nil }) {
+				contentsRaw = append(contentsRaw, turns[i])
+			} else {
+				contentsRaw = append(contentsRaw, compactContentFingerprint(srcContent, item))
+			}
 			content, ok := item.([]any)
 			if !ok {
 				meta.Turns = append(meta.Turns, generateTurnMeta{})

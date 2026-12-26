@@ -2,6 +2,7 @@ package camoufoxnative
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -123,6 +124,8 @@ func camoufoxExecutablePathForOS(hostOS string) (string, error) {
 		return "camoufox-bin", nil
 	case "darwin":
 		return filepath.Join("Camoufox.app", "Contents", "MacOS", "camoufox"), nil
+	case "android":
+		return "", errors.New("Camoufox 没有安卓版：添加账户用“粘贴 Cookie”或“远程添加”，WAA 后端选 SpiderMonkey")
 	default:
 		return "", fmt.Errorf("Camoufox 不支持 %s", hostOS)
 	}

@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"cmp"
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"encoding/json/jsontext"
 	"fmt"
@@ -20,6 +19,7 @@ import (
 	"time"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
+	"github.com/Mag1cFall/AIStudio2API/internal/base64simd"
 )
 
 type responsesRequest struct {
@@ -206,11 +206,12 @@ type responseHistory struct {
 	Agent     string
 }
 
-// StateStore 持久保存续接节点：Index 按保存顺序返回服务启动前保存的节点，Read 在访问时读出节点正文
+// StateStore 持久保存续接节点：Index 按保存顺序返回服务启动前保存的节点，Read 在访问时读出节点正文，Save 排队写入并立即返回
+// 约束：Save 按调用顺序提交，提交后在另一个 goroutine 中调用 done
 type StateStore interface {
 	Index() []StateNode
 	Read(id string) ([]byte, bool)
-	Save(saved []SavedState, removed []string) error
+	Save(saved []SavedState, removed []string, done func(error))
 }
 
 // StateNode 是已保存续接节点的 ID 与续接起点
@@ -226,7 +227,7 @@ type SavedState struct {
 }
 
 // responseStateStore 管理 Responses 与 Interactions 的续接节点索引、内存缓存与持久化提交
-// 约束：persist 初始化后只读；mu 保护其余全部字段；持久化写入在锁内经 committed 链排队、释放 mu 后按序提交
+// 约束：persist 初始化后只读；mu 保护其余全部字段；持久化写入在锁内排队，提交时不持锁
 type responseStateStore struct {
 	mu sync.Mutex
 	// states 是正文已载入内存的节点
@@ -243,22 +244,17 @@ type responseStateStore struct {
 	versions    map[string]uint64
 	nextVersion uint64
 	persist     StateStore
-	// committed 在最近一次排队的写入提交完成时关闭，写入按排队顺序提交
-	committed chan struct{}
 }
 
 // newResponseStateStore 创建续接节点存储，persist 非空时读回其中保存的节点索引，正文在访问时载入，之后的变化写入 persist
 func newResponseStateStore(persist StateStore) *responseStateStore {
-	committed := make(chan struct{})
-	close(committed)
 	store := &responseStateStore{
-		states:    make(map[string]responseState),
-		parents:   make(map[string]string),
-		streams:   make(map[string]*streamLog),
-		sizes:     make(map[string]int),
-		versions:  make(map[string]uint64),
-		persist:   persist,
-		committed: committed,
+		states:   make(map[string]responseState),
+		parents:  make(map[string]string),
+		streams:  make(map[string]*streamLog),
+		sizes:    make(map[string]int),
+		versions: make(map[string]uint64),
+		persist:  persist,
 	}
 	if persist == nil {
 		return store
@@ -359,11 +355,11 @@ func (store *responseStateStore) putLocked(id string, state responseState) {
 	store.recordStreamLocked(id, state)
 }
 
-// persistLocked 编码已结束节点并排队本次持久化写入，返回的提交函数须在调用方释放 mu 后执行
+// persistLocked 编码已结束节点并排队本次持久化写入
 // 进行中的后台响应与交互无法跨重启续跑，仅落盘终态；落盘成功后按内存预算回收节点正文
-func (store *responseStateStore) persistLocked(saved, removed []string) func() {
+func (store *responseStateStore) persistLocked(saved, removed []string) {
 	if store.persist == nil {
-		return func() {}
+		return
 	}
 	type savedVersion struct {
 		id      string
@@ -379,26 +375,18 @@ func (store *responseStateStore) persistLocked(saved, removed []string) func() {
 			tracked = append(tracked, savedVersion{id: id, version: store.versions[id], size: len(data)})
 		}
 	}
-	previous, done := store.committed, make(chan struct{})
-	store.committed = done
-	return func() {
-		<-previous
-		if err := store.persist.Save(states, removed); err == nil && len(tracked) > 0 {
-			store.mu.Lock()
-			for _, item := range tracked {
-				if store.versions[item.id] != item.version {
-					continue
-				}
-				state, exists := store.states[item.id]
-				if !exists {
-					continue
-				}
+	store.persist.Save(states, removed, func(err error) {
+		if err != nil {
+			return
+		}
+		store.mu.Lock()
+		defer store.mu.Unlock()
+		for _, item := range tracked {
+			if state, exists := store.states[item.id]; exists && store.versions[item.id] == item.version {
 				store.cacheLocked(item.id, state, item.size)
 			}
-			store.mu.Unlock()
 		}
-		close(done)
-	}
+	})
 }
 
 func (state responseState) finished() bool {
@@ -485,9 +473,8 @@ func (store *responseStateStore) Store(id string, previous responseHistory, resu
 		copy(compacted, store.order)
 		store.order = compacted
 	}
-	commit := store.persistLocked(saved, removed)
+	store.persistLocked(saved, removed)
 	store.mu.Unlock()
-	commit()
 }
 
 // removeLocked 删除一个节点，并把它的上下文并入以它为续接起点的子节点，返回这些子节点的 ID
@@ -551,7 +538,7 @@ func (store *responseStateStore) Response(id string, include []string) (json.Raw
 		output = append(output, responseIncludeView(object, include))
 	}
 	shell["output"], _ = json.Marshal(output)
-	encoded, _ := json.Marshal(officialOrder("responses", shell))
+	encoded, _ := officialOrder("responses", shell).MarshalJSON()
 	return encoded, state.Record.Background, true
 }
 
@@ -595,14 +582,12 @@ func (store *responseStateStore) InputItems(id string) ([]storedItem, bool) {
 // Delete 删除 Responses 接口保存的响应，interaction 为 true 时删除 Interactions 接口保存的交互，以它为起点的续接保留完整上下文
 func (store *responseStateStore) Delete(id string, interaction bool) bool {
 	store.mu.Lock()
+	defer store.mu.Unlock()
 	if state, exists := store.stateLocked(id); !exists || (state.Interaction != nil) != interaction {
-		store.mu.Unlock()
 		return false
 	}
-	commit := store.persistLocked(store.removeLocked(id), []string{id})
+	store.persistLocked(store.removeLocked(id), []string{id})
 	store.order = slices.DeleteFunc(store.order, func(value string) bool { return value == id })
-	store.mu.Unlock()
-	commit()
 	return true
 }
 
@@ -1046,7 +1031,7 @@ func (s *server) storeResponse(id string, request responsesRequest, prepared res
 	for _, item := range response["output"].([]any) {
 		object, _ := item.(map[string]any)
 		if itemID, _ := object["id"].(string); itemID != "" {
-			raw, _ := json.Marshal(officialOrder("responses", object))
+			raw, _ := officialOrder("responses", object).MarshalJSON()
 			record.Output = append(record.Output, storedItem{ID: itemID, Raw: raw})
 		}
 	}
@@ -1848,15 +1833,10 @@ func strictCompatible(schema any) bool {
 
 func mapResponsesTools(tools []responsesTool, choice json.RawMessage) (aistudio.Tools, error) {
 	var mapped aistudio.Tools
-	names := make(map[string]bool)
 	addDeclaration := func(declaration aistudio.FunctionDeclaration) error {
 		if declaration.Name == "" {
 			return fmt.Errorf("function tool name is required")
 		}
-		if names[declaration.Name] {
-			return fmt.Errorf("function tool name %q is duplicated", declaration.Name)
-		}
-		names[declaration.Name] = true
 		mapped.Functions = append(mapped.Functions, declaration)
 		return nil
 	}
@@ -2022,11 +2002,7 @@ func responsesMCPServer(tool responsesTool) (aistudio.MCPServer, error) {
 	return server, nil
 }
 
-// buildResponsesObject 用与流式相同的输出累积构造非流式响应对象，prefix 排在输出首位
-func buildResponsesObject(id string, created int64, request responsesRequest, result generationResult, prefix []map[string]any) (map[string]any, error) {
-	return buildResponsesObjectWithContext(nil, id, created, request, result, prefix)
-}
-
+// buildResponsesObjectWithContext 用与流式相同的输出累积构造非流式响应对象，prefix 排在输出首位
 func buildResponsesObjectWithContext(ctx context.Context, id string, created int64, request responsesRequest, result generationResult, prefix []map[string]any) (map[string]any, error) {
 	writer := newResponsesWriter(nil, id, created, request)
 	writer.output.ctx = ctx
@@ -2194,7 +2170,7 @@ func responseImageGenerationItem(responseID string, index int, media aistudio.Bl
 		"id":     fmt.Sprintf("ig_%s_%d", responseID, index),
 		"type":   "image_generation_call",
 		"status": "completed",
-		"result": base64.StdEncoding.EncodeToString(media.Data),
+		"result": base64simd.EncodeToString(media.Data),
 	}, nil
 }
 
@@ -2634,8 +2610,8 @@ func (s *server) streamOutput(ctx context.Context, writer *responsesStreamWriter
 // progressFrame 返回流静默时重发的 response.in_progress 帧，序号与其他事件连续递增，外壳不回显请求字段
 func (writer *responsesStreamWriter) progressFrame() string {
 	shell := responseShell(writer.id, writer.created, "in_progress", responsesRequest{Model: writer.request.Model})
-	data, _ := json.Marshal(officialOrder("responses", map[string]any{"type": "response.in_progress", "sequence_number": writer.sequence.Add(1) - 1, "response": shell}))
-	return "event: response.in_progress\ndata: " + string(data) + "\n\n"
+	frame, _ := officialOrder("responses", map[string]any{"type": "response.in_progress", "sequence_number": writer.sequence.Add(1) - 1, "response": shell}).appendSSE(nil, "response.in_progress")
+	return string(frame)
 }
 
 func (writer *responsesStreamWriter) emit(eventType string, payload map[string]any) error {
@@ -2652,11 +2628,7 @@ func (writer *responsesStreamWriter) emit(eventType string, payload map[string]a
 	}
 	return writer.write(func(sequence int64) ([]byte, error) {
 		payload["sequence_number"] = sequence
-		data, err := json.Marshal(officialOrder("responses", payload))
-		if err != nil {
-			return nil, err
-		}
-		return append(append(sseFrameStart(eventType, len(data)), data...), "\n\n"...), nil
+		return officialOrder("responses", payload).appendSSE(nil, eventType)
 	})
 }
 
