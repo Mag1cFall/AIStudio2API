@@ -27,6 +27,8 @@ type requestRegistry struct {
 	consoleDone   chan struct{}
 	// firstEvents 是各模型与通道近期原请求的首事件等待，生成服务重启后保留
 	firstEvents *firstEventStats
+	// neon 只根据本进程中实际尝试的时间调度，账本中的整条请求耗时无法还原备用账户的首字。
+	neon neonRouting
 	// accountsPublishMu 串行化管理端账户快照的读取与发布
 	accountsPublishMu sync.Mutex
 }

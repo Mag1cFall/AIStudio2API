@@ -21,6 +21,7 @@ type AdminService interface {
 	CatalogModels(context.Context) ([]aistudio.Model, error)
 	Accounts(context.Context) ([]AdminAccount, error)
 	AccountExits(context.Context) ([]AccountExit, error)
+	CheckProxies(context.Context, []int) ([]ProxyCheck, error)
 	CreateAccount(context.Context, AccountCreateInput, *camoufoxnative.LiveView) (AdminAccount, error)
 	ChromeImportProfiles(context.Context) ([]ChromeImportProfile, error)
 	CheckChromeImportTiers(context.Context, ChromeTierCheckInput, func(ChromeProfileTier)) error
@@ -275,6 +276,14 @@ type AccountExit struct {
 	Error    string `json:"error,omitempty"`
 }
 
+// ProxyCheck 是一次手动连通检测的结果，按生效代理池中的下标定位，避免回传代理凭据。
+type ProxyCheck struct {
+	Index      int       `json:"index"`
+	Available  bool      `json:"available"`
+	DurationMS int64     `json:"duration_ms"`
+	CheckedAt  time.Time `json:"checked_at"`
+}
+
 type AdminProxy struct {
 	Proxy     string     `json:"proxy"`
 	Available bool       `json:"available"`
@@ -513,6 +522,7 @@ func (s *server) registerAdmin(mux *http.ServeMux) {
 	mux.HandleFunc("DELETE /api/logs", s.handleClearLogs)
 	mux.HandleFunc("GET /api/config", s.handleRuntimeConfig)
 	mux.HandleFunc("PUT /api/config", s.handleUpdateRuntimeConfig)
+	mux.HandleFunc("POST /api/proxies/check", s.handleCheckProxies)
 	mux.HandleFunc("GET /api/first-event-latency", s.handleFirstEventLatencies)
 	mux.HandleFunc("GET /api/cooldowns", s.handleCooldowns)
 	mux.HandleFunc("DELETE /api/accounts/{id}/cooldowns/{scope}", s.handleClearCooldown)
@@ -551,6 +561,22 @@ func (s *server) handleAccounts(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string][]AdminAccount{"accounts": accounts})
+}
+
+func (s *server) handleCheckProxies(w http.ResponseWriter, r *http.Request) {
+	var input struct {
+		Indices []int `json:"indices"`
+	}
+	if err := decodeJSON(r, &input); err != nil || len(input.Indices) == 0 {
+		writeAdminError(w, http.StatusBadRequest, "invalid_request", "Missing proxy indices")
+		return
+	}
+	checks, err := s.config.Admin.CheckProxies(r.Context(), input.Indices)
+	if err != nil {
+		writeAdminUpstreamError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string][]ProxyCheck{"checks": checks})
 }
 
 func (s *server) handleAccountExits(w http.ResponseWriter, r *http.Request) {

@@ -510,6 +510,8 @@ type AccountSelection struct {
 	ResourceID        string
 	AllowedAccountIDs []string
 	keyAllowed        []string
+	// PlaygroundPenalty 仅在轮询的 Playground 候选之间降权，较小值优先。快照不改变账户资格。
+	PlaygroundPenalty map[string]uint8
 	// PreferredAccountID 是可用时先于其他账户选择的账户
 	PreferredAccountID string
 	// PreferredAccountIDs 是按优先级排序的偏好账户列表，非空时优先于 PreferredAccountID
@@ -709,6 +711,7 @@ type AccountPool struct {
 	modelChannels         map[string]Channel
 	apiKeyAccounts        map[string][]string
 	modelAccounts         map[string][]string
+	subscriptionModes     map[string]int64 // 各目录合并后的订阅要求，目录变动时失效
 	accountOrder          map[string]int
 	changed               chan struct{}
 	// sessionCheck 以官网页面的方式打开 AI Studio 检查账户会话，为空时认证失败直接标记需要重新登录
@@ -1169,8 +1172,10 @@ func (p *AccountPool) CatalogModels(models []Model) []Model {
 	catalog := make([]Model, len(models))
 	for index, model := range models {
 		model.Channels = nil
+		model.AutoAccountIDs = nil
 		if model.Unavailable = modelUnavailableReason(model); model.Unavailable == "" {
 			model.Channels = p.modelChannelsLocked(model, false)
+			model.AutoAccountIDs = p.autoAccountIDsLocked(model)
 		}
 		catalog[index] = model
 	}
@@ -1190,6 +1195,7 @@ func (p *AccountPool) PublicModels(models []Model) []Model {
 		if len(model.Channels) == 0 && len(p.modelChannelsLocked(model, true)) == 0 {
 			continue
 		}
+		model.AutoAccountIDs = nil
 		public = append(public, model)
 	}
 	return callableFirst(public)
@@ -1378,6 +1384,7 @@ func (p *AccountPool) Add(account *Account) (resultErr error) {
 		}
 	}
 	p.accounts = append(p.accounts, account)
+	p.subscriptionModes = nil
 	p.byID[account.ID] = account
 	for resourceID := range account.runtime.Resources {
 		p.resources[resourceID] = account.ID
@@ -1451,6 +1458,7 @@ func (p *AccountPool) Remove(accountID string, deleteDirectory func(*Account) er
 		}
 	}
 	delete(p.byID, accountID)
+	p.subscriptionModes = nil
 	delete(p.driveFull, accountID)
 	for index, candidate := range p.accounts {
 		if candidate.ID == accountID {
@@ -1829,7 +1837,7 @@ func (p *AccountPool) scopedModelAccessErrorLocked(selection AccountSelection, s
 		accounts = append(accounts, account.ID)
 		for _, model := range account.Models {
 			if modelMatchesID(model, selection.ModelID) {
-				modes = unionInt64(modes, model.AccessModes)
+				modes = unionInt64(modes, modelAccessModes(model))
 			}
 		}
 	}
@@ -1911,7 +1919,7 @@ func (p *AccountPool) modelAccessErrorLocked(selection AccountSelection) error {
 	for _, account := range p.accounts {
 		for _, model := range account.Models {
 			if modelMatchesID(model, modelID) {
-				modes = unionInt64(modes, model.AccessModes)
+				modes = unionInt64(modes, modelAccessModes(model))
 			}
 		}
 	}
@@ -2989,6 +2997,7 @@ func (p *AccountPool) SetCatalog(accountID string, tier BenefitTier, models []Mo
 				account.modelAccessGeneration++
 			}
 			account.BenefitTier = tier
+			p.subscriptionModes = nil
 			if isSharedModelSlice(models) {
 				account.Models = models
 			} else {

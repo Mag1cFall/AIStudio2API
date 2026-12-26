@@ -20,7 +20,6 @@ import { desktopPlatform, keepPage, sendDesktop } from '@/desktop'
 import { channelLabelKey, useI18n, type TranslationKey } from '@/i18n'
 import type { IconName } from '@/icons'
 import { useHorizontalNavFade, useRevealCurrent } from '@/navScroll'
-import { maskedProxy } from '@/proxy'
 import type { Account, FirstEventLatency, Model, ServiceConfig, UpstreamChannel } from '@/types'
 import { useQueryParam } from '@/url'
 import { SliderRange, SliderRoot, SliderThumb, SliderTrack } from 'reka-ui'
@@ -34,6 +33,7 @@ import ModelAccountRows from './ModelAccountRows.vue'
 import ModelGroupRows from './ModelGroupRows.vue'
 import PairRows from './PairRows.vue'
 import PathList from './PathList.vue'
+import ProxyPoolPanel from './ProxyPoolPanel.vue'
 import SettingRow from './SettingRow.vue'
 import UiIcon from './UiIcon.vue'
 import UiSelect from './UiSelect.vue'
@@ -914,7 +914,9 @@ async function saveConfig(): Promise<void> {
             {{ t('settings.pendingManagement') }}
           </div>
 
-          <h3 class="mb-2 text-base font-semibold text-white">{{ t(current.label) }}</h3>
+          <h3 v-if="section !== 'network'" class="mb-2 text-base font-semibold text-white">
+            {{ t(current.label) }}
+          </h3>
 
           <template v-if="section === 'service'">
             <SettingRow
@@ -1693,7 +1695,7 @@ async function saveConfig(): Promise<void> {
                 role="group"
                 aria-labelledby="setting-model-accounts-label"
                 :value="form.model_accounts"
-                :models="modelIDs"
+                :models="models"
                 :accounts="accounts"
                 :model-placeholder="t('settings.selectModel')"
                 :add-label="t('settings.addModelChannel')"
@@ -1957,55 +1959,14 @@ async function saveConfig(): Promise<void> {
             </SettingRow>
           </template>
 
-          <template v-else-if="section === 'network'">
-            <SettingRow
-              :label="t('settings.proxy')"
-              control-id="setting-proxy"
-              :description="t('settings.proxyHelp')"
-              effect="immediate"
-              :changed="changedFields.has('proxy')"
-              :env="environmentKey('proxy')"
-            >
-              <input
-                id="setting-proxy"
-                v-model.trim="form.proxy"
-                :class="inputClass"
-                placeholder="socks5://user:pass@127.0.0.1:1080"
-                autocomplete="off"
-                spellcheck="false"
-              />
-              <p class="mt-1 text-xs break-all text-gray-500">
-                {{ t('settings.activeProxy') }}:
-                {{ config.active_proxy || t('settings.proxyDirect') }}
-              </p>
-              <div v-if="config.proxy_pool.length > 1" class="mt-2 text-xs">
-                <p class="text-gray-500">{{ t('settings.proxyPool') }}</p>
-                <ul class="mt-1 max-h-40 space-y-1 overflow-y-auto pr-1 [scrollbar-width:thin]">
-                  <li
-                    v-for="entry in config.proxy_pool"
-                    :key="entry.proxy"
-                    class="flex flex-wrap items-center gap-x-2 gap-y-0.5"
-                    data-proxy-pool-entry
-                  >
-                    <span class="break-all text-gray-300">{{ maskedProxy(entry.proxy) }}</span>
-                    <span
-                      v-tooltip="entry.error"
-                      :class="entry.available ? 'text-green-400' : 'text-red-400'"
-                    >
-                      {{
-                        entry.available
-                          ? t('settings.proxyAvailable')
-                          : t('settings.proxyUnavailable')
-                      }}
-                    </span>
-                    <span class="text-gray-500">
-                      {{ t('settings.proxyAccounts').replace('{count}', String(entry.accounts)) }}
-                    </span>
-                  </li>
-                </ul>
-              </div>
-            </SettingRow>
-          </template>
+          <ProxyPoolPanel
+            v-else-if="section === 'network'"
+            v-model="form.proxy"
+            :saved="config"
+            :accounts="accounts"
+            :env="environmentKey('proxy')"
+            :saving="saving"
+          />
 
           <template v-else-if="section === 'security'">
             <SettingRow

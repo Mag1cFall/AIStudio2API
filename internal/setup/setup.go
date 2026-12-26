@@ -70,12 +70,13 @@ type accountTarget interface {
 
 // Run 执行本机 Chrome 导入、文件导入或隔离登录，结果写入本机账户目录或远程实例
 // 上传到远程实例的账户若含 Chrome OAuth 材料，则留在前台持续续签
-func Run(ctx context.Context, cfg config.Config, args []string) error {
+func Run(ctx context.Context, cfg config.Config, args []string, systemProxy func() string) error {
 	camoufoxnative.ConfigureSource(cfg.CamoufoxPath, cfg.CamoufoxVersion)
 	options, err := parseSetupFlags(args, cfg)
 	if err != nil {
 		return err
 	}
+	options.applyLoginProxy(systemProxy)
 	client := &http.Client{Timeout: cfg.RequestTimeout, CheckRedirect: func(*http.Request, []*http.Request) error {
 		return http.ErrUseLastResponse
 	}}
@@ -611,6 +612,13 @@ func parseSetupFlags(args []string, cfg config.Config) (setupOptions, error) {
 		return setupOptions{}, err
 	}
 	return options, nil
+}
+
+// 仅补足隔离登录的临时出口，避免把系统代理写入账户配置或发送到远程实例。
+func (options *setupOptions) applyLoginProxy(systemProxy func() string) {
+	if options.login && options.egress == "" && systemProxy != nil {
+		options.egress = systemProxy()
+	}
 }
 
 // exitEnvironment 返回账户语言与时区：未用 --locale、--timezone 指定的项按 setup 出口的地理位置填写，查询出口失败时取本机的语言与时区并写入 WARN 日志

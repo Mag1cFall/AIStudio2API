@@ -18,7 +18,7 @@ const firstEventSampleLimit = 200
 // firstEventSampleAge 是首事件样本参与统计的最长时间
 const firstEventSampleAge = 24 * time.Hour
 
-// firstEventMinSamples 是自适应阈值需要的最少样本数，不足时不发起备用请求
+// firstEventMinSamples 是按近期 p95 决定备用请求延迟的最少样本数。
 const firstEventMinSamples = 20
 
 // hedgeLimit 是同时进行的备用请求数上限
@@ -139,12 +139,19 @@ func (service *trackedService) canHedge(request aistudio.GenerateRequest, assist
 }
 
 // hedgeDelay 返回原请求等待首事件多久后发起备用请求，不发起时第二个返回值为 false
-func (service *trackedService) hedgeDelay(modelID, channel string) (time.Duration, bool) {
-	policy := service.currentFirstEventPolicy()
+func (service *trackedService) hedgeDelay(modelID, channel string, policy firstEventPolicy) (time.Duration, bool) {
 	if !policy.hedgeAuto {
 		return policy.hedgeAfter, policy.hedgeAfter > 0
 	}
 	p95, samples := service.requests.firstEvents.p95(modelID, channel, time.Now())
+	// Neon 的首事件长尾可能达到数分钟。仅在自动模式下限制 Playground
+	// 的等待时间，保留真实 p95 供诊断，不改变手动等待秒数或单次超时。
+	if modelID == neonModel && channel == string(aistudio.ChannelPlayground) {
+		if samples < firstEventMinSamples {
+			return 30 * time.Second, true
+		}
+		return min(45*time.Second, max(20*time.Second, p95)), true
+	}
 	return p95, samples >= firstEventMinSamples
 }
 
@@ -192,6 +199,7 @@ func (service *trackedService) tryHedgeLease(ctx context.Context, candidates []h
 		}
 		for len(idle) > 0 {
 			selection.AllowedAccountIDs = idle
+			selection.PlaygroundPenalty = service.requests.neon.penalties(selection, time.Now())
 			lease, _, err := service.pool.TryAcquireFor(ctx, selection)
 			if err != nil || lease == nil {
 				break
@@ -216,9 +224,35 @@ func (service *trackedService) tryHedgeLease(ctx context.Context, candidates []h
 
 // hedgePlan 是原请求可以发起的备用请求：等待阈值、依次尝试的账户选择与启动方式
 type hedgePlan struct {
-	delay      time.Duration
+	delay time.Duration
+	// otherDelay 早于 delay 时，提前的窗口只允许使用其他空闲账户的 Playground 槽位。
+	otherDelay time.Duration
 	selections []hedgeSelection
 	start      func(*aistudio.AccountLease, aistudio.AccountSelection) *generateAttempt
+}
+
+// planHedge 使用同一份策略快照计算常规阈值和仅限其他账户的提前窗口。
+func (service *trackedService) planHedge(primary *generateAttempt, model string, selection aistudio.AccountSelection, fixed bool, attempted map[string]struct{}, policy firstEventPolicy) *hedgePlan {
+	delay, enabled := service.hedgeDelay(model, string(primary.lease.Channel()), policy)
+	if !enabled {
+		return nil
+	}
+	choices := service.hedgeSelections(selection, primary.lease.Account().ID, fixed, attempted)
+	plan := &hedgePlan{delay: delay, selections: choices}
+	if policy.hedgeAuto && !fixed && len(choices[0].selection.AllowedAccountIDs) > 0 {
+		plan.otherDelay = service.requests.neon.otherDelay(primary, delay, time.Now())
+	}
+	return plan
+}
+
+// candidates 返回当前可用的选择和日志应显示的触发阈值。提前窗口内不扩大到原账户或其他通道。
+func (plan *hedgePlan) candidates(waited time.Duration) ([]hedgeSelection, time.Duration) {
+	if plan.otherDelay > 0 && waited < plan.delay && len(plan.selections) > 1 {
+		other := plan.selections[0]
+		other.selection.Channel = aistudio.ChannelPlayground
+		return []hedgeSelection{other}, plan.otherDelay
+	}
+	return plan.selections, plan.delay
 }
 
 // awaitFirstEvent 等待原请求首事件，plan 非 nil 时超过阈值发起备用请求，先出首事件者胜出
@@ -237,7 +271,7 @@ func (service *trackedService) awaitFirstEvent(
 	var hedgeDone <-chan struct{}
 	var check <-chan time.Time
 	if plan != nil {
-		timer := time.NewTimer(plan.delay - time.Since(primary.startedAt))
+		timer := time.NewTimer(cmp.Or(plan.otherDelay, plan.delay) - time.Since(primary.startedAt))
 		defer timer.Stop()
 		check = timer.C
 	}
@@ -249,6 +283,9 @@ func (service *trackedService) awaitFirstEvent(
 	for primaryDone != nil || hedgeDone != nil {
 		select {
 		case <-primaryDone:
+			if !request.Background && requestCtx.Err() == nil {
+				service.requests.neon.completed(primary, hedge)
+			}
 			primaryDone = nil
 			check = nil
 			if primary.err == nil {
@@ -263,6 +300,9 @@ func (service *trackedService) awaitFirstEvent(
 			}
 			failed(primary, hedgeDone != nil && hedge.lease.Account().ID == primary.lease.Account().ID)
 		case <-hedgeDone:
+			if requestCtx.Err() == nil {
+				service.requests.neon.completed(hedge, primary)
+			}
 			hedgeDone = nil
 			if hedge.err == nil {
 				waited := time.Since(primary.startedAt)
@@ -275,30 +315,49 @@ func (service *trackedService) awaitFirstEvent(
 					}
 					service.supersede(requestCtx, request.ID, primary, "备用请求先返回首事件")
 				}
-				service.requests.logRequestProgress(request.ID, hedge.accountLabel, "INFO", "备用请求胜出", "primary_waited", waited, "model", modelID)
+				service.requests.logRequestProgress(request.ID, hedge.accountLabel, "INFO", "备用请求胜出", "primary_waited", waited, "waited", hedge.firstAt.Sub(hedge.startedAt), "model", modelID)
 				return hedge
 			}
 			failed(hedge, primaryDone != nil && primary.lease.Account().ID == hedge.lease.Account().ID)
 		case <-check:
 			check = nil
+			// 首个事件与计时器可能同时就绪。已有结果或请求取消时避免多消耗一次额度。
+			if requestCtx.Err() != nil || attemptFinished(primaryDone) {
+				continue
+			}
 			if service.hedges.Add(1) > hedgeLimit {
 				service.hedges.Add(-1)
 				check = time.After(schedulingRecheck)
 				continue
 			}
-			lease, selection := service.tryHedgeLease(requestCtx, plan.selections, request, modelID)
+			choices, threshold := plan.candidates(time.Since(primary.startedAt))
+			lease, selection := service.tryHedgeLease(requestCtx, choices, request, modelID)
 			if lease == nil {
 				service.hedges.Add(-1)
 				check = time.After(schedulingRecheck)
 				continue
 			}
+			if requestCtx.Err() != nil || attemptFinished(primaryDone) {
+				service.hedges.Add(-1)
+				_ = lease.Release()
+				continue
+			}
 			hedge = plan.start(lease, selection)
 			hedgeDone = hedge.done
 			service.requests.logRequestProgress(request.ID, hedge.accountLabel, "WARN", "备用请求发起",
-				"primary_waited", time.Since(primary.startedAt), "threshold", plan.delay, "model", modelID)
+				"primary_waited", time.Since(primary.startedAt), "threshold", threshold, "model", modelID)
 		}
 	}
 	return nil
+}
+
+func attemptFinished(done <-chan struct{}) bool {
+	select {
+	case <-done:
+		return true
+	default:
+		return false
+	}
 }
 
 // supersede 取消落败尝试并记入访问日志，后台排空其事件流后清理临时文件并释放租约

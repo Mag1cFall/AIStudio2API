@@ -137,6 +137,7 @@ Google 要求验证账户时，登录窗口与验证账户的窗口停在验证�
 `setup` 的代理与账户环境：
 
 - `--proxy` 会同时固定到新账户的初始化、WAA 与业务请求，接受 HTTP、HTTPS 或 SOCKS5 URL，代理认证写在 URL 的 `user:password@` 部分；未指定时导入与登录使用 `PROXY` 中的第一个代理，新账户不设账户代理
+  - 隔离登录在 `--proxy` 和 `PROXY` 均为空时按系统代理、直连的顺序选择临时出口
 - `--locale` 和 `--timezone` 设置账户环境；未指定的项按 setup 出口（`--proxy`，未指定时为 `PROXY` 中的第一个代理或直连）的地理位置填写，命令输出出口 IP、国家与采用的语言和时区；`--remote` 上传的账户由远程实例按它的出口填写
 - `--timezone` 不是有效的 IANA 时区名时命令报错退出；`account.json` 中的时区无效或为 `Local` 时，服务记录告警并按 `UTC` 运行，不改写文件
 
@@ -651,6 +652,7 @@ Camoufox 运行中与服务的 WebDriver BiDi 连接断开时，服务最多等 
 - 连续 3 次且存在其他可用代理时，该代理标为不可用，其账户改绑到其他可用代理，并在独占租约下按新出口重建请求头客户端与 Worker；只有一个代理时网络错误不改绑
 - 代理池每 5 分钟重新检测全部代理：检测失败的代理标为不可用，每次检测后绑定在不可用代理上的账户改绑到可用代理，检测成功的代理重新参与新账户的分配
 - 在管理端清空账户代理时，账户原有的代理池绑定不可用则先改绑到可用代理，再按新出口重建请求头客户端与 Worker
+- 管理端在代理池中批量指定账户或更换出口时，逐个确认最新账户绑定并调用 `PUT /api/accounts/{id}`。固定代理写入账户配置，恢复自动分配时将该字段置空。代理池编辑通过 `PUT /api/config` 单独保存
 
 配置保存使用临时文件、`Sync` 和原子替换。保存后的生效时机：
 
@@ -826,7 +828,9 @@ Worker 容量由热池目标、活动上限和单账户并发共同约束。
 阈值：
 
 - 自定义秒数为固定阈值
-- `auto` 取该模型与通道近 24 小时最近 200 个原请求首字等待的 p95，样本少于 20 个时不发起
+- `auto` 取该模型与通道近 24 小时最近 200 个原请求首字等待的 p95，常规模型需要至少 20 条样本。Playground 的 `gemini-4-neon` 在样本不足时以 30 秒为基础阈值，样本充足时把 p95 限在 20–45 秒
+- `neonRouting` 在进程内分别记录主请求与备用请求的首事件等待。单模型 Neon 轮询遇到多个候选账户时，上次等待超过 20 秒的 Playground 账户降权 5 分钟，连续两次至少 45 秒的降权 10 分钟
+- 自动模式下，未绑定的 Neon 请求可提前使用其他空闲账户的 Playground 槽位。取主账户近 30 分钟的最新记录，连续两次至少 45 秒时等 12 秒，上次超过 20 秒时等 15 秒，其他记录按上次等待加 5 秒且至少 15 秒计算。提前等待以基础阈值为上限，达到基础阈值后按常规规则选取备用账户
 - 原请求的样本为取得账户到首事件的时长，被备用请求取代的原请求按已等时长计入，备用请求不计入；管理进程启动时从请求账本补入近 24 小时的样本
 
 备用请求的账户：
@@ -965,6 +969,7 @@ Worker 容量由热池目标、活动上限和单账户并发共同约束。
 | --- | --- |
 | 健康与状态 | `GET /health`、`GET /api/status` |
 | 模型与账户 | `GET /api/models`、`GET/POST /api/accounts`、`GET /api/accounts/exits`、`GET/POST /api/accounts/import/chrome`、`GET /api/accounts/import/browsers`、`POST /api/accounts/import/cookies/discover`、`POST /api/accounts/import/cookies`、`PUT/DELETE /api/accounts/{id}`、`PUT /api/accounts/{id}/state` |
+| 代理连通性 | `POST /api/proxies/check` |
 | 账户任务 | `GET /api/accounts/tasks`、`DELETE /api/accounts/tasks/{id}` |
 | 登录与刷新 | `POST /api/accounts/{id}/login`、`POST /api/accounts/{id}/refresh`、`POST /api/accounts/refresh`、`GET /api/login-view/{view}`（WebSocket） |
 | 远程配对 | `GET /api/pairing`、`POST /api/pairing`、`POST /api/pairing/accounts`、`PUT /api/pairing/accounts/{account}/cookies` |

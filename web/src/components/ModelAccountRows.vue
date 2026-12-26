@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ref, watch } from 'vue'
 import { parseAccountBindings } from '@/accountBindings'
-import type { Account } from '@/types'
+import type { Account, Model } from '@/types'
 import AccountFilterMenu from './AccountFilterMenu.vue'
 import AppendRows from './AppendRows.vue'
 import UiSelect from './UiSelect.vue'
@@ -13,7 +13,7 @@ interface Row {
 
 const props = defineProps<{
   value: string
-  models: string[]
+  models: Model[]
   accounts: Account[]
   modelPlaceholder: string
   addLabel: string
@@ -50,7 +50,7 @@ watch(
 function modelChoices(index: number): string[] {
   const current = rows.value[index]!.model
   const taken = new Set(rows.value.map((row) => row.model).filter((_, other) => other !== index))
-  const choices = props.models.filter((model) => !taken.has(model))
+  const choices = props.models.map((model) => model.id).filter((id) => !taken.has(id))
   return current === '' || choices.includes(current) ? choices : [current, ...choices]
 }
 
@@ -91,6 +91,7 @@ function remove(index: number): void {
         :class="fieldClass"
         :accounts="accounts"
         :selected="row.ids"
+        :auto-account-ids="models.find((model) => model.id === row.model)?.auto_account_ids"
         @change="update(index, { ids: $event })"
       />
     </template>

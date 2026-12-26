@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"net"
+	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
@@ -39,6 +41,43 @@ func checkProxy(ctx context.Context, proxy string) error {
 		return err
 	}
 	return connection.Close()
+}
+
+// CheckProxies 手动检测当前池中的出口。与定时探测分离，避免一次诊断触发账户换绑。
+func (manager *runtimeManager) CheckProxies(ctx context.Context, indices []int) ([]api.ProxyCheck, error) {
+	if !manager.proxyCheckMu.TryLock() {
+		return nil, &adminOperationError{status: http.StatusConflict, code: "proxy_check_busy", message: "Proxy check in progress"}
+	}
+	defer manager.proxyCheckMu.Unlock()
+	current, done := manager.generation()
+	_, pool := current.admin.ProxyState()
+	done()
+	return checkProxyBatch(ctx, pool, indices, checkProxy)
+}
+
+func checkProxyBatch(ctx context.Context, pool []api.AdminProxy, indices []int, check func(context.Context, string) error) ([]api.ProxyCheck, error) {
+	seen := make(map[int]bool)
+	for _, index := range indices {
+		if index < 0 || index >= len(pool) || seen[index] {
+			return nil, invalidConfigError(errors.New("Invalid proxy selection"))
+		}
+		seen[index] = true
+	}
+	results := make([]api.ProxyCheck, len(indices))
+	var workers sync.WaitGroup
+	const parallel = 6
+	for worker := range min(parallel, len(indices)) {
+		workers.Go(func() {
+			for i := worker; i < len(indices) && ctx.Err() == nil; i += parallel {
+				index := indices[i]
+				start := time.Now()
+				err := check(ctx, pool[index].Proxy)
+				results[i] = api.ProxyCheck{Index: index, Available: err == nil, DurationMS: time.Since(start).Milliseconds(), CheckedAt: time.Now().UTC()}
+			}
+		})
+	}
+	workers.Wait()
+	return results, ctx.Err()
 }
 
 // networkReachable 判断启用账户的出口中是否有能连到 AI Studio 的

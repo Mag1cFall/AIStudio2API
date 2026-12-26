@@ -2356,6 +2356,7 @@ func (service *trackedService) acquireWarmLease(ctx context.Context, selection a
 			}
 			candidate := selection
 			candidate.AllowedAccountIDs = warmAvailable
+			candidate.PlaygroundPenalty = service.requests.neon.penalties(candidate, time.Now())
 			// 会话粘性没有指定账户时先选有空闲页面、没有请求在等待或生成 proof 的账户，不等开页与同账户的 proof
 			// fill-first 只在首选账户正在新开页面的几秒内先用下一个账户
 			var lease *aistudio.AccountLease
@@ -3270,9 +3271,8 @@ func (service *trackedService) generatePrepared(
 		primary := service.startAttempt(requestCtx, attemptRequest, resourceID, attemptModel, fallbackReason, lease, attemptSelection, false, retry.failures, retry.quotaFailures, retry.highDemandFailures, fePolicy.firstEventTimeout)
 		var plan *hedgePlan
 		if pm.hedgeable && !primary.interaction.IsAgent() && !primary.replyTool && !hedged {
-			if delay, ok := service.hedgeDelay(attemptModel, string(lease.Channel())); ok {
-				fixed := resourceID != "" || requestedAccountID != ""
-				plan = &hedgePlan{delay: delay, selections: service.hedgeSelections(selection, lease.Account().ID, fixed, retry.attempted)}
+			plan = service.planHedge(primary, attemptModel, selection, !unbound, retry.attempted, fePolicy)
+			if plan != nil {
 				plan.start = func(hedgeLease *aistudio.AccountLease, hedgeSelection aistudio.AccountSelection) *generateAttempt {
 					hedged = true
 					retry.attempted[hedgeLease.Account().ID] = struct{}{}

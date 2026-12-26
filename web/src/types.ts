@@ -72,6 +72,13 @@ export interface AccountExit {
   error?: string
 }
 
+export interface ProxyCheck {
+  index: number
+  available: boolean
+  duration_ms: number
+  checked_at: string
+}
+
 interface ProxyPoolEntry {
   proxy: string
   available: boolean
@@ -388,6 +395,8 @@ export interface Model {
   languages?: Language[]
   access_modes?: number[]
   paid?: boolean
+  // 付费模型的自动可用账户，空数组表示当前没有符合条件的账户
+  auto_account_ids?: string[]
   // hidden 表示官网前端已配置、ListModels 尚未列出、经上游确认可用的模型
   hidden?: boolean
   agent_model?: string

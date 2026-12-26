@@ -10,6 +10,8 @@ defineOptions({ inheritAttrs: false })
 const props = defineProps<{
   accounts: Account[]
   selected: string[]
+  // 仅模型绑定使用。未指定时保留其他账户菜单原有的全选语义。
+  autoAccountIds?: string[] | undefined
   disabled?: boolean
   // field 表示触发器使用表单下拉框的样式
   field?: boolean
@@ -42,15 +44,35 @@ function keywords(id: string): string {
   return [label(id), tier(id), note(id)].join(' ')
 }
 
-const triggerLabel = computed(() =>
-  props.selected.length === 0
-    ? (props.noneLabel ?? t('settings.keyAccountsAll'))
-    : label(props.selected[0]!),
-)
-
+const options = computed(() => {
+  const eligible = props.autoAccountIds
+  if (!eligible) return props.accounts.map((account) => account.id)
+  return eligible.filter((id) => {
+    const account = byID.value.get(id)
+    return account?.enabled && ['Pro', 'Ultra'].includes(account.benefit_tier)
+  })
+})
+const automatic = computed(() => props.autoAccountIds !== undefined && !props.selected.length)
+const checked = computed(() => {
+  if (automatic.value) return options.value
+  if (!props.autoAccountIds) return props.selected
+  return props.selected.filter((id) => options.value.includes(id))
+})
+const triggerLabel = computed(() => {
+  if (automatic.value)
+    return t('models.autoAccounts').replace('{count}', String(checked.value.length))
+  if (checked.value.length) return label(checked.value[0]!)
+  if (props.autoAccountIds) return t('models.noEligibleAccounts')
+  return props.noneLabel ?? t('settings.keyAccountsAll')
+})
 const triggerBadge = computed(() =>
-  props.selected.length > 1 ? `+${props.selected.length - 1}` : '',
+  !automatic.value && checked.value.length > 1 ? '+' + (checked.value.length - 1) : '',
 )
+const resetLabel = computed(() => {
+  if (automatic.value) return ''
+  if (props.autoAccountIds) return t('models.restoreAccounts')
+  return props.clearLabel ?? t('settings.keyAccountsClear')
+})
 </script>
 
 <template>
@@ -59,12 +81,15 @@ const triggerBadge = computed(() =>
     :field="field"
     :label="triggerLabel"
     :badge="triggerBadge"
-    :options="accounts.map((account) => account.id)"
-    :selected="selected"
+    :options="options"
+    :selected="checked"
     :format="keywords"
     :search-label="t('settings.accountSearch')"
-    :empty-label="t('settings.accountNone')"
-    :clear-label="clearLabel ?? t('settings.keyAccountsClear')"
+    :empty-label="
+      autoAccountIds && !options.length ? t('models.noEligibleAccounts') : t('settings.accountNone')
+    "
+    :clear-label="resetLabel"
+    :has-binding="selected.length > 0"
     :disabled="disabled"
     @change="emit('change', $event)"
   >

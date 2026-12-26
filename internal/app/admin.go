@@ -239,7 +239,8 @@ func (admin *runtimeAdmin) CreateAccount(ctx context.Context, input api.AccountC
 	if err := config.ValidateProxy(accountConfig.Proxy); err != nil {
 		return api.AdminAccount{}, invalidAccount(err)
 	}
-	environment := admin.accountEnvironment(ctx, admin.effectiveProxy(accountConfig.Proxy), input.Locale, timezone)()
+	loginProxy := admin.effectiveProxy(accountConfig.Proxy)
+	environment := admin.accountEnvironment(ctx, loginProxy, input.Locale, timezone)()
 	accountConfig.Locale, accountConfig.Timezone = environment.Locale, environment.Timezone
 	directory, cleanupLoginDir, err := camoufoxnative.CreateLoginTempDir()
 	if err != nil {
@@ -270,7 +271,7 @@ func (admin *runtimeAdmin) CreateAccount(ctx context.Context, input api.AccountC
 			return nil, nil, invalidAccount(valErr)
 		}
 		target, done := admin.accountCommit()
-		account, upsertErr := target.upsertAccount(saveCtx, accountConfig.Label, accountConfig, logged.StorageState, directory)
+		account, upsertErr := target.upsertAccount(saveCtx, accountConfig.Label, accountConfig, logged.StorageState, directory, loginProxy)
 		done()
 		if upsertErr != nil {
 			return nil, nil, upsertErr
@@ -280,7 +281,7 @@ func (admin *runtimeAdmin) CreateAccount(ctx context.Context, input api.AccountC
 	window := &windowCheck{}
 	result, err := admin.login.Login(ctx, aistudio.IsolatedLoginRequest{
 		Directory: directory,
-		Proxy:     admin.effectiveProxy(accountConfig.Proxy),
+		Proxy:     loginProxy,
 		Locale:    accountConfig.Locale,
 		Timezone:  accountConfig.Timezone,
 		View:      view,
@@ -720,7 +721,7 @@ func (admin *runtimeAdmin) importSingleChromeAccount(
 	reportStep(api.TaskStepSaving)
 	saveMu.Lock()
 	target, done := admin.accountCommit()
-	account, err := target.upsertAccount(ctx, accountConfig.Label, accountConfig, result.State, "")
+	account, err := target.upsertAccount(ctx, accountConfig.Label, accountConfig, result.State, "", "")
 	done()
 	saveMu.Unlock()
 	if err != nil {
@@ -813,7 +814,7 @@ func (admin *runtimeAdmin) ImportAccountState(ctx context.Context, input api.Acc
 			status: http.StatusConflict, code: "account_exists", message: "账户已存在: " + existing,
 		}
 	}
-	account, err := target.upsertAccount(ctx, email, accountConfig, input.StorageState, fingerprintDirectory)
+	account, err := target.upsertAccount(ctx, email, accountConfig, input.StorageState, fingerprintDirectory, "")
 	if err == nil {
 		if input.RenewalToken != "" {
 			err = target.savePairingRenewal(account.ID, input.RenewalToken)
@@ -857,11 +858,12 @@ func (admin *runtimeAdmin) upsertAccount(
 	accountConfig aistudio.AccountConfig,
 	state aistudio.StorageState,
 	fingerprintDirectory string,
+	loginProxy string,
 ) (*aistudio.Account, error) {
 	if existing := admin.accountID(id); existing != "" {
 		return admin.updateImportedAccount(ctx, existing, accountConfig.AuthUser, accountConfig.Note, state, fingerprintDirectory)
 	}
-	return admin.addAccount(accountConfig, state, fingerprintDirectory)
+	return admin.addAccount(accountConfig, state, fingerprintDirectory, loginProxy)
 }
 
 // accountID 返回与 id 不区分大小写相同的已有账户 ID，没有时为空
@@ -929,6 +931,7 @@ func (admin *runtimeAdmin) addAccount(
 	accountConfig aistudio.AccountConfig,
 	state aistudio.StorageState,
 	fingerprintDirectory string,
+	loginProxy string,
 ) (created *aistudio.Account, resultErr error) {
 	account, publishLease, err := admin.store.Create(accountConfig, state)
 	if errors.Is(err, aistudio.ErrAccountExists) {
@@ -947,9 +950,7 @@ func (admin *runtimeAdmin) addAccount(
 			return nil, errors.Join(err, admin.store.Delete(account))
 		}
 	}
-	if strings.TrimSpace(account.Config.Proxy) == "" {
-		account.SetPoolProxy(admin.proxies.Next())
-	}
+	admin.bindNewAccountProxy(account, loginProxy)
 	if err := admin.workers.Add(account); err != nil {
 		return nil, errors.Join(err, admin.store.Delete(account))
 	}
@@ -1929,6 +1930,17 @@ func (admin *runtimeAdmin) effectiveProxy(accountProxy string) string {
 		return proxy
 	}
 	return admin.currentGlobalProxy()
+}
+
+// 登录期间池负载可能变化。优先沿用窗口出口，代理已移除或不可用时重新分配。
+func (admin *runtimeAdmin) bindNewAccountProxy(account *aistudio.Account, loginProxy string) {
+	if strings.TrimSpace(account.Config.Proxy) != "" {
+		return
+	}
+	if loginProxy == "" || !admin.proxies.Available(loginProxy) {
+		loginProxy = admin.proxies.Next()
+	}
+	account.SetPoolProxy(loginProxy)
 }
 
 func (admin *runtimeAdmin) loginRequest(account *aistudio.Account, directory string) aistudio.IsolatedLoginRequest {

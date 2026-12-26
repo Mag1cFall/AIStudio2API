@@ -2064,6 +2064,7 @@ GET/DELETE /v1beta/files/{file}
 | 管理登录 | `GET /api/auth/session`、`POST /api/auth/login`、`POST /api/auth/logout` |
 | 状态与模型 | `GET /api/status`、`GET /api/models` |
 | 生成服务 | `POST /api/control/start`、`POST /api/control/stop` |
+| 代理连通性 | `POST /api/proxies/check` |
 | 账户 | `GET /api/accounts`、`GET /api/accounts/exits`、`POST /api/accounts`、`GET/POST /api/accounts/import/chrome`、`GET /api/accounts/import/browsers`、`POST /api/accounts/import/cookies/discover`、`POST /api/accounts/import/cookies`、`PUT /api/accounts/{id}`、`PUT /api/accounts/{id}/state`、`DELETE /api/accounts/{id}` |
 | 账户任务 | `GET /api/accounts/tasks`、`DELETE /api/accounts/tasks/{id}` |
 | 账户认证与刷新 | `POST /api/accounts/{id}/login`、`POST /api/accounts/{id}/refresh`、`POST /api/accounts/refresh`、`GET /api/login-view/{view}`（WebSocket） |
@@ -2084,6 +2085,7 @@ GET/DELETE /v1beta/files/{file}
 | `GET /api/models` | 200 | `{"models":[Model,...]}` |
 | `GET /api/accounts` | 200 | `{"accounts":[AdminAccount,...]}` |
 | `GET /api/accounts/exits` | 200 | `{"exits":[AccountExit,...]}` |
+| `POST /api/proxies/check` | 200 | `{"checks":[ProxyCheck,...]}` |
 | `POST /api/accounts` | 202 | `{"task":AccountTask}` |
 | `GET /api/accounts/import/chrome` | 200 | `{"profiles":[ChromeImportProfile,...]}` |
 | `POST /api/accounts/import/chrome` | 202 | `{"task":AccountTask}` |
@@ -2224,6 +2226,8 @@ GET/DELETE /v1beta/files/{file}
 - `chrome_import` 表示当前构建能否从本机 Chrome 导入账户（Windows amd64 为 true），管理页据此显示 Chrome 导入
 - `android` 表示程序是安卓版；管理页经本机地址打开时据此每 3 秒请求一次 `/health`，4 秒没有回应时说明手机系统暂停了 Termux
 - `AdminAccount.message` 保存当前状态原因，`models` 是该账户实时目录 ID，`callable_models` 是该账户按选号的同一判定可以调用的模型 ID（按账户权益与方法、`MODEL_ACCOUNTS` 绑定的账户、`BUILD_CHAT_ACCOUNTS` 的 `-build` 专用账户、`MODEL_CHANNELS` 限定的通道与已启用的通道判断，不看账户的启用、状态与冷却，没有目录时为空数组），管理页的号池额度按它计数，`egress` 是账户实际使用的出口代理（账户固定代理或代理池绑定的代理，都没有时为空），管理页按它分组显示账户出口
+- 管理端模型目录的 `auto_account_ids` 列出付费模型按权益、通道和启用状态自动选择的账户 ID，空数组表示当前没有合格账户。`MODEL_ACCOUNTS` 在这个范围内限定自动选号。普通模型省略该字段。
+- `POST /api/proxies/check` 接收 `{"indices":[0,2]}`。下标从 0 开始，对应当前 `GET /api/config` 返回的 `proxy_pool`。请求需要至少一个有效下标，重复或越界返回 400，并发检测批次返回 409 `proxy_check_busy`。服务端最多并行建立 6 条到 `aistudio.google.com:443` 的隧道，按输入顺序返回 `index`、`available`、`duration_ms` 和 `checked_at`。手动检测保留调度器的健康状态与账户绑定。
 - `until` 与 `started_at` 使用 RFC 3339 JSON time
 
 `GET /api/usage` 的参数：

@@ -121,7 +121,8 @@ type runtimeManager struct {
 	factory            runtimeFactory
 	startMu            sync.Mutex
 	// configMu 串行化配置保存，并与生成服务换代发布互斥，避免热配置与新实例竞争
-	configMu sync.Mutex
+	configMu     sync.Mutex
+	proxyCheckMu sync.Mutex // 避免多个管理页同时发起整池连通检测
 	// mu 保护 current，只在取得与发布生成服务实例引用期间持有
 	mu      sync.RWMutex
 	current *runtimeGeneration

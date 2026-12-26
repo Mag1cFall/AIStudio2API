@@ -1,3 +1,9 @@
+import { parseProxy } from './proxyPool'
+
+// 无法解析的旧地址也不回显到账号列表和提示框。
 export function maskedProxy(value: string): string {
-  return value.replace(/^([a-z][a-z0-9+.-]*:\/\/[^:@/]*):[^@/]*@/i, '$1:•••@')
+  if (!value) return ''
+  const address = parseProxy(value)
+  if (!address) return '•••'
+  return address.protocol + '://' + address.host + (address.port ? ':' + address.port : '')
 }

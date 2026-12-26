@@ -52,6 +52,7 @@ import type {
 } from '@/types'
 import type { IconName } from '@/icons'
 import AccountEnvironmentFields from './AccountEnvironmentFields.vue'
+import AccountProxyField from './AccountProxyField.vue'
 import AccountModelsDialog from './AccountModelsDialog.vue'
 import AccountExits from './AccountExits.vue'
 import AccountRow, { reasonClass, type AccountReason } from './AccountRow.vue'
@@ -2729,16 +2730,7 @@ watch(
                 </button>
                 <UiCollapse :open="moreSettingsOpen">
                   <div class="space-y-4 border-t border-line p-3">
-                    <label class="block">
-                      <span class="mb-1 block text-sm font-medium text-gray-300">{{
-                        t('accounts.proxy')
-                      }}</span>
-                      <input
-                        v-model.trim="accountEnvironment.proxy"
-                        class="w-full rounded border border-line bg-canvas px-3 py-2 text-white transition focus:border-blue-500 focus:outline-none"
-                        placeholder="socks5://127.0.0.1:1080"
-                      />
-                    </label>
+                    <AccountProxyField v-model="accountEnvironment.proxy" />
                   </div>
                 </UiCollapse>
               </div>

@@ -21,6 +21,7 @@ import type {
   ChromeImportProfile,
   PairingToken,
   PathListing,
+  ProxyCheck,
   Model,
   PromptInput,
   PromptSummary,
@@ -158,6 +159,14 @@ export const api = {
   cooldowns: async () => (await requestJSON<CooldownsResponse>('/api/cooldowns')).cooldowns,
   requests: async () => (await requestJSON<RequestsResponse>('/api/requests')).requests,
   config: () => requestJSON<ServiceConfig>('/api/config'),
+  checkProxies: async (indices: number[], signal: AbortSignal) =>
+    (
+      await requestJSON<{ checks: ProxyCheck[] }>('/api/proxies/check', {
+        method: 'POST',
+        body: jsonBody({ indices }),
+        signal,
+      })
+    ).checks,
   usage: (query: URLSearchParams, signal: AbortSignal) =>
     requestJSON<UsageReport>(`/api/usage?${query.toString()}`, { signal }),
   usagePairs: async (query: URLSearchParams) =>

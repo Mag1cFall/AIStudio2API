@@ -40,7 +40,8 @@ const query = useQueryText('q')
 const selectedMethod = useQueryText('method')
 // visibility 是按是否在公开 API 中提供筛选：空为全部，shown 为提供，hidden 为不提供
 const visibility = useQueryText('api')
-const detail = ref<Model | null>(null)
+const detailID = ref('')
+const detail = computed(() => props.models.find((model) => model.id === detailID.value) ?? null)
 const savingDetail = ref(false)
 // savingShown 记录正在保存公开 API 开关的模型 ID，只禁用该行开关，不锁其余行
 const savingShown = reactive(new Set<string>())
@@ -467,7 +468,7 @@ function modelSummary(model: Model): string {
           <button
             type="button"
             class="flex min-w-0 flex-1 items-center gap-3 py-2 pl-4 text-left"
-            @click="detail = model"
+            @click="detailID = model.id"
           >
             <div class="min-w-0 flex-1">
               <div class="flex min-w-0 items-center gap-2">
@@ -550,7 +551,7 @@ function modelSummary(model: Model): string {
       :title="detail?.name ?? ''"
       :description="detail?.id"
       :copy-text="detail?.id"
-      @close="detail = null"
+      @close="detailID = ''"
     >
       <div v-if="detail" class="space-y-4">
         <div
@@ -688,17 +689,20 @@ function modelSummary(model: Model): string {
           v-if="
             config &&
             !detail.unavailable &&
-            (accounts.length > 1 || modelAccounts(detail).length > 0)
+            (detail.auto_account_ids || accounts.length > 1 || modelAccounts(detail).length > 0)
           "
         >
           <span class="mb-2 block text-xs text-gray-500">{{ t('models.accounts') }}</span>
           <AccountFilterMenu
             :accounts="accounts"
             :selected="modelAccounts(detail)"
+            :auto-account-ids="detail.auto_account_ids"
             :disabled="savingDetail"
             @change="setModelAccounts(detail!, $event)"
           />
-          <p class="mt-1.5 text-xs text-gray-500">{{ t('models.accountsHelp') }}</p>
+          <p class="mt-1.5 text-xs text-gray-500">
+            {{ t(detail.auto_account_ids ? 'models.paidAccountsHelp' : 'models.accountsHelp') }}
+          </p>
         </div>
         <div>
           <span class="mb-2 block text-xs text-gray-500">{{ t('models.methods') }}</span>

@@ -15,6 +15,7 @@ const props = defineProps<{
   searchLabel: string
   emptyLabel: string
   clearLabel: string
+  hasBinding?: boolean
   disabled?: boolean
   // badge 是触发器上代替选中数显示的文字，空串时不显示
   badge?: string
@@ -112,7 +113,10 @@ function toggle(value: string, checked: boolean): void {
             </slot>
           </label>
         </fieldset>
-        <div v-if="selected.length > 0" class="mt-2 border-t border-line pt-2">
+        <div
+          v-if="clearLabel && (hasBinding || selected.length > 0)"
+          class="mt-2 border-t border-line pt-2"
+        >
           <button
             type="button"
             class="w-full rounded px-2 py-1 text-left text-xs text-gray-400 hover:bg-raised hover:text-white"
