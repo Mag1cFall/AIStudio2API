@@ -694,6 +694,11 @@ export const messages: Record<TranslationKey, string> = {
   'logs.channel': 'チャネル',
   'models.channels': 'チャネル',
   'models.accounts': '利用アカウント',
+  'models.autoAccounts': '自動 · {count} 件',
+  'models.restoreAccounts': '自動選択に戻す',
+  'models.noEligibleAccounts': '利用できるアカウントがありません',
+  'models.paidAccountsHelp':
+    '有効で権限のある Pro または Ultra アカウントを自動で追加します。手動で範囲を絞れます。Free アカウントは使用しません。',
   'models.accountsHelp':
     '自動選択ではこれらのアカウントのみを使用します。未選択の場合はすべてのアカウントを使用します',
   'models.accountsSaved': 'アカウントを保存し、すぐに反映しました',
@@ -2361,7 +2366,7 @@ export const messages: Record<TranslationKey, string> = {
   'settings.firstEventHedgeSeconds': '待機秒数',
   'settings.firstEventHedgeUnit': '秒',
   'settings.firstEventHedgeAutoHint':
-    'モデルとチャネルごとに直近 24 時間の初回トークン p95 だけ待ちます。リクエストが 20 件未満なら送りません',
+    'Playground の Neon は 20 件未満なら 30 秒、以降は直近 24 時間の p95 を 20～45 秒に制限します。他のモデルとチャネルでは 20 件以上で直近 24 時間の p95 を使います。',
   'settings.firstEventHedgeCustomHint':
     '参考：{model} の直近 24 時間の初回トークン p95 は {seconds} 秒',
   'settings.firstEventHedgeModels': '予備リクエストを送るモデル',

@@ -2224,6 +2224,7 @@ GET/DELETE /v1beta/files/{file}
 - `chrome_import` 表示当前构建能否从本机 Chrome 导入账户（Windows amd64 为 true），管理页据此显示 Chrome 导入
 - `android` 表示程序是安卓版；管理页经本机地址打开时据此每 3 秒请求一次 `/health`，4 秒没有回应时说明手机系统暂停了 Termux
 - `AdminAccount.message` 保存当前状态原因，`models` 是该账户实时目录 ID，`callable_models` 是该账户按选号的同一判定可以调用的模型 ID（按账户权益与方法、`MODEL_ACCOUNTS` 绑定的账户、`BUILD_CHAT_ACCOUNTS` 的 `-build` 专用账户、`MODEL_CHANNELS` 限定的通道与已启用的通道判断，不看账户的启用、状态与冷却，没有目录时为空数组），管理页的号池额度按它计数，`egress` 是账户实际使用的出口代理（账户固定代理或代理池绑定的代理，都没有时为空），管理页按它分组显示账户出口
+- 管理端模型目录的 `auto_account_ids` 列出付费模型按权益、通道和启用状态自动选择的账户 ID，空数组表示当前没有合格账户。`MODEL_ACCOUNTS` 在这个范围内限定自动选号。普通模型省略该字段。
 - `until` 与 `started_at` 使用 RFC 3339 JSON time
 
 `GET /api/usage` 的参数：

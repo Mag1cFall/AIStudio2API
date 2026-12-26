@@ -458,7 +458,7 @@ onUnmounted(() => {
 
       <nav
         ref="navigationBar"
-        class="nav-scroll-x flex w-full min-w-0 gap-1 overflow-x-auto p-2 [grid-area:nav] md:flex-col md:overflow-x-hidden md:overflow-y-auto"
+        class="nav-scroll-x relative flex w-full min-w-0 gap-1 overflow-x-auto p-2 [grid-area:nav] md:flex-col md:overflow-x-hidden md:overflow-y-auto"
         :class="{ 'nav-fade-right': navFadeRight }"
       >
         <button

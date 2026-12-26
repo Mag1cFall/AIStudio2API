@@ -697,6 +697,11 @@ export const messages: Record<TranslationKey, string> = {
   'logs.channel': 'Kanal',
   'models.channels': 'Kanäle',
   'models.accounts': 'Konten',
+  'models.autoAccounts': 'Automatisch · {count} verfügbar',
+  'models.restoreAccounts': 'Automatische Auswahl wiederherstellen',
+  'models.noEligibleAccounts': 'Keine berechtigten Konten',
+  'models.paidAccountsHelp':
+    'Aktive Pro- und Ultra-Konten mit Zugriff werden automatisch hinzugefügt. Die manuelle Auswahl schränkt die Liste ein. Free-Konten bleiben ausgeschlossen.',
   'models.accountsHelp':
     'Die automatische Kontoauswahl verwendet nur diese Konten. Ohne Auswahl sind alle Konten verfügbar',
   'models.accountsSaved': 'Konten gespeichert und aktiv',
@@ -2414,7 +2419,7 @@ export const messages: Record<TranslationKey, string> = {
   'settings.firstEventHedgeSeconds': 'Wartezeit in Sekunden',
   'settings.firstEventHedgeUnit': 'Sekunden',
   'settings.firstEventHedgeAutoHint':
-    'Jedes Modell und jeder Kanal wartet sein p95 des ersten Tokens der letzten 24 h ab; unter 20 Anfragen keine Ersatzanfrage',
+    'Playground Neon wartet bei weniger als 20 Werten 30 s, danach gemäß dem 24-h-p95 zwischen 20 und 45 s. Andere Modelle verwenden ab 20 Werten das 24-h-p95 je Kanal.',
   'settings.firstEventHedgeCustomHint':
     'Zum Vergleich: p95 des ersten Tokens von {model} in den letzten 24 h: {seconds} s',
   'settings.firstEventHedgeModels': 'Modelle mit Ersatzanfrage',

@@ -18,7 +18,7 @@ const firstEventSampleLimit = 200
 // firstEventSampleAge 是首事件样本参与统计的最长时间
 const firstEventSampleAge = 24 * time.Hour
 
-// firstEventMinSamples 是自适应阈值需要的最少样本数，不足时不发起备用请求
+// firstEventMinSamples 是按近期 p95 决定备用请求延迟的最少样本数。
 const firstEventMinSamples = 20
 
 // hedgeLimit 是同时进行的备用请求数上限
@@ -145,6 +145,14 @@ func (service *trackedService) hedgeDelay(modelID, channel string) (time.Duratio
 		return policy.hedgeAfter, policy.hedgeAfter > 0
 	}
 	p95, samples := service.requests.firstEvents.p95(modelID, channel, time.Now())
+	// Neon 的首事件长尾可能达到数分钟。仅在自动模式下限制 Playground
+	// 的等待时间，保留真实 p95 供诊断，不改变手动等待秒数或单次超时。
+	if modelID == "gemini-4-neon" && channel == string(aistudio.ChannelPlayground) {
+		if samples < firstEventMinSamples {
+			return 30 * time.Second, true
+		}
+		return min(45*time.Second, max(20*time.Second, p95)), true
+	}
 	return p95, samples >= firstEventMinSamples
 }
 
@@ -281,6 +289,10 @@ func (service *trackedService) awaitFirstEvent(
 			failed(hedge, primaryDone != nil && primary.lease.Account().ID == hedge.lease.Account().ID)
 		case <-check:
 			check = nil
+			// 首个事件与计时器可能同时就绪。已有结果或请求取消时避免多消耗一次额度。
+			if requestCtx.Err() != nil || attemptFinished(primaryDone) {
+				continue
+			}
 			if service.hedges.Add(1) > hedgeLimit {
 				service.hedges.Add(-1)
 				check = time.After(schedulingRecheck)
@@ -292,6 +304,11 @@ func (service *trackedService) awaitFirstEvent(
 				check = time.After(schedulingRecheck)
 				continue
 			}
+			if requestCtx.Err() != nil || attemptFinished(primaryDone) {
+				service.hedges.Add(-1)
+				_ = lease.Release()
+				continue
+			}
 			hedge = plan.start(lease, selection)
 			hedgeDone = hedge.done
 			service.requests.logRequestProgress(request.ID, hedge.accountLabel, "WARN", "备用请求发起",
@@ -299,6 +316,15 @@ func (service *trackedService) awaitFirstEvent(
 		}
 	}
 	return nil
+}
+
+func attemptFinished(done <-chan struct{}) bool {
+	select {
+	case <-done:
+		return true
+	default:
+		return false
+	}
 }
 
 // supersede 取消落败尝试并记入访问日志，后台排空其事件流后清理临时文件并释放租约

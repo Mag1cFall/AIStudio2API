@@ -1693,7 +1693,7 @@ async function saveConfig(): Promise<void> {
                 role="group"
                 aria-labelledby="setting-model-accounts-label"
                 :value="form.model_accounts"
-                :models="modelIDs"
+                :models="models"
                 :accounts="accounts"
                 :model-placeholder="t('settings.selectModel')"
                 :add-label="t('settings.addModelChannel')"

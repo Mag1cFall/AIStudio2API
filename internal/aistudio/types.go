@@ -588,6 +588,8 @@ type Model struct {
 	AccessModes []int64    `json:"access_modes,omitempty"`
 	Paid        bool       `json:"paid,omitempty"`
 	Channels    []string   `json:"channels,omitempty"`
+	// AutoAccountIDs 仅在管理目录返回付费模型的默认名单，非 nil 空切片表示暂无合格账户。
+	AutoAccountIDs []string `json:"auto_account_ids,omitzero"`
 	// AgentModel 是 agent 默认使用的模型 ID
 	AgentModel string `json:"agent_model,omitempty"`
 	// Hidden 表示官网前端已配置、ListModels 尚未列出、经 CountTokens 确认可用的模型

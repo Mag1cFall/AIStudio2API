@@ -52,7 +52,7 @@ func (p *AccountPool) SetModelChannels(channels map[string]Channel) {
 	p.notifyLocked()
 }
 
-// SetModelAccounts 设置模型可用的账户 ID，未列出的模型可用全部账户
+// SetModelAccounts 设置模型可用的账户 ID，手动绑定只能缩小符合权益的账户范围
 func (p *AccountPool) SetModelAccounts(accounts map[string][]string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -246,7 +246,12 @@ func (p *AccountPool) ScopedSelection(ctx context.Context, selection AccountSele
 func (p *AccountPool) modelScopeLocked(modelID string) (scope []string, bound bool) {
 	modelID = strings.TrimPrefix(strings.TrimSpace(modelID), "models/")
 	scope, bound = p.modelAccounts[modelID]
-	if modelID == "" || !slices.ContainsFunc(p.accounts, func(account *Account) bool { return p.buildChatAccounts[account.ID] }) {
+	return p.buildScopeLocked(modelID, scope, bound)
+}
+
+// buildScopeLocked 保留 Build 专用账户隔离，供手动范围和自动名单共同使用。
+func (p *AccountPool) buildScopeLocked(modelID string, scope []string, bound bool) ([]string, bool) {
+	if modelID == "" || len(p.buildChatAccounts) == 0 || !slices.ContainsFunc(p.accounts, func(account *Account) bool { return p.buildChatAccounts[account.ID] }) {
 		return scope, bound
 	}
 	if !bound {
@@ -275,6 +280,7 @@ func (p *AccountPool) SetBuildCatalog(accountID string, models []Model) error {
 	if account == nil {
 		return ErrAccountNotFound
 	}
+	p.subscriptionModes = nil
 	account.buildModels = cloneModels(models)
 	p.notifyLocked()
 	return nil
@@ -397,6 +403,9 @@ func (p *AccountPool) preferredChannelOpenLocked(account *Account, selection Acc
 func (p *AccountPool) channelSupportsLocked(account *Account, channel Channel, selection AccountSelection) bool {
 	if strings.TrimSpace(selection.ModelID) == "" {
 		return channel == ChannelPlayground
+	}
+	if !selection.anyTier && !p.subscriptionAllowedLocked(selection.ModelID, account.BenefitTier) {
+		return false
 	}
 	switch channel {
 	case ChannelPlayground:
