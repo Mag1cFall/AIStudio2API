@@ -36,6 +36,8 @@ type LoginOptions struct {
 	Timeout        time.Duration
 	Log            io.Writer
 	View           *LiveView
+	// Headless 强制以无头模式运行（供后台会话续期使用）
+	Headless bool
 	// OnLoggedIn 在导出认证状态后、关闭浏览器前保存账户，未配置时直接结束登录
 	OnLoggedIn func(context.Context, LoginResult) error
 	// CheckVerification 核对已保存账户是否需要验证，传入最新导出的 storage state JSON
@@ -97,7 +99,11 @@ func HasDisplay() bool {
 // Login 启动隔离 Camoufox 完成 Google 登录并在 AI Studio 可用后导出认证状态
 // 配置 OnLoggedIn 时先保存账户并执行验证核对，需要验证时停留验证页轮询直至通过
 func Login(ctx context.Context, options LoginOptions) (result LoginResult, err error) {
-	if options.View == nil && !HasDisplay() {
+	options, err = validateLoginOptions(options)
+	if err != nil {
+		return LoginResult{}, err
+	}
+	if options.View == nil && !options.Headless && !HasDisplay() {
 		return LoginResult{}, ErrNoDisplay
 	}
 	options.View.setStatus(liveViewStarting)
@@ -376,6 +382,29 @@ func errorText(err error) string {
 	return err.Error()
 }
 
+func validateLoginOptions(options LoginOptions) (LoginOptions, error) {
+	options.ExecutablePath = strings.TrimSpace(options.ExecutablePath)
+	options.Directory = strings.TrimSpace(options.Directory)
+	if options.ExecutablePath == "" {
+		return LoginOptions{}, errors.New("缺少 Camoufox 路径")
+	}
+	if options.Directory == "" {
+		return LoginOptions{}, errors.New("缺少隔离登录目录")
+	}
+	directory, err := filepath.Abs(options.Directory)
+	if err != nil {
+		return LoginOptions{}, fmt.Errorf("解析隔离登录目录: %w", err)
+	}
+	if err := os.MkdirAll(directory, 0o700); err != nil {
+		return LoginOptions{}, fmt.Errorf("创建隔离登录目录: %w", err)
+	}
+	if options.Timeout <= 0 {
+		return LoginOptions{}, errors.New("隔离登录超时必须为正数")
+	}
+	options.Directory = directory
+	return options, nil
+}
+
 func startLoginSession(ctx context.Context, options LoginOptions, state storageState, startURL string) (*loginSession, error) {
 	if startURL == "" {
 		startURL = aiStudioOrigin + "/prompts/new_chat"
@@ -392,7 +421,7 @@ func startLoginSession(ctx context.Context, options LoginOptions, state storageS
 		Timezone:       options.Timezone,
 		Proxy:          options.Proxy,
 		ProxyBypass:    options.ProxyBypass,
-		Headless:       options.View != nil,
+		Headless:       options.Headless || options.View != nil,
 		ReadyTimeout:   options.Timeout,
 		Log:            options.Log,
 		liveView:       options.View != nil,
@@ -620,6 +649,11 @@ func (session *loginSession) Close() error {
 		return nil
 	}
 	return session.process.Close()
+}
+
+func isGoogleLoginURL(pageURL string) bool {
+	parsed, err := url.Parse(pageURL)
+	return err == nil && strings.EqualFold(parsed.Hostname(), "accounts.google.com")
 }
 
 func isGoogleHost(host string) bool {

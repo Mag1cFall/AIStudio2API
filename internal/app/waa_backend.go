@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"sync"
+	"time"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
 	"github.com/Mag1cFall/AIStudio2API/internal/api"
@@ -54,7 +55,7 @@ func prepareWAABackend(cfg config.Config, requests *requestRegistry, accounts []
 	camoufoxnative.ConfigureSource(cfg.CamoufoxPath, cfg.CamoufoxVersion)
 	go removeStaleCamoufoxProfiles(requests)
 	removeStaleCamoufoxHostArtifactsAsync(requests)
-	login := camoufoxLoginDriver{proxy: proxy}
+	login := camoufoxLoginDriver{proxy: proxy, timeout: cfg.RequestTimeout}
 	if cfg.WAABackend == config.WAABackendSpiderMonkey {
 		requests.logStage("service", "INFO", api.LogStage{Name: "运行时装配", Step: 2, Steps: 3}, "使用 SpiderMonkey WAA 后端", "accounts", len(accounts))
 		if len(accounts) > 0 {
@@ -127,7 +128,8 @@ func newWAAWorker(ctx context.Context, accountID string, options camoufoxnative.
 
 // camoufoxLoginDriver 在登录时准备 Camoufox，同一进程内的登录与生成服务共用一次进行中的下载
 type camoufoxLoginDriver struct {
-	proxy func() string
+	proxy   func() string
+	timeout time.Duration
 }
 
 // Login 等 Camoufox 就绪后执行隔离登录
@@ -140,11 +142,32 @@ func (driver camoufoxLoginDriver) Login(ctx context.Context, request aistudio.Is
 	if err != nil {
 		return aistudio.IsolatedLoginResult{}, err
 	}
-	login, err := aistudio.NewNativeLoginDriver(path)
+	login, err := aistudio.NewNativeLoginDriver(path, driver.timeout)
 	if err != nil {
 		return aistudio.IsolatedLoginResult{}, err
 	}
 	return login.Login(ctx, request)
+}
+
+// RefreshSession 使用按需准备的 Camoufox 无头续期会话 Cookie
+var _ aistudio.SessionRefresher = (*camoufoxLoginDriver)(nil)
+
+func (driver camoufoxLoginDriver) RefreshSession(
+	ctx context.Context, request aistudio.IsolatedLoginRequest, state aistudio.StorageState,
+) (aistudio.SessionRefresh, error) {
+	proxy := ""
+	if driver.proxy != nil {
+		proxy = driver.proxy()
+	}
+	path, err := camoufoxnative.Prepare(ctx, proxy)
+	if err != nil {
+		return aistudio.SessionRefresh{}, err
+	}
+	login, err := aistudio.NewNativeLoginDriver(path, driver.timeout)
+	if err != nil {
+		return aistudio.SessionRefresh{}, err
+	}
+	return login.RefreshSession(ctx, request, state)
 }
 
 // Verify 等 Camoufox 就绪后打开账户验证页并自动再核对，返回账户是否仍需验证（准备失败时保守返回 true）
@@ -157,7 +180,7 @@ func (driver camoufoxLoginDriver) Verify(ctx context.Context, request aistudio.A
 	if err != nil {
 		return true, err
 	}
-	login, err := aistudio.NewNativeLoginDriver(path)
+	login, err := aistudio.NewNativeLoginDriver(path, driver.timeout)
 	if err != nil {
 		return true, err
 	}

@@ -144,6 +144,10 @@ func newRuntime(
 	service.proxies, service.rebindAccounts = proxies, admin.rebindAccounts
 	workers.proxyFailed = service.reportProxyFailure
 	admin.syncProxyProbe(len(proxyList), false)
+	admin.startSessionKeeper(func(ctx context.Context, lease *aistudio.AccountLease) error {
+		_, err := client.GenerateAccessToken(aistudio.ContextWithAccountLease(ctx, lease), lease.Account().ID)
+		return err
+	})
 	requests.logStage("service", "INFO", api.LogStage{Name: "运行时装配", State: "completed"}, "协议运行时就绪", "accounts", len(accounts), "duration", time.Since(startedAt))
 	closeRuntime := func() error {
 		admin.stopProxyProbe()
