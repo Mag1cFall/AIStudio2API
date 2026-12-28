@@ -147,7 +147,7 @@ Google 对部分账户强制设备绑定会话。OAuthMultilogin 响应的 `devi
 2. 以设备密钥签发 header 为 `{"alg":"ES256","typ":"dbsc+jwt"}`、payload 为 `{"jti":"<challenge>"}` 的 JWT，放入 `Secure-Session-Response` 重发
 3. `200` 响应下发新的绑定 Cookie；新 Cookie 写回 `storage-state.json` 并写入账户当前 WAA Worker 的页面
 
-- 刷新返回 3xx 或 4xx（`429` 除外）时进入认证恢复
+- 刷新返回 3xx（`/sorry` 人机验证跳转除外）或 4xx（`429` 除外）时进入认证恢复；后台巡检遇到人机验证跳转退避 1 小时，遇到网络、代理、`429` 或 `5xx` 失败从 5 分钟起倍增退避（上限 30 分钟），并在刷新成功、Worker 或认证代际变化及移出热池后重置退避
 - DBSC 会话登记只来自 Chrome 导入，远程配对上传的状态没有这项登记
 
 OAuthMultilogin 以该 Profile 的 Chrome 身份发出，请求头与 Chrome `GaiaAuthFetcher` 相同。

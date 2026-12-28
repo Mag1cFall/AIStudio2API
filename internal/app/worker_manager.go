@@ -606,6 +606,25 @@ const workerIdleTimeout = 5 * time.Minute
 // 详见 docs/protocol.md「Windows Chrome DBSC 导入」
 var boundRenewInterval = 30 * time.Second
 
+const (
+	// boundInitialBackoff 是后台 DBSC 刷新出现瞬时错误后的初始退避时长
+	boundInitialBackoff = 5 * time.Minute
+	// boundMaxBackoff 是后台 DBSC 刷新退避的上限
+	boundMaxBackoff = 30 * time.Minute
+)
+
+// boundCaptchaBackoff 是后台 DBSC 刷新触发人机验证后的退避时长
+var boundCaptchaBackoff = time.Hour
+
+// boundRenewState 记录单个常驻账户在后台 DBSC 刷新中的被拒与退避状态
+type boundRenewState struct {
+	workerGen uint64
+	authGen   uint64
+	rejected  bool
+	backoff   time.Duration
+	nextAt    time.Time
+}
+
 // agingRenewGap 是开始维护会话后首次提前续签、两次提前续签之间，以及账户最近一次请求到提前续签之间的最短间隔
 const agingRenewGap = 5 * time.Minute
 
@@ -617,7 +636,7 @@ var backgroundRenewTimeout = 30 * time.Second
 func (manager *accountWorkerManager) renewSessions(interval time.Duration) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
-	rejected := make(map[string]uint64)
+	bound := make(map[string]*boundRenewState)
 	lastAging, tried := time.Now(), make(map[string]time.Time)
 	for {
 		select {
@@ -629,7 +648,7 @@ func (manager *accountWorkerManager) renewSessions(interval time.Duration) {
 					manager.saveReceivedCookies(accountID, worker)
 				}
 			}
-			manager.renewBoundOnce(rejected)
+			manager.renewBoundOnce(bound, time.Now())
 			manager.renewUnboundOnce()
 			lastAging = manager.renewAgingOnce(time.Now(), lastAging, tried)
 		}
@@ -764,16 +783,27 @@ func (manager *accountWorkerManager) renewUnboundOnce() {
 	}
 }
 
-// renewBoundOnce 为常驻 Worker 中即将到期的 DBSC 会话执行一次后台刷新，会话被拒的 Worker 代际不再重复请求
-func (manager *accountWorkerManager) renewBoundOnce(rejected map[string]uint64) {
+// boundRenewBackoff 返回本次 DBSC 刷新失败后下次重试的退避时长
+func boundRenewBackoff(previous *boundRenewState, err error) time.Duration {
+	if errors.Is(err, chromeauth.ErrBoundCaptcha) {
+		return boundCaptchaBackoff
+	}
+	if previous == nil || previous.backoff < boundInitialBackoff {
+		return boundInitialBackoff
+	}
+	return min(previous.backoff*2, boundMaxBackoff)
+}
+
+// renewBoundOnce 为常驻 Worker 中即将到期的 DBSC 会话执行一次后台刷新，会话被拒的代际跳过重试，瞬时失败按指数退避重试
+func (manager *accountWorkerManager) renewBoundOnce(states map[string]*boundRenewState, now time.Time) {
 	warm := manager.WarmAccountIDs()
-	if len(warm) == 0 || manager.refresher == nil {
-		clear(rejected)
+	if len(warm) == 0 || manager.refresher == nil || manager.pool == nil {
+		clear(states)
 		return
 	}
-	for id := range rejected {
+	for id := range states {
 		if !slices.Contains(warm, id) {
-			delete(rejected, id)
+			delete(states, id)
 		}
 	}
 	for _, accountID := range warm {
@@ -781,24 +811,33 @@ func (manager *accountWorkerManager) renewBoundOnce(rejected map[string]uint64) 
 			return
 		}
 		generation := manager.WorkerGeneration(accountID)
-		if rejectedGen, ok := rejected[accountID]; ok && rejectedGen == generation {
+		_, authGen, _ := manager.pool.StorageStateSnapshot(accountID)
+		entry := states[accountID]
+		if entry != nil && (entry.workerGen != generation || entry.authGen != authGen) {
+			delete(states, accountID)
+			entry = nil
+		}
+		if entry != nil && (entry.rejected || now.Before(entry.nextAt)) {
 			continue
 		}
 		renewCtx, cancel := context.WithTimeout(manager.lifecycle, backgroundRenewTimeout)
 		err := manager.refresher.ensureBoundAccount(renewCtx, accountID)
 		cancel()
 		if err == nil {
-			delete(rejected, accountID)
+			delete(states, accountID)
 			continue
 		}
 		if manager.lifecycle.Err() != nil {
 			return
 		}
 		if errors.Is(err, camoufoxnative.ErrAuthenticationRequired) {
-			rejected[accountID] = generation
+			states[accountID] = &boundRenewState{workerGen: generation, authGen: authGen, rejected: true}
 			if err = manager.recoverSession(accountID, err); err == nil {
 				continue
 			}
+		} else {
+			backoff := boundRenewBackoff(entry, err)
+			states[accountID] = &boundRenewState{workerGen: generation, authGen: authGen, backoff: backoff, nextAt: now.Add(backoff)}
 		}
 		manager.requests.log(manager.accountLabel(accountID), "WARN", "后台刷新绑定会话失败", "error", err)
 	}
