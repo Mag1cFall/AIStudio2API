@@ -48,7 +48,7 @@ func ExternalMediaForURL(raw string) (*ExternalMedia, bool) {
 	return &ExternalMedia{MIME: "video/*", URL: youtubeWatchURL + url.QueryEscape(videoID)}, true
 }
 
-// attachYouTubeLinks 返回把各 user content 文本中的 YouTube 链接转为视频外部媒体后的 contents
+// attachYouTubeLinks 返回把各 user content 文本中的 YouTube 链接转为视频外部媒体后的 contents，转换出的附件按模型能力启用 Agentic 处理
 func attachYouTubeLinks(contents []Content) []Content {
 	converted := make([]Content, len(contents))
 	for index, content := range contents {
@@ -78,7 +78,7 @@ func attachYouTubeMedia(content Content) Content {
 				}
 				if _, duplicate := existing[media.URL]; !duplicate {
 					existing[media.URL] = struct{}{}
-					parts = append(parts, Part{ExternalMedia: media})
+					parts = append(parts, Part{ExternalMedia: media, autoYouTubeAgentic: true})
 				}
 				part.Text = strings.ReplaceAll(part.Text, raw, "")
 			}

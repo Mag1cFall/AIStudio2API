@@ -90,7 +90,7 @@
 - **视频生成**: 视频长任务与图片转视频由 Gemini Omni 生成；Gemini Omni 通过四套生成接口接收文本、图片与视频输入，输出文本与 MP4 视频
 - **Deep Research**: Pro 与 Ultra 账户可通过四套生成接口与 Interactions 的 `agent` 字段调用 Deep Research，输出研究过程、带引用的报告与图表
 - **决策模型**: `gemini-decision-1` 经 `/v1beta/decisions` 对同一份输入一次回答多个是非、单选与评分问题，返回校准后的概率与置信度；输入可以是文本、图片、音频、视频与 PDF，只计输入 token；这个模型在 AI Studio 官网中隐藏，官网选中后只显示示例应用，本服务可以直接使用
-- **YouTube 输入**: YouTube 视频 URL 作为外部视频附件读取；开启 `YOUTUBE_LINKS` 后，消息文本中的 YouTube 链接同样作为视频读取
+- **YouTube 输入**: YouTube 视频 URL 作为外部视频附件读取；开启 `YOUTUBE_LINKS` 后，消息文本中的 YouTube 链接同样作为视频读取，支持 `agentic_video` 的模型自动使用 Agentic 处理
 - **视频理解设置**: Gemini 与 Interactions 支持逐视频的起止时间、0–24 FPS 范围内的正数采样率和静态/Agentic 处理；Agentic 返回服务端处理步骤并支持历史续接
 - **智能模型切换**: 从 AI Studio 实时发现模型并按 `model` 字段路由；开启 `DISCOVER_HIDDEN_MODELS` 后，AI Studio 官网尚未公开的模型在确认账户能用后也会加入模型列表；在“模型目录”中可逐个选择模型是否在 API 中显示
 - **Google 工具**: 支持 Search、Image Search、URL Context、Code Execution 和 Maps
@@ -744,7 +744,7 @@ cp .env.example .env
 | `NONSTREAM_KEEPALIVE` | `true` | 非流式请求等待结果超过 10 秒时先返回 200 并定时写出换行保持连接 |
 | `FAKE_STREAM` | `false` | 流式请求先按非流式取得完整结果再按流式格式输出，中途失败时换号重发，等待期间照常发送心跳 |
 | `OUTPUT_CONTINUATION_STEP` | `32768` | 自动续写模型每轮最多输出的 token 数，1 到 1048576，默认与官网相同 |
-| `YOUTUBE_LINKS` | `false` | 用户消息文本中的 YouTube 链接作为视频发送给模型，并从文本中移除 |
+| `YOUTUBE_LINKS` | `false` | 用户消息文本中的 YouTube 链接作为视频发送给模型，并从文本中移除；模型支持 `agentic_video` 时自动使用 Agentic 视频处理 |
 | `FILE_SHARING` | `false` | 允许把上传的文件与生成的视频设为“知道链接的任何人可查看” |
 | `FILE_SHARING_UPLOADS` | `true` | `FILE_SHARING=true` 时没有指定 `share` 的上传也分享 |
 | `FILE_SHARING_VIDEOS` | `true` | `FILE_SHARING=true` 时没有指定 `share` 的视频任务也分享结果视频 |

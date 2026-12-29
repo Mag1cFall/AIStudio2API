@@ -490,7 +490,7 @@ Camoufox 运行中与服务的 WebDriver BiDi 连接断开时，服务最多等 
 | `NONSTREAM_KEEPALIVE` | 非流式请求保活 | `true` |
 | `FAKE_STREAM` | 假流式输出 | `false` |
 | `OUTPUT_CONTINUATION_STEP` | 长输出每轮上限 | `32768` |
-| `YOUTUBE_LINKS` | YouTube 链接作为视频发送 | `false` |
+| `YOUTUBE_LINKS` | YouTube 链接作为视频发送，支持时使用 AGENTIC | `false` |
 | `FILE_SHARING` | 允许分享上传的文件与生成的视频 | `false` |
 | `FILE_SHARING_UPLOADS` | 没有指定 `share` 的上传也分享 | `true` |
 | `FILE_SHARING_VIDEOS` | 没有指定 `share` 的视频任务也分享结果视频 | `true` |
@@ -548,7 +548,7 @@ Camoufox 运行中与服务的 WebDriver BiDi 连接断开时，服务最多等 
 - `NONSTREAM_KEEPALIVE`：非流式请求等待结果期间每 10 秒写出一个换行
 - `FAKE_STREAM`：流式请求按非流式取得完整结果后再以流式输出
 - `OUTPUT_CONTINUATION_STEP`：每轮最多输出的 token 数，1 到 1048576，默认 32768 与官网相同，规则见 [协议规范](protocol.md)「自动续写」；保存后下一次请求生效
-- `YOUTUBE_LINKS`：用户消息文本中的 YouTube 链接作为视频外部媒体发送
+- `YOUTUBE_LINKS`：用户消息文本中的 YouTube 链接作为视频外部媒体发送；模型目录含 `agentic_video` 时自动使用 `AGENTIC` 处理
 - `STRIP_THOUGHT_SIGNATURES`：发往上游前去掉对话历史中的思考签名，函数调用带 `skip_thought_signature_validator`；保存后立即生效
 - `SEARCH_MODEL_ALIASES`：为支持搜索的模型提供 `-search` 型号，使用该型号时启用 Google 搜索；保存后立即作用于新请求
 - `DISCOVER_HIDDEN_MODELS`：把官网推荐模型页指向而 `ListModels` 没有列出的模型加入账户目录；保存后立即生效

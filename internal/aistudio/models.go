@@ -223,6 +223,8 @@ type GenerationDefaults struct {
 	PartMediaResolution bool
 	// AutoMediaProcessing 表示视频处理方式可取 AUTO（能力码 107）
 	AutoMediaProcessing bool
+	// AgenticVideo 表示视频处理方式可取 AGENTIC（能力码 69）
+	AgenticVideo bool
 	// EnhancedCivicAnswers 表示 ListModels 能力码含 18（官网 GenerateContent 在非音频模态下写 config[13]=1）
 	EnhancedCivicAnswers bool
 	// InteractionStream 表示官网经 CreateInteractionStream 生成的模型
@@ -747,6 +749,7 @@ func decodeGenerationDefaults(row []json.RawMessage, path string, evidence json.
 		ThinkingLevel: capabilities["thinking_level"], DefaultThinkingLevel: 2,
 		ImageRoute: capabilities["image_route"], OutputResolution: capabilities["output_resolution"], ImageBackground: capabilities["capability_code_102"],
 		PartMediaResolution: capabilities["capability_code_108"], AutoMediaProcessing: capabilities["capability_code_107"],
+		AgenticVideo:         capabilities["agentic_video"],
 		EnhancedCivicAnswers: capabilities["capability_code_18"], MaxOutputTokensSupported: capabilities["capability_code_64"],
 		InteractionStream: routing.IsStream(), InteractionTask: routing.IsTask(),
 		InteractionAgent: routing.IsAgent(), InteractionModel: routing.IsModel(),

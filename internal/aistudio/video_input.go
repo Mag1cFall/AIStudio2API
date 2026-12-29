@@ -21,7 +21,7 @@ var (
 	spreadsheetLayers = map[string]int64{"CONTENT_LAYER_UNSPECIFIED": 0, "DATA": 1, "FORMULAS": 2, "VISUAL": 3}
 )
 
-// modelMediaSettings 按模型能力改写各附件的分辨率与 AUTO 处理方式，返回改写后的 contents 与请求级分辨率
+// modelMediaSettings 按模型能力改写各附件的分辨率、AUTO 与 YouTube 链接附件的处理方式，返回改写后的 contents 与请求级分辨率
 // 不能按附件设置分辨率的模型以全部附件共同的分辨率作请求级分辨率；不支持 AUTO 的模型省略它，按模型默认方式处理
 func modelMediaSettings(contents []Content, resolution string, defaults GenerationDefaults) ([]Content, string) {
 	if !defaults.PartMediaResolution {
@@ -30,7 +30,10 @@ func modelMediaSettings(contents []Content, resolution string, defaults Generati
 	contents = slices.Clone(contents)
 	for index := range contents {
 		parts := contents[index].Parts
-		if !slices.ContainsFunc(parts, func(part Part) bool { return part.MediaResolution != "" || part.MediaProcessing == "AUTO" }) {
+		if !slices.ContainsFunc(parts, func(part Part) bool {
+			return part.MediaResolution != "" || part.MediaProcessing == "AUTO" ||
+				part.autoYouTubeAgentic && defaults.AgenticVideo && part.MediaProcessing == ""
+		}) {
 			continue
 		}
 		parts = slices.Clone(parts)
@@ -40,6 +43,9 @@ func modelMediaSettings(contents []Content, resolution string, defaults Generati
 			}
 			if !defaults.AutoMediaProcessing && parts[number].MediaProcessing == "AUTO" {
 				parts[number].MediaProcessing = ""
+			}
+			if parts[number].autoYouTubeAgentic && defaults.AgenticVideo && parts[number].MediaProcessing == "" {
+				parts[number].MediaProcessing = "AGENTIC"
 			}
 		}
 		contents[index].Parts = parts

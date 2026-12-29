@@ -207,6 +207,8 @@ type Part struct {
 	DisplayName string `json:"display_name,omitempty"`
 	// MediaResolution 是该媒体的输入分辨率，取 Gemini API 枚举名
 	MediaResolution string `json:"media_resolution,omitempty"`
+	// autoYouTubeAgentic 标记由 YOUTUBE_LINKS 转换生成的视频附件，模型支持 Agentic 视频时使用 AGENTIC 处理
+	autoYouTubeAgentic bool
 }
 
 // SpeechMetadata 表示语音文本分段的说话人与风格
