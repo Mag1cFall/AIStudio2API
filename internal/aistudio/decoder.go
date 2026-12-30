@@ -3,15 +3,20 @@ package aistudio
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"encoding/json/jsontext"
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
 	"unicode"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/base64simd"
@@ -110,6 +115,78 @@ func (e *StreamInterruptedError) Error() string {
 
 func (e *StreamInterruptedError) Unwrap() error {
 	return e.Err
+}
+
+var streamTailTimeout = 8 * time.Second
+
+var errStreamTailTimeout = errors.New("完成帧后等待流尾超时")
+
+// cancelableStreamBody 也用于写代码助手内部重连和追问时新打开的响应体。
+type cancelableStreamBody struct {
+	io.Reader
+	stop      func() bool
+	closeBody func() error
+	expired   atomic.Bool
+}
+
+// Read 将本地超时关闭引起的读取结果（包括 EOF）标记为受控收尾。
+// 正常返回的流尾状态、协议错误和完成帧前的读取错误仍由原解码器处理。
+func (r *cancelableStreamBody) Read(p []byte) (int, error) {
+	if r.expired.Load() {
+		return 0, errStreamTailTimeout
+	}
+	n, err := r.Reader.Read(p)
+	// 超时与读取完成可能同时发生，先让解码器检查已读到的流尾状态。
+	if n == 0 && r.expired.Load() {
+		return 0, errStreamTailTimeout
+	}
+	return n, err
+}
+
+func streamBodyOnCancel(ctx context.Context, body io.ReadCloser) *cancelableStreamBody {
+	closeBody := sync.OnceValue(body.Close)
+	return &cancelableStreamBody{
+		Reader:    observeStreamActivity(ctx, body),
+		stop:      context.AfterFunc(ctx, func() { _ = closeBody() }),
+		closeBody: closeBody,
+	}
+}
+
+func (body *cancelableStreamBody) Close() error {
+	body.stop()
+	return body.closeBody()
+}
+
+// readStream 每次只管理一个响应体。首个完成事件启动固定期限，后续字节不续期。
+// 返回独立的超时标记供调用方跳过重新生成，按已收到的终态结算。
+func (r *RPCResponse) readStream(ctx context.Context, decode func(io.Reader, func(Event) error) error, emit func(Event) error) error {
+	body := streamBodyOnCancel(ctx, r.Body)
+	var timer *time.Timer
+	err := decode(body, func(event Event) error {
+		if event.Kind == EventFinish && timer == nil && ValidFinishReason(event.FinishReason) {
+			timer = time.AfterFunc(streamTailTimeout, func() {
+				body.expired.Store(true)
+				_ = body.Close()
+			})
+		}
+		return emit(event)
+	})
+	if timer != nil {
+		timer.Stop()
+	}
+	if ctx.Err() != nil {
+		err = ctx.Err()
+	} else if errors.Is(err, errStreamTailTimeout) || err == nil && body.expired.Load() {
+		slog.WarnContext(ctx, "AI Studio 完成帧后等待流尾超时，按已有终态结束", "timeout", streamTailTimeout)
+		r.finish(nil)
+		_ = body.Close()
+		return errStreamTailTimeout
+	}
+	r.finish(err)
+	if closeErr := body.Close(); err == nil {
+		err = closeErr
+	}
+	return err
 }
 
 // streamReadRecorder 记录生成流读取时的非 EOF 错误

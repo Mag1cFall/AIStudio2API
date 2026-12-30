@@ -314,6 +314,15 @@ func (service *trackedService) awaitFirstEvent(
 	return nil
 }
 
+func attemptFinished(done <-chan struct{}) bool {
+	select {
+	case <-done:
+		return true
+	default:
+		return false
+	}
+}
+
 // supersede 取消落败尝试并记入访问日志，后台排空其事件流后清理临时文件并释放租约
 func (service *trackedService) supersede(requestCtx context.Context, requestID string, loser *generateAttempt, reason string) {
 	loser.cancel()
@@ -321,21 +330,38 @@ func (service *trackedService) supersede(requestCtx context.Context, requestID s
 		Account: loser.accountLabel, Channel: string(loser.lease.Channel()), Error: reason,
 		DurationMS: time.Since(loser.startedAt).Milliseconds(), Hedge: loser.hedge, Superseded: true,
 	})
-	go func() {
-		<-loser.done
-		if loser.source != nil {
-			for range loser.source {
-			}
-		}
+	cleanup := func() {
+		drainStream(loser.source)
 		if loser.copies != nil {
 			if err := loser.copies.Cleanup(); err != nil {
 				service.requests.log(loser.accountLabel, "WARN", "临时文件清理失败", "error", err)
 			}
 		}
-		if err := loser.lease.Release(); err != nil {
+		if err := loser.releaseLease(); err != nil {
 			service.requests.logRequestProgress(requestID, loser.accountLabel, "WARN", "账户租约释放失败", "error", err)
 		}
-	}()
+	}
+	// 准备仍在运行时由其退出路径直接接管清理，无需另起协程等待或提前归还租约。
+	loser.leaseMu.Lock()
+	if !attemptFinished(loser.done) {
+		loser.cleanupOnDone = cleanup
+		loser.leaseMu.Unlock()
+		return
+	}
+	loser.leaseMu.Unlock()
+	go cleanup()
+}
+
+// finishPreparation 将结果发布与落败清理的交接串行化，避免错过在 done 关闭前登记的清理。
+func (attempt *generateAttempt) finishPreparation() {
+	attempt.leaseMu.Lock()
+	close(attempt.done)
+	cleanup := attempt.cleanupOnDone
+	attempt.cleanupOnDone = nil
+	attempt.leaseMu.Unlock()
+	if cleanup != nil {
+		cleanup()
+	}
 }
 
 // seedFirstEvents 从请求账本读取最近 firstEventSeedLimit 条记录补入首事件样本，它们都在 firstEventSampleAge 内时改为读取该时段的全部记录

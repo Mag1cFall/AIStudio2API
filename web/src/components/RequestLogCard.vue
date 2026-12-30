@@ -245,14 +245,17 @@ function bodySize(saved: string, total: number): string {
   return bytes < total ? `${number(bytes)} / ${number(total)} B` : `${number(total)} B`
 }
 
+// 中断请求可能没有错误文本或终止原因，仍需显示首字耗时和已产生的输出。
+const errorSummary = computed(() => {
+  const { error, state } = request.value
+  if (error) return logText(error)
+  if (state === 'failed' || state === 'cancelled') return t(`usage.state.${state}`)
+  if (state === 'blocked' || state === 'limited')
+    return finishLabel.value || t(`usage.state.${state}`)
+  return ''
+})
 const hasSecondRow = computed(() =>
-  Boolean(
-    request.value.error ||
-    request.value.state === 'blocked' ||
-    request.value.state === 'limited' ||
-    (running.value && currentStep.value) ||
-    request.value.usage,
-  ),
+  Boolean(errorSummary.value || (running.value && currentStep.value) || request.value.usage),
 )
 
 const headingTooltip = computed(() => {
@@ -331,20 +334,22 @@ const bodyParts = computed(() =>
           ? seconds(runningSeconds)
           : ''
     }}</span>
-    <p
-      v-if="request.error"
-      v-tooltip.overflow="logText(request.error)"
-      class="log-op-row request-error request-error-summary"
-    >
-      {{ logText(request.error) }}
-    </p>
-    <p
-      v-else-if="request.state === 'blocked' || request.state === 'limited'"
-      v-tooltip.overflow="finishLabel"
-      class="log-op-row request-error request-error-summary"
-    >
-      {{ finishLabel }}
-    </p>
+    <div v-if="errorSummary" class="log-op-row request-error-line">
+      <span v-tooltip.overflow="errorSummary" class="request-error request-error-summary">
+        {{ errorSummary }}
+      </span>
+      <span v-if="request.first_event_ms !== undefined" class="log-field request-error-meta"
+        ><span class="log-field-key" :title="labels.firstToken.title">{{
+          labels.firstToken.text
+        }}</span>&nbsp;{{ seconds(request.first_event_ms / 1000, 1) }}</span
+      >
+      <span v-if="request.usage?.output_tokens" class="log-field request-error-meta"
+        ><span class="log-field-key">{{ t('logs.outputTotal') }}</span>&nbsp;{{
+          number(request.usage.output_tokens)
+        }}
+        tokens</span
+      >
+    </div>
     <p
       v-else-if="running && currentStep"
       v-tooltip.overflow="stepTooltip"
@@ -407,12 +412,18 @@ const bodyParts = computed(() =>
               <dt>{{ t('logs.cachedTokens') }}</dt>
               <dd>{{ number(request.usage.cached_tokens) }} tokens</dd>
             </template>
+            <dt>{{ t('logs.outputTotal') }}</dt>
+            <dd>{{ number(request.usage.output_tokens) }} tokens</dd>
             <dt>{{ t('logs.totalTokens') }}</dt>
             <dd>{{ number(request.usage.total_tokens) }} tokens</dd>
           </template>
           <template v-if="request.input_messages">
             <dt>{{ t('logs.inputMessages') }}</dt>
             <dd>{{ number(request.input_messages) }}</dd>
+          </template>
+          <template v-if="request.first_event_ms !== undefined">
+            <dt>{{ t('logs.firstToken') }}</dt>
+            <dd>{{ duration(request.first_event_ms) }}</dd>
           </template>
           <template v-if="request.proof_ms">
             <dt>{{ t('logs.field.waa') }}</dt>
@@ -601,14 +612,31 @@ const bodyParts = computed(() =>
   gap: 4px 6px;
   border-top: 2px solid transparent;
 }
+.request-error-line {
+  display: flex;
+  align-items: baseline;
+  gap: 4px 10px;
+  min-width: 0;
+  border-top: 2px solid transparent;
+}
 .request-error {
   margin: 0;
   border-top: 2px solid transparent;
+}
+.request-error-line .request-error {
+  flex: 0 1 auto;
+  min-width: 0;
+  border-top: 0;
 }
 .request-error-summary {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.request-error-meta {
+  flex-shrink: 0;
+  color: var(--color-gray-400);
+  font-variant-numeric: tabular-nums;
 }
 .request-details .request-error-detail {
   color: var(--color-red-400);

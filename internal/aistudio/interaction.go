@@ -1124,6 +1124,7 @@ func (c *Client) interactionEvents(ctx context.Context, request GenerateRequest,
 	go func() {
 		defer close(events)
 		defer cancelTokenCount()
+		progress := streamProgress(ctx)
 		delivered := false
 		var held []Event
 		var turn modelTurn
@@ -1155,7 +1156,6 @@ func (c *Client) interactionEvents(ctx context.Context, request GenerateRequest,
 		// committed 表示已有不能随重新生成丢弃的输出
 		committed := false
 		send := func(event Event) error {
-			reportUpstreamEvent(ctx, event, task != nil && task.agent)
 			hiddenTool := serverToolHidden(request, event)
 			committed = committed || !event.Thought && event.payload() && (!hiddenTool || !serverToolReplayable(event))
 			if hiddenTool {
@@ -1166,6 +1166,9 @@ func (c *Client) interactionEvents(ctx context.Context, request GenerateRequest,
 			}
 			if restoring && event.HasContent() {
 				turn.parts = append(turn.parts, clonePart(event.Part))
+			}
+			if request.Config.HideThinking || again != nil && request.Unary && !committed {
+				progress.reasoning(event)
 			}
 			if request.Config.HideThinking && event.Kind == EventReasoning {
 				if event.ThoughtSignature == "" {
@@ -1188,39 +1191,43 @@ func (c *Client) interactionEvents(ctx context.Context, request GenerateRequest,
 		}
 		var output Output
 		var usage *Event
-		finished := false
+		var finish *Event
 		matchedStopSequence := ""
-		// forward 暂存用量，在补发 stop sequence 暂存文本后随终态发送
+		// 可以重新生成时，先暂存用量，避免错误流尾让本轮用量与签名提前交付。
+		// 有停止序列时还要先补发暂存文本。终态等流尾校验和轮次保存后交付。
 		forward := func(event Event) error {
+			reportUpstreamEvent(ctx, event, task != nil && task.agent)
 			switch event.Kind {
 			case EventUsage:
-				usage = &event
-				return nil
-			case EventFinish:
-				finished = true
-				if usage != nil {
-					if err := send(*usage); err != nil {
-						return err
-					}
+				if matcher != nil || again != nil && !committed {
+					usage = &event
+					progress.usage(event.Usage)
+					return nil
 				}
+			case EventFinish:
+				finish = &event
+				if progress != nil {
+					progress(Event{Kind: EventFinish, FinishReason: event.FinishReason, FrameUsage: event.FrameUsage})
+				}
+				if usage != nil {
+					if again != nil && !committed {
+						held = append(held, *usage)
+						return nil
+					}
+					return send(*usage)
+				}
+				return nil
 			default:
-				output.Add(event)
-			}
-			return send(event)
-		}
-		emit := func(event Event) error {
-			if event.Kind == EventFinish {
-				finished = true
+				if matcher != nil {
+					output.Add(event)
+				}
 			}
 			return send(event)
 		}
 		_, originals := buildFunctionNameMap(request.Tools.Functions, request.Contents)
 		// pipeline 返回一次读取所用的事件处理链，其中的状态不跨重新生成
 		pipeline := func() func(Event) error {
-			emit := emit
-			if matcher != nil {
-				emit = stopSequenceEmitter(matcher, forward, &matchedStopSequence)
-			}
+			emit := stopSequenceEmitter(matcher, forward, &matchedStopSequence)
 			emit = restoreFunctionNamesMap(originals, emit)
 			if request.enumText {
 				emit = enumEmitter(emit)
@@ -1235,7 +1242,7 @@ func (c *Client) interactionEvents(ctx context.Context, request GenerateRequest,
 		var err error
 		defer func() {
 			_, terminal := unwrapInteractionTerminalError(err)
-			if !finished && !terminal && task != nil && (ctx.Err() != nil || err != nil) {
+			if finish == nil && !terminal && task != nil && (ctx.Err() != nil || err != nil) {
 				task.cancel()
 			}
 		}()
@@ -1246,13 +1253,13 @@ func (c *Client) interactionEvents(ctx context.Context, request GenerateRequest,
 				break
 			}
 			if err == nil {
-				held, turn, output, usage, finished = nil, modelTurn{}, Output{}, nil, false
+				held, turn, output, usage, finish = nil, modelTurn{}, Output{}, nil, nil
 				matcher = newStopSequenceMatcher(request.Config.StopSequences)
 				err = read(pipeline())
 			}
 		}
 		if errors.Is(err, errStopSequenceMatched) {
-			if !finished && task != nil {
+			if finish == nil && task != nil {
 				task.cancel()
 			}
 			if len(held) > 0 {
@@ -1261,8 +1268,11 @@ func (c *Client) interactionEvents(ctx context.Context, request GenerateRequest,
 			finishAtStopSequence(ctx, request, output, stopTokenCount, matchedStopSequence, writeEvent)
 			err = ctx.Err()
 		}
-		if err == nil && finished && restoring && c.turns != nil {
-			c.turns.store(apiKey, request.turnChain.tip, turn)
+		if err == nil && finish != nil && ctx.Err() == nil {
+			if restoring && c.turns != nil {
+				c.turns.store(apiKey, request.turnChain.tip, turn)
+			}
+			err = send(*finish)
 		}
 		if err == nil || ctx.Err() != nil {
 			if !delivered {
@@ -1333,16 +1343,10 @@ func newInteractionStreamDecoder(method string) *interactionStreamDecoder {
 
 // read 解码一次取流的响应并关闭正文，ctx 结束时停止读取
 func (d *interactionStreamDecoder) read(ctx context.Context, response *RPCResponse, emit func(Event) error) error {
-	stopClose := context.AfterFunc(ctx, func() {
-		_ = response.Body.Close()
-	})
-	defer stopClose()
-	err := d.decode(observeStreamActivity(ctx, response.Body), emit)
-	response.finish(err)
-	if closeErr := response.Body.Close(); err == nil && ctx.Err() == nil {
-		err = closeErr
+	if err := response.readStream(ctx, d.decode, emit); !errors.Is(err, errStreamTailTimeout) {
+		return err
 	}
-	return err
+	return nil
 }
 
 // flushSignature 把暂存的思考签名作为独立 EventThoughtSignature 发出
@@ -1423,18 +1427,20 @@ func (d *interactionStreamDecoder) decode(source io.Reader, emit func(Event) err
 	if token, err := decoder.Token(); err != nil || token != json.Delim(']') {
 		return fail("$[0]", "事件列表没有正常结束", err)
 	}
-	trailing := make([]json.RawMessage, 0, 3)
-	for decoder.More() {
+	for field := 1; decoder.More(); field++ {
 		var raw json.RawMessage
 		if err := decoder.Decode(&raw); err != nil {
 			return fail("$", err.Error(), err)
 		}
-		trailing = append(trailing, raw)
-	}
-	if len(trailing) > 0 {
-		if err := trailerError(method, trailing[0]); err != nil {
-			return interactionContentPolicyError(err)
+		// 一旦收到错误状态就返回，避免后续字段阻塞时误按受控超时结算。
+		if field == 1 {
+			if err := trailerError(method, raw); err != nil {
+				return interactionContentPolicyError(err)
+			}
 		}
+	}
+	if token, err := decoder.Token(); err != nil || token != json.Delim(']') {
+		return fail("$", "根数组没有正常结束", err)
 	}
 	if !d.finished {
 		return &interactionStreamEndedError{err: &StreamInterruptedError{Method: method, Frames: index, Err: errMissingFinishFrame}}

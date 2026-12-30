@@ -13,10 +13,12 @@ import (
 // FrameDecoder 将 GenerateContent 流的 field 1 repeated 帧转换为规范事件
 // 非并发安全，每个生成流独占一个实例；帧结构见 docs/protocol.md「增量流、思考、usage、来源与错误」
 type FrameDecoder struct {
-	usage     *Usage
-	finished  bool
-	frames    int
-	lastFrame json.RawMessage
+	usage *Usage
+	// observeUsage 仅报告没有事件可携带用量的帧，不向公开流插入事件。
+	observeUsage func(*Usage)
+	finished     bool
+	frames       int
+	lastFrame    json.RawMessage
 	// continuable 表示请求开启了自动续写
 	continuable bool
 	// continueAtMaxTokens 表示本轮输出上限低于请求的输出总上限
@@ -80,6 +82,13 @@ func (d *FrameDecoder) decodeValid(raw json.RawMessage) ([]Event, error) {
 				}
 			}
 			return nil, feedback
+		}
+		// 无候选的单独用量帧只供内部观察，不改变公开流的最终用量。
+		if usageRaw := rawAt(frame, 2); d.observeUsage != nil && !isJSONNull(usageRaw) {
+			if usage, complete, err := decodeUsage(usageRaw, raw); err == nil && complete {
+				usage = excludeSystemRole(usage, d.systemRoleTokens)
+				d.observeUsage(&usage)
+			}
 		}
 		return nil, nil
 	}
@@ -175,14 +184,14 @@ func (d *FrameDecoder) decodeValid(raw json.RawMessage) ([]Event, error) {
 				d.lastFrame = append(json.RawMessage(nil), raw...)
 			}
 			d.finished = true
-			return withFrame(events, turnToken, responseID, frameUsage), nil
+			return d.withFrame(events, turnToken, responseID, frameUsage), nil
 		}
 		finishReason := decodeFinishReason(finishCode)
 		var finishMessage string
 		if messageRaw := rawAt(candidate, 3); !isJSONNull(messageRaw) {
 			_ = json.Unmarshal(messageRaw, &finishMessage)
 		}
-		if !d.finished {
+		if !d.finished && ValidFinishReason(finishReason) {
 			for index := range events {
 				events[index].FinishFrame = true
 			}
@@ -194,11 +203,14 @@ func (d *FrameDecoder) decodeValid(raw json.RawMessage) ([]Event, error) {
 			d.finished = true
 		}
 	}
-	return withFrame(events, turnToken, responseID, frameUsage), nil
+	return d.withFrame(events, turnToken, responseID, frameUsage), nil
 }
 
 // withFrame 把流帧 field 8 的轮次令牌、令牌中的 responseId 与该帧用量写入该帧的全部事件
-func withFrame(events []Event, token string, responseID string, usage *Usage) []Event {
+func (d *FrameDecoder) withFrame(events []Event, token string, responseID string, usage *Usage) []Event {
+	if len(events) == 0 && usage != nil && d.observeUsage != nil {
+		d.observeUsage(usage)
+	}
 	for index := range events {
 		events[index].TurnToken = token
 		events[index].ResponseID = responseID
@@ -280,6 +292,14 @@ var finishReasons = map[int64]string{
 	13: "too_many_tool_calls", 14: "image_prohibited_content", 15: "image_other",
 	16: "no_image", 17: "image_recitation", 18: "missing_thought_signature",
 	19: "malformed_response", 22: "continuation",
+}
+
+// ValidFinishReason 判断结束原因是否表示已完成，保留上游将来新增的非空枚举。
+func ValidFinishReason(reason string) bool {
+	name := strings.ToLower(strings.TrimSpace(reason))
+	name = strings.TrimPrefix(name, "finish_reason_")
+	name = strings.TrimSpace(strings.TrimPrefix(name, "provider_"))
+	return name != "" && name != "0" && name != "unspecified"
 }
 
 func decodeFinishReason(code int64) string {

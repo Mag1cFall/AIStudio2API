@@ -1064,7 +1064,7 @@ func (c *Client) sendAssistant(ctx context.Context, request GenerateRequest, ent
 						if err != nil {
 							return nil, err
 						}
-						return reopened.Body, nil
+						return streamBodyOnCancel(ctx, reopened.Body), nil
 					},
 				}
 			}
@@ -1086,7 +1086,7 @@ func (c *Client) sendAssistant(ctx context.Context, request GenerateRequest, ent
 					if err != nil {
 						return nil, err
 					}
-					return reopened.Body, nil
+					return streamBodyOnCancel(ctx, reopened.Body), nil
 				},
 			}
 		}
@@ -1162,7 +1162,8 @@ func (c *Client) sendAssistant(ctx context.Context, request GenerateRequest, ent
 				cleanup.beginLegacyRun(nextRunID, nextGen)
 			}
 			decoder = newDecoder(followUp, nextStreamBody)
-			err = errors.Join(DecodeAssistantStream(follow.Body, decoder, record), follow.Body.Close())
+			body := streamBodyOnCancel(ctx, follow.Body)
+			err = errors.Join(DecodeAssistantStream(body, decoder, record), body.Close())
 		}
 		cleanup.completed.Store(decoder.failed || err == nil && decoder.finished && !decoder.stopped)
 		if err != nil {

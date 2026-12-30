@@ -2223,6 +2223,8 @@ type runningBody struct {
 	// turn 是这次回答的界面元素日志，页面日志已关闭时为 nil
 	turn *pageTurn
 	once sync.Once
+	// mu 保护 Read 与主动 Close 共享的 tail 和 ended，不跨越底层阻塞读取。
+	mu sync.Mutex
 	// tail 是读到的最后 runningTailSize 个字节，用于查找跨读取边界的思考 Part 与最后一帧的 usage
 	tail []byte
 	// thought 表示已读到思考 Part，call 表示已读到函数调用 Part，text 表示已读到思考之后的回答正文 Part，blank 表示已读到没有其余字段的空正文 Part
@@ -2250,6 +2252,8 @@ var (
 // 正文增长触发滚动条估算，非思考阶段的其余后续读取向 VM 派发静止指针下元素变化事件
 func (body *runningBody) Read(buffer []byte) (int, error) {
 	read, err := body.ReadCloser.Read(buffer)
+	body.mu.Lock()
+	defer body.mu.Unlock()
 	body.ended = body.ended || err == io.EOF
 	if read > 0 && body.turn != nil {
 		start := len(body.tail)
@@ -2352,6 +2356,8 @@ func answerTexts(data []byte, from int) (string, int) {
 // Close 关闭响应正文，派发一次指针下元素被替换的事件，记录回答结束并处理页面问卷
 func (body *runningBody) Close() error {
 	body.once.Do(func() {
+		body.mu.Lock()
+		defer body.mu.Unlock()
 		go body.vm.Replaced(context.Background())
 		if body.turn != nil {
 			if matches := frameUsagePattern.FindAllSubmatch(body.tail, -1); matches != nil {

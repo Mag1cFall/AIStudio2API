@@ -2778,7 +2778,7 @@ func (activity *upstreamActivity) observe(count int) {
 func (activity *upstreamActivity) logFields(now time.Time) []any {
 	lastNano := activity.lastNano.Load()
 	if lastNano == 0 {
-		return []any{"network_bytes", 0}
+		return []any{"network_bytes", 0, "network_idle", "-"}
 	}
 	return []any{"network_bytes", activity.bytes.Load(), "network_idle", now.Sub(time.Unix(0, lastNano))}
 }
@@ -2947,6 +2947,13 @@ func (service *trackedService) Generate(ctx context.Context, request aistudio.Ge
 	return events, nil
 }
 
+// attemptFileCopies 是准备结束后随租约一起清理的临时文件与引用。
+type attemptFileCopies interface {
+	Count() int
+	Cleanup() error
+	ForgetMissingInlineMedia(context.Context, error) (bool, error)
+}
+
 // generateAttempt 是一次上游尝试的账户租约、准备与发送、等待首事件的结果，done 关闭后结果字段可读
 type generateAttempt struct {
 	lease            *aistudio.AccountLease
@@ -2956,8 +2963,9 @@ type generateAttempt struct {
 	accountLabel     string
 	proxy            string
 	workerGeneration uint64
+	watch            streamWatch
 	startedAt        time.Time
-	copies           *aistudio.TemporaryFileCopies
+	copies           attemptFileCopies
 	activity         *upstreamActivity
 	source           <-chan aistudio.Event
 	first            aistudio.Event
@@ -2967,10 +2975,15 @@ type generateAttempt struct {
 	cancel           context.CancelFunc
 	stopFirstEvent   func()
 	done             chan struct{}
+	// leaseMu 串行化续写交接与最终释放，也保护落败请求的清理交接。等待新账户时不持锁。
+	leaseMu       sync.Mutex
+	leaseClosed   bool
+	cleanupOnDone func()
+	// serving 在换号空窗中为 nil，previous 只用于查询上一次尝试的账户信息。
+	serving  atomic.Pointer[aistudio.AccountLease]
+	previous *aistudio.AccountLease // 由 leaseMu 保护
 	// answering 表示上游已返回语义事件，含不输出给客户端的思考
 	answering atomic.Bool
-	// serving 是正在生成回答的账户租约，生成途中换账户后为新账户的租约
-	serving atomic.Pointer[aistudio.AccountLease]
 	// servedAt 是当前账户开始这次尝试的时刻，tried 是生成途中换号时跳过的账户，lost 是其中只断开过连接、其他账户都接不了时可以回到的账户，switchedTo 是途中换到过的账户
 	// settled 表示当前账户的失败已在途中记录并冷却，handedOver 表示当前账户只断开过一次连接就交给下一次尝试换号；这些字段由生成的 goroutine 写入，尝试结束后才读取
 	servedAt   time.Time
@@ -3360,7 +3373,7 @@ func (service *trackedService) generatePrepared(
 		winner = service.awaitFirstEvent(requestCtx, request, attemptModel, primary, plan, func(failed *generateAttempt, sameAccountPending bool) {
 			activity = failed.activity
 			failedModel := attemptModel
-			if chosen := failed.serving.Load().ModelID(); chosen != "" {
+			if chosen := failed.lastLease().ModelID(); chosen != "" {
 				failedModel = chosen
 			}
 			outcome := service.settleAttempt(requestCtx, request.ID, failedModel, failed, retry, !sameAccountPending)
@@ -3368,7 +3381,7 @@ func (service *trackedService) generatePrepared(
 			if !failed.hedge || !last.retryable || outcome.retryable || outcome.exhausted {
 				last = outcome
 			}
-			lastChannel = failed.serving.Load().Channel()
+			lastChannel = failed.lastLease().Channel()
 			if _, seen := settled[last.accountID]; !failed.hedge && !seen {
 				settled[last.accountID] = struct{}{}
 				if len(settled) <= 2 && bursting[lastChannel] && disconnected(last.err) {
@@ -3379,48 +3392,34 @@ func (service *trackedService) generatePrepared(
 		var speed *streamSpeedTracker
 		if winner != nil {
 			winnerModel := attemptModel
-			if chosen := winner.serving.Load().ModelID(); chosen != "" {
+			if chosen := winner.lastLease().ModelID(); chosen != "" {
 				winnerModel = chosen
 			}
 			activity = winner.activity
 			if winner.hedge {
-				service.markAttemptAccount(requestCtx, request.ID, winnerModel, winner.serving.Load())
+				service.markAttemptAccount(requestCtx, request.ID, winnerModel, winner.lastLease())
 			}
 			var firstOutput int64
 			if usage := winner.first.FrameUsage; usage != nil {
 				firstOutput = usage.OutputTokens + usage.ReasoningTokens
 			}
 			api.SetAccessLogFirstEvent(requestCtx, winner.firstAt.Sub(generationStartedAt), firstOutput)
+			p := winner.watch.snapshot()
+			api.SetAccessLogGenerationResult(requestCtx, p.usage, p.toolCalls)
 			speed = &streamSpeedTracker{startedAt: generationStartedAt}
 			speed.observe(winner.first, winner.firstAt)
-			api.SetAccessLogTarget(requestCtx, cmp.Or(winner.first.ProviderModel, winnerModel), winner.serving.Load().Account().Config.Label)
-			if request.Unary {
+			api.SetAccessLogTarget(requestCtx, cmp.Or(winner.first.ProviderModel, winnerModel), winner.lastLease().Account().Config.Label)
+			if request.Unary && winner.first.Kind != aistudio.EventFinish {
 				service.requests.markData(request.ID, winner.firstAt)
-				collected, collectErr := collectGenerateEventsTracked(requestCtx, winner.source, speed, func(at time.Time) {
-					service.requests.markData(request.ID, at)
-				}, func(waited time.Duration, events []aistudio.Event) {
-					reasoning, content := 0, 0
-					for _, event := range events {
-						switch event.Kind {
-						case aistudio.EventReasoning:
-							reasoning++
-						case aistudio.EventText:
-							content++
-						}
-					}
-					service.requests.logRequestProgress(request.ID, winner.accountLabel, "INFO", "收集完整响应",
-						append([]any{"waited", waited, "reasoning_events", reasoning, "text_events", content, "model", winnerModel}, winner.activity.logFields(time.Now())...)...)
-				})
+				collected, retryable, collectErr := service.collectGenerateEventsTracked(requestCtx, request.ID, winnerModel, winner, speed)
 				if collectErr != nil {
 					winner.err = collectErr
-					switch {
-					case !winner.settled:
-						last = service.settleAttempt(requestCtx, request.ID, winnerModel, winner, retry, true)
-					case winner.quota != nil:
-						last = attemptOutcome{err: winner.quota}
-					default:
-						last = attemptOutcome{err: collectErr}
+					if !retryable || requestCtx.Err() != nil {
+						// 已提交输出、流中停顿或取消直接进入统一收尾，禁止换号重放。
+						winner.speed = speed
+						break
 					}
+					last = service.settleAttempt(requestCtx, request.ID, winnerModel, winner, retry, true)
 					winner = nil
 					speed = nil
 				} else {
@@ -3432,11 +3431,11 @@ func (service *trackedService) generatePrepared(
 		if winner != nil {
 			winner.speed = speed
 			winnerModel := attemptModel
-			if chosen := winner.serving.Load().ModelID(); chosen != "" {
+			if chosen := winner.lastLease().ModelID(); chosen != "" {
 				winnerModel = chosen
 			}
 			service.proxies.ReportSuccess(winner.proxy)
-			service.disconnects.record(winnerModel, winner.serving.Load().Channel(), false, time.Now())
+			service.disconnects.record(winnerModel, winner.lastLease().Channel(), false, time.Now())
 			if retry.buildRejection != nil {
 				service.coolRejectedBuild(request.ID, retry.buildRejection, winnerModel, winner.accountLabel)
 			}
@@ -3494,16 +3493,13 @@ func (service *trackedService) generatePrepared(
 		}
 		api.SetAccessLogError(requestCtx, err)
 		service.requests.finish(request.ID, finalRequestState(err))
-		select {
-		case destination <- aistudio.Event{Kind: aistudio.EventError, Err: err}:
-		case <-clientCtx.Done():
-		}
+		sendStreamError(clientCtx, destination, err)
 		cancel()
 		close(destination)
 		return
 	}
 	winnerModel := modelID
-	if chosen := winner.serving.Load().ModelID(); chosen != "" {
+	if chosen := winner.lastLease().ModelID(); chosen != "" {
 		winnerModel = chosen
 	}
 	if isGroup && winner.first.ProviderModel == "" {
@@ -3562,6 +3558,7 @@ func (service *trackedService) startAttempt(
 	attempt.servedAt = attempt.startedAt
 	maps.Copy(attempt.tried, retry.attempted)
 	attempt.serving.Store(lease)
+	attempt.watch = streamWatch{disabled: request.Background || interaction.IsAgent(), extended: extendedStreamWait(service.pool, modelID, request.Config), limits: defaultStreamLimits, requestTimeout: service.requestTimeout()}
 	attemptCtx, cancel := context.WithCancelCause(requestCtx)
 	attempt.cancel = func() { cancel(context.Canceled) }
 	if firstEventTimeout > 0 && !request.Background && !attempt.interaction.IsAgent() {
@@ -3583,7 +3580,7 @@ func (service *trackedService) startAttempt(
 		}
 	}
 	go func() {
-		defer close(attempt.done)
+		defer attempt.finishPreparation()
 		service.runAttempt(attemptCtx, request, resourceID, modelID, fallbackReason, attempt)
 	}()
 	return attempt
@@ -3602,7 +3599,7 @@ func (service *trackedService) runAttempt(
 		defer attempt.stopFirstEvent()
 	}
 	lease, accountLabel := attempt.lease, attempt.accountLabel
-	servingLabel := func() string { return attempt.serving.Load().Account().Config.Label }
+	servingLabel := func() string { return attempt.lastLease().Account().Config.Label }
 	if attempt.interaction.IsAgent() {
 		// agent 后台任务只发送 AgentInput 选出的内容，其余轮次的文件不复制、附件不上传
 		request.Contents = aistudio.AgentInput(request.Contents, request.PreviousInteractionID != "")
@@ -3612,13 +3609,14 @@ func (service *trackedService) runAttempt(
 	ctx = aistudio.ContextWithPageModel(ctx, modelID)
 	ctx = aistudio.ContextWithUpstreamModeObserver(ctx, service.upstreamModeObserver(request.ID, lease, fallbackReason))
 	var err error
+	var copies *aistudio.TemporaryFileCopies
 	copiedFileCount := 0
 	if resourceID != "" {
-		request.Contents, attempt.copies, err = service.service.(interface {
+		request.Contents, copies, err = service.service.(interface {
 			CopyFileReferencesToLease(context.Context, *aistudio.AccountLease, []aistudio.Content) ([]aistudio.Content, *aistudio.TemporaryFileCopies, error)
 		}).CopyFileReferencesToLease(ctx, lease, originalContents)
 		if err == nil {
-			copiedFileCount = attempt.copies.Count()
+			copiedFileCount = copies.Count()
 		}
 	}
 	mediaCount, mediaBytes := inlineMediaInput(request.Contents)
@@ -3644,9 +3642,9 @@ func (service *trackedService) runAttempt(
 		uploadStartedAt := time.Now()
 		var mediaTiming aistudio.InlineMediaTiming
 		uploadCtx := aistudio.ContextWithInlineMediaTiming(ctx, &mediaTiming)
-		request.Contents, attempt.copies, err = service.service.(interface {
+		request.Contents, copies, err = service.service.(interface {
 			UploadInlineMediaToLease(context.Context, *aistudio.AccountLease, []aistudio.Content, *aistudio.TemporaryFileCopies, bool) ([]aistudio.Content, *aistudio.TemporaryFileCopies, error)
-		}).UploadInlineMediaToLease(uploadCtx, lease, request.Contents, attempt.copies, attempt.interaction.IsInteraction())
+		}).UploadInlineMediaToLease(uploadCtx, lease, request.Contents, copies, attempt.interaction.IsInteraction())
 		mediaFields := []any{
 			"attachments", mediaCount,
 			"bytes", fmt.Sprintf("%d B", mediaBytes),
@@ -3662,6 +3660,9 @@ func (service *trackedService) runAttempt(
 			service.requests.logRequestProgress(request.ID, accountLabel, "WARN", "内联附件处理失败", append(mediaFields, "error", err)...)
 		}
 	}
+	if copies != nil {
+		attempt.copies = copies
+	}
 	if err == nil {
 		err = service.workers.awaitStartup(ctx, lease)
 	}
@@ -3672,6 +3673,7 @@ func (service *trackedService) runAttempt(
 		service.requests.logRequestProgress(request.ID, accountLabel, "WARN", "请求准备等待", "waited", waited, "current_step", current, "model", modelID)
 	})
 	ctx = aistudio.ContextWithStreamActivityObserver(ctx, attempt.activity.observe)
+	ctx = aistudio.ContextWithStreamProgressObserver(ctx, func(event aistudio.Event) { attempt.watch.observe(event, true) })
 	ctx = aistudio.ContextWithUpstreamEventObserver(ctx, func() {
 		if !attempt.answering.Swap(true) && attempt.stopFirstEvent != nil {
 			attempt.stopFirstEvent()
@@ -3702,8 +3704,8 @@ func (service *trackedService) runAttempt(
 		attempt.source, err = service.service.Generate(ctx, request)
 	}
 	if err == nil && copiedFileCount > 0 {
-		sourceLabels := make([]string, 0, len(attempt.copies.SourceAccountIDs()))
-		for _, sourceID := range attempt.copies.SourceAccountIDs() {
+		sourceLabels := make([]string, 0, len(copies.SourceAccountIDs()))
+		for _, sourceID := range copies.SourceAccountIDs() {
 			sourceLabels = append(sourceLabels, service.accountLabel(sourceID))
 		}
 		service.requests.log(accountLabel, "INFO", "文件引用复制", "from_accounts", strings.Join(sourceLabels, ","), "files", copiedFileCount)
@@ -3717,7 +3719,7 @@ func (service *trackedService) runAttempt(
 	if err == nil {
 		upstreamStartedAt := time.Now()
 		firstEventDelayed := false
-		attempt.first, err = firstGenerateEvent(ctx, attempt.source, func(waited time.Duration) {
+		attempt.first, err = attempt.firstGenerateEvent(ctx, func(waited time.Duration) {
 			firstEventDelayed = true
 			service.requests.logRequestProgress(request.ID, accountLabel, "WARN", "上游首事件等待",
 				append([]any{"waited", waited, "model", modelID}, attempt.activity.logFields(time.Now())...)...)
@@ -3736,8 +3738,7 @@ func (service *trackedService) runAttempt(
 		var rpcErr *aistudio.RPCError
 		if err == nil || !errors.As(err, &rpcErr) {
 			if err == nil && attempt.source != nil {
-				for range attempt.source {
-				}
+				drainStream(attempt.source)
 				attempt.source = nil
 			}
 			err = timedOut
@@ -3749,6 +3750,19 @@ func (service *trackedService) runAttempt(
 	_, _, attempt.headerWait = prepareTiming.snapshot(time.Now())
 	if media := attempt.media.Load(); err == nil && media != nil {
 		service.mediaWaits.clear(media.files)
+	}
+	if err != nil {
+		attempt.cancel()
+		if attempt.first.Kind != "" {
+			attempt.watch.observe(attempt.first, false)
+		}
+		p := attempt.watch.snapshot()
+		if p.kind == "" {
+			p.kind = "-"
+		}
+		service.requests.logRequestProgress(request.ID, accountLabel, "WARN", "上游首事件等待结束", append(attempt.progressFields(modelID, p), "error", err)...)
+	} else {
+		attempt.watch.observe(attempt.first, false)
 	}
 	attempt.err = err
 }
@@ -3773,10 +3787,63 @@ func (service *trackedService) upstreamModeObserver(requestID string, lease *ais
 	}
 }
 
+// lastLease 为日志和已有事件的结算提供最近一次尝试的账户。
+func (attempt *generateAttempt) lastLease() *aistudio.AccountLease {
+	if current := attempt.serving.Load(); current != nil {
+		return current
+	}
+	attempt.leaseMu.Lock()
+	defer attempt.leaseMu.Unlock()
+	return cmp.Or(attempt.serving.Load(), attempt.previous, attempt.lease)
+}
+
+// releaseForContinuation 在归还槽位前清空当前租约，换号等待期间没有正在服务的账户。
+func (attempt *generateAttempt) releaseForContinuation(current *aistudio.AccountLease) error {
+	attempt.leaseMu.Lock()
+	defer attempt.leaseMu.Unlock()
+	if attempt.leaseClosed || attempt.serving.Load() != current {
+		return context.Canceled
+	}
+	attempt.previous = current
+	attempt.serving.Store(nil)
+	return current.Release()
+}
+
+// releaseLease 终止续写交接并释放最后接管的租约。保留 serving 供失败统计读取。
+func (attempt *generateAttempt) releaseLease() error {
+	attempt.leaseMu.Lock()
+	defer attempt.leaseMu.Unlock()
+	if attempt.leaseClosed {
+		return nil
+	}
+	attempt.leaseClosed = true
+	if lease := attempt.serving.Load(); lease != nil {
+		return lease.Release()
+	}
+	if attempt.previous == nil && attempt.lease != nil {
+		return attempt.lease.Release()
+	}
+	return nil
+}
+
+// acceptContinuation 接管新租约。等待账户期间请求可能已收尾，此时直接归还刚取得的槽位。
+func (attempt *generateAttempt) acceptContinuation(ctx context.Context, lease *aistudio.AccountLease) error {
+	attempt.leaseMu.Lock()
+	defer attempt.leaseMu.Unlock()
+	if attempt.leaseClosed || ctx.Err() != nil {
+		return errors.Join(cmp.Or(ctx.Err(), context.Canceled), lease.Release())
+	}
+	attempt.serving.Store(lease)
+	return nil
+}
+
 // continuationAccount 在续写轮或重新生成被账户拒绝后记录尝试、按需冷却并释放当前租约，换取未失败账户的新租约与上下文
 // 换号计数同时校验非额度与额度上限，超限时返回 ErrNoEligibleAccount
 func (service *trackedService) continuationAccount(ctx context.Context, requestID string, modelID string, attempt *generateAttempt, failed map[string]struct{}, err error) (context.Context, error) {
 	current := attempt.serving.Load()
+	if current == nil {
+		return nil, context.Canceled
+	}
 	recordServingFailure(ctx, modelID, attempt, err)
 	attempt.settled = true
 	failed[current.Account().ID] = struct{}{}
@@ -3796,7 +3863,7 @@ func (service *trackedService) continuationAccount(ctx context.Context, requestI
 			attempt.quota = earliestQuotaHit(attempt.selection.QuotaHits)
 		}
 	}
-	if releaseErr := current.Release(); releaseErr != nil {
+	if releaseErr := attempt.releaseForContinuation(current); releaseErr != nil {
 		return nil, releaseErr
 	}
 	if !service.countSwitchFailure(&attempt.failures, &attempt.quotaFailures, &attempt.highDemandFailures, err) {
@@ -3826,13 +3893,16 @@ func (service *trackedService) continuationAccount(ctx context.Context, requestI
 		}
 		return nil, acquireErr
 	}
-	return service.serveFrom(ctx, requestID, modelID, attempt, lease, err), nil
+	return service.serveFrom(ctx, requestID, modelID, attempt, lease, err)
 }
 
 // regenerationAccount 在连接断开、上游 5xx 或 404 后换到能立即使用的另一个账户，取得新租约后才归还当前租约；没有这样的账户或换号次数用完时返回 ErrNoEligibleAccount
 // delivered 为 false 时调用方还没有收到事件，有其他账户时返回 err，由 generatePrepared 换号
 func (service *trackedService) regenerationAccount(ctx context.Context, requestID string, modelID string, attempt *generateAttempt, err error, delivered bool) (context.Context, error) {
 	current := attempt.serving.Load()
+	if current == nil {
+		return nil, context.Canceled
+	}
 	attempt.tried[current.Account().ID] = struct{}{}
 	failures, quotaFailures, highDemandFailures := attempt.failures, attempt.quotaFailures, attempt.highDemandFailures
 	if !service.countSwitchFailure(&failures, &quotaFailures, &highDemandFailures, err) {
@@ -3859,7 +3929,10 @@ func (service *trackedService) regenerationAccount(ctx context.Context, requestI
 	if label := current.Account().Config.Label; proxyNetworkError(ctx, err) {
 		service.reportProxyFailure(service.proxies.Binding(current.Account().ID), label, err)
 	}
-	next := service.serveFrom(ctx, requestID, modelID, attempt, lease, err)
+	next, handoffErr := service.serveFrom(ctx, requestID, modelID, attempt, lease, err)
+	if handoffErr != nil {
+		return nil, handoffErr
+	}
 	if releaseErr := current.Release(); releaseErr != nil {
 		service.requests.log(current.Account().Config.Label, "WARN", "账户租约释放失败", "error", releaseErr)
 	}
@@ -3903,13 +3976,16 @@ func recordServingFailure(ctx context.Context, modelID string, attempt *generate
 }
 
 // serveFrom 让 lease 的账户接替当前账户继续生成，返回带新租约的上下文，cause 是换号原因
-func (service *trackedService) serveFrom(ctx context.Context, requestID string, modelID string, attempt *generateAttempt, lease *aistudio.AccountLease, cause error) context.Context {
-	previous := attempt.serving.Swap(lease)
+func (service *trackedService) serveFrom(ctx context.Context, requestID string, modelID string, attempt *generateAttempt, lease *aistudio.AccountLease, cause error) (context.Context, error) {
+	previous := attempt.lastLease()
+	if handoffErr := attempt.acceptContinuation(ctx, lease); handoffErr != nil {
+		return nil, handoffErr
+	}
 	attempt.servedAt, attempt.switchedTo, attempt.settled, attempt.handedOver = time.Now(), append(attempt.switchedTo, lease.Account().ID), false, false
 	service.requests.logRequestProgress(requestID, previous.Account().Config.Label, "WARN", "账号切换", attemptFields(modelID, cause)...)
 	service.markAttemptAccount(ctx, requestID, modelID, lease)
 	next := aistudio.ContextWithAccountLease(ctx, lease)
-	return aistudio.ContextWithUpstreamModeObserver(next, service.upstreamModeObserver(requestID, lease, ""))
+	return aistudio.ContextWithUpstreamModeObserver(next, service.upstreamModeObserver(requestID, lease, "")), nil
 }
 
 // markQuotaCooldown 以收到失败的时刻按额度失败冷却租约账户在该模型、搜索或全局范围上的调度，冷却改变时记入请求日志，返回该范围生效的恢复时刻
@@ -4052,10 +4128,14 @@ func (service *trackedService) settleAttempt(
 	mayRecover bool,
 ) attemptOutcome {
 	err := attempt.err
+	p := attempt.watch.snapshot()
+	if p.usage != nil || p.toolCalls > 0 {
+		api.SetAccessLogGenerationResult(requestCtx, p.usage, p.toolCalls)
+	}
 	resendable := aistudio.Resendable(requestCtx, err)
 	mayRecover = mayRecover && resendable
 	retry.mediaNote = service.settleStalledMedia(requestCtx, requestID, modelID, attempt)
-	lease := attempt.serving.Load()
+	lease := attempt.lastLease()
 	accountID, accountLabel := lease.Account().ID, lease.Account().Config.Label
 	// 生成途中的换号并入请求的已尝试账户与换号次数
 	for _, switched := range attempt.switchedTo {
@@ -4208,7 +4288,7 @@ func (service *trackedService) settleAttempt(
 	if !quotaFailure && !buildRejected && !coolingDown {
 		retry.attemptFailure = err
 	}
-	if releaseErr := lease.Release(); releaseErr != nil {
+	if releaseErr := attempt.releaseLease(); releaseErr != nil {
 		return attemptOutcome{err: errors.Join(err, releaseErr), failedAt: time.Now(), accountID: accountID, accountLabel: accountLabel}
 	}
 	if !retry.continuesInteraction && service.modelRemoved(requestCtx, accountID, modelID, err, retry.attempted) {
@@ -4296,74 +4376,99 @@ func (service *trackedService) coolRejectedBuild(requestID string, rejection *re
 var errStreamClosedBeforeFirstEvent = errors.New("AI Studio stream closed before first event")
 var errStreamClosedBeforeFinish = errors.New("AI Studio stream closed before finish")
 
-// firstGenerateEvent 等待首个非错误事件，遇错误事件时在 ctx 期限内排空源通道后再返回错误
+// firstGenerateEvent 等待首个非错误事件，遇错误事件时限时排空源通道后再返回错误
 // 等待达 streamStallThreshold 后每隔 waitReportInterval 以已等时长调用 onWait
-func firstGenerateEvent(ctx context.Context, source <-chan aistudio.Event, onWait func(time.Duration)) (aistudio.Event, error) {
+func (attempt *generateAttempt) firstGenerateEvent(ctx context.Context, onWait func(time.Duration)) (aistudio.Event, error) {
 	startedAt := time.Now()
+	nextReport := startedAt.Add(streamStallThreshold)
 	timer := time.NewTimer(streamStallThreshold)
 	defer timer.Stop()
 	for {
 		select {
-		case event, ok := <-source:
+		case event, ok := <-attempt.source:
 			if !ok {
 				return aistudio.Event{}, errStreamClosedBeforeFirstEvent
 			}
 			if event.Kind != aistudio.EventError {
 				return event, nil
 			}
-			for {
-				select {
-				case _, ok := <-source:
-					if !ok {
-						return aistudio.Event{}, event.Err
-					}
-				case <-ctx.Done():
-					return aistudio.Event{}, ctx.Err()
-				}
-			}
+			drainStream(attempt.source)
+			return event, event.Err
 		case <-timer.C:
-			onWait(time.Since(startedAt).Round(time.Second))
-			timer.Reset(waitReportInterval)
+			// 隐藏思考会停止首字计时，但可能一直没有公开事件。按最近一次进展计时。
+			p := attempt.watch.snapshot()
+			if time.Until(nextReport) <= 0 {
+				onWait(time.Since(startedAt).Round(time.Second))
+				nextReport = time.Now().Add(waitReportInterval)
+			}
+			delay := time.Until(nextReport)
+			if limit := attempt.watch.limit(p); limit > 0 && !p.at.IsZero() {
+				remaining := time.Until(p.at.Add(limit))
+				if remaining <= 0 && ctx.Err() == nil {
+					return aistudio.Event{}, &streamStallError{timeout: limit}
+				}
+				delay = min(delay, remaining)
+			}
+			timer.Reset(delay)
 		case <-ctx.Done():
 			return aistudio.Event{}, ctx.Err()
 		}
 	}
 }
 
-// collectGenerateEventsTracked 收齐非流式请求首事件后的全部事件并转为重放通道，以可换号的错误结束时排空并返回该错误
-// 每收到事件回调 onEvent；耗时达 streamStallThreshold 后每隔 waitReportInterval 回调 onWait
-func collectGenerateEventsTracked(ctx context.Context, source <-chan aistudio.Event, speed *streamSpeedTracker, onEvent func(time.Time), onWait func(time.Duration, []aistudio.Event)) (<-chan aistudio.Event, error) {
-	startedAt := time.Now()
-	timer := time.NewTimer(streamStallThreshold)
-	defer timer.Stop()
+// committedOutput 排除仍可丢弃的思考和元数据；工具执行、媒体和正文不能跨账户重放。
+func committedOutput(event aistudio.Event) bool {
+	switch event.Kind {
+	case aistudio.EventText:
+		return !event.Thought && event.Text != ""
+	case aistudio.EventToolCall, aistudio.EventServerToolCall, aistudio.EventServerToolResponse,
+		aistudio.EventMedia, aistudio.EventExecutableCode, aistudio.EventCodeExecutionResult:
+		return true
+	}
+	return false
+}
+
+// collectGenerateEventsTracked 仅在没有不可重放输出的流中断时允许换号重试。
+func (service *trackedService) collectGenerateEventsTracked(ctx context.Context, requestID, model string, a *generateAttempt, speed *streamSpeedTracker) (replay <-chan aistudio.Event, retryable bool, err error) {
+	committed := committedOutput(a.first)
 	var events []aistudio.Event
 	for {
-		select {
-		case event, ok := <-source:
-			if !ok {
-				replay := make(chan aistudio.Event, len(events))
-				for _, event := range events {
-					replay <- event
-				}
-				close(replay)
-				return replay, nil
+		event, ok, err := service.nextStreamEvent(ctx, requestID, model, a)
+		if err != nil {
+			return nil, false, err
+		}
+		if !ok {
+			break
+		}
+		if event.Kind == aistudio.EventError {
+			a.cancel()
+			drainStream(a.source)
+			if a.watch.timer != nil {
+				a.watch.timer.Stop()
 			}
-			if event.Kind == aistudio.EventError && retryableGenerateAccountError(ctx, event.Err) {
-				for range source {
-				}
-				return nil, event.Err
+			if !committed && !a.settled && retryableGenerateAccountError(ctx, event.Err) {
+				return nil, true, event.Err
 			}
-			now := time.Now()
-			speed.observe(event, now)
-			onEvent(now)
-			events = append(events, event)
-		case <-timer.C:
-			onWait(time.Since(startedAt).Round(time.Second), events)
-			timer.Reset(waitReportInterval)
-		case <-ctx.Done():
-			return nil, ctx.Err()
+			// 已有输出或换号途中已经结算，丢弃暂存响应，只向调用方交付错误。
+			return nil, false, service.finishStreamError(ctx, requestID, model, a, event.Err)
+		}
+		committed = committed || committedOutput(event)
+		now := time.Now()
+		speed.observe(event, now)
+		service.requests.markData(requestID, now)
+		p := a.watch.snapshot()
+		api.SetAccessLogGenerationResult(ctx, p.usage, p.toolCalls)
+		events = append(events, event)
+		if event.Kind == aistudio.EventFinish {
+			break
 		}
 	}
+	collected := make(chan aistudio.Event, len(events))
+	for _, event := range events {
+		collected <- event
+	}
+	close(collected)
+	return collected, false, nil
 }
 
 // streamSpeedTracker 记录单次生成流中语义输出事件的末次到达时刻、分块计数、最长停顿间隔与是否出现非流式块
@@ -4532,6 +4637,7 @@ type idleDeadlineContext struct {
 	done    chan struct{}
 	mu      sync.Mutex
 	timer   *time.Timer
+	paused  bool // 下游发送阻塞期间由发送端的独立定时器限时
 	stop    func() bool
 	err     error
 	// cause 是上游连续没有数据超过 REQUEST_TIMEOUT 时说明原因的错误，其余结束方式为 nil
@@ -4577,27 +4683,58 @@ func newIdleDeadlineContext(parent context.Context, timeout time.Duration) (*idl
 }
 
 func (ctx *idleDeadlineContext) observe(int) {
-	ctx.active.Store(int64(time.Since(ctx.started)))
+	// 多路上游和下游恢复可能同时报告进展，较早的时间戳不能覆盖较新的时间戳。
+	now := int64(time.Since(ctx.started))
+	for prev := ctx.active.Load(); prev < now; prev = ctx.active.Load() {
+		if ctx.active.CompareAndSwap(prev, now) {
+			return
+		}
+	}
 }
 
-// expire 在计时到达时结束请求，计时期间收到过上游数据时改为从最近一次数据起再计 timeout
-func (ctx *idleDeadlineContext) expire() {
-	remaining := time.Duration(ctx.active.Load()) + ctx.timeout - time.Since(ctx.started)
-	if remaining <= 0 {
-		ctx.finish(context.DeadlineExceeded, &upstreamIdleError{timeout: ctx.timeout})
-		return
-	}
+// 下游阻塞时暂停上游空闲检测。父上下文的取消和下游发送限时仍然生效。
+func (ctx *idleDeadlineContext) pauseIdle() {
 	ctx.mu.Lock()
 	defer ctx.mu.Unlock()
 	if ctx.err == nil {
-		ctx.timer.Reset(remaining)
+		ctx.paused = true
+		ctx.timer.Stop()
 	}
+}
+
+func (ctx *idleDeadlineContext) resumeIdle() {
+	ctx.mu.Lock()
+	defer ctx.mu.Unlock()
+	if ctx.err == nil {
+		ctx.paused = false
+		ctx.observe(0)
+		ctx.timer.Reset(ctx.timeout)
+	}
+}
+
+// expire 在同一把锁内检查暂停状态和剩余时间，避免已经启动的旧回调按恢复前的时间终止请求。
+func (ctx *idleDeadlineContext) expire() {
+	ctx.mu.Lock()
+	defer ctx.mu.Unlock()
+	if ctx.err != nil || ctx.paused {
+		return
+	}
+	remaining := time.Duration(ctx.active.Load()) + ctx.timeout - time.Since(ctx.started)
+	if remaining <= 0 {
+		ctx.finishLocked(context.DeadlineExceeded, &upstreamIdleError{timeout: ctx.timeout})
+		return
+	}
+	ctx.timer.Reset(remaining)
 }
 
 // finish 以 err 结束请求上下文，cause 为说明原因的错误
 func (ctx *idleDeadlineContext) finish(err error, cause error) {
 	ctx.mu.Lock()
 	defer ctx.mu.Unlock()
+	ctx.finishLocked(err, cause)
+}
+
+func (ctx *idleDeadlineContext) finishLocked(err error, cause error) {
 	if ctx.err != nil {
 		return
 	}
@@ -4638,42 +4775,31 @@ func (service *trackedService) forwardEvents(
 	destination chan<- aistudio.Event,
 	requestedModelID string,
 ) {
-	state := "completed"
-	var requestErr error
-	terminal := false
-	accountLabel := func() string { return attempt.serving.Load().Account().Config.Label }
-	modelID := strings.TrimPrefix(strings.TrimSpace(attempt.first.ProviderModel), "models/")
-	var lastEventAt time.Time
-	lastEventKind := "-"
-	reasoningEvents := 0
-	contentEvents := 0
-	var usage *aistudio.Usage
-	toolCalls := 0
+	requestErr := attempt.err
+	accountLabel := func() string { return attempt.lastLease().Account().Config.Label }
 	var mediaCounter outputMediaCounter
-	stalled := false
-	stallTimer := time.NewTimer(streamStallThreshold)
-	stallTimer.Stop()
-	defer stallTimer.Stop()
-	var stall <-chan time.Time
-	finishFromContext := func() {
-		requestErr = endedRequestError(requestCtx, requestCtx.Err())
-		state = finalRequestState(requestErr)
-		if requestErr == nil || terminal || clientCtx.Err() != nil {
-			return
-		}
-		select {
-		case destination <- aistudio.Event{Kind: aistudio.EventError, Err: requestErr}:
-		case <-clientCtx.Done():
-		}
-	}
 	defer cancel()
 	defer func() {
+		if attempt.watch.timer != nil {
+			attempt.watch.timer.Stop()
+		}
+		if requestErr != nil {
+			attempt.cancel()
+		}
+		p := attempt.watch.snapshot()
 		attempt.speed.apply(requestCtx)
 		api.SetAccessLogUpstreamBytes(requestCtx, attempt.activity.bytes.Load())
-		api.SetAccessLogGenerationResult(requestCtx, usage, toolCalls)
+		api.SetAccessLogGenerationResult(requestCtx, p.usage, p.toolCalls)
 		api.AddAccessLogOutputMedia(requestCtx, mediaCounter.images, mediaCounter.songs)
+		if requestErr != nil {
+			service.requests.logRequestProgress(requestID, accountLabel(), "WARN", "流式输出终止", append(attempt.progressFields(requestedModelID, p), "error", requestErr)...)
+		}
 		if attempt.copies != nil {
-			release, label := attempt.serving.Load().Retain(), accountLabel()
+			label := accountLabel()
+			release := func() error { return nil }
+			if lease := attempt.serving.Load(); lease != nil {
+				release = lease.Retain()
+			}
 			// cleanup 删除临时 Drive 副本后归还保留的租约，有副本时在后台运行，下游事件通道不等删除
 			cleanup := func() {
 				if err := attempt.copies.Cleanup(); err != nil {
@@ -4689,72 +4815,38 @@ func (service *trackedService) forwardEvents(
 				cleanup()
 			}
 		}
-		if err := attempt.serving.Load().Release(); err != nil {
-			state = "failed"
+		if err := attempt.releaseLease(); err != nil {
 			requestErr = errors.Join(requestErr, err)
-			if clientCtx.Err() == nil {
-				select {
-				case destination <- aistudio.Event{Kind: aistudio.EventError, Err: err}:
-				case <-clientCtx.Done():
-				}
-			}
 		}
 		api.SetAccessLogError(requestCtx, requestErr)
-		service.requests.finish(requestID, state)
+		service.requests.finish(requestID, finalRequestState(requestErr))
+		if requestErr != nil {
+			sendStreamError(clientCtx, destination, requestErr)
+		}
 		close(destination)
 	}()
-	pendingFirst := true
-	verified := false
-	// frameOutput 是最近一帧累计的思考与回复 token 数，变小表示上游从头重新生成
 	var frameOutput int64
-	for {
-		var event aistudio.Event
-		var ok bool
-		isFirst := pendingFirst
-		if pendingFirst {
-			event = attempt.first
-			ok = true
-			pendingFirst = false
-		} else {
-			select {
-			case event, ok = <-attempt.source:
-			case <-stall:
-				stalled = true
-				stallTimer.Reset(waitReportInterval)
-				service.requests.logRequestProgress(requestID, accountLabel(), "INFO", "等待模型继续输出",
-					append([]any{"model", modelID, "waited", time.Since(lastEventAt).Round(time.Second), "last_event", lastEventKind,
-						"reasoning_events", reasoningEvents, "text_events", contentEvents}, attempt.activity.logFields(time.Now())...)...)
-				continue
-			case <-requestCtx.Done():
-				finishFromContext()
-				return
-			}
-		}
-		if !ok {
-			if err := requestCtx.Err(); err != nil {
-				finishFromContext()
-			} else if !terminal {
-				requestErr = errStreamClosedBeforeFinish
-				state = "failed"
-				select {
-				case destination <- aistudio.Event{Kind: aistudio.EventError, Err: requestErr}:
-				case <-clientCtx.Done():
+	for first := true; requestErr == nil; first = false {
+		event, ok := attempt.first, true
+		if !first {
+			if attempt.speed != nil && attempt.speed.sealed {
+				event, ok = <-attempt.source // 已经收齐的非流式响应
+			} else {
+				event, ok, requestErr = service.nextStreamEvent(requestCtx, requestID, requestedModelID, attempt)
+				if requestErr != nil {
+					return
 				}
 			}
-			return
+			if !ok {
+				requestErr = errStreamClosedBeforeFinish
+				return
+			}
+			attempt.speed.observe(event, time.Now())
 		}
 		now := time.Now()
-		if !isFirst {
-			attempt.speed.observe(event, now)
-		}
-		if stalled {
-			service.requests.logRequestProgress(requestID, accountLabel(), "INFO", "模型继续输出",
-				"model", modelID, "waited", now.Sub(lastEventAt), "current_event", event.Kind)
-			stalled = false
-		}
-		lastEventAt = now
 		service.requests.markData(requestID, now)
-		lastEventKind = string(event.Kind)
+		p := attempt.watch.snapshot()
+		api.SetAccessLogGenerationResult(requestCtx, p.usage, p.toolCalls)
 		if frame := event.FrameUsage; frame != nil {
 			output := frame.OutputTokens + frame.ReasoningTokens
 			if output < frameOutput {
@@ -4762,71 +4854,60 @@ func (service *trackedService) forwardEvents(
 			}
 			frameOutput = output
 		}
-		switch event.Kind {
-		case aistudio.EventReasoning:
-			reasoningEvents++
-		case aistudio.EventText:
-			contentEvents++
-		case aistudio.EventUsage:
-			usage = event.Usage
-		case aistudio.EventToolCall:
-			toolCalls++
-		}
+
 		mediaCounter.observe(event)
 		if event.ProviderModel == "" && requestedModelID != "" {
 			event.ProviderModel = requestedModelID
 		}
 		api.MarkAccessLogSearch(requestCtx, event.Grounding)
 		api.SetAccessLogTarget(requestCtx, event.ProviderModel, accountLabel())
-		if terminal {
-			continue
-		}
+
 		if event.Kind == aistudio.EventError {
-			event.Err = endedRequestError(requestCtx, event.Err)
-			if attempt.settled {
-				event.Err = accountsUnavailable(event.Err, time.Time{})
-			} else {
-				event.Err = service.settleStreamError(requestCtx, requestID, requestedModelID, attempt.serving.Load(), event.Err)
-			}
-			if _, quota := aistudio.QuotaCooldownForError(event.Err, now); quota && attempt.quota != nil {
-				event.Err = attempt.quota
-			}
-			requestErr = event.Err
-			state = finalRequestState(event.Err)
-			terminal = true
+			requestErr = service.finishStreamError(requestCtx, requestID, requestedModelID, attempt, event.Err)
+			return
 		}
 		if event.Kind == aistudio.EventFinish {
+			if !aistudio.ValidFinishReason(event.FinishReason) {
+				requestErr = errStreamClosedBeforeFinish
+				return
+			}
 			api.SetAccessLogFinishReason(requestCtx, cmp.Or(trailingFinishReason(event.TrailingError), event.FinishReason))
 			if event.TrailingError != nil {
 				api.SetAccessLogTrailingError(requestCtx, event.TrailingError)
 				service.requests.logRequestProgress(requestID, accountLabel(), "WARN", "函数调用之后上游结束生成", "error", event.TrailingError)
 			}
 			if event.OutputStepLimited {
-				service.requests.logRequestProgress(requestID, accountLabel(), "INFO", "回答分多轮生成后达到输出上限；可在设置中调大长输出每轮上限", "model", modelID)
+				service.requests.logRequestProgress(requestID, accountLabel(), "INFO", "回答分多轮生成后达到输出上限；可在设置中调大长输出每轮上限", "model", requestedModelID)
 			}
-			state = "completed"
-			terminal = true
 		}
-		if terminal {
-			stall = nil
-		} else {
-			stallTimer.Reset(streamStallThreshold)
-			stall = stallTimer.C
-		}
-		select {
-		case destination <- event:
-		case <-requestCtx.Done():
-			finishFromContext()
+		if requestErr = attempt.watch.sendStreamEvent(requestCtx, destination, event); requestErr != nil {
 			return
 		}
-		if !verified && event.Kind == aistudio.EventFinish {
-			verified = true
+		if event.Kind == aistudio.EventFinish {
 			lease := attempt.serving.Load()
+			if lease == nil {
+				return
+			}
 			service.markModelAccessVerifiedAsync(
 				lease.Account().ID, lease.Account().Config.Label, lease.CooldownScope(requestedModelID), lease.ModelAccessGeneration(), lease.CheckedAt(),
 			)
+			return
 		}
 	}
+}
+
+// finishStreamError 统一处理流式和非流式错误。换号前已结算原账户时，不能把获取新账户的错误再记到原账户上。
+func (service *trackedService) finishStreamError(ctx context.Context, requestID, model string, attempt *generateAttempt, err error) error {
+	err = endedRequestError(ctx, err)
+	if lease := attempt.serving.Load(); lease != nil && !attempt.settled {
+		err = service.settleStreamError(ctx, requestID, model, lease, err)
+	} else {
+		err = accountsUnavailable(err, time.Time{})
+	}
+	if _, quota := aistudio.QuotaCooldownForError(err, time.Now()); quota && attempt.quota != nil {
+		return attempt.quota
+	}
+	return err
 }
 
 // settleStreamError 按首事件前相同规则处理流中上游错误，将 403/Code 7 与 401 映射为 503

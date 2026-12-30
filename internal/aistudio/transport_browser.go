@@ -346,9 +346,10 @@ func (grant preflightGrant) allows(method string, headers []string, now time.Tim
 }
 
 type browserResponseBody struct {
-	body    io.ReadCloser
-	source  *fhttp.Response
-	trailer stdhttp.Header
+	body        io.ReadCloser
+	source      *fhttp.Response
+	trailer     stdhttp.Header
+	trailerOnce sync.Once
 }
 
 // newBrowserRoundTripper 创建 Firefox 159 网络形状的 HTTP/2 传输
@@ -2099,10 +2100,13 @@ func (body *browserResponseBody) Close() error {
 }
 
 func (body *browserResponseBody) syncTrailer() {
-	clear(body.trailer)
-	for name, values := range body.source.Trailer {
-		body.trailer[name] = append([]string(nil), values...)
-	}
+	// 主动关闭可能与读取 EOF 并发，避免重复写入同一份响应头。
+	body.trailerOnce.Do(func() {
+		clear(body.trailer)
+		for name, values := range body.source.Trailer {
+			body.trailer[name] = append([]string(nil), values...)
+		}
+	})
 }
 
 func (transport *browserRoundTripper) CloseIdleConnections() {

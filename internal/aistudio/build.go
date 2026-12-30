@@ -690,6 +690,7 @@ var buildChunkSources = map[string]string{"web": "web", "image": "image", "retri
 // BuildStreamDecoder 将 Build 代理返回的 Gemini API 响应块转为规范事件，见 docs/build.md「9.5 响应、终止与 usage」
 // 非并发安全，每个响应流独占一个实例
 type BuildStreamDecoder struct {
+	progress streamProgressObserver
 	usage    *Usage
 	finished bool
 	frames   int
@@ -727,6 +728,7 @@ func (d *BuildStreamDecoder) Decode(raw []byte) ([]Event, error) {
 			feedback := response.PromptFeedback
 			return nil, &PromptFeedbackError{Reason: buildEnumName(feedback.BlockReason, "BLOCK_REASON_"), Message: feedback.BlockReasonMessage, SafetyRatings: feedback.SafetyRatings, Usage: frameUsage, Raw: cloneRaw(raw)}
 		}
+		d.progress.usage(frameUsage)
 		return nil, nil
 	}
 	if len(response.Candidates) != 1 {
@@ -767,7 +769,7 @@ func (d *BuildStreamDecoder) Decode(raw []byte) ([]Event, error) {
 		}
 		events = append(events, Event{Kind: EventGrounding, Grounding: grounding})
 	}
-	if candidate.FinishReason != "" && !d.finished {
+	if finishReason := buildFinishReason(candidate.FinishReason); finishReason != "" && !d.finished {
 		for index := range events {
 			events[index].FinishFrame = true
 		}
@@ -776,10 +778,13 @@ func (d *BuildStreamDecoder) Decode(raw []byte) ([]Event, error) {
 			events = append(events, Event{Kind: EventUsage, Usage: &usage})
 		}
 		events = append(events, Event{
-			Kind: EventFinish, FinishReason: buildFinishReason(candidate.FinishReason), FinishMessage: candidate.FinishMessage, SafetyRatings: d.safetyRatings,
+			Kind: EventFinish, FinishReason: finishReason, FinishMessage: candidate.FinishMessage, SafetyRatings: d.safetyRatings,
 			DetailedFinishReason: candidate.DetailedFinishReason,
 		})
 		d.finished = true
+	}
+	if len(events) == 0 {
+		d.progress.usage(frameUsage)
 	}
 	for index := range events {
 		events[index].ProviderModel = response.ModelVersion
@@ -810,6 +815,10 @@ func buildEnumName(value string, prefix string) string {
 
 // buildFinishReason 把 Gemini API finishReason 枚举名转为规范结束原因，Playground 枚举没有的名称加 provider_ 前缀
 func buildFinishReason(value string) string {
+	value = strings.TrimSpace(value)
+	if !ValidFinishReason(value) {
+		return ""
+	}
 	name := buildEnumName(value, "FINISH_REASON_")
 	for code := int64(0); code <= buildFinishReasonCodes; code++ {
 		if decodeFinishReason(code) == name {
@@ -1087,7 +1096,7 @@ func (c *Client) sendBuildMode(ctx context.Context, request GenerateRequest, ent
 	if err != nil {
 		return nil, nil, err
 	}
-	decoder := &BuildStreamDecoder{}
+	decoder := &BuildStreamDecoder{progress: streamProgress(ctx)}
 	if unary {
 		return response, func(source io.Reader, emit func(Event) error) error {
 			return DecodeBuildUnary(source, decoder, emit)
