@@ -86,7 +86,7 @@ INFO  service              WAA Worker 预热完成 workers=5/5 duration=34.903s
 
 每个非空结果到达时已经写入公共目录、发布管理事件并在运行期预热更多 Worker，因此后台完成日志可以出现在 `生成服务就绪` 之后。
 
-目录为空、单账户同步失败或单账户同步成功但仍为空的账户进入 pending ID 集合。启动期同步结束后，处于 `RUNNING` 的生成服务使用单个 30 秒 ticker（定时器）重新载入全部 pending 账户的页面再次读取目录；非空成功立即更新账户、模型和 Worker 选择，失败与空结果继续保留：
+目录为空、单账户同步失败或单账户同步成功但仍为空的账户进入 pending ID 集合。启动期同步结束后，处于 `RUNNING` 的生成服务使用单个 30 秒 ticker（定时器）重新载入 pending 账户的页面再次读取目录，同一账户连续失败时间隔倍增，最长 5 分钟；非空成功立即更新账户、模型和 Worker 选择，失败与空结果继续保留：
 
 ```text
 INFO  account@example.com  模型目录已更新 models=39
@@ -175,6 +175,7 @@ Worker 运行中或浏览器登录期间 Camoufox 退出时，错误写明退出
 | `trigger=replace workers=N/M` | `WAA Worker 就绪` | `pending Worker`（正在启动的替代 Worker）成功启动并替换一个空闲 Worker |
 | `trigger=replace` | 被替换账户的 `WAA Worker 停止` 阶段 | 空闲 Worker 为替代 Worker 让出名额 |
 | `trigger=idle_reclaim workers=N/M` | `WAA Worker 已停止` | 超出热池目标的 Worker 空闲 5 分钟后关闭 |
+| `trigger=account_unusable` | `WAA Worker 停止` 阶段 | 账户需要重新登录或服务受限，30 秒内关闭它的空闲 Worker，再为可用账户补足热池 |
 
 ```text
 INFO   account@example.com  [WAA Worker 启动 completed] WAA Worker 就绪 trigger=scale_up workers=11/20 page_model=gemini-flash-latest pid=18240 duration=4.78s
@@ -268,7 +269,7 @@ ERROR  account@example.com  [WAA Worker 停止 failed] WAA Worker 停止失败 p
 | `上游首事件到达` | 首事件等待后解出第一个语义事件 | `waited`、`first_event`、`model` |
 | `等待模型继续输出` | 已有语义事件，连续 15 秒没有下一事件；模型在正文之后生成函数调用参数时，上游生成完整个调用才发出；上游在输出中途审核后续内容时，审完放出剩余内容或以 `OTHER` 拦截结束；两种情况期间连接上都没有数据 | `last_event`、`reasoning_events`、`text_events`、`network_bytes`、`network_idle` |
 | `模型继续输出` | 等待后解出下一语义事件 | `waited`、`current_event` |
-| `账号切换` | 当前账户在首个上游语义事件前失败，或非流式请求的上游流中途中断，额度以外的失败最多换 `MAX_ACCOUNT_SWITCHES` 次；`续写轮账号切换` 为自动续写轮在当前账户上失败后换账户重发 | 当前账户来源、`model`、上游 HTTP 状态 `status` 与协议错误码 `code`、原始原因 `reason` |
+| `账号切换` | 当前账户在首个上游语义事件前失败、非流式请求的上游流中途失败，或自动续写轮与重新生成换到其他账户；额度以外的失败最多换 `MAX_ACCOUNT_SWITCHES` 次 | 当前账户来源、`model`、上游 HTTP 状态 `status` 与协议错误码 `code`、原始原因 `reason` |
 | `同模型同通道最近两个请求都因连接断开失败，本请求也连续两次连接断开，停止重试` | 同一模型与通道最近两个请求都在本请求开始前 30 秒内以连接断开失败，本请求在前两个账户上的尝试也都以连接断开失败，以原错误结束 | 当前账户来源、`model`、原始原因 `reason` |
 | `备用请求发起` | 原请求等待首个语义事件达到 `FIRST_EVENT_HEDGE` 的阈值，空闲账户开始同一请求 | 备用账户来源、`primary_waited`、`threshold`、`model` |
 | `备用请求胜出` | 备用请求先解出首个语义事件，原请求取消 | 备用账户来源、`primary_waited`、`model` |
@@ -398,6 +399,7 @@ WARN  account@example.com  账号切换 model=gemini-3.7-flash status=403 code=7
 查询与费用：
 
 - 管理页的用量看板通过 `GET /api/usage`、`GET /api/usage/pairs` 与 `GET /api/usage/records` 查询
+- 只计算 token 数的请求（`:countTokens`、`/v1/messages/count_tokens` 与 `/v1/responses/input_tokens`，试用页输入时也会发出）只保存在账本中，看板的统计、图表、请求记录与导出的 CSV 都不包含
 - 看板的估算费用按 Gemini API 与 Vertex AI 公布的当前文本单价从原始记录逐条计算，缓存命中的输入按缓存单价计算
 - 分项排行的请求数与成功率按客户端收到的结果计，一次请求记在最终完成它的账户下；账户与模型两页另列上游调用与上游成功率，按每次实际发往上游的生成调用计，失败后换号重试与对冲落败的调用记在各自所用的账户下，与号池额度中的今日请求数同源；只有这类调用的账户与模型列在排行末尾，不出现在图表与筛选候选中；搜索列是上游响应带有 Google 搜索依据的请求数
 

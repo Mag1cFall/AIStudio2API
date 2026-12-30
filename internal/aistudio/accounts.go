@@ -1090,6 +1090,13 @@ func (a *Account) SetPoolProxy(proxy string) {
 	}
 }
 
+// SavedPoolProxy 返回运行状态中保存的代理池绑定，没有时为空
+func (a *Account) SavedPoolProxy() string {
+	a.runtimeMu.Lock()
+	defer a.runtimeMu.Unlock()
+	return a.runtime.Proxy
+}
+
 // PoolProxy 返回账户的代理池绑定，未绑定时返回全局代理
 func (a *Account) PoolProxy(globalProxy string) string {
 	if bound := a.boundProxy.Load(); bound != nil {
@@ -4737,6 +4744,20 @@ func (p *AccountPool) EnabledAccounts() []string {
 	return ids
 }
 
+// UnusableAccounts 返回 accountIDs 中停用、需要重新登录或服务受限的账户，保持原顺序
+func (p *AccountPool) UnusableAccounts(accountIDs []string) []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	var unusable []string
+	for _, accountID := range accountIDs {
+		account := p.byID[accountID]
+		if account != nil && (!account.Config.Enabled || account.State == AccountAuthRequired || account.State == AccountRestricted) {
+			unusable = append(unusable, accountID)
+		}
+	}
+	return unusable
+}
+
 // MarkLoginExpiring 标记账户当前认证的续签材料已被 Google 拒绝，写入新认证后标记失效
 func (p *AccountPool) MarkLoginExpiring(accountID string) {
 	p.mu.Lock()
@@ -5704,6 +5725,13 @@ func acquireAccountPublishLease(account *Account, validate bool) (*AccountPublis
 	}
 	account.persistenceLocked.Store(true)
 	return &AccountPublishLease{account: account, requestLock: requestLock, runtimeLock: runtimeLock}, nil
+}
+
+// BindProxy 在发布窗口内把代理池绑定写入新账户的运行状态
+func (lease *AccountPublishLease) BindProxy(proxy string) error {
+	lease.account.runtime.Proxy = proxy
+	_, err := writeRuntime(lease.account.RuntimePath, lease.account.runtime)
+	return err
 }
 
 // Release 结束新账户运行时发布窗口

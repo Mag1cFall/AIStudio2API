@@ -914,7 +914,7 @@ func (manager *accountWorkerManager) renewBoundOnceClock(states map[string]*boun
 	}
 }
 
-// reapIdleWorkers 定期关闭超出热池目标且空闲超时的 Worker
+// reapIdleWorkers 定期关闭不可用账户的 Worker，以及超出热池目标且空闲超时的 Worker
 func (manager *accountWorkerManager) reapIdleWorkers() {
 	ticker := time.NewTicker(workerIdleTimeout / 10)
 	defer ticker.Stop()
@@ -923,9 +923,31 @@ func (manager *accountWorkerManager) reapIdleWorkers() {
 		case <-manager.lifecycle.Done():
 			return
 		case <-ticker.C:
+			manager.reapUnusableWorkers()
 			for manager.reapIdleWorker(time.Now().Add(-workerIdleTimeout)) {
 			}
 		}
+	}
+}
+
+// reapUnusableWorkers 关闭需要重新登录或服务受限的账户的空闲 Worker，并用可用账户补足常驻名额
+func (manager *accountWorkerManager) reapUnusableWorkers() {
+	reaped := false
+	for _, accountID := range manager.pool.UnusableAccounts(manager.WarmAccountIDs()) {
+		if busy, _ := manager.pool.Activity(accountID); busy || manager.victimReserved(accountID) {
+			continue
+		}
+		manager.reserveVictim(accountID)
+		evicted, err := manager.evictIdleWorker(manager.lifecycle, accountID, "account_unusable")
+		manager.releaseVictim(accountID)
+		if err != nil {
+			manager.requests.log(accountID, "WARN", "WAA Worker 空闲回收失败", "error", err)
+			continue
+		}
+		reaped = reaped || evicted
+	}
+	if reaped {
+		manager.StartPrewarm(manager.backgroundContext())
 	}
 }
 

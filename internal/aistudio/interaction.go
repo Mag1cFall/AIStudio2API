@@ -1054,14 +1054,31 @@ func (c *Client) generateInteraction(ctx context.Context, request GenerateReques
 	if request.Unary {
 		reason = "该模型使用 CreateInteractionStream，收集完成后返回"
 	}
+	state := generationState(ctx)
+	ctx = ContextWithGenerationState(ctx, state, request.Tools)
 	reportUpstreamMode(ctx, "CreateInteractionStream", "stream", 0, reason)
 	response, err := c.sendInteraction(ctx, request, entry, route, "CreateInteractionStream", true)
 	if err != nil {
 		return nil, err
 	}
+	accountCtx, retry := ctx, regeneration{switchable: true, state: state}
+	// again 选定重新生成所用的账户并重新发送，不重新生成时返回结束这次生成的错误
+	again := func(err error, delivered bool) (bool, error) {
+		next, endErr := retry.next(accountCtx, err, nil, response != nil, delivered)
+		if next == nil {
+			return false, endErr
+		}
+		if next != accountCtx {
+			lease, _ := AccountLeaseFromContext(next)
+			accountCtx, request.AccountID = next, lease.Account().ID
+		}
+		reportUpstreamMode(accountCtx, "CreateInteractionStream", "stream", 0, reason)
+		response, err = c.sendInteraction(accountCtx, request, entry, route, "CreateInteractionStream", true)
+		return true, err
+	}
 	return c.interactionEvents(ctx, request, entry, func(emit func(Event) error) error {
 		return newInteractionStreamDecoder("CreateInteractionStream").read(ctx, response, emit)
-	}, nil, apiKey, restoring)
+	}, again, nil, apiKey, restoring)
 }
 
 // sendInteraction 编码请求并以 method 发往上游，返回状态已核对的响应
@@ -1093,8 +1110,9 @@ type interactionTask struct {
 }
 
 // interactionEvents 把 read 从 Interaction 流解码出的事件映射为规范事件
+// again 不为 nil 时，还没有正文、函数调用与媒体就失败的流经它重新发送后再次 read；delivered 表示调用方已收到事件，第一个返回值为 false 时以第二个返回值结束
 // 后台 agent 任务在终态附带 interaction ID 与账户；终态前取消或出错时调用 task.cancel
-func (c *Client) interactionEvents(ctx context.Context, request GenerateRequest, entry modelEntry, read func(emit func(Event) error) error, task *interactionTask, apiKey string, restoring bool) (<-chan Event, error) {
+func (c *Client) interactionEvents(ctx context.Context, request GenerateRequest, entry modelEntry, read func(emit func(Event) error) error, again func(err error, delivered bool) (bool, error), task *interactionTask, apiKey string, restoring bool) (<-chan Event, error) {
 	matcher := newStopSequenceMatcher(request.Config.StopSequences)
 	var stopTokenCount <-chan tokenCountResult
 	cancelTokenCount := context.CancelFunc(func() {})
@@ -1134,8 +1152,12 @@ func (c *Client) interactionEvents(ctx context.Context, request GenerateRequest,
 			held = nil
 			return nil
 		}
+		// committed 表示已有不能随重新生成丢弃的输出
+		committed := false
 		send := func(event Event) error {
+			reportUpstreamEvent(ctx, event, task != nil && task.agent)
 			hiddenTool := serverToolHidden(request, event)
+			committed = committed || !event.Thought && event.payload() && (!hiddenTool || !serverToolReplayable(event))
 			if hiddenTool {
 				if event.ThoughtSignature == "" {
 					return nil
@@ -1151,11 +1173,13 @@ func (c *Client) interactionEvents(ctx context.Context, request GenerateRequest,
 				}
 				event.Kind, event.Text = EventThoughtSignature, ""
 			}
-			if !delivered && event.Kind == EventThoughtSignature {
+			// 可以重新生成时，网页来源、引用、思考签名与非流式请求的思考等到不会重新生成后再交付
+			discardable := again != nil && !committed && (event.Kind == EventGrounding || event.Kind == EventCitation || event.Kind == EventThoughtSignature || request.Unary && event.Thought)
+			if discardable || !delivered && event.Kind == EventThoughtSignature {
 				held = append(held, event)
 				return nil
 			}
-			if len(held) > 0 {
+			if again == nil || committed || event.Kind == EventUsage || event.Kind == EventFinish {
 				if err := releaseHeld(); err != nil {
 					return err
 				}
@@ -1190,18 +1214,23 @@ func (c *Client) interactionEvents(ctx context.Context, request GenerateRequest,
 			}
 			return send(event)
 		}
-		if matcher != nil {
-			emit = stopSequenceEmitter(matcher, forward, &matchedStopSequence)
-		}
 		_, originals := buildFunctionNameMap(request.Tools.Functions, request.Contents)
-		emit = restoreFunctionNamesMap(originals, emit)
-		if request.enumText {
-			emit = enumEmitter(emit)
-		}
-		if entry.model.Capabilities["transcription_output"] {
-			emit = transcriptEmitter(emit)
-		} else if task == nil || !task.agent {
-			emit = groundingEmitter(emit)
+		// pipeline 返回一次读取所用的事件处理链，其中的状态不跨重新生成
+		pipeline := func() func(Event) error {
+			emit := emit
+			if matcher != nil {
+				emit = stopSequenceEmitter(matcher, forward, &matchedStopSequence)
+			}
+			emit = restoreFunctionNamesMap(originals, emit)
+			if request.enumText {
+				emit = enumEmitter(emit)
+			}
+			if entry.model.Capabilities["transcription_output"] {
+				emit = transcriptEmitter(emit)
+			} else if task == nil || !task.agent {
+				emit = groundingEmitter(emit)
+			}
+			return emit
 		}
 		var err error
 		defer func() {
@@ -1210,7 +1239,18 @@ func (c *Client) interactionEvents(ctx context.Context, request GenerateRequest,
 				task.cancel()
 			}
 		}()
-		err = read(emit)
+		err = read(pipeline())
+		for again != nil && err != nil && ctx.Err() == nil && !committed && !errors.Is(err, errStopSequenceMatched) {
+			var resent bool
+			if resent, err = again(err, delivered); !resent {
+				break
+			}
+			if err == nil {
+				held, turn, output, usage, finished = nil, modelTurn{}, Output{}, nil, false
+				matcher = newStopSequenceMatcher(request.Config.StopSequences)
+				err = read(pipeline())
+			}
+		}
 		if errors.Is(err, errStopSequenceMatched) {
 			if !finished && task != nil {
 				task.cancel()
@@ -1397,7 +1437,7 @@ func (d *interactionStreamDecoder) decode(source io.Reader, emit func(Event) err
 		}
 	}
 	if !d.finished {
-		return &interactionStreamEndedError{err: &ProtocolEvidenceError{Method: method, Path: "$", Detail: "流结束前没有最终 interaction"}}
+		return &interactionStreamEndedError{err: &StreamInterruptedError{Method: method, Frames: index, Err: errMissingFinishFrame}}
 	}
 	return nil
 }
@@ -1462,9 +1502,14 @@ func (d *interactionStreamDecoder) decodeEvent(raw json.RawMessage, emit func(Ev
 	if err != nil {
 		return false, withMethod(err, d.method)
 	}
-	status, err := optionalIntField(interaction, 1, "$event[19][0]", raw)
+	return true, d.finish(interaction, "$event[19][0]", raw, emit)
+}
+
+// finish 把最终 interaction 的状态、用量与环境 ID 转为规范事件，path 是它在 raw 中的位置
+func (d *interactionStreamDecoder) finish(interaction []json.RawMessage, path string, raw json.RawMessage, emit func(Event) error) error {
+	status, err := optionalIntField(interaction, 1, path, raw)
 	if err != nil {
-		return false, withMethod(err, d.method)
+		return withMethod(err, d.method)
 	}
 	finishReason := "stop"
 	switch status {
@@ -1477,31 +1522,31 @@ func (d *interactionStreamDecoder) decodeEvent(raw json.RawMessage, emit func(Ev
 		if message == "" {
 			message = "interaction failed"
 		}
-		return false, &interactionTerminalError{err: &RPCError{Method: d.method, StatusCode: http.StatusBadGateway, Message: message}}
+		return &interactionTerminalError{err: &RPCError{Method: d.method, StatusCode: http.StatusBadGateway, Message: message}}
 	case 5:
-		return false, &interactionTerminalError{err: &RPCError{Method: d.method, StatusCode: http.StatusBadGateway, Message: "interaction cancelled"}}
+		return &interactionTerminalError{err: &RPCError{Method: d.method, StatusCode: http.StatusBadGateway, Message: "interaction cancelled"}}
 	default:
-		return false, &ProtocolEvidenceError{Method: d.method, Path: "$event[19][0][1]", Detail: fmt.Sprintf("未识别的最终状态 %d", status), Raw: cloneRaw(raw)}
+		return &ProtocolEvidenceError{Method: d.method, Path: path + "[1]", Detail: fmt.Sprintf("未识别的最终状态 %d", status), Raw: cloneRaw(raw)}
 	}
 	if err := d.flushSignature(emit); err != nil {
-		return false, err
+		return err
 	}
 	if usage := rawAt(interaction, 12); !isJSONNull(usage) {
 		decoded, err := decodeInteractionUsage(d.method, usage, raw)
 		if err != nil {
-			return false, err
+			return err
 		}
 		if err := emit(Event{Kind: EventUsage, Usage: decoded}); err != nil {
-			return false, err
+			return err
 		}
 	}
 	environmentID := ""
 	if value := rawAt(interaction, 24); !isJSONNull(value) {
-		if environmentID, err = rawString(value, "$event[19][0][24]", raw); err != nil {
-			return false, withMethod(err, d.method)
+		if environmentID, err = rawString(value, path+"[24]", raw); err != nil {
+			return withMethod(err, d.method)
 		}
 	}
-	return true, emit(Event{Kind: EventFinish, FinishReason: finishReason, EnvironmentID: environmentID})
+	return emit(Event{Kind: EventFinish, FinishReason: finishReason, EnvironmentID: environmentID})
 }
 
 // decodeInteractionErrors 提取 interaction field 28（idx 27）中的错误码与消息
@@ -2509,9 +2554,12 @@ func trimWireNil(values []any) []any {
 	return values
 }
 
-// encodeGetInteractionStreamRequest 编码 GetInteractionStream 请求，usedHostedProject 为真时在 field 8 回传 1
-func encodeGetInteractionStreamRequest(id string, model string, usedHostedProject bool) ([]byte, int, error) {
-	req := []any{id, int64(1), nil, nil, nil, int64(1), wireModelName(model)}
+// encodeGetInteractionRequest 编码 GetInteractionStream 与 GetInteraction 请求，streaming 为真时 field 2 为 1，usedHostedProject 为真时在 field 8 回传 1
+func encodeGetInteractionRequest(id string, model string, usedHostedProject bool, streaming bool) ([]byte, int, error) {
+	req := []any{id, nil, nil, nil, nil, int64(1), wireModelName(model)}
+	if streaming {
+		req[1] = int64(1)
+	}
 	if usedHostedProject {
 		req = append(req, int64(1))
 	}
@@ -2611,6 +2659,11 @@ func (r *interactionStreamRetries) retry(ctx context.Context, err error, receive
 	r.deadlineAuth += deadlineAuth
 	r.forbidden += forbidden
 	return r.attempts <= interactionStreamMaxRetries && r.deadlineAuth <= interactionStreamMaxDeadlineAuthRetries && r.forbidden <= interactionStreamMaxForbiddenRetries
+}
+
+// exhausted 表示连接断开、码 14、4 与 16 的重接次数已用完，只有建流 403 用完次数时为假
+func (r *interactionStreamRetries) exhausted() bool {
+	return r.attempts > interactionStreamMaxRetries || r.deadlineAuth > interactionStreamMaxDeadlineAuthRetries
 }
 
 // errInteractionReplayMismatch 表示重接后重放的内容与已交付的不同，调用方收到的是断开时的错误
@@ -2798,19 +2851,24 @@ func (c *Client) runInteractionTaskStream(
 		id: id, account: accountID, agent: route.IsAgent(),
 		cancel: c.newInteractionCancel(accountID, id, request.Model, usedHostedProject),
 	}
-	body, proofAt, err := encodeGetInteractionStreamRequest(id, request.Model, usedHostedProject)
+	body, proofAt, err := encodeGetInteractionRequest(id, request.Model, usedHostedProject, true)
 	if err != nil {
 		task.cancel()
 		return nil, err
 	}
+	poll := interactionPoll{}
+	if poll.body, poll.proofAt, err = encodeGetInteractionRequest(id, request.Model, usedHostedProject, false); err != nil {
+		task.cancel()
+		return nil, err
+	}
 	return c.interactionEvents(ctx, request, entry, func(emit func(Event) error) error {
-		return c.readInteractionTask(ctx, request, id, body, proofAt, emit)
-	}, task, apiKey, restoring)
+		return c.readInteractionTask(ctx, request, id, body, proofAt, poll, emit)
+	}, nil, task, apiKey, restoring)
 }
 
-// readInteractionTask 按官网的条件与退避连接并读取同一后台任务，直到最终 interaction 或不能重接的错误；每次连接重签 WAA proof
+// readInteractionTask 按官网的条件与退避连接并读取同一后台任务，直到最终 interaction 或不能重接的错误，重接次数用完后改以 poll 查询；每次连接重签 WAA proof
 // 重接后的流从头重放，emit 只收到没有交付过的内容；重放与已交付的内容不同时返回断开时的错误
-func (c *Client) readInteractionTask(ctx context.Context, request GenerateRequest, id string, body []byte, proofAt int, emit func(Event) error) error {
+func (c *Client) readInteractionTask(ctx context.Context, request GenerateRequest, id string, body []byte, proofAt int, poll interactionPoll, emit func(Event) error) error {
 	// GetInteractionStream 的 WAA 绑定输入是 interaction ID，清零 continuationProof 确保每次重签
 	proofRequest := request
 	proofRequest.continuationProof = ""
@@ -2843,17 +2901,19 @@ func (c *Client) readInteractionTask(ctx context.Context, request GenerateReques
 		if errors.Is(err, errInteractionReplayMismatch) {
 			return interrupted
 		}
-		if err == nil || decoder.finished || !retries.retry(ctx, err, decoder.received, time.Since(startedAt), connecting) {
+		if err == nil || decoder.finished {
+			return err
+		}
+		if !retries.retry(ctx, err, decoder.received, time.Since(startedAt), connecting) {
+			if ctx.Err() == nil && retries.exhausted() {
+				return poll.run(ctx, c, proofRequest, &replay, err, emit)
+			}
 			return err
 		}
 		interrupted = err
 		replay.restart()
-		timer := time.NewTimer(interactionStreamBackoff(retries.attempts))
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return ctx.Err()
-		case <-timer.C:
+		if err := waitInteractionBackoff(ctx, retries.attempts); err != nil {
+			return err
 		}
 	}
 }

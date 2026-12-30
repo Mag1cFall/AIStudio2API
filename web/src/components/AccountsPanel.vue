@@ -98,7 +98,7 @@ const emit = defineEmits<{
 }>()
 
 const { t, locale, errorText, logText } = useI18n()
-const { commitDelete } = useConsole()
+const { commitDelete, config } = useConsole()
 const { transitionStep, transitionElapsed } = useTransitionText()
 const defaultAccountLocale = navigator.language
 const showEditor = ref(false)
@@ -183,10 +183,23 @@ const pairingCommand = computed(
   () =>
     `${pairingSystem.value === 'windows' ? 'cmd /c start /wait aistudio2api.exe' : './aistudio2api'} setup --remote ${pairingAddress.value.trim()} --token ${pairing.value?.token}${pairingLogin.value ? ' --login' : ''}`,
 )
-// pairingInsecure 表示命令中的地址不是本机地址却未使用 HTTPS，setup 会拒绝这样的地址
-const pairingInsecure = computed(() => {
+// lanHost 判断主机是局域网 IP 地址，范围与 setup 相同
+function lanHost(host: string): boolean {
+  return (
+    /^(10|192\.168|172\.(1[6-9]|2\d|3[01]))(\.\d+)+$/.test(host) ||
+    /^\[f[cd][\da-f]{2}:/i.test(host)
+  )
+}
+// pairingWarning 是命令中的 HTTP 地址用不了的原因：setup 只在本机与局域网地址上接受 HTTP，服务只监听本机时局域网地址也连不上
+const pairingWarning = computed(() => {
   const host = /^http:\/\/(\[[^\]]+\]|[^/:]+)/i.exec(pairingAddress.value.trim())?.[1]
-  return host !== undefined && !loopbackHost(host)
+  if (host === undefined || loopbackHost(host)) return ''
+  if (!lanHost(host))
+    return t(pairingLoopback ? 'accounts.remoteHttpsAddress' : 'accounts.remoteHttps')
+  const listen = /^(.*):(\d+)$/.exec(config.value?.active_listen_addr ?? '')
+  return listen && loopbackHost(listen[1]!)
+    ? t('accounts.remoteListen').replace('{address}', `0.0.0.0:${listen[2]}`)
+    : ''
 })
 const addMenuOpen = ref(false)
 const selectedChromeProfiles = ref<string[]>([])
@@ -2810,8 +2823,7 @@ watch(
                       href="https://github.com/Mag1cFall/AIStudio2API/releases/latest"
                       target="_blank"
                       rel="noreferrer"
-                      >{{ t('accounts.remoteDownload') }}</a
-                    >{{ part }}
+                      >{{ t('accounts.remoteDownload') }}</a>{{ part }}
                   </template>
                 </li>
                 <li>{{ t('accounts.remoteStep2') }}</li>
@@ -2831,9 +2843,9 @@ watch(
                   t('accounts.remoteAddressHelp')
                 }}</span>
               </label>
-              <p v-if="pairingInsecure" class="mb-4 flex gap-2 text-xs leading-5 text-amber-200">
+              <p v-if="pairingWarning" class="mb-4 flex gap-2 text-xs leading-5 text-amber-200">
                 <UiIcon name="warning" :size="14" class="mt-0.5 shrink-0" />
-                {{ t(pairingLoopback ? 'accounts.remoteHttpsAddress' : 'accounts.remoteHttps') }}
+                {{ pairingWarning }}
               </p>
               <div
                 class="mb-2 grid grid-cols-2 rounded-md border border-line bg-canvas p-0.5"

@@ -31,17 +31,19 @@ import (
 // ErrCredentialsRejected 表示上游已拒绝保存的 Chrome 续签材料
 var ErrCredentialsRejected = errors.New("Chrome OAuth 续签材料失效")
 
-// multiloginStatusError 返回 OAuthMultilogin 失败响应的错误，拒绝续签材料时带 ErrCredentialsRejected，服务暂时出错时带 aistudio.ErrSignInUnavailable
+// multiloginStatusError 返回 OAuthMultilogin 失败响应的错误，拒绝续签材料时带 ErrCredentialsRejected，服务暂时出错或 RETRY 耗尽时带 aistudio.ErrSignInUnavailable
 func multiloginStatusError(phase string, statusCode int, status string) error {
 	err := fmt.Errorf("OAuthMultilogin %s 阶段失败 HTTP %d status %s", phase, statusCode, status)
 	if status == "INVALID_TOKENS" {
 		return errors.Join(ErrCredentialsRejected, err)
 	}
-	if statusCode == http.StatusTooManyRequests || statusCode >= http.StatusInternalServerError {
+	if status == "RETRY" || statusCode == http.StatusTooManyRequests || statusCode >= http.StatusInternalServerError {
 		return errors.Join(aistudio.ErrSignInUnavailable, err)
 	}
 	return err
 }
+
+const maxMultiloginAttempts = 3
 
 var multiloginURL = "https://accounts.google.com/oauth/multilogin?source=ChromiumAccountReconcilorDice&reuseCookies=0"
 
@@ -116,7 +118,9 @@ type deviceBindingKey interface {
 // multiloginHeaderOrder 是 Chrome GaiaAuthFetcher 发出 OAuthMultilogin 的请求头顺序
 var multiloginHeaderOrder = []string{"content-length", "authorization", "content-type", "sec-fetch-site", "sec-fetch-mode", "sec-fetch-dest", "user-agent", "accept-encoding", "accept-language", "priority"}
 
+// chromeIdentity 是续签请求的 Chrome 身份，account 为账户邮箱，只写入日志
 type chromeIdentity struct {
+	account        string
 	userAgent      string
 	acceptLanguage string
 }
@@ -213,7 +217,7 @@ func acceptLanguageHeader(languages string) string {
 func fetchGoogleCookies(ctx context.Context, identity chromeIdentity, gaiaID string, token string, wrappedKey []byte, proxyURL string) ([]multiloginCookie, *aistudio.BoundSession, error) {
 	var cookies []multiloginCookie
 	var bound *aistudio.BoundSession
-	err := withReconnect(ctx, proxyURL, chromeIdle, func(client *http.Client) (err error) {
+	err := withReconnect(ctx, identity.account, proxyURL, chromeIdle, func(client *http.Client) (err error) {
 		if len(wrappedKey) == 0 {
 			cookies, err = fetchBearerCookies(ctx, client, identity, gaiaID, token)
 			return err
@@ -224,69 +228,109 @@ func fetchGoogleCookies(ctx context.Context, identity chromeIdentity, gaiaID str
 	return cookies, bound, err
 }
 
-// fetchBearerCookies 为没有设备绑定的 token 请求一次 OAuthMultilogin，返回明文 Cookie
-func fetchBearerCookies(ctx context.Context, client *http.Client, identity chromeIdentity, gaiaID string, token string) ([]multiloginCookie, error) {
-	status, response, err := requestMultilogin(ctx, client, identity, gaiaID, token, "")
-	if err != nil {
-		return nil, err
-	}
-	if status != http.StatusOK || response.Status != "OK" {
-		return nil, multiloginStatusError("bearer", status, response.Status)
-	}
-	if err := checkMultiloginCookies(response.Cookies); err != nil {
-		return nil, err
-	}
-	return response.Cookies, nil
+func hasDirectedResponse(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	return len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null"))
 }
 
-// fetchBoundCookies 为设备绑定的 token 取得 DBSC challenge、以设备密钥签发 assertion，再解密服务端返回的 Cookie
+// parseMultiloginCookies 按 Chromium OAuthMultiloginResult::TryParseCookiesFromValue 解析响应 Cookie：
+// 仅当响应带非 null 的 token_binding_directed_response 时以 ephemeralPrivateKey 解密，否则直接按明文使用
+func parseMultiloginCookies(response multiloginResponse, ephemeralPrivateKey *ecdh.PrivateKey) ([]multiloginCookie, *aistudio.BoundSession, error) {
+	encrypted := hasDirectedResponse(response.Directed)
+	if encrypted && ephemeralPrivateKey == nil {
+		return nil, nil, fmt.Errorf("OAuthMultilogin 响应意外包含加密 Cookie")
+	}
+	cookies := append([]multiloginCookie(nil), response.Cookies...)
+	if encrypted {
+		for index := range cookies {
+			if cookies[index].Value == "" {
+				continue
+			}
+			decrypted, err := hpkeOpen(ephemeralPrivateKey, cookies[index].Value)
+			if err != nil {
+				return nil, nil, err
+			}
+			cookies[index].Value = decrypted
+		}
+	}
+	if err := checkMultiloginCookies(cookies); err != nil {
+		return nil, nil, err
+	}
+	return cookies, response.googleBoundSession(), nil
+}
+
+// fetchBearerCookies 为没有设备绑定的 token 请求 OAuthMultilogin，返回明文 Cookie；服务端返回 RETRY 时最多尝试 maxMultiloginAttempts 次
+func fetchBearerCookies(ctx context.Context, client *http.Client, identity chromeIdentity, gaiaID string, token string) ([]multiloginCookie, error) {
+	for attempt := 1; ; attempt++ {
+		status, response, err := requestMultilogin(ctx, client, identity, gaiaID, token, "")
+		if err != nil {
+			return nil, err
+		}
+		if status == http.StatusOK && response.Status == "OK" {
+			cookies, _, err := parseMultiloginCookies(response, nil)
+			return cookies, err
+		}
+		if response.Status == "RETRY" && status != http.StatusBadRequest && attempt < maxMultiloginAttempts {
+			continue
+		}
+		return nil, multiloginStatusError("bearer", status, response.Status)
+	}
+}
+
+// fetchBoundCookies 为设备绑定的 token 取得 DBSC challenge、以设备密钥签发 assertion，按响应是否带 token_binding_directed_response 解密或直接使用明文 Cookie
 func fetchBoundCookies(ctx context.Context, client *http.Client, identity chromeIdentity, gaiaID string, token string, wrappedKey []byte) ([]multiloginCookie, *aistudio.BoundSession, error) {
 	bindingKey, err := openDeviceBindingKey(wrappedKey)
 	if err != nil {
 		return nil, nil, err
 	}
 	defer bindingKey.Close()
+	return fetchBoundCookiesWithKey(ctx, client, identity, gaiaID, token, bindingKey)
+}
+
+// fetchBoundCookiesWithKey 以设备绑定密钥执行 OAuthMultilogin：
+// 对齐 Chromium OAuthMultiloginHelper，最多尝试 maxMultiloginAttempts 次以吸收挑战换发与瞬时 RETRY，缺 token_binding_directed_response 时按明文 Cookie 处理
+func fetchBoundCookiesWithKey(ctx context.Context, client *http.Client, identity chromeIdentity, gaiaID string, token string, bindingKey deviceBindingKey) ([]multiloginCookie, *aistudio.BoundSession, error) {
 	spki, err := bindingKey.PublicKey()
 	if err != nil {
 		return nil, nil, err
 	}
-
-	firstStatus, first, err := requestMultilogin(ctx, client, identity, gaiaID, token, assertionSentinel)
-	if err != nil {
-		return nil, nil, err
-	}
-	challenge := findChallenge(first)
-	if first.Status != "RETRY" || challenge == "" {
-		return nil, nil, multiloginStatusError("challenge", firstStatus, first.Status)
-	}
-
-	ephemeralPrivateKey, err := ecdh.X25519().GenerateKey(rand.Reader)
-	if err != nil {
-		return nil, nil, fmt.Errorf("生成 HPKE 临时密钥: %w", err)
-	}
-	assertion, err := createAssertion(bindingKey, spki, challenge, ephemeralPrivateKey.PublicKey().Bytes())
-	if err != nil {
-		return nil, nil, err
-	}
-	secondStatus, second, err := requestMultilogin(ctx, client, identity, gaiaID, token, assertion)
-	if err != nil {
-		return nil, nil, err
-	}
-	if secondStatus != http.StatusOK || second.Status != "OK" {
-		return nil, nil, multiloginStatusError("assertion", secondStatus, second.Status)
-	}
-	if len(second.Directed) == 0 || bytes.Equal(second.Directed, []byte("null")) {
-		return nil, nil, fmt.Errorf("OAuthMultilogin 响应缺少 token_binding_directed_response")
-	}
-	if err := checkMultiloginCookies(second.Cookies); err != nil {
-		return nil, nil, err
-	}
-	for index := range second.Cookies {
-		if second.Cookies[index].Value, err = hpkeOpen(ephemeralPrivateKey, second.Cookies[index].Value); err != nil {
+	challenge := ""
+	for attempt := 1; ; attempt++ {
+		assertion := assertionSentinel
+		var ephemeralPrivateKey *ecdh.PrivateKey
+		if challenge != "" {
+			ephemeralPrivateKey, err = ecdh.X25519().GenerateKey(rand.Reader)
+			if err != nil {
+				return nil, nil, fmt.Errorf("生成 HPKE 临时密钥: %w", err)
+			}
+			assertion, err = createAssertion(bindingKey, spki, challenge, ephemeralPrivateKey.PublicKey().Bytes())
+			if err != nil {
+				return nil, nil, err
+			}
+		}
+		status, response, err := requestMultilogin(ctx, client, identity, gaiaID, token, assertion)
+		if err != nil {
 			return nil, nil, err
 		}
+		if status == http.StatusOK && response.Status == "OK" {
+			return parseMultiloginCookies(response, ephemeralPrivateKey)
+		}
+		if response.Status == "RETRY" && attempt < maxMultiloginAttempts {
+			if status == http.StatusBadRequest {
+				if nextChallenge := findChallenge(response); nextChallenge != "" {
+					challenge = nextChallenge
+					continue
+				}
+			} else {
+				continue
+			}
+		}
+		phase := "challenge"
+		if challenge != "" {
+			phase = "assertion"
+		}
+		return nil, nil, multiloginStatusError(phase, status, response.Status)
 	}
-	return second.Cookies, second.googleBoundSession(), nil
 }
 
 func checkMultiloginCookies(cookies []multiloginCookie) error {

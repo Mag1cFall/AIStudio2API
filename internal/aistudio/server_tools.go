@@ -20,9 +20,9 @@ func serverSideInvocations(tools Tools, imageRoute bool) bool {
 }
 
 // playgroundServerSteps 判断 Playground 请求是否开启 include_server_side_tool_invocations
-// 除 serverSideInvocations 外，声明 url_context 时也必须开启，否则 Playground 不返回各网址的读取结果
+// 除 serverSideInvocations 外，声明 url_context 时也必须开启，否则 Playground 不返回各网址的读取结果；声明 MCP 服务器时也开启，上游返回的工具步骤表明工具已经执行
 func playgroundServerSteps(tools Tools, imageRoute bool) bool {
-	return serverSideInvocations(tools, imageRoute) || !imageRoute && tools.ToolConfig.Mode != "none" && slices.Contains(tools.Google, "url_context")
+	return serverSideInvocations(tools, imageRoute) || !imageRoute && tools.ToolConfig.Mode != "none" && (slices.Contains(tools.Google, "url_context") || tools.Unrepeatable())
 }
 
 // urlContextGrounding 返回 URL context 工具结果中各网址的读取结果
@@ -52,9 +52,14 @@ func serverToolHidden(request GenerateRequest, event Event) bool {
 	return step != nil && step.Type != "MEDIA_PROCESSING" && !request.Tools.ToolConfig.ServerSideInvocations
 }
 
-// serverToolReplayable 表示事件随重新生成在上游再次执行没有外部副作用：网页与图片搜索、网址上下文、地图与文件检索的调用和全部工具结果，MCP 调用与其他类型的调用除外
+// Unrepeatable 表示声明的工具由上游执行后不能再执行一次：MCP 服务器的工具可能有外部副作用，与 serverToolReplayable 一致
+func (tools Tools) Unrepeatable() bool {
+	return len(tools.MCPServers) > 0
+}
+
+// serverToolReplayable 表示事件随重新生成在上游再次执行没有外部副作用：网页与图片搜索、网址上下文、地图、文件检索与视频理解处理的调用和全部工具结果，MCP 调用与其他类型的调用除外
 func serverToolReplayable(event Event) bool {
-	return event.ToolCall == nil || slices.Contains([]string{"GOOGLE_SEARCH_WEB", "GOOGLE_SEARCH_IMAGE", "URL_CONTEXT", "GOOGLE_MAPS", "FILE_SEARCH"}, event.ToolCall.Type)
+	return event.ToolCall == nil || slices.Contains([]string{"GOOGLE_SEARCH_WEB", "GOOGLE_SEARCH_IMAGE", "URL_CONTEXT", "GOOGLE_MAPS", "FILE_SEARCH", "MEDIA_PROCESSING"}, event.ToolCall.Type)
 }
 
 // encodeServerToolStep 编码 ToolCall 或 ToolResponse：工具类型、名称、Struct 与调用 ID

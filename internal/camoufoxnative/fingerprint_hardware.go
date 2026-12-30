@@ -80,6 +80,9 @@ var desktopMediaDeviceCounts = []weighted[[3]int]{
 	{[3]int{1, 1, 3}, 0.04},
 }
 
+// windowsTouchPoints 是 Windows 触屏的同时触点数（SM_MAXIMUMTOUCHES）占比：常见触屏笔记本与二合一报 10（Firefox 指纹保护在 Windows 上同样报 10），Windows 认证下限 5
+var windowsTouchPoints = []weighted[int]{{10, 0.8}, {5, 0.2}}
+
 // maximizedShare 是新指纹中 Firefox 窗口为最大化状态的比例
 const maximizedShare = 0.68
 
@@ -243,7 +246,7 @@ func sampleWindowsHardware() windowsHardwareSample {
 	touchDisplayOK := display.width == 1366 || display.width == 1920 || display.width == 2560 || display.width == 3840
 	desktopGPU := strings.Contains(renderer, "GTX 480") || strings.Contains(renderer, "HD 5850") || strings.Contains(renderer, "Arc(TM)") || strings.Contains(renderer, "R9 200")
 	if tier.touchShare > 0 && touchDisplayOK && !desktopGPU && rand.Float64() < tier.touchShare {
-		touchPoints = 5
+		touchPoints = draw(windowsTouchPoints)
 	}
 	var media [3]int
 	if tier.laptop || touchPoints > 0 {

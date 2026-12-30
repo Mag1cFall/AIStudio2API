@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptrace"
+	"net/url"
 	"reflect"
 	"slices"
 	"sort"
@@ -244,6 +245,16 @@ func (t *WorkerProtectedTransport) doPreparedDigest(
 		worker   ProtectedPreparer
 		response *RPCResponse
 	)
+	scope := selectionAccessScope(selection)
+	counted := countedUpstreamMethod(rpc.Method) && selection.Method != "countTokens"
+	generation := generationState(ctx)
+	if counted {
+		generation.Restart()
+	}
+	// 取 proof 占用账户的页面，账户已在冷却时不取
+	if held, ok := AccountLeaseFromContext(ctx); ok && held.CoolingDown(scope) {
+		return nil, ErrAccountCoolingDown
+	}
 	for retried := false; ; retried = true {
 		attemptCtx := ctx
 		if retried {
@@ -271,7 +282,7 @@ func (t *WorkerProtectedTransport) doPreparedDigest(
 			headers = preparedRPC.Header.Clone()
 			headers.Set("Authorization", authorization)
 		}
-		if lease.CoolingDown(selectionAccessScope(selection)) {
+		if lease.CoolingDown(scope) {
 			return nil, ErrAccountCoolingDown
 		}
 		if prepared.Proof != "" {
@@ -282,7 +293,6 @@ func (t *WorkerProtectedTransport) doPreparedDigest(
 			settle   func(string, bool)
 			sendDone bool
 		)
-		counted := countedUpstreamMethod(rpc.Method) && selection.Method != "countTokens"
 		markSent := func() {
 			if !counted {
 				return
@@ -297,6 +307,7 @@ func (t *WorkerProtectedTransport) doPreparedDigest(
 				callModel = chosen
 			}
 			settle = beginUpstreamCall(ctx, lease, callModel)
+			generation.stage.Store(stageSent)
 			callMu.Unlock()
 		}
 		if counted {
@@ -319,6 +330,13 @@ func (t *WorkerProtectedTransport) doPreparedDigest(
 				callModel = chosen
 			}
 			settle = beginUpstreamCall(ctx, lease, callModel)
+		}
+		if err == nil && counted {
+			if response.StatusCode >= http.StatusBadRequest && response.StatusCode < http.StatusInternalServerError {
+				generation.Restart()
+			} else {
+				generation.stage.Store(stageAnswered)
+			}
 		}
 		sendDone = true
 		callSettle := settle
@@ -406,7 +424,7 @@ func (t *WorkerProtectedTransport) prepareProtectedRequest(
 	return lease, worker, rpc, prepared, nil
 }
 
-// DoProtectedTerms 写入 AcceptTerms fresh proof 后经 Worker 页面发送请求，binding 为条款同意原文，页面输入框为空
+// DoProtectedTerms 写入 fresh proof 后经 Worker 页面发送条款同意与官网随后的受保护请求，binding 为 proof 绑定原文，页面输入框为空
 func (t *WorkerProtectedTransport) DoProtectedTerms(ctx context.Context, binding string, rpc RPCRequest) (*RPCResponse, error) {
 	return t.doPrepared(ctx, binding, "", "", AccountSelection{AccountID: rpc.AccountID}, rpc)
 }
@@ -966,7 +984,16 @@ func (s *PooledService) CountTokens(ctx context.Context, request TokenCountReque
 	request.Contents = s.pool.withFileMIME(ctx, request.Contents)
 	modelAccessScope := ModelAccessKey("count-tokens", modelID)
 	selection := AccountSelection{ModelID: modelID, ModelAccessScope: modelAccessScope, Method: "countTokens"}
+	if len(request.Members) > 0 {
+		selection = AccountSelection{Method: "countTokens"}
+		for _, member := range request.Members {
+			selection.Models = append(selection.Models, AccountSelection{ModelID: member, ModelAccessScope: ModelAccessKey("count-tokens", member)})
+		}
+	}
 	count, err := withAccountAttempts(ctx, s, selection, modelAccessScope, func(ctx context.Context, accountID string) (TokenCount, error) {
+		if lease, _ := AccountLeaseFromContext(ctx); len(request.Members) > 0 {
+			request.Model = lease.ModelID()
+		}
 		return s.client.CountTokensForAccount(ctx, accountID, request)
 	})
 	if systemOnly && len(count.Contents) == 1 {
@@ -978,8 +1005,12 @@ func (s *PooledService) CountTokens(ctx context.Context, request TokenCountReque
 	return count, err
 }
 
+// lostConnectionSwitches 是 withAccountAttempts 因连接断开或续签没有完成换账户的次数上限，与 MAX_ACCOUNT_SWITCHES 的默认值相同
+const lostConnectionSwitches = 3
+
 // withAccountAttempts 按 selection 取得账户租约并调用 call，遇可换号失败时切换其他账户重试
-// - 成功清除 scope 冷却；认证失败确认会话；账户拒绝标为受限；其余可换号失败写冷却后换号
+// - 成功清除 scope 冷却；认证失败确认会话；账户拒绝标为受限；连接断开与续签没有完成不冷却，换到还没有这样失败过的账户；其余可换号失败写冷却后换号
+// - 模型组的冷却范围取租约选中的成员
 // - 尝试上限为初始可调度账户数，指定账户或沿用上下文租约时仅试一次
 // - 全部候选冷却且超出排队上限时返回 AllCoolingError
 func withAccountAttempts[T any](ctx context.Context, s *PooledService, selection AccountSelection, scope string, call func(context.Context, string) (T, error)) (T, error) {
@@ -987,6 +1018,7 @@ func withAccountAttempts[T any](ctx context.Context, s *PooledService, selection
 	limit := accountAttemptLimit(s.pool, leased || selection.AccountID != "")
 	var result T
 	var requestErr error
+	var lost []string
 	for attempt := 0; attempt < limit; attempt++ {
 		lease, owned, err := acquireQueuedLease(ctx, s.pool, selection)
 		if err != nil {
@@ -997,6 +1029,11 @@ func withAccountAttempts[T any](ctx context.Context, s *PooledService, selection
 		}
 		accountID := lease.Account().ID
 		result, requestErr = call(ContextWithAccountLease(ctx, lease), accountID)
+		for _, member := range selection.Models {
+			if member.ModelID == lease.ModelID() {
+				scope = member.ModelAccessScope
+			}
+		}
 		cooldownScope := lease.CooldownScope(scope)
 		retryable := retryableAccountError(requestErr)
 		var stateErr error
@@ -1009,8 +1046,11 @@ func withAccountAttempts[T any](ctx context.Context, s *PooledService, selection
 			stateErr = lease.ConfirmAuthenticationFailure(ctx, requestErr)
 		} else if denial := RestrictionDenial(requestErr); denial != nil {
 			stateErr = s.pool.MarkRestricted(accountID, denial)
-		} else if retryable {
+		} else if retryable && !errors.Is(requestErr, ErrRenewalUnfinished) {
 			stateErr = s.markRetryableFailure(ctx, lease, cooldownScope, requestErr)
+		} else if retryable = ctx.Err() == nil && (retryable || connectionLost(requestErr)) && len(lost) < lostConnectionSwitches; retryable {
+			lost = append(lost, accountID)
+			selection.AllowedAccountIDs = slices.DeleteFunc(s.pool.EnabledAccounts(), func(id string) bool { return slices.Contains(lost, id) })
 		}
 		var releaseErr error
 		if owned {
@@ -1150,6 +1190,19 @@ func accountAttemptLimit(pool *AccountPool, pinned bool) int {
 		}
 	}
 	return max(eligible, 1)
+}
+
+// BrowserNetworkError 是 Camoufox 页面中的请求因连接断开失败的错误文字
+const BrowserNetworkError = "NetworkError when attempting to fetch resource"
+
+// connectionLost 表示请求因连接断开失败：没有收到响应头，或生成流在完成帧之前读取出错
+func connectionLost(err error) bool {
+	var interrupted *StreamInterruptedError
+	if errors.As(err, &interrupted) {
+		return !errors.Is(err, errMissingFinishFrame)
+	}
+	var transport *url.Error
+	return errors.As(err, &transport) || strings.Contains(err.Error(), BrowserNetworkError)
 }
 
 func retryableAccountError(err error) bool {

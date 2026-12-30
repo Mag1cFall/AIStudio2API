@@ -1,11 +1,11 @@
 import { bytesToBase64 } from '../bytes'
 
-// captureProcessor 是把输入音频按 100 ms 切成 16 位小端 PCM 的 AudioWorklet 处理器
+// captureProcessor 是把输入音频按 40 ms 切成 16 位小端 PCM 的 AudioWorklet 处理器
 const captureProcessor = `
 class PcmCapture extends AudioWorkletProcessor {
   constructor() {
     super()
-    this.buffer = new Int16Array(1600)
+    this.buffer = new Int16Array(640)
     this.length = 0
   }
   process(inputs) {
@@ -30,7 +30,7 @@ export interface PcmCapture {
   stop(): void
 }
 
-// startPcmCapture 把音频流转为 16 kHz 单声道 16 位 PCM，每 100 ms 回调一次 Base64 数据
+// startPcmCapture 把音频流转为 16 kHz 单声道 16 位 PCM，每 40 ms 回调一次 Base64 数据
 export async function startPcmCapture(
   stream: MediaStream,
   onChunk: (base64: string) => void,

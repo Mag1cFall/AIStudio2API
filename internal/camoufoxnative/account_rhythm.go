@@ -84,20 +84,16 @@ func (style PointerStyle) normalized() PointerStyle {
 	return style
 }
 
+// Landing 返回账户点击落点的偏好，未加载账户风格（零值）时按中性默认参数
+func (style PointerStyle) Landing() rhythm.Landing {
+	style = style.normalized()
+	return rhythm.Landing{BiasX: style.LandingBiasX, BiasY: style.LandingBiasY, Sigma: style.LandingSigma}
+}
+
 // sampledLandingPoint 按账户落点偏移与截断高斯分布在目标可见矩形 [25%, 75%] 内采样点击坐标
 func sampledLandingPoint(left, top, width, height float64, style PointerStyle) (int, int) {
-	style = style.normalized()
-	drawFrac := func(bias float64) float64 {
-		center := 0.5 + bias
-		for range 16 {
-			v := center + rand.NormFloat64()*style.LandingSigma
-			if v >= 0.25 && v <= 0.75 {
-				return v
-			}
-		}
-		return min(0.75, max(0.25, center))
-	}
-	return int(math.Round(left + width*drawFrac(style.LandingBiasX))), int(math.Round(top + height*drawFrac(style.LandingBiasY)))
+	fx, fy := style.Landing().Fraction()
+	return int(math.Round(left + width*fx)), int(math.Round(top + height*fy))
 }
 
 // initialPointerPosition 为尚未发生指针移动的新标签页生成视口内部自然起点，避免始终从 (0, 0) 出发

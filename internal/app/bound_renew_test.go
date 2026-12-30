@@ -861,3 +861,67 @@ func TestRenewUnboundAndAgingHorizontalFixes(t *testing.T) {
 		}
 	})
 }
+
+// TestSessionAgingWindowBeforeNineDays 验证非设备绑定 Chrome 会话在签发满 5 至 7 天内进入提前续签（早于约 9 天失效），并按账户错开天数
+func TestSessionAgingWindowBeforeNineDays(t *testing.T) {
+	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	emails := []string{
+		"user9@example.com",
+		"user5@example.com",
+		"user1@example.com",
+		"user19@example.com",
+		"user22@example.com",
+	}
+	makeAccount := func(id string, issued time.Time, bound *aistudio.BoundSession, withOAuth bool) *aistudio.Account {
+		state := aistudio.StorageState{
+			Cookies: []aistudio.StateCookie{
+				{Name: "SID", Value: "sid", Domain: ".google.com", Path: "/", Expires: float64(issued.Add(chromeauth.MaxCookieAge).Unix()), Secure: true, HTTPOnly: true},
+			},
+		}
+		if withOAuth {
+			state.SetAuthExtension(aistudio.AuthExtension{
+				Source: aistudio.AuthSource{Browser: "chrome", Email: id},
+				OAuth:  &aistudio.ChromeOAuthMaterial{GaiaID: "g-" + id, RefreshToken: "rt"},
+				Bound:  bound,
+			})
+		}
+		return &aistudio.Account{
+			ID: id, Config: aistudio.AccountConfig{Label: id, Enabled: true},
+			State: aistudio.AccountReady, StoragePath: filepath.Join(t.TempDir(), "storage-state.json"), StorageState: state,
+		}
+	}
+
+	triggerDays := make(map[int]int)
+	for _, email := range emails {
+		firstDay := -1
+		for day := 1; day <= 9; day++ {
+			issued := now.Add(-time.Duration(day) * 24 * time.Hour)
+			pool := aistudio.NewAccountPool([]*aistudio.Account{makeAccount(email, issued, nil, true)}, 1)
+			refresher := &authRuntimeRefresher{pool: pool}
+			if refresher.sessionAging(email, now) {
+				firstDay = day
+				break
+			}
+		}
+		if firstDay < 5 || firstDay > 7 {
+			t.Fatalf("%s 首次触发提前续签为第 %d 天，期望在 5 至 7 天内（早于约 9 天失效）", email, firstDay)
+		}
+		triggerDays[firstDay]++
+	}
+	if len(triggerDays) < 2 {
+		t.Fatalf("多个账户未错开续签天数: %v", triggerDays)
+	}
+
+	// 设备绑定会话与无 OAuth 材料的账户不触发提前续签
+	old := now.Add(-8 * 24 * time.Hour)
+	boundAcc := makeAccount("bound@example.com", old, &aistudio.BoundSession{ID: "sidts_session"}, true)
+	noOAuthAcc := makeAccount("nooauth@example.com", old, nil, false)
+	pool := aistudio.NewAccountPool([]*aistudio.Account{boundAcc, noOAuthAcc}, 1)
+	refresher := &authRuntimeRefresher{pool: pool}
+	if refresher.sessionAging("bound@example.com", now) {
+		t.Fatalf("设备绑定会话不应触发提前续签")
+	}
+	if refresher.sessionAging("nooauth@example.com", now) {
+		t.Fatalf("无 OAuth 材料账户不应触发提前续签")
+	}
+}

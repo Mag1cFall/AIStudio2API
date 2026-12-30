@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -63,6 +64,55 @@ func TestLedgerUsageAndBodies(t *testing.T) {
 	body, err := store.RequestBody(context.Background(), fmt.Sprintf("body-%d", bodyRetention+1))
 	if err != nil || body.Request != "in" || body.Response != "out" {
 		t.Fatalf("body=%+v err=%v", body, err)
+	}
+}
+
+// TestLedgerExcludesTokenCounts 验证只计算 token 数的请求不进入统计、请求记录与导出，范围取整小时与不足一小时时相同
+func TestLedgerExcludesTokenCounts(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "requests.db")
+	logs := func(level, message string, attrs ...any) { t.Errorf("%s %s %v", level, message, attrs) }
+	store, err := Open(path, logs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hour := time.Now().UTC().Truncate(time.Hour).Add(-2 * time.Hour)
+	for index, path := range []string{
+		"/v1beta/models/flash:generateContent", "/v1beta/models/flash:countTokens", "/v1/messages/count_tokens", "/v1/responses/input_tokens",
+	} {
+		store.Record(Row{
+			ID: path, Time: hour.Add(time.Duration(index+1) * time.Minute), Path: path, Model: "flash", Account: "a", Status: 200, State: "completed", Duration: time.Second,
+		})
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if store, err = Open(path, logs); err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	for _, span := range []time.Duration{time.Hour, 30 * time.Minute} {
+		report, err := store.Usage(context.Background(), api.UsageQuery{From: hour, To: hour.Add(span), Bucket: time.Hour, Location: time.UTC, Stack: "model"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if report.Totals.Requests != 1 || !report.LatestAt.Equal(hour.Add(time.Minute)) {
+			t.Fatalf("%v 内的请求数 = %d，最近请求 %v", span, report.Totals.Requests, report.LatestAt)
+		}
+		query := api.UsageRecordQuery{From: hour, To: hour.Add(span), Limit: 10}
+		page, err := store.Records(context.Background(), query)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(page.Items) != 1 || page.Items[0].Path != "/v1beta/models/flash:generateContent" {
+			t.Fatalf("%v 内的请求记录 = %+v", span, page.Items)
+		}
+		var output strings.Builder
+		if err := store.ExportRecords(context.Background(), query, &output); err != nil {
+			t.Fatal(err)
+		}
+		if lines := strings.Count(output.String(), "\n"); lines != 2 {
+			t.Fatalf("%v 内导出 %d 行，期望表头与 1 条记录", span, lines)
+		}
 	}
 }
 

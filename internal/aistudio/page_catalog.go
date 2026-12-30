@@ -103,6 +103,30 @@ type TermsProtectedTransport interface {
 	DoProtectedTerms(ctx context.Context, binding string, rpc RPCRequest) (*RPCResponse, error)
 }
 
+// termsRPC 发送条款同意与官网随后的受保护请求并返回响应正文，proof 写入 1-based 的 field，摘要取 binding 的 SHA-256
+func (c *Client) termsRPC(ctx context.Context, accountID string, method string, body []any, field int, binding string) ([]byte, error) {
+	data, proofAt, err := marshalWAAArray(body, field)
+	if err != nil {
+		return nil, err
+	}
+	rpc := newRPCRequest(method, accountID, "", data, false)
+	rpc.ProofAt = proofAt
+	c.applyBenefitTier(rpc.Method, accountID, rpc.Header)
+	response, err := c.protected.(TermsProtectedTransport).DoProtectedTerms(ctx, binding, rpc)
+	if err == nil {
+		response, err = validateRPCResponse(rpc.Method, response)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("发送 AI Studio %s: %w", rpc.Method, err)
+	}
+	defer response.Body.Close()
+	raw, err := io.ReadAll(response.Body)
+	if err != nil {
+		return nil, fmt.Errorf("读取 %s: %w", rpc.Method, err)
+	}
+	return raw, nil
+}
+
 // acceptTerms 按 GetLoggingContext 响应在未同意条款时以带 proof 的 AcceptTerms 同意条款，并在 termsAccepted（受 termsMu 保护）中记下
 func (c *Client) acceptTerms(ctx context.Context, accountID string, logging []byte) error {
 	c.termsMu.Lock()
@@ -116,24 +140,21 @@ func (c *Client) acceptTerms(ctx context.Context, accountID string, logging []by
 		return err
 	}
 	if request != nil {
-		body, proofAt, err := marshalWAAArray(request, 12)
-		if err != nil {
+		if _, err := c.termsRPC(ctx, accountID, "AcceptTerms", request, 12, binding); err != nil {
 			return err
 		}
-		rpc := newRPCRequest("AcceptTerms", accountID, "", body, false)
-		rpc.ProofAt = proofAt
-		c.applyBenefitTier(rpc.Method, accountID, rpc.Header)
-		response, err := c.protected.(TermsProtectedTransport).DoProtectedTerms(ctx, binding, rpc)
-		if err == nil {
-			response, err = validateRPCResponse(rpc.Method, response)
-		}
-		if err != nil {
-			return fmt.Errorf("发送 AI Studio %s: %w", rpc.Method, err)
-		}
-		_, err = io.Copy(io.Discard, response.Body)
-		response.Body.Close()
-		if err != nil {
-			return fmt.Errorf("读取 AcceptTerms: %w", err)
+		lease, held := AccountLeaseFromContext(ctx)
+		if worker := pageWorker(accountID); worker != nil && held {
+			if page, ok := worker.current().(termsFollower); ok {
+				extension := ""
+				if issued, err := newPageLogging(issuedLoggingContext(logging)); err == nil {
+					extension = issued.extension
+				}
+				release := lease.Retain()
+				page.followTerms(request[8] == termsOnboardingSource, extension, func(ctx context.Context, method string, body []any, field int, binding string) ([]byte, error) {
+					return c.termsRPC(ContextWithoutAuthRenewal(ContextWithAccountLease(ctx, lease)), accountID, method, body, field, binding)
+				}, func() { _ = release() })
+			}
 		}
 	}
 	c.termsMu.Lock()

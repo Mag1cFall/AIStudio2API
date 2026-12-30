@@ -3,10 +3,10 @@ module github.com/Mag1cFall/AIStudio2API
 go 1.27.5
 
 require (
-	github.com/Mag1cFall/fhttp v0.7.4-chrome.1
+	github.com/Mag1cFall/fhttp v0.7.5-chrome.1
 	github.com/Mag1cFall/jxl v0.2.4-lazy.1
 	github.com/bogdanfinn/utls v1.8.3-barnius
-	github.com/dlclark/regexp2/v2 v2.16.0
+	github.com/dlclark/regexp2/v2 v2.19.0
 	github.com/gen2brain/gav1d v0.4.1
 	github.com/godbus/dbus/v5 v5.2.4
 	github.com/gofrs/flock v0.13.2
@@ -19,7 +19,7 @@ require (
 	github.com/thesyncim/gopus v0.2.11
 	github.com/tphakala/go-aac v0.8.0
 	github.com/tphakala/go-mp3 v0.6.0
-	github.com/wailsapp/wails/v3 v3.1.0
+	github.com/wailsapp/wails/v3 v3.2.0
 	golang.org/x/crypto/x509roots/fallback v0.0.0-20261222204925-9fdfd382df7f
 	golang.org/x/image v0.49.0
 	golang.org/x/mod v0.44.0

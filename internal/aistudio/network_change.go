@@ -21,7 +21,7 @@ const (
 // networkMonitor 在需要时判断本机是否断网、是否换了网络，电脑是否睡眠过
 // 约束：mu 保护全部字段
 type networkMonitor struct {
-	// addresses 返回已启用网卡的名称与 IPv4 地址以及是否已读到，route 返回访问外网所用的本机地址，slept 返回电脑累计的睡眠时长
+	// addresses 返回本机地址以及是否已读到，每行一个；route 返回访问外网所用的本机地址，slept 返回电脑累计的睡眠时长
 	addresses func() (string, bool)
 	route     func() string
 	slept     func() time.Duration
@@ -75,7 +75,6 @@ func appeared(before, after string) bool {
 }
 
 // outboundAddress 返回访问外网所用的本机地址，没有到外网的路由或它所在的网卡已断开时为空；只查询路由，不发送数据
-// 约束：网线拔出后 Windows 的路由仍指向原来的网卡，因此要核对网卡是否启用
 func outboundAddress() string {
 	for _, target := range []string{"8.8.8.8:53", "[2001:4860:4860::8888]:53"} {
 		conn, err := net.Dial("udp", target)
@@ -91,32 +90,8 @@ func outboundAddress() string {
 	return ""
 }
 
-// enabledAddress 返回 address 是否在已启用的网卡上，读取失败时返回 true
-func enabledAddress(address net.IP) bool {
-	interfaces, err := net.Interfaces()
-	if err != nil {
-		return true
-	}
-	for _, item := range interfaces {
-		if item.Flags&net.FlagUp == 0 {
-			continue
-		}
-		addresses, err := item.Addrs()
-		if err != nil {
-			return true
-		}
-		if slices.ContainsFunc(addresses, func(found net.Addr) bool {
-			network, ok := found.(*net.IPNet)
-			return ok && network.IP.Equal(address)
-		}) {
-			return true
-		}
-	}
-	return false
-}
-
 // networkAddresses 返回已启用的非回环网卡名称与 IPv4 地址，读取失败时第二个值为 false
-// 范围与 Firefox 在 Windows 上触发网络变化的范围相同：不含 VMware 的 VMnet 网卡，IPv6 地址变化不计
+// 范围与 Firefox 触发网络变化的范围相同：不含 VMware 的 VMnet 网卡，IPv6 地址变化不计
 func networkAddresses() (string, bool) {
 	interfaces, err := net.Interfaces()
 	if err != nil {

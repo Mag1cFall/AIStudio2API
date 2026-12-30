@@ -215,9 +215,9 @@ func newOAuthClient(proxyURL string, priority chromePriority) (*http.Client, err
 // openOAuthClient 创建续签请求的客户端，测试换成连到内存上游的客户端
 var openOAuthClient = newOAuthClient
 
-// withReconnect 以新客户端执行 attempt，连接断开、没有回应或建得太慢时换新客户端再执行一次
+// withReconnect 以新客户端执行 attempt，连接断开、没有回应或建得太慢时换新客户端再执行一次，成功后记一条日志，仍失败时只返回错误
 // Chrome 对这两种请求也在网络出错后重发：OAuthMultilogin 见 OAuthMultiloginHelper，DBSC 刷新见 RegistrationFetcherImpl
-func withReconnect(ctx context.Context, proxyURL string, priority chromePriority, attempt func(*http.Client) error) error {
+func withReconnect(ctx context.Context, account string, proxyURL string, priority chromePriority, attempt func(*http.Client) error) error {
 	run := func(quick bool) error {
 		client, err := openOAuthClient(proxyURL, priority)
 		if err != nil {
@@ -231,8 +231,11 @@ func withReconnect(ctx context.Context, proxyURL string, priority chromePriority
 	if ctx.Err() != nil || !connectionLost(err) {
 		return err
 	}
-	slog.Warn("与上游的连接不通，换一条连接重发", "error", err)
-	return run(false)
+	if again := run(false); again != nil {
+		return again
+	}
+	slog.Warn("与上游的连接不通，换一条连接重发", "account", account, "error", err)
+	return nil
 }
 
 // connectionLost 判断请求是否因连接断开、没有回应或建得太慢而失败，连不上代理或目标主机与上游响应超时时返回 false

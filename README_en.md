@@ -273,9 +273,10 @@ cd aistudio2api-$version-android-arm64
 ./aistudio2api
 ```
 
-- Open `http://127.0.0.1:2048` in the phone's browser; run `termux-wake-lock` to keep the service running while the screen is locked
-- After you switch to another app, the phone may pause Termux and the page stops responding; allow Termux to run in the background in the phone's battery or app settings
-- Add accounts with "Paste cookies", or copy `auth/<Google email>/` from a computer into `auth/` in the program folder and restart the program; browser sign-in and the Camoufox backend are not available on Android
+- Open `http://127.0.0.1:2048` in the phone's browser
+- After you switch to another app or lock the screen, the phone may pause Termux, and the page and requests stop responding; allow Termux to run in the background in the phone's battery or app settings (for example "Unrestricted"), and also run `termux-wake-lock` if you use the service with the screen locked
+- Add accounts with "Paste cookies", or with "Add remotely" from a computer on the same local network: first set the listen address to `0.0.0.0:2048` in Settings and restart the program, then enter the phone's local network address as the instance address; you can also copy `auth/<Google email>/` from a computer into `auth/` in the program folder and restart the program
+- Browser sign-in and the Camoufox backend are not available on Android
 
 For building from source, see [Development and contribution](docs/development.md#1-环境首次配置与启动).
 
@@ -344,6 +345,7 @@ On Windows, run these commands for the desktop app as `cmd /c start /wait aistud
 `aistudio2api setup --remote https://<remote-instance>`: Adds accounts to a remote instance.
 
 - Click "Add remotely" on the remote instance's Accounts page; the dialog shows the full command. Copy it with one click and run it on a computer that can sign in to Google: `cmd /c start /wait aistudio2api.exe setup --remote <address> --token <token>` on Windows, `./aistudio2api setup --remote <address> --token <token>` on other systems
+- When the remote instance is on the same computer or local network, the address can be `http://<IP>:<port>`; other addresses use HTTPS
 - The account source is "That computer's Chrome accounts" or "Sign in in a new window" (which adds `--login`)
 - Without `--token`, the command reads the token from standard input
 - While the dialog is open it keeps a token that is still valid and replaces it when it expires; "New token" replaces it at once and the old token stops working
@@ -791,10 +793,10 @@ Notes:
 - `FIRST_EVENT_HEDGE`:
   - The backup request uses another account first, otherwise a free slot on the same account; the first to answer continues and the other is cancelled
   - Backup requests also count against account quota
-  - `auto` waits for the p95 of each model and channel over the last 24 hours, and models with fewer than 20 requests are not hedged
+  - `auto` waits for the p95 of each model and channel over the last 24 hours, or over the latest 20 requests when there were fewer than 20; models and channels with fewer than 20 requests in total are not hedged
   - A positive integer is the wait in seconds; choosing Custom in settings fills in the recent p95 of the busiest model
 - `FIRST_EVENT_TIMEOUT`:
-  - Each attempt is timed independently from taking an account until the first semantic event arrives; on timeout it cancels the attempt and switches accounts (counts toward `MAX_ACCOUNT_SWITCHES`, does not cool the account), returning 504 if no account is left
+  - Each attempt is timed independently from taking an account until the first semantic event arrives; on timeout it cancels the attempt and switches accounts (counts toward `MAX_ACCOUNT_SWITCHES`, does not cool the account), returning 504 if no account is left; requests that declare MCP servers and were already sent upstream are not switched and return 504 right away, so their tools do not run twice
   - With `FIRST_EVENT_HEDGE` enabled, the primary and backup requests keep separate timers and this should be set higher than the hedge wait; excludes background requests and background agent tasks; slow thinking requests may take several minutes before their first token
 - `WAA_BACKEND`:
   - `spidermonkey` runs WAA in SpiderMonkey inside the service process and neither downloads nor starts Camoufox; `camoufox` runs WAA in a Camoufox page

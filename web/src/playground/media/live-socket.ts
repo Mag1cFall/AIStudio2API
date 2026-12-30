@@ -14,6 +14,7 @@ export interface LiveServerMessage {
   raw?: { kind?: string; text?: string }
   error?: string
   code?: string
+  time_left?: string
 }
 
 export function openLiveSocket(): WebSocket {

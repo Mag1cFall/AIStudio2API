@@ -223,7 +223,7 @@ var closureListenerMapPattern = regexp.MustCompile(`closure_lm_\d+`)
 
 // frameWindowNames 是 iframe 与顶层页面共享取值的 Window 属性
 // 其余属性取形状表 iframe 取值
-var frameWindowNames = []string{"outerWidth", "outerHeight", "screenX", "screenY", "screenLeft", "screenTop", "devicePixelRatio", "mozInnerScreenX"}
+var frameWindowNames = []string{"outerWidth", "outerHeight", "screenX", "screenY", "screenLeft", "screenTop", "devicePixelRatio"}
 
 // hostJavaScript 为一个 Realm 安装 Function.prototype.toString、计时器与 Firefox DOM，外层逻辑在分片内仅编译一次
 const hostJavaScript = `

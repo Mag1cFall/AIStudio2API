@@ -1,5 +1,6 @@
 import '@fontsource-variable/inter'
 import { createApp } from 'vue'
+import { closeLayersOnBack } from './backClose'
 import ConsoleRoot from './ConsoleRoot.vue'
 import { loadInitialLocale } from './i18n'
 import { guardScrollSwipes } from './navScroll'
@@ -29,6 +30,7 @@ void document.fonts.load('1em "Inter Variable"').catch(() => [])
 
 const app = createApp(ConsoleRoot).use(router).directive('tooltip', vTooltip)
 guardScrollSwipes()
+closeLayersOnBack()
 void Promise.all([router.isReady(), loadInitialLocale()]).then(() => {
   app.mount('#app')
   warmCjkFont()

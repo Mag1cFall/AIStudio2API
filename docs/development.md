@@ -101,7 +101,7 @@ Google 要求验证账户时，登录窗口与验证账户的窗口停在验证�
 | `--proxy <URL>` | 固定到账户初始化、WAA 与业务请求 |
 | `--locale <LOCALE>` | 设置账户语言，省略时按出口位置 |
 | `--timezone <IANA_ZONE>` | 设置账户时区，省略时按出口位置 |
-| `--remote <origin>` | 账户上传到该远程实例，放在子目录下时带上子目录，非本机地址必须使用 HTTPS |
+| `--remote <origin>` | 账户上传到该远程实例，放在子目录下时带上子目录；本机与局域网 IP 地址可以使用 HTTP，其他地址必须使用 HTTPS |
 | `--token <TOKEN>` | 远程实例的配对令牌，省略时从标准输入读取 |
 | `--renew` | 在前台为本机上传到 `--remote` 实例的 Chrome 导入账户按时续签，用于重启电脑后恢复续签；不带 `--token` 与导入参数 |
 
@@ -136,8 +136,8 @@ Google 要求验证账户时，登录窗口与验证账户的窗口停在验证�
 
 `setup` 的代理与账户环境：
 
-- `--proxy` 会同时固定到新账户的初始化、WAA 与业务请求，接受 HTTP、HTTPS 或 SOCKS5 URL，代理认证写在 URL 的 `user:password@` 部分；未指定时导入与登录使用 `PROXY` 中的第一个代理，新账户不设账户代理
-- `--locale` 和 `--timezone` 设置账户环境；未指定的项按 setup 出口（`--proxy`，未指定时为 `PROXY` 中的第一个代理或直连）的地理位置填写，命令输出出口 IP、国家与采用的语言和时区；`--remote` 上传的账户由远程实例按它的出口填写
+- `--proxy` 会同时固定到新账户的初始化、WAA 与业务请求，接受 HTTP、HTTPS 或 SOCKS5 URL，代理认证写在 URL 的 `user:password@` 部分；未指定时导入与登录使用 `PROXY` 中的代理，有多个时每个账户绑定其中一个并经它导入与登录，新账户不设账户代理
+- `--locale` 和 `--timezone` 设置账户环境；未指定的项按账户出口（`--proxy`，未指定时依次为账户绑定的 `PROXY` 代理、系统代理、直连）的地理位置填写，命令输出出口 IP、国家与采用的语言和时区；`--remote` 上传的账户由远程实例按它的出口填写
 - `--timezone` 不是有效的 IANA 时区名时命令报错退出；`account.json` 中的时区无效或为 `Local` 时，服务记录告警并按 `UTC` 运行，不改写文件
 
 Camoufox 按以下顺序定位：
@@ -528,7 +528,7 @@ Camoufox 运行中与服务的 WebDriver BiDi 连接断开时，服务最多等 
 - `LOG_FILE`：写入 `runtime/logs/aistudio2api.log`，单文件 10 MB 轮转；保存后立即生效
 - `LOG_MAX_TOTAL_MB`：超出时删除最旧的文件，不小于 20；保存后立即生效
 - `ADMIN_PASSWORD`：开启登录时必填
-- `PROXY`：setup 与未设置账户代理时使用的出口，多个代理用逗号分隔组成代理池；留空时生成服务使用系统代理
+- `PROXY`：setup 与未设置账户代理时使用的出口，多个代理用逗号分隔组成代理池；留空时使用系统代理
 - `REQUEST_TIMEOUT`：从请求开始计时，每收到一次上游数据重新计时，上游仍在输出的请求不受总时长限制
 - `MAX_ACTIVE_WORKERS`：必须不小于热池目标
 - `WARM_STARTUP_CONCURRENCY`：限制按需扩容时的冷启动数，预热逐个启动；`WAA_BACKEND=spidermonkey` 时不限制
@@ -564,7 +564,7 @@ Camoufox 运行中与服务的 WebDriver BiDi 连接断开时，服务最多等 
   - 所有账户都用完时返回 429，并写明是搜索额度
 - `CONTINUATION_REWRITE`：以 assistant 轮结尾的请求在不支持原生续写的模型上改写为续写请求，规则见 [协议规范](protocol.md)；保存后立即生效
 - `CONTINUATION_PROMPT`：改写时与末尾 assistant 正文一起写入系统指令；键存在且为空时，末尾 assistant 正文作为最后一轮 user；保存后立即生效
-- `FIRST_EVENT_HEDGE`：`off`、`auto`（各模型与通道近 24 小时原请求首字等待的 p95）或正整数秒
+- `FIRST_EVENT_HEDGE`：`off`、`auto`（各模型与通道近 24 小时原请求首字等待的 p95，不足 20 次时取最近 20 次）或正整数秒
 - `FIRST_EVENT_HEDGE_MODELS`：模型 ID，逗号分隔；留空时为目录能力含 `output_continuation` 的模型
 - `FIRST_EVENT_TIMEOUT`：`off` 或正整数秒，每次尝试从取得账户起到首个语义事件的上限；保存后立即生效
 - `WAA_BACKEND`：`spidermonkey` 或 `camoufox`
@@ -645,7 +645,7 @@ Camoufox 运行中与服务的 WebDriver BiDi 连接断开时，服务最多等 
 
 - 启动生成服务时，在载入页面与预热 Worker 之前，先经每个代理建立到 `aistudio.google.com:443` 的隧道检测（15 秒超时），检测失败的代理不参与分配
 - 未设置账户代理的账户保留运行状态 `proxy` 中仍可用的绑定，其余账户依次绑定到绑定账户最少的可用代理并写入运行状态
-- 添加或导入账户时，登录使用该账户将绑定的代理
+- 添加或导入账户时，登录、访问检查与出口位置查询都经该账户将绑定的代理，同时添加的多个账户分到不同的代理
 
 故障与改绑：
 
@@ -780,6 +780,8 @@ POST /api/control/start
 换号与重放：
 
 - 未固定账户的请求遇到可重试的 401、403、404、429、5xx、收到响应前的连接断开或单账户初始化超时时，可以在首个上游语义事件前继续切换尚未尝试的同能力账户；额度以外的失败最多换 `MAX_ACCOUNT_SWITCHES` 次，额度失败不计入
+- 非流式请求在收齐回答之前遇到上述失败或流中断时同样换号，已收到的部分丢弃；流式请求只输出了思考时按[重新生成](protocol.md#finish-与错误)换号，已输出正文时以错误结束
+- 计数（含模型组）、Decision 与 Imagen 请求的连接断开或续签没有完成时换到其他账户，最多换 3 次，原账户不冷却
 - 上游对生成请求返回 404、协议错误码 5（WAA 运行态与续接上游 interaction 的 404 除外）时，同时重新载入该账户与其余启用、空闲、仍列出该模型且本次请求还没试过的账户的页面刷新目录，正忙与已试过的账户在后台刷新，停用与需要重新登录的账户不刷新；同一账户已有重新载入在进行时等它完成。任一账户刷新后仍列出该模型、或有正忙的可用账户仍列出它时照常换号，空闲账户刷新后都不再列出时以模型不存在结束
 - 上游以 403、协议错误码 7 拒绝账户（官网不跳转拒绝页的情形）时，自上次成功后第一次被拒只换号；没有其他账户可换时在该账户上重试一次；连续第二次被拒起，该账户在该模型上冷却 1、5、15、30、60 分钟，成功一次后重新计数
 - `WAA_BACKEND=spidermonkey` 时，生成请求在收到响应头前连接断开的处理：
@@ -787,6 +789,7 @@ POST /api/control/start
   - 等满 5 秒后断开的换号并计入，没有其他账户可换时在原账户上重试一次
 - `WAA_BACKEND=spidermonkey` 时，本机网络变化或电脑睡眠醒来后，之后的请求新建上游连接；此时正在等响应头的请求若所用连接已断开，约 10 秒内按上一条重放
 - Drive 引用随需要临时复制到生成账户，显式账户和视频任务保持账户绑定
+- `WAA_BACKEND=spidermonkey` 时，新建的上游连接 5 秒内没有完成拨号与 TLS 握手时另建一条，使用先建好的一条；手机开着 VPN 切换网络后，头一两秒内新建的连接可能一直没有回应
 - Chrome 导入状态保留续签材料，HTTP `401` 时在同一固定出口续签一次、重建该账户 WAA runtime 并重放请求
 
 Worker 容量由热池目标、活动上限和单账户并发共同约束。
@@ -828,8 +831,8 @@ Worker 容量由热池目标、活动上限和单账户并发共同约束。
 阈值：
 
 - 自定义秒数为固定阈值
-- `auto` 取该模型与通道近 24 小时最近 200 个原请求首字等待的 p95，样本少于 20 个时不发起
-- 原请求的样本为取得账户到首事件的时长，被备用请求取代的原请求按已等时长计入，备用请求不计入；管理进程启动时从请求账本补入近 24 小时的样本
+- `auto` 取该模型与通道近 24 小时最近 200 个原请求首字等待的 p95，不足 20 个样本时取最近 20 个，仍不足 20 个时不发起
+- 原请求的样本为取得账户到首事件的时长，被备用请求取代的原请求按已等时长计入，备用请求不计入；管理进程启动时从请求账本近 24 小时的记录补入样本，不足 5000 条时取最近 5000 条
 
 备用请求的账户：
 
@@ -837,7 +840,7 @@ Worker 容量由热池目标、活动上限和单账户并发共同约束。
 - 引用已上传文件或指定账户的请求只用原账户的其余并发槽位
 - 用原账户时，原请求在等响应头的内联附件重新上传，不引用同一个文件
 - 都没有时每秒复查；同时进行的备用请求最多 4 个
-- 后台 Responses 与 Interaction、Deep Research 与 Antigravity 等 agent（`interaction_agent`）与 `-build` 写代码助手请求不发起备用请求
+- 后台 Responses 与 Interaction、Deep Research 与 Antigravity 等 agent（`interaction_agent`）、`-build` 写代码助手请求与声明 MCP 服务器的请求不发起备用请求；MCP 工具由上游执行，两个请求会各执行一次
 
 结果：
 
@@ -849,6 +852,7 @@ Worker 容量由热池目标、活动上限和单账户并发共同约束。
 `FIRST_EVENT_TIMEOUT` 不为 `off` 时，除后台 Responses、后台 Interactions 与 agent（`interaction_agent`）外，每次生成尝试（含 `-build` 写代码助手）从取得账户起等待首个语义事件达到阈值后，取消该尝试并换号：
 
 - 计入 `MAX_ACCOUNT_SWITCHES`，不冷却账户、不改账户状态、不重建 Worker；没有可换账户或换号用尽时返回 504 并写明 `FIRST_EVENT_TIMEOUT`
+- 声明 MCP 服务器的请求已发出时不换号，直接返回 504，规则见 [MCP 请求的重发](protocol.md#finish-与错误)
 - 与 `FIRST_EVENT_HEDGE` 同开时原请求与备用请求各自计时，一方到期取消不影响另一方继续等待；`REQUEST_TIMEOUT` 管整个请求，更早到期时直接结束请求不换号
 
 同一模型与通道最近两个请求都在本请求开始前 30 秒内以连接断开失败、其间没有请求收到首个事件时，本请求在前两个账户上的尝试也都以连接断开失败就以原错误结束。
@@ -926,7 +930,7 @@ Worker 容量由热池目标、活动上限和单账户并发共同约束。
 
 运行期刷新：
 
-- 启动期同步结束后，单个 30 秒 ticker（定时器）重新载入可用的 pending 账户的页面
+- 启动期同步结束后，单个 30 秒 ticker（定时器）重新载入可用的 pending 账户的页面，同一账户连续失败时间隔倍增，最长 5 分钟
 - 同一循环从启动期同步开始时起每 24 小时按同样的顺序逐个重新载入全部 enabled 且处于 ready、busy 或 cooldown 的账户的页面；没有空闲槽位或正在冷却的账户在本轮最后等到槽位空闲再读；权益或目录变化时写回并发布账户与模型快照
 - 冷却中的任务保留到期再试；需要登录、停用、不可用或已删除的账户退出重试，重新登录或启用后由账户更新流程重新同步
 - 失败日志记录账户与原因，恢复成功记录模型数量
@@ -1146,7 +1150,7 @@ CGO_ENABLED=1 go build -trimpath -tags desktop,production -o aistudio2api ./cmd/
 
 Linux 的主窗口与托盘菜单把 WebKitGTK 的硬件加速策略设为 `WebviewGpuPolicyNever`，页面由 CPU 绘制。
 
-Linux AppImage 由 `build/linux/appimage.sh` 在 Ubuntu 22.04 上以 `wails3 generate appimage` 打包，随包带上 WebKitGTK、GTK 与 GLib，以及构建机的 GIO 模块（TLS、代理与设置）和 GTK 输入法模块（含 ibus 与 fcitx5）；AppRun 以 `GIO_MODULE_DIR` 与 `GTK_IM_MODULE_FILE` 让程序只加载这些随包模块。
+Linux AppImage 由 `build/linux/appimage.sh` 在 Ubuntu 22.04 上以 linuxdeploy 打包，随包带上 WebKitGTK、GTK 与 GLib，以及构建机的 GIO 模块（TLS、代理与设置）和 GTK 输入法模块（含 ibus 与 fcitx5）；AppRun 以 `GIO_MODULE_DIR` 与 `GTK_IM_MODULE_FILE` 让程序只加载这些随包模块。
 
 Windows 桌面版启动时经 Wails 查询 WebView2 运行时版本。查不到且以显示窗口方式启动时，用消息框询问是否安装，询问的同时在后台下载微软 Evergreen 引导程序：
 
@@ -1216,9 +1220,9 @@ GitHub Actions：
 
 - `checks.yml` 对 Pull Request 与 `main` 推送执行前端类型检查、lint、格式检查与构建，以及 Go 单元测试与 vet
 - `build.yml` 在 `v*` 标签的推送上并行构建 Linux 两个架构与安卓 arm64 的命令行版、Windows 版与各桌面版
-  - 各任务把发布包与在线更新包直接上传到该版本的 Release
+  - 各任务把发布包直接上传到该版本的 Release
   - 全部上传完且同一提交的 `checks.yml` 通过后公开 Release，再推送 Docker 镜像
-- 每个平台的任务在打包的同时由 `build/delta/target.sh` 从最近三个正式版本的发行包生成二进制差分，`release` 任务合并各平台的清单为 `update-manifest.json`
+- 在线更新的二进制差分与 `update-manifest.json` 在 Release 公开后由更新用的公开仓库生成：取本版本与最近三个正式版本的发行包，以 `build/delta` 逐个平台生成
   - 差分在“与旧文件某处相减”和“照抄新内容”之间按估计的压缩后大小选取
   - 整体平移的地址表按条目之间的差找到旧文件中的对应位置
 - 前端产物由单独的构建任务产出并在各 Go 任务间共享；各任务经 `.github/actions/static-libraries` 下载对应目标的 SpiderMonkey 与 libwebp 静态库
@@ -1255,7 +1259,7 @@ GitHub Actions：
 
 | 步骤 | 行为 |
 | --- | --- |
-| 读取版本 | `GET /api/update` 经 `https://github.com/Mag1cFall/AIStudio2API/releases/latest` 跳转提取最新正式版本号，再读取 `https://github.com/Mag1cFall/AIStudio2API/releases.atom` 获取更新说明与发布时间，结果缓存一小时，`?refresh=1` 立即重新读取；请求经 `PROXY` 的第一个代理，未设置时经系统代理 |
+| 读取版本 | `GET /api/update` 经 `https://github.com/Mag1cFall/AIStudio2API/releases/latest` 跳转提取最新正式版本号，再读取 `https://github.com/Mag1cFall/AIStudio2API/releases.atom` 获取更新说明与发布时间，连续 10 秒收不到数据时失败，结果缓存一小时，`?refresh=1` 立即重新读取；请求经 `PROXY` 的第一个代理，未设置时经系统代理 |
 | 更新方式 | 链接时写入更新管理方的构建为 `managed`；当前版本为正式版本号时为 `binary`；源码构建的伪版本、`(devel)` 与带 `+dirty` 的版本为 `development`；存在 `/.dockerenv` 或 `/run/.containerenv` 时为 `container` |
 | 下载 | `POST /api/update` 只在 `binary` 且有更新版本时执行，下载当前系统与架构的差分或发布包，见表下 |
 | 替换 | `replaceExecutable` 先解析符号链接定位真实可执行文件，在同目录写出 `.<文件名>.new`，把原文件改名为 `.<文件名>.old` 后换入新文件，失败时恢复原文件；Windows 上原文件改名为 `.aistudio2api.exe.old` 并隐藏，重启后由 `removeReplacedExecutables` 清理 |

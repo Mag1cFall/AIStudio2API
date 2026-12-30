@@ -430,11 +430,10 @@ func selectionOptions(selection AccountSelection) []AccountSelection {
 	return options
 }
 
-// effectiveOption 把外层请求级约束并入模型组成员选择，保留成员自身的模型、通道与 Drive 策略
+// effectiveOption 把外层请求级约束并入模型组成员选择，保留成员自身的模型、冷却范围、通道与 Drive 策略
 func effectiveOption(outer, opt AccountSelection) AccountSelection {
 	opt.ModelID = strings.TrimPrefix(strings.TrimSpace(opt.ModelID), "models/")
 	opt.Models = nil
-	opt.ModelAccessScope = ""
 	opt.AccountID = outer.AccountID
 	opt.ResourceID = outer.ResourceID
 	opt.AllowedAccountIDs = outer.AllowedAccountIDs

@@ -19,6 +19,7 @@ env:
 jobs:
   web:
     runs-on: ubuntu-24.04
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/web-install
@@ -49,6 +50,7 @@ jobs:
 
   go:
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/go-setup
@@ -63,6 +65,7 @@ jobs:
 
   go-windows:
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/llvm-mingw
@@ -77,6 +80,7 @@ jobs:
 
   go-arm64:
     runs-on: ubuntu-24.04-arm
+    timeout-minutes: 5
     env:
       CGO_ENABLED: '0'
     steps:

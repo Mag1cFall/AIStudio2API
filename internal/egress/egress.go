@@ -1,4 +1,4 @@
-// Package egress 经出口在线查询公网 IP 与所在的国家和时区，推出出口所在地的语言
+// Package egress 检测出口能否连到 AI Studio，经出口在线查询公网 IP 与所在的国家和时区，推出出口所在地的语言
 package egress
 
 import (
@@ -7,11 +7,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
 	"strings"
 	"time"
+
+	"github.com/Mag1cFall/AIStudio2API/internal/proxydial"
 )
 
 // Exit 是一个出口的公网 IP 与按 IP 定位的国家、时区和语言
@@ -37,6 +40,30 @@ const (
 	fallbackLocale   = "en-US"
 	fallbackTimezone = "UTC"
 )
+
+// checkTarget 是检测出口时建立 TCP 隧道的目标地址
+const checkTarget = "aistudio.google.com:443"
+
+// Check 经代理向 AI Studio 建立 TCP 隧道（单次拨号超时 15s），proxy 为空时直连，建连成功即判定出口可用并关闭连接
+func Check(ctx context.Context, proxy string) error {
+	var dialer proxydial.ContextDialer = &net.Dialer{}
+	if proxy = strings.TrimSpace(proxy); proxy != "" {
+		parsed, err := url.Parse(proxy)
+		if err != nil {
+			return err
+		}
+		if dialer, err = proxydial.Dialer(parsed); err != nil {
+			return err
+		}
+	}
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	connection, err := dialer.DialContext(ctx, "tcp", checkTarget)
+	if err != nil {
+		return err
+	}
+	return connection.Close()
+}
 
 // answer 是查询服务的响应：ipinfo.io 的国家代码在 country，其余在 country_code；ipwho.is 的时区是带 id 的对象，其余是字符串
 type answer struct {

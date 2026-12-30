@@ -33,6 +33,7 @@ var tieredRPCMethods = map[string]struct{}{
 	"CreateInteraction":        {},
 	"CreateDecision":           {},
 	"CreateInteractionStream":  {},
+	"GetInteraction":           {},
 	"GetInteractionStream":     {},
 	"StreamExtractVideoFrames": {},
 }

@@ -81,7 +81,7 @@ func runCommand(args []string, logs *logOutput, executable string) (restart bool
 	defer cancel()
 
 	if len(args) != 0 && args[0] == "setup" {
-		return false, setup.Run(ctx, cfg, args[1:])
+		return false, setup.Run(ctx, cfg, args[1:], systemProxy)
 	}
 	options, err := parseFlags(args, &cfg)
 	if err != nil {

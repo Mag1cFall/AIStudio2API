@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	stdhttp "net/http"
 	"slices"
 	"strings"
@@ -390,16 +391,22 @@ func TestGenerateJoinsCheck(t *testing.T) {
 	})
 }
 
-// TestGenerateAfterIdleAlive 闲置的连接仍通时生成请求立即发出并只发一次，PING 的应答晚于 replyCheckTimeout 时也在原连接上完成
+// TestGenerateAfterIdleAlive 闲置的连接仍通时生成请求立即发出并只发一次；回答在 replyCheckDelay 内开始时不发 PING，否则发一次
+// PING 在请求发出 replyCheckDelay 后发出，应答在请求发出 firefoxPingTimeout 内送达时请求在原连接上完成，晚于它时连接关闭、请求在 firefoxPingTimeout 以连接没有回应失败
 func TestGenerateAfterIdleAlive(t *testing.T) {
 	for name, test := range map[string]struct {
 		idle, delay, answer time.Duration
 		pings               int
+		silent              bool
 	}{
-		"安静不满十秒":  {9 * time.Second, 0, 20 * time.Second, 0},
-		"安静十秒以上":  {30 * time.Second, 0, 20 * time.Second, 1},
-		"应答晚五秒":   {30 * time.Second, 5 * time.Second, 20 * time.Second, 1},
-		"应答与回答都慢": {30 * time.Second, 7 * time.Second, 40 * time.Second, 1},
+		"安静不满十秒":    {9 * time.Second, 0, 20 * time.Second, 0, false},
+		"回答三秒内开始":   {30 * time.Second, 0, time.Second, 0, false},
+		"安静十秒以上":    {30 * time.Second, 0, 20 * time.Second, 1, false},
+		"应答晚四秒":     {30 * time.Second, 4 * time.Second, 20 * time.Second, 1, false},
+		"应答晚四点九秒":   {30 * time.Second, 4900 * time.Millisecond, 20 * time.Second, 1, false},
+		"应答晚七秒":     {30 * time.Second, 7 * time.Second, 20 * time.Second, 1, true},
+		"应答与回答都慢":   {30 * time.Second, 4 * time.Second, 40 * time.Second, 1, false},
+		"应答晚七秒且回答慢": {30 * time.Second, 7 * time.Second, 40 * time.Second, 1, true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -416,7 +423,12 @@ func TestGenerateAfterIdleAlive(t *testing.T) {
 				time.Sleep(test.idle)
 				server.dials[0].delay.Store(int64(test.delay))
 				body, elapsed, err := generate(t.Context(), transport)
-				if body != "正文完成" || err != nil || elapsed < test.answer || elapsed > test.answer+test.delay || server.requests.Load() != 2 {
+				switch {
+				case test.silent:
+					if !errors.Is(err, errConnSilent) || elapsed != firefoxPingTimeout || server.requests.Load() != 2 {
+						t.Errorf("读到 %q，错误 %v，用时 %v，上游收到 %d 个请求，应在 %v 以连接没有回应失败", body, err, elapsed, server.requests.Load(), firefoxPingTimeout)
+					}
+				case body != "正文完成" || err != nil || elapsed < test.answer || elapsed > test.answer+test.delay || server.requests.Load() != 2:
 					t.Errorf("读到 %q，错误 %v，用时 %v，上游收到 %d 个请求", body, err, elapsed, server.requests.Load())
 				}
 				frames, _ := server.dials[0].frames()
@@ -426,6 +438,38 @@ func TestGenerateAfterIdleAlive(t *testing.T) {
 			})
 		})
 	}
+}
+
+// failingWrite 是写入在 gate 关闭后失败的连接
+type failingWrite struct {
+	net.Conn
+	gate chan struct{}
+}
+
+func (conn failingWrite) Write([]byte) (int, error) {
+	<-conn.gate
+	return 0, errors.New("写入失败")
+}
+
+func (failingWrite) Close() error { return nil }
+
+// TestQueuedWritesAfterFailure 连接上排队的几段数据中第一段写入失败后，队列清空、不再算作有数据没发完
+func TestQueuedWritesAfterFailure(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		gate := make(chan struct{})
+		conn := &wireConn{Conn: failingWrite{gate: gate}, received: &receivedTimes{}}
+		for _, part := range []string{"第一段", "第二段", "第三段"} {
+			_, _ = conn.Write([]byte(part))
+		}
+		close(gate)
+		synctest.Wait()
+		conn.mu.Lock()
+		size := conn.size
+		conn.mu.Unlock()
+		if size != 0 || conn.sending() {
+			t.Errorf("写入失败后还剩 %d 字节，sending 为 %v", size, conn.sending())
+		}
+	})
 }
 
 // TestOutageAfterIdle 连接闲置后断网，断网途中先发出可重发的请求、后发出不能重发的请求，恢复后等到上游重传的数据送达

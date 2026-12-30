@@ -5,6 +5,7 @@ import { useSecondClock } from '@/elapsed'
 import { channelLabelKey, useI18n, type TranslationKey } from '@/i18n'
 import {
   byteLength,
+  countsTokens,
   formatLogDuration,
   formatLogNumber,
   isAttempt,
@@ -31,6 +32,12 @@ const formatLine = useLogLineText()
 const { duration } = useUsageFormat()
 const request = computed(() => props.row.entry.request!)
 const running = computed(() => request.value.state === 'running')
+// kind 是模型名后的说明：只计算 token 数的请求写明用途，其他请求为上游通道
+const counting = computed(() => countsTokens(request.value.path))
+const kind = computed(() => {
+  if (counting.value) return t('logs.countTokens')
+  return request.value.channel ? t(channelLabelKey(request.value.channel)) : ''
+})
 
 const now = useSecondClock(() => running.value)
 
@@ -250,7 +257,7 @@ const hasSecondRow = computed(() =>
 
 const headingTooltip = computed(() => {
   const parts = [request.value.model || `${request.value.method} ${request.value.path}`]
-  if (request.value.channel) parts.push(t(channelLabelKey(request.value.channel)))
+  if (kind.value) parts.push(kind.value)
   if (request.value.tool_calls)
     parts.push(`${labels.value.tools.text} ${number(request.value.tool_calls)}`)
   if (attempts.value.length) {
@@ -293,13 +300,13 @@ const bodyParts = computed(() =>
     <span
       v-tooltip.overflow="headingTooltip"
       class="log-op-main request-heading"
-      :class="hasSecondRow ? 'request-heading-single' : 'request-heading-clamp'"
+      :class="[
+        hasSecondRow ? 'request-heading-single' : 'request-heading-clamp',
+        { 'request-counting': counting },
+      ]"
       ><strong class="log-op-title">{{
         request.model || `${request.method} ${request.path}`
-      }}</strong
-      ><span v-if="request.channel" class="request-channel">{{
-        t(channelLabelKey(request.channel))
-      }}</span
+      }}</strong><span v-if="kind" class="request-channel">{{ kind }}</span
       ><span v-if="request.tool_calls" class="request-tools"
         ><span class="log-field-key" :title="labels.tools.title">{{ labels.tools.text }}</span
         >&nbsp;{{ number(request.tool_calls) }}</span
@@ -375,8 +382,7 @@ const bodyParts = computed(() =>
       <span v-if="request.first_event_ms !== undefined" class="log-field"
         ><span class="log-field-key" :title="labels.firstToken.title">{{
           labels.firstToken.text
-        }}</span
-        >&nbsp;{{ seconds(request.first_event_ms / 1000, 1) }}</span
+        }}</span>&nbsp;{{ seconds(request.first_event_ms / 1000, 1) }}</span
       >
     </div>
     <UiCollapse class="log-op-row log-op-detail" :open="open">
@@ -570,6 +576,10 @@ const bodyParts = computed(() =>
 }
 .request-channel {
   color: var(--color-gray-500);
+}
+.request-counting > .log-op-title {
+  color: var(--color-gray-500);
+  font-weight: 400;
 }
 .request-tools {
   color: var(--color-gray-300);

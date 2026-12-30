@@ -89,7 +89,14 @@ func (runtime camoufoxRuntime) MergeSetCookieHeaders(ctx context.Context, header
 	return runtime.Worker.SetCookies(ctx, encoded)
 }
 
-// ProtocolHeaders 返回页面的公共协议头，X-Goog-Ext-519733851-Bin 与官网页面一样由页面载入时 GetLoggingContext 的响应得出
+// acceptedTerms 照官网 AcceptTerms 成功后改写页面目录中的日志上下文
+func (runtime camoufoxRuntime) acceptedTerms() {
+	if body := acceptedLoggingContext(runtime.PageCatalog().Logging); body != nil {
+		runtime.SetLoggingContext(body)
+	}
+}
+
+// ProtocolHeaders 返回页面的公共协议头，X-Goog-Ext-519733851-Bin 与官网页面一样由 GetLoggingContext 的响应及其页内改写得出
 func (runtime camoufoxRuntime) ProtocolHeaders(ctx context.Context) (http.Header, error) {
 	headers, err := runtime.Worker.ProtocolHeaders(ctx)
 	if err != nil {
@@ -220,6 +227,13 @@ type resultSubmitter interface {
 // Prepare 生成 fresh proof（已带 Proof 时沿用），正文原样返回并在发送时于 ProofAt/ProofPart 写入 proof
 // 在页面界面运行的 GenerateContent 由页面应用自行取 proof，此处仅返回公共协议头
 func (worker *NativeWorker) Prepare(ctx context.Context, request ProtectedRequest) (PreparedProtectedRequest, error) {
+	if _, ok := worker.termsCompleter(request); ok {
+		headers, err := worker.current().ProtocolHeaders(ctx)
+		if err != nil {
+			return PreparedProtectedRequest{}, err
+		}
+		return PreparedProtectedRequest{Body: request.Body, Headers: headers}, nil
+	}
 	if _, ok := worker.generator(ctx, request); ok {
 		headers, err := worker.current().ProtocolHeaders(ctx)
 		if err != nil {
@@ -464,6 +478,13 @@ func (worker *NativeWorker) SendProtected(ctx context.Context, request Protected
 	if lease, ok := AccountLeaseFromContext(ctx); ok {
 		ctx = worker.reportSent(ctx, lease)
 	}
+	if completer, ok := worker.termsCompleter(request); ok {
+		if err := completer.CompleteTerms(ctx); err != nil {
+			return nil, err
+		}
+		worker.acceptedTerms()
+		return &RPCResponse{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {JSONProtobufContentType}}, Body: io.NopCloser(strings.NewReader("[]"))}, nil
+	}
 	if generator, ok := worker.generator(ctx, request); ok {
 		return worker.generate(ctx, generator, request)
 	}
@@ -493,12 +514,48 @@ func (worker *NativeWorker) SendProtected(ctx context.Context, request Protected
 		}
 		return nil, err
 	}
+	if response.StatusCode == http.StatusOK && strings.HasSuffix(request.URL, "/AcceptTerms") {
+		worker.acceptedTerms()
+	}
 	return &RPCResponse{
 		StatusCode: response.StatusCode,
 		Header:     response.Header,
 		Body:       response.Body,
 		Proof:      request.Proof,
 	}, nil
+}
+
+// termsCompleter 是在页面界面中像用户一样同意条款、由页面应用自己发送 AcceptTerms 的 workerRuntime
+type termsCompleter interface {
+	CompleteTerms(context.Context) error
+}
+
+// termsCompleter 返回 AcceptTerms 请求在页面界面中完成时所用的 runtime
+func (worker *NativeWorker) termsCompleter(request ProtectedRequest) (termsCompleter, bool) {
+	completer, ok := worker.current().(termsCompleter)
+	return completer, ok && strings.HasSuffix(request.URL, "/AcceptTerms")
+}
+
+// termsPage 是能照官网在页内记下条款同意的 workerRuntime
+type termsPage interface {
+	acceptedTerms()
+}
+
+// acceptedTerms 在账户当前的全部页面上记下条款同意，此后各页请求带同意后的 X-Goog-Ext-519733851-Bin
+func (worker *NativeWorker) acceptedTerms() {
+	pages := []workerRuntime{worker.current()}
+	worker.tabsMu.Lock()
+	for _, tab := range worker.tabs {
+		if tab.extra != nil {
+			pages = append(pages, tab.extra.runtime)
+		}
+	}
+	worker.tabsMu.Unlock()
+	for _, page := range pages {
+		if page, ok := page.(termsPage); ok {
+			page.acceptedTerms()
+		}
+	}
 }
 
 // reportSent 让 ctx 中的受保护请求发完时调用 lease.Sent：SpiderMonkey 为 HTTP/2 正文写完，Camoufox 为页面已发出请求

@@ -301,38 +301,14 @@ func packagedUILocale(locale string) string {
 	}
 }
 
-// prepareAccountLaunchConfig 调整启动期配置副本的非英语回退语言与无头窗口几何，使负偏移最大化坐标与内窗尺寸自洽
-func prepareAccountLaunchConfig(config map[string]any, headless bool) {
+// prepareAccountLaunchConfig 调整启动期配置副本的非英语回退语言与窗口位置
+// 去掉窗口位置，Camoufox 启动时只按指纹内窗撑开内容区、不把主窗口拉回指纹位置；页面报出的外窗与位置来自默认上下文的窗口偏好，内容区由 applyDefaultContextWindow 移到指纹的内容区原点
+func prepareAccountLaunchConfig(config map[string]any) {
 	if language, _ := config["navigator.language"].(string); language != "" {
 		config["locale:all"] = strings.Join(LocaleLanguages(language), ", ")
 	}
-	if !headless {
-		return
-	}
-	availW, hasAW := integer(config, "screen.availWidth")
-	availH, hasAH := integer(config, "screen.availHeight")
-	sx, hasSX := integer(config, "window.screenX")
-	sy, hasSY := integer(config, "window.screenY")
-	ow, hasOW := integer(config, "window.outerWidth")
-	oh, hasOH := integer(config, "window.outerHeight")
-	if (hasSX && sx < 0) || (hasSY && sy < 0) {
-		if hasAW && hasOW && ow > availW {
-			config["window.outerWidth"] = availW
-		}
-		if hasAH && hasOH && oh > availH {
-			config["window.outerHeight"] = availH
-		}
-		if hasSX && sx < 0 {
-			config["window.screenX"] = 0
-		}
-		if hasSY && sy < 0 {
-			config["window.screenY"] = 0
-		}
-	}
-	if hasOW && ow > 0 && hasOH && oh > 0 {
-		delete(config, "window.innerWidth")
-		delete(config, "window.innerHeight")
-	}
+	delete(config, "window.screenX")
+	delete(config, "window.screenY")
 }
 
 func applyLocaleTimezone(config map[string]any, locale string, timezone string) {

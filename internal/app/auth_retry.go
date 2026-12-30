@@ -429,7 +429,7 @@ func (refresher *authRuntimeRefresher) recoverWorkerFromDisk(ctx context.Context
 }
 
 // do 执行一次尚未产生语义输出的普通或受保护 RPC，按以下状态机处理认证恢复
-// - 发送前先刷新即将到期的 DBSC 会话；遇明确认证失败且未标 authHandled 时进入恢复
+// - 发送前先刷新即将到期的 DBSC 会话；遇明确认证失败且未标 authHandled 时进入恢复，ctx 由 aistudio.ContextWithoutAuthRenewal 标记时直接返回认证失败原因
 // - 至多执行一次磁盘恢复（workerRecovered）与一次认证续签（authRefreshed），仍失败则确认需重新登录
 func (refresher *authRuntimeRefresher) do(ctx context.Context, method string, send func() (*aistudio.RPCResponse, error)) (*aistudio.RPCResponse, error) {
 	workerRecovered := false
@@ -452,6 +452,9 @@ func (refresher *authRuntimeRefresher) do(ctx context.Context, method string, se
 		}
 		if !aistudio.DefinitiveAuthenticationFailure(err) {
 			return response, err
+		}
+		if aistudio.AuthRenewalSkipped(ctx) {
+			return nil, err
 		}
 		var startup *accountWorkerInitError
 		if errors.As(err, &startup) && startup.authHandled {
@@ -927,7 +930,7 @@ func (refresher *authRuntimeRefresher) renewUnboundWorkerState(
 	return nil
 }
 
-// sessionAging 报告账户由 Chrome OAuth 材料签发的非绑定会话是否已签发满 12 至 16 天，天数按账户错开
+// sessionAging 报告账户由 Chrome OAuth 材料签发的非绑定会话是否已签发满 5 至 7 天，天数按账户错开
 // 签发时间由 SID 的到期时间减去 chromeauth.MaxCookieAge 得出，依据见 docs/protocol.md「提前续签」
 func (refresher *authRuntimeRefresher) sessionAging(accountID string, now time.Time) bool {
 	state, _, ok := refresher.pool.StorageStateSnapshot(accountID)
@@ -939,7 +942,7 @@ func (refresher *authRuntimeRefresher) sessionAging(accountID string, now time.T
 	}
 	hash := fnv.New32a()
 	_, _ = hash.Write([]byte(accountID))
-	age := time.Duration(12+hash.Sum32()%5) * 24 * time.Hour
+	age := time.Duration(5+hash.Sum32()%3) * 24 * time.Hour
 	return slices.ContainsFunc(state.Cookies, func(cookie aistudio.StateCookie) bool {
 		issued := time.Unix(int64(cookie.Expires), 0).Add(-chromeauth.MaxCookieAge)
 		return cookie.Name == "SID" && cookie.Domain == ".google.com" && now.Sub(issued) >= age

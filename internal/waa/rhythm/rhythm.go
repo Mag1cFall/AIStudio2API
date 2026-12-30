@@ -122,6 +122,31 @@ func sampleLogNormal(spec logNormalRange) float64 {
 	return spec.median
 }
 
+// Landing 是账户点击落点在目标矩形内的个人偏好，按目标宽高的比例
+type Landing struct {
+	// BiasX 与 BiasY 是落点中心相对矩形中心的偏移
+	BiasX, BiasY float64
+	// Sigma 是截断高斯的标准差，为 0 时每次都落在中心加偏移处
+	Sigma float64
+}
+
+// Fraction 为一次点击取落点在目标宽高中的比例，取值在 [0.25, 0.75]
+func (style Landing) Fraction() (float64, float64) {
+	return landingFraction(style.BiasX, style.Sigma), landingFraction(style.BiasY, style.Sigma)
+}
+
+// landingFraction 在 [0.25, 0.75] 内以 0.5+bias 为中心按截断高斯取值，16 次未命中时取钳位后的中心
+func landingFraction(bias, sigma float64) float64 {
+	center := 0.5 + bias
+	for range 16 {
+		value := center + rand.NormFloat64()*sigma
+		if value >= 0.25 && value <= 0.75 {
+			return value
+		}
+	}
+	return min(0.75, max(0.25, center))
+}
+
 func uniform(low, high float64) float64 {
 	return low + rand.Float64()*(high-low)
 }

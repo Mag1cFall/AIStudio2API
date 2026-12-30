@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -90,22 +91,16 @@ func newTaskCatalog(t *testing.T, modelID string) modelCatalog {
 
 func withFastInteractionTaskRetry(t *testing.T) {
 	t.Helper()
-	origStreamBase, origStreamCap, origStreamJitter, origStreamMax := interactionStreamRetryBase, interactionStreamRetryCap, interactionStreamRetryJitter, interactionStreamMaxRetries
-	origDeadlineAuthMax, origForbiddenMax, origUnauthenticatedAfter := interactionStreamMaxDeadlineAuthRetries, interactionStreamMaxForbiddenRetries, interactionStreamUnauthenticatedRetryAfter
+	origStreamBase, origStreamCap, origStreamJitter := interactionStreamRetryBase, interactionStreamRetryCap, interactionStreamRetryJitter
 	origCancelWin, origCancelBase, origCancelCap := interactionCancelRetryWindow, interactionCancelRetryBase, interactionCancelRetryCap
 	interactionStreamRetryBase = time.Millisecond
 	interactionStreamRetryCap = 4 * time.Millisecond
 	interactionStreamRetryJitter = func() float64 { return 1.0 }
-	interactionStreamMaxRetries = 5
-	interactionStreamMaxDeadlineAuthRetries = 3
-	interactionStreamMaxForbiddenRetries = 3
-	interactionStreamUnauthenticatedRetryAfter = time.Minute
 	interactionCancelRetryWindow = 100 * time.Millisecond
 	interactionCancelRetryBase = 10 * time.Millisecond
 	interactionCancelRetryCap = 20 * time.Millisecond
 	t.Cleanup(func() {
-		interactionStreamRetryBase, interactionStreamRetryCap, interactionStreamRetryJitter, interactionStreamMaxRetries = origStreamBase, origStreamCap, origStreamJitter, origStreamMax
-		interactionStreamMaxDeadlineAuthRetries, interactionStreamMaxForbiddenRetries, interactionStreamUnauthenticatedRetryAfter = origDeadlineAuthMax, origForbiddenMax, origUnauthenticatedAfter
+		interactionStreamRetryBase, interactionStreamRetryCap, interactionStreamRetryJitter = origStreamBase, origStreamCap, origStreamJitter
 		interactionCancelRetryWindow, interactionCancelRetryBase, interactionCancelRetryCap = origCancelWin, origCancelBase, origCancelCap
 	})
 }
@@ -161,9 +156,9 @@ func TestInteractionCreateResponseHostedFlag(t *testing.T) {
 }
 
 func TestInteractionStreamAndCancelPayloads(t *testing.T) {
-	body, proofAt, err := encodeGetInteractionStreamRequest("int-1", "deep-research-preview-04-2026", false)
+	body, proofAt, err := encodeGetInteractionRequest("int-1", "deep-research-preview-04-2026", false, true)
 	if err != nil || proofAt <= 0 {
-		t.Fatalf("EncodeGetInteractionStreamRequest failed: proofAt=%d err=%v", proofAt, err)
+		t.Fatalf("encodeGetInteractionRequest failed: proofAt=%d err=%v", proofAt, err)
 	}
 	var decoded []any
 	if err := json.Unmarshal(body, &decoded); err != nil {
@@ -173,7 +168,7 @@ func TestInteractionStreamAndCancelPayloads(t *testing.T) {
 		t.Fatalf("default GetInteractionStream body = %s", string(body))
 	}
 
-	hostedBody, _, err := encodeGetInteractionStreamRequest("int-1", "deep-research-preview-04-2026", true)
+	hostedBody, _, err := encodeGetInteractionRequest("int-1", "deep-research-preview-04-2026", true, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -996,6 +991,11 @@ func taskReplayEvents(size int) []string {
 
 const taskReplayFinal = `[null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,[["int-replay",3]]]`
 
+// taskReplayPolled 是同一任务完成后 GetInteraction 返回的内容，步骤依次为用户输入、思考与两个模型输出，text 为第一段正文
+func taskReplayPolled(text string) string {
+	return fmt.Sprintf(`["int-replay",3,null,null,null,null,null,null,null,null,null,null,[7,null,null,null,5,null,null,null,3,15],null,null,null,null,null,null,null,null,null,null,null,null,[[[[["research"]]]],[null,null,[null,[["planning the research"]]]],[null,[[[[%q,[[0,5,null,["https://example.com/a","A"]]]]],%s]]],[null,[[[["second section, second section"]]]]]]]`, text, taskReplayPicture)
+}
+
 // taskReplayOutcome 是一次重接用例中客户端收到的内容与上游收到的请求次数
 type taskReplayOutcome struct {
 	thoughts, text      string
@@ -1003,14 +1003,20 @@ type taskReplayOutcome struct {
 	finished            bool
 	err                 error
 	created, streams    int
-	canceled            int
+	polls, canceled     int
 }
 
 // runTaskReplay 依次以 bodies 回答 GetInteractionStream，用完后重复最后一个，返回客户端收到的内容
 func runTaskReplay(t *testing.T, bodies ...func() io.Reader) taskReplayOutcome {
 	t.Helper()
+	return runTaskPoll(t, nil, bodies...)
+}
+
+// runTaskPoll 与 runTaskReplay 相同，另依次以 polls 回答 GetInteraction，用完后重复最后一个：string 为正文，error 为发送失败
+func runTaskPoll(t *testing.T, polls []any, bodies ...func() io.Reader) taskReplayOutcome {
+	t.Helper()
 	withFastInteractionTaskRetry(t)
-	var created, streams, canceled atomic.Int32
+	var created, streams, polled, canceled atomic.Int32
 	stub := &stubTaskInteractionRPC{doFunc: func(_ context.Context, req RPCRequest) (*RPCResponse, error) {
 		switch req.Method {
 		case "CreateInteraction":
@@ -1021,6 +1027,18 @@ func runTaskReplay(t *testing.T, bodies ...func() io.Reader) taskReplayOutcome {
 			response := taskJSONProtoResponse(http.StatusOK, "")
 			response.Body = io.NopCloser(bodies[index]())
 			return response, nil
+		case "GetInteraction":
+			index := int(polled.Add(1))
+			if want := fmt.Sprintf(`["int-replay",null,null,null,"!proof-%d",1,"models/gemini-nano-banana-3"]`, int(created.Load()+streams.Load())+index); string(req.Body) != want {
+				t.Errorf("GetInteraction 请求为 %s，应为 %s", req.Body, want)
+			}
+			if len(polls) == 0 {
+				return taskJSONProtoResponse(http.StatusNotFound, `[,[5,"Requested entity was not found."]]`), nil
+			}
+			if failure, ok := polls[min(index, len(polls))-1].(error); ok {
+				return nil, failure
+			}
+			return taskJSONProtoResponse(http.StatusOK, polls[min(index, len(polls))-1].(string)), nil
 		case "CancelInteraction":
 			canceled.Add(1)
 			return taskJSONProtoResponse(http.StatusOK, `[]`), nil
@@ -1033,11 +1051,12 @@ func runTaskReplay(t *testing.T, bodies ...func() io.Reader) taskReplayOutcome {
 		AccountID: "acc1", Model: "gemini-nano-banana-3",
 		Contents: []Content{{Role: RoleUser, Parts: []Part{{Text: "research"}}}},
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	var outcome taskReplayOutcome
-	for event := range events {
+	outcome := taskReplayOutcome{err: err}
+	for err == nil {
+		event, ok := <-events
+		if !ok {
+			break
+		}
 		switch event.Kind {
 		case EventReasoning:
 			outcome.thoughts += event.Text
@@ -1055,7 +1074,7 @@ func runTaskReplay(t *testing.T, bodies ...func() io.Reader) taskReplayOutcome {
 			outcome.err = event.Err
 		}
 	}
-	outcome.created, outcome.streams = int(created.Load()), int(streams.Load())
+	outcome.created, outcome.streams, outcome.polls = int(created.Load()), int(streams.Load()), int(polled.Load())
 	if outcome.err != nil {
 		for deadline := time.Now().Add(time.Second); canceled.Load() == 0 && time.Now().Before(deadline); {
 			time.Sleep(time.Millisecond)
@@ -1153,5 +1172,42 @@ func TestInteractionTaskStreamReconnectLimit(t *testing.T) {
 		if got.err != nil || !got.finished || got.created != 1 || got.streams != len(events) || got.text != "first section of the reportsecond section, second section" {
 			t.Fatalf("码 %d：每次都有进展时应一直重接到完成：%+v", test.code, got)
 		}
+	}
+}
+
+// TestInteractionTaskPollsAfterReconnects 核对重接次数用完后以 GetInteraction 查询同一任务：进行中与连接失败时继续查询，完成后只输出还没有输出过的正文、图片与引用，内容相同的图片按张数计；任务失败、正文对不上、查询被拒、连续失败 6 次与查询满 20 次时以对应的错误结束
+func TestInteractionTaskPollsAfterReconnects(t *testing.T) {
+	const text = "first section of the reportsecond section, second section"
+	events := taskReplayEvents(4)
+	running := `["int-replay",1,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,[[[[["research"]]]]]]`
+	lost := &url.Error{Op: "Post", URL: "https://example.invalid", Err: io.ErrUnexpectedEOF}
+	complete := taskReplayPolled("first section of the report")
+	for name, test := range map[string]struct {
+		count int
+		polls []any
+		want  taskReplayOutcome
+		// reason 是结束错误的文字，为空时请求完成
+		reason string
+	}{
+		"没有输出过":     {0, []any{running, lost, complete}, taskReplayOutcome{text: text, pictures: 1, citations: 1, finished: true, polls: 3}, ""},
+		"已输出部分正文":   {9, []any{complete}, taskReplayOutcome{thoughts: "planning the research", text: text, pictures: 1, citations: 1, finished: true, polls: 1}, ""},
+		"已输出全部内容":   {len(events), []any{complete}, taskReplayOutcome{thoughts: "planning the research", text: text, pictures: 1, citations: 1, finished: true, polls: 1}, ""},
+		"图片之后的正文不同": {9, []any{taskReplayPolled("fi")}, taskReplayOutcome{thoughts: "planning the research", text: "firs", polls: 1, canceled: 1}, "unavailable"},
+		"两张相同的图片":   {16, []any{strings.Replace(complete, taskReplayPicture, taskReplayPicture+","+taskReplayPicture, 1)}, taskReplayOutcome{thoughts: "planning the research", text: text, pictures: 2, citations: 1, finished: true, polls: 1}, ""},
+		"正文与已输出的不同": {9, []any{taskReplayPolled("another section of the report")}, taskReplayOutcome{thoughts: "planning the research", text: "firs", polls: 1, canceled: 1}, "unavailable"},
+		"任务失败":      {0, []any{running, `["int-replay",4]`}, taskReplayOutcome{polls: 2}, "interaction failed"},
+		"查询被拒":      {0, nil, taskReplayOutcome{polls: 1, canceled: 1}, "unavailable"},
+		"一直连不上":     {0, []any{lost}, taskReplayOutcome{polls: 6, canceled: 1}, "unavailable"},
+		"一直没有完成":    {0, []any{running}, taskReplayOutcome{polls: 20, canceled: 1}, "unavailable"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			got := runTaskPoll(t, test.polls, taskReplayBody(events[:test.count], `],[14,"unavailable"]]`, nil))
+			err := got.err
+			// 取流 1 次，之后重接 5 次
+			got.err, test.want.created, test.want.streams = nil, 1, 6
+			if got != test.want || test.reason == "" && err != nil || test.reason != "" && (err == nil || !strings.Contains(err.Error(), test.reason)) {
+				t.Fatalf("得到 %+v 错误 %v\n应为 %+v 错误 %q", got, err, test.want, test.reason)
+			}
+		})
 	}
 }
