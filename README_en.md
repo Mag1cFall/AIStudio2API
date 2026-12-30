@@ -90,7 +90,7 @@ The three projects connect to AI Studio, the Gemini web app and Antigravity, and
 - **Video Generation**: Gemini Omni generates video tasks and image-to-video; Gemini Omni accepts text, image, and video input and returns text and MP4 video through the four generation APIs
 - **Deep Research**: Pro and Ultra accounts can run Deep Research through the four generation APIs and the Interactions `agent` field, returning the research process, a cited report, and charts
 - **Decision Model**: `gemini-decision-1` answers many yes/no, choice, and score questions about one shared input in a single call to `/v1beta/decisions`, returning calibrated probabilities and confidence; input can be text, images, audio, video, and PDF, and only input tokens are billed; this model is hidden on the AI Studio website, where choosing it only shows sample apps, and this service can use it directly
-- **YouTube Input**: YouTube video URLs are read as external video attachments; with `YOUTUBE_LINKS` enabled, YouTube links in message text are read as video too, and models supporting `agentic_video` use Agentic processing automatically
+- **YouTube Input**: YouTube video URLs are read as external video attachments; with `YOUTUBE_LINKS` enabled, YouTube links in message text are read as video too, processed the same way as AI Studio or with Agentic processing
 - **Video Understanding Controls**: Gemini and Interactions support per-video start/end offsets, sampling rates greater than 0 and up to 24 FPS, and static/agentic processing; agentic results preserve server-side processing steps and conversation history
 - **Smart Model Switching**: Discover models from AI Studio and route through the `model` field; with `DISCOVER_HIDDEN_MODELS` enabled, models that AI Studio hasn't made public yet are added to the model list once the account is confirmed to be able to use them; the Model catalog page chooses per model whether it is shown in the API
 - **Google Tools**: Search, Image Search, URL Context, Code Execution, and Maps
@@ -744,7 +744,8 @@ Process environment variables override the same keys in `.env`, and those settin
 | `NONSTREAM_KEEPALIVE` | `true` | When a non-streaming request waits longer than 10 seconds, return 200 first and keep the connection open with periodic newlines |
 | `FAKE_STREAM` | `false` | Streaming requests get the full result as a non-streaming generation, retry on another account if it fails midway, then stream it in the protocol format; heartbeats continue while waiting |
 | `OUTPUT_CONTINUATION_STEP` | `32768` | Maximum output tokens per round for models with automatic output continuation, 1 to 1048576; the default matches AI Studio |
-| `YOUTUBE_LINKS` | `false` | Send YouTube links in user message text to the model as video and remove them from the text; models supporting `agentic_video` process them with Agentic video understanding automatically |
+| `YOUTUBE_LINKS` | `false` | Send YouTube links in user message text to the model as video and remove them from the text |
+| `YOUTUBE_LINKS_PROCESSING` | `default` | How videos converted from YouTube links are processed: `default` matches AI Studio; `agentic` lets models that support it pick the segments they need for the question, using fewer tokens on long videos |
 | `FILE_SHARING` | `false` | Allow uploaded files and generated videos to be set to "Anyone with the link can view" |
 | `FILE_SHARING_UPLOADS` | `true` | With `FILE_SHARING=true`, also share uploads that do not set `share` |
 | `FILE_SHARING_VIDEOS` | `true` | With `FILE_SHARING=true`, also share the result of video jobs that do not set `share` |

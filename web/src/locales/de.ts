@@ -2394,6 +2394,11 @@ export const messages: Record<TranslationKey, string> = {
   'settings.outputContinuationStepPresets': 'Voreinstellung wählen',
   'settings.youtubeLinksHelp':
     'YouTube-Links im Text von Nutzernachrichten werden als Video an das Modell gesendet',
+  'settings.youtubeLinksProcessing': 'Videoverarbeitung',
+  'settings.youtubeLinksProcessingHelp':
+    '„Wie AI Studio“ liest Videos so, wie es das ausgewählte Modell in AI Studio standardmäßig tut. Bei „Agentisch“ wählt das Modell die für die Frage nötigen Abschnitte selbst aus; das braucht bei langen Videos weniger Token, die Antwort kann aber länger dauern',
+  'settings.youtubeLinksProcessingDefault': 'Wie AI Studio',
+  'settings.youtubeLinksProcessingAgentic': 'Agentisch (falls vom Modell unterstützt)',
   'settings.initTimeoutHelp': 'Maximale Dauer der WAA-Initialisierung pro Konto.',
   'settings.requestTimeoutHelp':
     'Längste Zeit ohne Daten vom Upstream, auch vom Beginn der Anfrage bis zu den ersten Daten. Anfragen, deren Antwort der Upstream noch sendet, haben keine Begrenzung der Gesamtdauer.',

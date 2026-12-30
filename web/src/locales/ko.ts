@@ -2324,6 +2324,11 @@ export const messages: Record<TranslationKey, string> = {
   'settings.outputContinuationStepOfficial': '32768(AI Studio와 동일)',
   'settings.outputContinuationStepPresets': '미리 설정된 값 선택',
   'settings.youtubeLinksHelp': '사용자 메시지 본문의 YouTube 링크를 동영상으로 모델에 전송',
+  'settings.youtubeLinksProcessing': '동영상 처리 방식',
+  'settings.youtubeLinksProcessingHelp':
+    '"AI Studio와 동일"은 선택한 모델이 AI Studio에서 기본으로 쓰는 방식으로 동영상을 읽습니다. "에이전트형"은 모델이 질문에 필요한 구간을 골라 보므로 긴 동영상에서 토큰을 적게 쓰지만 답변이 느려질 수 있습니다',
+  'settings.youtubeLinksProcessingDefault': 'AI Studio와 동일',
+  'settings.youtubeLinksProcessingAgentic': '에이전트형(모델이 지원하는 경우)',
   'settings.initTimeoutHelp': '계정별 WAA 초기화에 허용하는 최대 시간입니다.',
   'settings.requestTimeoutHelp':
     '업스트림에서 데이터가 연속으로 오지 않는 최대 시간입니다. 요청 시작부터 첫 데이터까지도 포함됩니다. 업스트림이 계속 출력 중인 요청에는 전체 시간 제한이 없습니다.',

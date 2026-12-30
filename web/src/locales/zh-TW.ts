@@ -2230,6 +2230,11 @@ export const messages: Record<TranslationKey, string> = {
   'settings.outputContinuationStepOfficial': '32768（與官網相同）',
   'settings.outputContinuationStepPresets': '選擇預設值',
   'settings.youtubeLinksHelp': '把使用者訊息文字中的 YouTube 連結作為影片傳送給模型',
+  'settings.youtubeLinksProcessing': '影片處理方式',
+  'settings.youtubeLinksProcessingHelp':
+    '「與官網相同」按所選模型在官網上的預設方式讀取影片；「代理程式」讓模型依問題挑選片段來看，長影片用的 token 較少，回答可能慢一些',
+  'settings.youtubeLinksProcessingDefault': '與官網相同',
+  'settings.youtubeLinksProcessingAgentic': '代理程式（模型支援時）',
   'settings.initTimeoutHelp': '單一帳號 WAA 初始化的最長時間。',
   'settings.requestTimeoutHelp':
     '上游連續沒有資料的最長時間，從請求開始到第一筆資料同樣計入；上游仍在輸出的請求不受總時長限制。',

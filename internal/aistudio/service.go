@@ -25,6 +25,7 @@ type RequestOptions struct {
 	BuildNativeNonstream   bool
 	BuildChatProtocol      string
 	YouTubeLinks           bool
+	YouTubeLinksAgentic    bool
 	DiscoverHiddenModels   bool
 	StripThoughtSignatures bool
 	ContinuationRewrite    bool
@@ -945,7 +946,7 @@ func (s *PooledService) CountTokens(ctx context.Context, request TokenCountReque
 	request.System = clientSystem(request.System)
 	request.Contents = dropUserRejected(request.Contents)
 	if opts.YouTubeLinks {
-		request.Contents = attachYouTubeLinks(request.Contents)
+		request.Contents = attachYouTubeLinks(request.Contents, opts.YouTubeLinksAgentic)
 	}
 	if opts.StripThoughtSignatures {
 		request.Contents = stripThoughtSignatures(request.Contents)
@@ -962,6 +963,7 @@ func (s *PooledService) CountTokens(ctx context.Context, request TokenCountReque
 		}
 		request.System, request.Contents = nil, []Content{{Role: RoleUser, Parts: []Part{{Text: SystemText(request.System)}}}}
 	}
+	request.Contents = s.pool.withFileMIME(ctx, request.Contents)
 	modelAccessScope := ModelAccessKey("count-tokens", modelID)
 	selection := AccountSelection{ModelID: modelID, ModelAccessScope: modelAccessScope, Method: "countTokens"}
 	count, err := withAccountAttempts(ctx, s, selection, modelAccessScope, func(ctx context.Context, accountID string) (TokenCount, error) {
@@ -1062,7 +1064,7 @@ func (s *PooledService) generateTurnsWith(request GenerateRequest, opts RequestO
 	modelID := strings.TrimPrefix(strings.TrimSpace(request.Model), "models/")
 	system, contents := normalizeTurns(request.System, request.Contents, shouldRewriteAssistantTail(modelID, opts.ContinuationRewrite), opts.ContinuationPrompt)
 	if opts.YouTubeLinks {
-		contents = attachYouTubeLinks(contents)
+		contents = attachYouTubeLinks(contents, opts.YouTubeLinksAgentic)
 	}
 	if opts.StripThoughtSignatures {
 		contents = stripThoughtSignatures(contents)
@@ -1087,6 +1089,7 @@ func (s *PooledService) Generate(ctx context.Context, request GenerateRequest) (
 	if err != nil {
 		return nil, err
 	}
+	request.Contents = s.pool.withFileMIME(ctx, request.Contents)
 	selection := AccountSelection{
 		ModelID:    modelID,
 		Method:     "generateContent",

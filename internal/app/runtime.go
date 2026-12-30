@@ -454,6 +454,7 @@ func (service *trackedService) ApplyHotConfig(cfg config.Config) {
 			BuildNativeNonstream:   cfg.BuildNativeNonstream,
 			BuildChatProtocol:      cfg.BuildChatProtocol,
 			YouTubeLinks:           cfg.YouTubeLinks,
+			YouTubeLinksAgentic:    cfg.YouTubeLinksProcessing == config.YouTubeLinksProcessingAgentic,
 			DiscoverHiddenModels:   cfg.DiscoverHiddenModels,
 			StripThoughtSignatures: cfg.StripThoughtSignatures,
 			ContinuationRewrite:    cfg.ContinuationRewrite,

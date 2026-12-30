@@ -2223,6 +2223,11 @@ export const messages = {
   'settings.outputContinuationStepOfficial': '32768（与官网相同）',
   'settings.outputContinuationStepPresets': '选择预设',
   'settings.youtubeLinksHelp': '把用户消息文本中的 YouTube 链接作为视频发送给模型',
+  'settings.youtubeLinksProcessing': '视频处理方式',
+  'settings.youtubeLinksProcessingHelp':
+    '“与官网相同”按所选模型在官网上的默认方式读取视频；“Agentic”让模型按问题挑选片段来看，长视频用的 token 较少，回答可能慢一些',
+  'settings.youtubeLinksProcessingDefault': '与官网相同',
+  'settings.youtubeLinksProcessingAgentic': 'Agentic（模型支持时）',
   'settings.initTimeoutHelp': '单个账户 WAA 初始化的最长时间。',
   'settings.requestTimeoutHelp':
     '上游连续没有数据的最长时间，从请求开始到首个数据同样计入；上游仍在输出的请求不受总时长限制。',

@@ -2334,7 +2334,7 @@ Chrome 导入列表按 `Preferences.account_info` 中的 Gaia ID 与邮箱逐个
 | `proxy`、`init_timeout`、`request_timeout`、`upstream_channels`、`discover_hidden_models` | 保存值；保存后立即作用于下一次请求与新启动的 Worker，不中断进行中的请求（修改 `proxy` 时后台排空换绑受影响账户的 Worker） |
 | `warm_worker_limit`、`max_active_workers`、`warm_startup_concurrency`、`per_account_concurrency`、`max_account_switches`、`account_switch_interval`、`max_quota_switches` | 保存值；保存后立即作用于当前生成服务 |
 | `model_mapping`、`model_groups`、`search_model_aliases`、`google_search`、`media_output`、`media_base_url`、`continuation_rewrite`、`continuation_prompt`、`strip_thought_signatures` | 保存值；保存后作用于新请求，进行中的请求沿用开始时的值 |
-| `build_native_nonstream`、`youtube_links` | 保存值；保存后作用于新请求，进行中的请求沿用开始时的值 |
+| `build_native_nonstream`、`youtube_links`、`youtube_links_processing` | 保存值；保存后作用于新请求，进行中的请求沿用开始时的值 |
 | `nonstream_keepalive`、`fake_stream` | 保存值；保存后决定新的非流式请求是否保活、新的流式请求是否按非流式生成 |
 | `first_event_hedge`、`first_event_hedge_models`、`first_event_timeout` | 保存值；保存后作用于新请求 |
 | `auto_start` | 保存值；下次启动程序时是否自动启动生成服务（不触发重启标记） |
@@ -3553,9 +3553,18 @@ Content 字段为 `role` 与 `parts`。Part oneof：
 - 下载失败返回带 URL 与原因的 `400 INVALID_ARGUMENT`
 - `:countTokens` 同样先下载外部 URL 再计数
 
-视频 Part 可设置 `mediaProcessing` 为 `STATIC`、`AGENTIC`、`AUTO` 或 `MEDIA_PROCESSING_UNSPECIFIED`，省略时沿用模型默认处理方式：
+视频 Part 可设置 `mediaProcessing` 为 `STATIC`、`AGENTIC`、`AUTO` 或 `MEDIA_PROCESSING_UNSPECIFIED`，省略时与官网未改动视频设置时相同：
 
+| 模型目录 | 发送的处理方式 |
+| --- | --- |
+| field 82 含 `107`（如 `gemini-helium`） | `AUTO` |
+| field 82 含 `69` | `AGENTIC` |
+| 主能力码同时含 `69` 与 `107`，field 82 都不含 | `STATIC` |
+| 其余 | 不发送，上游按 `STATIC` 处理 |
+
+- 省略 `mediaProcessing` 而设置了 `videoMetadata` 时，默认为 `AUTO` 或 `AGENTIC` 的模型改用 `STATIC`，截取与帧率只在 `STATIC` 下有效
 - `AUTO` 由上游按视频长度选择 `STATIC` 或 `AGENTIC`，不支持它的模型按默认方式处理
+- `STATIC` 适用于全部模型；主能力码没有 `69` 的模型不发送这个值，上游对它返回 400
 - `AGENTIC` 使用模型目录的 `agentic_video` 能力，并返回 `toolType:"MEDIA_PROCESSING"` 的服务端 `toolCall` 与 `toolResponse`；调用标识与 `thoughtSignature` 随完整模型 Part 一起用于下一轮历史
 
 静态视频的 `videoMetadata` 可设置 `startOffset`、`endOffset` 与 `fps`，与该 Part 的视频附件一起参与生成及 token 计数：
@@ -4572,7 +4581,7 @@ OpenAI Chat 与 Anthropic Messages 使用 Markdown 图片承载生成图片：`M
 - 已删除的文件返回 404，回传中指向它的链接保留为文本
 - 图片 Base64 支持标准与 URL-safe 字母表、可选填充及 CR/LF 换行；图片前后的文本保持原顺序
 
-`YOUTUBE_LINKS=true` 时，用户文本中的 `youtu.be/<ID>`、`youtube.com/watch?v=<ID>`、`/shorts/<ID>`、`/live/<ID>` 和 `/embed/<ID>` 会转换为 `video/*` 外部媒体 part，并从用户 text part 中移除；重复 URL 合并为一个附件。转换出的视频附件在所选模型支持 `agentic_video` 能力时自动设置 `mediaProcessing: "AGENTIC"`，其余模型沿用模型默认处理；请求中显式设置的 `mediaProcessing` 优先。
+`YOUTUBE_LINKS=true` 时，用户文本中的 `youtu.be/<ID>`、`youtube.com/watch?v=<ID>`、`/shorts/<ID>`、`/live/<ID>` 和 `/embed/<ID>` 会转换为 `video/*` 外部媒体 part，并从用户 text part 中移除；重复 URL 合并为一个附件。`YOUTUBE_LINKS_PROCESSING=agentic` 时，转换出的视频附件在所选模型支持 `agentic_video` 能力时设置 `mediaProcessing: "AGENTIC"`；`default` 时与省略 `mediaProcessing` 的视频相同，见 [Gemini GenerateContent](#gemini-generatecontent)。请求中显式设置的 `mediaProcessing` 优先。
 
 文本中的链接由 ASCII URL 字符组成，遇到空白、引号、尖括号、反引号与非 ASCII 字符结束；`<ID>` 为 11 位字母、数字、`-` 与 `_`，不符合的链接保留为文本。OpenAI `video_url`/`input_video`、Anthropic URL source 与 Gemini `fileData.fileUri` 使用相同的外部媒体编码。
 

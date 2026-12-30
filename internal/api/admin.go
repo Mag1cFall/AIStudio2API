@@ -377,6 +377,7 @@ type RuntimeConfig struct {
 	NonstreamKeepalive        bool                 `json:"nonstream_keepalive"`
 	FakeStream                bool                 `json:"fake_stream"`
 	YouTubeLinks              bool                 `json:"youtube_links"`
+	YouTubeLinksProcessing    string               `json:"youtube_links_processing"`
 	FileSharing               bool                 `json:"file_sharing"`
 	FileSharingUploads        bool                 `json:"file_sharing_uploads"`
 	FileSharingVideos         bool                 `json:"file_sharing_videos"`

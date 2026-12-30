@@ -2354,6 +2354,11 @@ export const messages: Record<TranslationKey, string> = {
   'settings.outputContinuationStepOfficial': '32768 (same as AI Studio)',
   'settings.outputContinuationStepPresets': 'Choose a preset',
   'settings.youtubeLinksHelp': 'Send YouTube links in user message text to the model as video',
+  'settings.youtubeLinksProcessing': 'Video processing',
+  'settings.youtubeLinksProcessingHelp':
+    '"Same as AI Studio" reads videos the way the selected model does by default in AI Studio. "Agentic" lets the model pick the segments it needs for the question, which uses fewer tokens on long videos but may take longer to answer',
+  'settings.youtubeLinksProcessingDefault': 'Same as AI Studio',
+  'settings.youtubeLinksProcessingAgentic': 'Agentic (when the model supports it)',
   'settings.initTimeoutHelp': 'Maximum WAA initialization time per account.',
   'settings.requestTimeoutHelp':
     'Longest time upstream may send no data, counted from the start of the request until the first data too. Requests that upstream is still streaming have no total time limit.',
