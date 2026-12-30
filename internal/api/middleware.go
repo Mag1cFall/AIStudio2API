@@ -40,6 +40,7 @@ type accessLogMetadata struct {
 	canceled               bool
 	detached               bool
 	failureStatus          int
+	streamErr              error // 错误事件投递超时后，供消费端从请求上下文恢复流尾错误
 	firstEvent             time.Duration
 	firstOutput            int64
 	lastOutput             time.Duration
@@ -149,8 +150,13 @@ func (metadata *accessLogMetadata) start(force bool) {
 func (metadata *accessLogMetadata) finished(status int, disconnected bool) AccessLog {
 	metadata.mu.Lock()
 	defer metadata.mu.Unlock()
-	if metadata.canceled || !metadata.detached && disconnected {
+	canceled := metadata.canceled || !metadata.detached && disconnected
+	message := metadata.err
+	if canceled {
 		status = 499
+		if message == "" {
+			message = context.Canceled.Error()
+		}
 	} else if status < http.StatusBadRequest && metadata.failureStatus >= http.StatusBadRequest {
 		status = metadata.failureStatus
 	}
@@ -170,7 +176,7 @@ func (metadata *accessLogMetadata) finished(status int, disconnected bool) Acces
 	return AccessLog{
 		Status: status, FirstEvent: metadata.firstEvent, FirstOutput: metadata.firstOutput,
 		LastOutput: metadata.lastOutput, OutputChunks: metadata.outputChunks, ReasoningChunks: metadata.reasoningChunks, MaxChunkGap: metadata.maxChunkGap,
-		NonStream: metadata.nonStream,
+		NonStream:     metadata.nonStream,
 		TrailingError: metadata.trailingError, QueueWait: metadata.queueWait, AttemptStart: metadata.attemptStart, Proof: metadata.proof,
 		UpstreamBytes: metadata.upstreamBytes, Usage: metadata.usage, ToolCalls: metadata.toolCalls,
 		ReplyTool: metadata.replyTool, ReplyToolCalls: metadata.replyToolCalls, ReplyToolContinuations: metadata.replyToolContinuations,
@@ -178,7 +184,7 @@ func (metadata *accessLogMetadata) finished(status int, disconnected bool) Acces
 		InputMedia: metadata.inputMedia, InputMediaBytes: metadata.inputMediaBytes, InputFiles: metadata.inputFiles,
 		Temperature: metadata.temperature, TopP: metadata.topP, Thinking: metadata.thinking, MaxOutputTokens: metadata.maxOutputTokens,
 		RequestID: metadata.requestID, Model: metadata.model, ModelGroup: metadata.modelGroup, Account: metadata.account, Channel: metadata.channel,
-		FinishReason: metadata.finishReason, Error: metadata.err, Canceled: metadata.canceled, Generation: metadata.generation,
+		FinishReason: metadata.finishReason, Error: message, Canceled: canceled, Generation: metadata.generation,
 		Attempts: slices.Clone(metadata.attempts), UpstreamCalls: calls, Searched: metadata.searched,
 		OutputImages: metadata.outputImages, OutputSongs: metadata.outputSongs,
 		AudioSeconds: metadata.audioSeconds, AudioVideoSeconds: metadata.audioVideoSeconds,
@@ -433,6 +439,29 @@ func responseModel(ctx context.Context, requested, provider string) string {
 	return requested
 }
 
+// SetUndeliveredStreamError 在下游队列已满、错误帧无法投递时保存原始错误，必须在关闭通道前调用。
+func SetUndeliveredStreamError(ctx context.Context, err error) {
+	if metadata, ok := ctx.Value(accessLogContextKey{}).(*accessLogMetadata); ok {
+		metadata.mu.Lock()
+		metadata.streamErr = err
+		metadata.mu.Unlock()
+	}
+}
+
+func incompleteStreamError(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if metadata, ok := ctx.Value(accessLogContextKey{}).(*accessLogMetadata); ok {
+		metadata.mu.Lock()
+		defer metadata.mu.Unlock()
+		if metadata.streamErr != nil {
+			return metadata.streamErr
+		}
+	}
+	return errIncompleteStream
+}
+
 // SetAccessLogError 记录请求最终错误并推算 failureStatus（context.Canceled 记为 499 并标记 canceled）
 func SetAccessLogError(ctx context.Context, err error) {
 	if err == nil {
@@ -506,6 +535,23 @@ func SetAccessLogFinishReason(ctx context.Context, reason string) {
 	if metadata, ok := ctx.Value(accessLogContextKey{}).(*accessLogMetadata); ok {
 		metadata.mu.Lock()
 		metadata.finishReason = strings.TrimSpace(reason)
+		metadata.mu.Unlock()
+	}
+}
+
+// setAccessLogPartialResult 在消费事件失败时补齐已收到的结果，避免等待上游协程收尾，优先保留上游记录的指标。
+func setAccessLogPartialResult(ctx context.Context, firstAt time.Time, firstOutput int64, usage *aistudio.Usage, toolCalls int) {
+	if metadata, ok := ctx.Value(accessLogContextKey{}).(*accessLogMetadata); ok {
+		metadata.mu.Lock()
+		if metadata.firstEvent == 0 && !metadata.startedAt.IsZero() && !firstAt.IsZero() {
+			metadata.firstEvent = firstAt.Sub(metadata.startedAt)
+			metadata.firstOutput = firstOutput
+		}
+		if metadata.usage == nil && usage != nil {
+			value := *usage
+			metadata.usage = &value
+		}
+		metadata.toolCalls = max(metadata.toolCalls, toolCalls)
 		metadata.mu.Unlock()
 	}
 }

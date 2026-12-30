@@ -908,17 +908,29 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 	switched := func(next context.Context, accountID string) {
 		accountCtx, request.AccountID, wireRequest.AccountID = next, accountID, accountID
 	}
-	sendRequest := func() (*RPCResponse, func(io.Reader, func(Event) error) error, error) {
+	sendRequest := func() (generationStream, error) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		var response *RPCResponse
+		var decode func(io.Reader, func(Event) error) error
+		var err error
 		switch {
 		case assistant:
-			return c.sendAssistant(accountCtx, wireRequest, entry)
+			response, decode, err = c.sendAssistant(accountCtx, wireRequest, entry)
 		case build:
-			return c.sendBuild(accountCtx, wireRequest, entry)
+			response, decode, err = c.sendBuild(accountCtx, wireRequest, entry)
 		default:
 			return c.sendPlayground(accountCtx, wireRequest, entry, switched)
 		}
+		if err != nil {
+			return nil, err
+		}
+		return func(emit func(Event) error) error {
+			return response.readStream(ctx, decode, emit)
+		}, nil
 	}
-	response, decodeStream, err := sendRequest()
+	decodeStream, err := sendRequest()
 	if err != nil {
 		return nil, err
 	}
@@ -932,13 +944,7 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 	go func() {
 		defer close(events)
 		defer cancelTokenCount()
-		closeOnCancel := func(response *RPCResponse) func() bool {
-			return context.AfterFunc(ctx, func() {
-				_ = response.Body.Close()
-			})
-		}
-		stopClose := closeOnCancel(response)
-		defer func() { stopClose() }()
+		progress := streamProgress(ctx)
 		providerModel := entry.model.ID
 		// sentOutput 表示下游已收到本次生成的事件
 		sentOutput := false
@@ -992,13 +998,23 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 			case EventUsage:
 				value := *event.Usage
 				usage = &value
+				progress.usage(event.Usage)
 				return nil
 			case EventFinish:
+				if !ValidFinishReason(event.FinishReason) {
+					return nil
+				}
 				value := event
 				finish = &value
+				if progress != nil {
+					progress(Event{Kind: EventFinish, FinishReason: event.FinishReason, FrameUsage: event.FrameUsage})
+				}
 				return nil
 			default:
 				reportUpstreamEvent(ctx, event, false)
+				if request.Config.HideThinking || request.Unary && !committed {
+					progress.reasoning(event)
+				}
 				if event.Kind == EventGrounding {
 					output.locateSegments(event.Grounding)
 				}
@@ -1055,19 +1071,15 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 				return emit(event)
 			}
 		}
-		err := decodeStream(observeStreamActivity(ctx, response.Body), roundEmit())
-		response.finish(err)
+		err := decodeStream(roundEmit())
 		retry := regeneration{switchable: !build && !assistant, state: state}
-		// 写代码助手的调用块错误已在 trajectory 内重答，这里只重新生成发送与读取失败
+		// 写代码助手的调用块错误已在 trajectory 内重答，这里只重新生成发送与读取失败。
+		// sendRequest 仅在收到响应头后返回解码器，readStream 负责每轮的结算与关闭。
 		for ctx.Err() == nil && !committed && (err != nil || !assistant) {
-			next, endErr := retry.next(accountCtx, err, finish, response != nil, sentOutput)
+			next, endErr := retry.next(accountCtx, err, finish, decodeStream != nil, sentOutput)
 			if next == nil {
 				err = endErr
 				break
-			}
-			stopClose()
-			if response != nil {
-				_ = response.Body.Close()
 			}
 			usage, finish, held, turn, roundUsage, output, roundParts = nil, nil, nil, modelTurn{}, nil, Output{}, nil
 			contractState = contract.newState(ctx)
@@ -1076,13 +1088,14 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 				lease, _ := AccountLeaseFromContext(next)
 				switched(next, lease.Account().ID)
 			}
-			if response, decodeStream, err = sendRequest(); err != nil {
-				stopClose = func() bool { return false }
+			if decodeStream, err = sendRequest(); err != nil {
 				continue
 			}
-			stopClose = closeOnCancel(response)
-			err = decodeStream(observeStreamActivity(ctx, response.Body), roundEmit())
-			response.finish(err)
+			err = decodeStream(roundEmit())
+		}
+		// 受控超时禁止重新生成，但已有终态仍可驱动回复工具续接。
+		if errors.Is(err, errStreamTailTimeout) {
+			err = nil
 		}
 		// 回复工具开启且模型发 final(more=true) 提前收尾时，自动回传 functionResponse 续接（上限 maxReplyToolContinuationRounds 轮）
 		replyContinued := false
@@ -1093,8 +1106,6 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 			}
 			replyContinued = true
 			reportReplyToolContinuation(ctx)
-			stopClose()
-			_ = response.Body.Close()
 			prevUsage := cmp.Or(usage, roundUsage)
 			wireRequest.Contents = append(slices.Clip(wireRequest.Contents),
 				Content{Role: RoleAssistant, Parts: roundParts},
@@ -1105,7 +1116,7 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 			wireRequest.continuationRound = 0
 			wireRequest.turnToken = ""
 			usage, finish, roundUsage, roundParts = nil, nil, nil, nil
-			response, decodeStream, err = sendRequest()
+			decodeStream, err = sendRequest()
 			for replayed := false; err != nil; {
 				next, endErr := resendAccount(accountCtx, err, &replayed)
 				if next == nil {
@@ -1116,16 +1127,16 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 					lease, _ := AccountLeaseFromContext(next)
 					switched(next, lease.Account().ID)
 				}
-				response, decodeStream, err = sendRequest()
+				decodeStream, err = sendRequest()
 			}
 			if err != nil {
-				stopClose = func() bool { return false }
 				usage = prevUsage
 				break
 			}
-			stopClose = closeOnCancel(response)
-			err = decodeStream(observeStreamActivity(ctx, response.Body), roundEmit())
-			response.finish(err)
+			err = decodeStream(roundEmit())
+			if errors.Is(err, errStreamTailTimeout) {
+				err = nil
+			}
 			if prevUsage != nil {
 				if current := cmp.Or(usage, roundUsage); current != nil {
 					merged := mergeContinuedUsage(*prevUsage, *current)
@@ -1136,19 +1147,11 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 			}
 		}
 		if errors.Is(err, errStopSequenceMatched) {
-			if response != nil && response.Body != nil {
-				_ = response.Body.Close()
-			}
 			if releaseHeld() != nil {
 				return
 			}
 			finishAtStopSequence(ctx, request, output, stopTokenCount, matchedStopSequence, send)
 			return
-		}
-		if response != nil && response.Body != nil {
-			if closeErr := response.Body.Close(); err == nil {
-				err = closeErr
-			}
 		}
 		if ctx.Err() == nil && matcher != nil {
 			if pending := matcher.flush(); pending != "" {
@@ -1215,18 +1218,21 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 			if outputTokens < 0 {
 				outputTokens = localPartsTokens(output.Visible())
 			}
-			usage.OutputTokens = outputTokens
-			usage.OutputTokensMissing = false
+			// 流中断时 usage 可能就是已交给下游的 FrameUsage，只补全副本。
+			completed := *usage
+			completed.OutputTokens = outputTokens
+			completed.OutputTokensMissing = false
+			usage = &completed
 		}
 		if err := send(Event{Kind: EventUsage, Usage: usage}); err != nil {
 			return
 		}
 		if finish != nil {
+			if restoring && trailing == nil && !(contract != nil && contract.replyTool && calledReplyTool(output)) {
+				c.turns.store(apiKey, request.turnChain.tip, turn)
+			}
 			finish.TrailingError = trailing
 			_ = send(*finish)
-		}
-		if restoring && trailing == nil && !(contract != nil && contract.replyTool && calledReplyTool(output)) {
-			c.turns.store(apiKey, request.turnChain.tip, turn)
 		}
 	}()
 	return events, nil
@@ -1265,6 +1271,9 @@ type regeneration struct {
 // next 返回没有完成的生成重新发送所用的上下文，不重新发送时返回 nil 与结束这次生成的错误
 // streamed 表示已收到响应头，delivered 表示调用方已收到事件，还没有收到时被账户拒绝的失败由调用方换号
 func (r *regeneration) next(ctx context.Context, err error, finish *Event, streamed bool, delivered bool) (context.Context, error) {
+	if ctx.Err() != nil || errors.Is(err, errStreamTailTimeout) {
+		return nil, err
+	}
 	failed := regenerable(err, finish, streamed) || (delivered || r.state.regenerated.Load() > 0) && generationNotFound(err)
 	rejected := r.switchable && delivered && accountRejected(err, streamed)
 	if (failed || rejected) && !Resendable(ctx, err) {
@@ -1438,8 +1447,10 @@ func nextConversationTurn(contents []Content) int {
 	return -1
 }
 
-// sendPlayground 编码并发送 Playground GenerateContent，返回响应与含完成帧校验的流解码，续写轮换账户后以新账户的上下文与 ID 调用 switched
-func (c *Client) sendPlayground(ctx context.Context, request GenerateRequest, entry modelEntry, switched func(context.Context, string)) (*RPCResponse, func(io.Reader, func(Event) error) error, error) {
+type generationStream func(emit func(Event) error) error
+
+// sendPlayground 编码并发送 Playground GenerateContent，返回含完成帧校验与响应体清理的流解码函数
+func (c *Client) sendPlayground(ctx context.Context, request GenerateRequest, entry modelEntry, switched func(context.Context, string)) (generationStream, error) {
 	reason := ""
 	if request.Unary {
 		reason = "Playground GenerateContent 使用服务端流，收集完成后返回"
@@ -1450,21 +1461,21 @@ func (c *Client) sendPlayground(ctx context.Context, request GenerateRequest, en
 		var err error
 		runtime, err = c.contextProvider.RequestContext(ctx, request.AccountID)
 		if err != nil {
-			return nil, nil, fmt.Errorf("读取 AI Studio 请求上下文: %w", err)
+			return nil, fmt.Errorf("读取 AI Studio 请求上下文: %w", err)
 		}
 	}
 	body, proofAt, bodyParts, proofPart, meta, err := encodeGenerateContentPrepared(request, entry.defaults, runtime)
 	if err != nil {
-		return nil, nil, fmt.Errorf("%w: %v", ErrInvalidArgument, err)
+		return nil, fmt.Errorf("%w: %v", ErrInvalidArgument, err)
 	}
 	response, err := c.doProtectedParts(ctx, request, body, proofAt, bodyParts, proofPart, meta)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	request.continuationProof = response.Proof
 	_, originals := buildFunctionNameMap(request.Tools.Functions, request.Contents)
-	return response, func(source io.Reader, emit func(Event) error) error {
-		return c.decodePlaygroundRounds(ctx, request, entry.defaults, runtime, source, response.finish, restoreFunctionNamesMap(originals, emit), switched)
+	return func(emit func(Event) error) error {
+		return c.decodePlaygroundRounds(ctx, request, entry.defaults, runtime, response, restoreFunctionNamesMap(originals, emit), switched)
 	}, nil
 }
 
@@ -1544,11 +1555,13 @@ func resendAccount(ctx context.Context, err error, replayed *bool) (context.Cont
 // decodePlaygroundRounds 解码 GenerateContent 响应流并按上游 continuation token 自动续写
 // 续写轮发送失败时经 resendAccount 换号或在原账户重发，换号后回调 switched，不能重发时返回上游错误
 // 续写协议与用量合并依据见 docs/protocol.md「5. 增量流、思考、usage、来源与错误」
-func (c *Client) decodePlaygroundRounds(ctx context.Context, request GenerateRequest, defaults GenerationDefaults, runtime RequestContext, source io.Reader, finishRound func(error), emit func(Event) error, switched func(context.Context, string)) error {
+func (c *Client) decodePlaygroundRounds(ctx context.Context, request GenerateRequest, defaults GenerationDefaults, runtime RequestContext, response *RPCResponse, emit func(Event) error, switched func(context.Context, string)) error {
 	total := int64(0)
 	if defaults.ContinuedOutputTokens > 0 {
 		config, err := encodeGenerationConfig(request.Config, defaults)
 		if err != nil {
+			response.finish(err)
+			_ = response.Body.Close()
 			return err
 		}
 		if len(config) > 3 {
@@ -1556,8 +1569,6 @@ func (c *Client) decodePlaygroundRounds(ctx context.Context, request GenerateReq
 		}
 	}
 	var previous *Usage
-	closeRound := func() {}
-	defer func() { closeRound() }()
 	for {
 		decoder := NewFrameDecoder()
 		decoder.continuable = defaults.ContinuedOutputTokens > 0
@@ -1581,15 +1592,24 @@ func (c *Client) decodePlaygroundRounds(ctx context.Context, request GenerateReq
 				return emit(event)
 			}
 		}
-		if err := DecodeGenerateStream(source, decoder, forward); err != nil {
-			finishRound(err)
+		if observe := streamProgress(ctx); observe != nil {
+			decoder.observeUsage = func(usage *Usage) {
+				if previous != nil {
+					merged := mergeContinuedUsage(*previous, *usage)
+					usage = &merged
+				}
+				observe.usage(usage)
+			}
+		}
+		decode := func(source io.Reader, emit func(Event) error) error {
+			if err := DecodeGenerateStream(source, decoder, emit); err != nil {
+				return err
+			}
+			return decoder.End()
+		}
+		if err := response.readStream(ctx, decode, forward); err != nil {
 			return err
 		}
-		if err := decoder.End(); err != nil {
-			finishRound(err)
-			return err
-		}
-		finishRound(nil)
 		if decoder.continuation == "" {
 			return nil
 		}
@@ -1607,8 +1627,7 @@ func (c *Client) decodePlaygroundRounds(ctx context.Context, request GenerateReq
 		if err != nil {
 			return err
 		}
-		closeRound()
-		response, err := c.doProtectedParts(ctx, request, body, proofAt, bodyParts, proofPart, meta)
+		response, err = c.doProtectedParts(ctx, request, body, proofAt, bodyParts, proofPart, meta)
 		for replayed := false; err != nil; {
 			next, endErr := resendAccount(ctx, err, &replayed)
 			if next == nil {
@@ -1636,15 +1655,6 @@ func (c *Client) decodePlaygroundRounds(ctx context.Context, request GenerateReq
 			return err
 		}
 		request.continuationProof = response.Proof
-		stopClose := context.AfterFunc(ctx, func() {
-			_ = response.Body.Close()
-		})
-		closeRound = func() {
-			stopClose()
-			_ = response.Body.Close()
-		}
-		finishRound = response.finish
-		source = observeStreamActivity(ctx, response.Body)
 	}
 }
 

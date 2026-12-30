@@ -114,6 +114,9 @@ func (result *generationResult) apply(event aistudio.Event) error {
 			result.media = append(result.media, media)
 		}
 	case aistudio.EventFinish:
+		if !aistudio.ValidFinishReason(event.FinishReason) {
+			return errIncompleteStream
+		}
 		result.finishReason = event.FinishReason
 		result.environmentID = event.EnvironmentID
 		result.finishMessage = event.FinishMessage
@@ -158,7 +161,7 @@ func awaitStreamStart(ctx context.Context, events <-chan aistudio.Event) (eventS
 		return eventStream{ch: events}, nil, nil
 	case event, ok := <-events:
 		if !ok {
-			return eventStream{}, nil, errIncompleteStream
+			return eventStream{}, nil, incompleteStreamError(ctx)
 		}
 		if event.Kind == aistudio.EventError {
 			return eventStream{}, nil, event.Err
@@ -168,16 +171,18 @@ func awaitStreamStart(ctx context.Context, events <-chan aistudio.Event) (eventS
 }
 
 // waitFirstModelEvent 在模型组流式请求尚未拿到首个事件时等待首事件（期间由响应心跳保持连接），避免先发出的业务事件报出组名
-func waitFirstModelEvent(ctx context.Context, stream eventStream) (eventStream, error) {
+func waitFirstModelEvent(ctx context.Context, stream eventStream) (ready eventStream, err error) {
 	if stream.hasFirst || AccessLogModelGroup(ctx) == "" {
 		return stream, nil
 	}
+	// 此时心跳已提交 200，失败时不会再进入 collectStreamEvents。
+	defer func() { SetAccessLogError(ctx, err) }()
 	select {
 	case <-ctx.Done():
 		return eventStream{}, ctx.Err()
 	case event, ok := <-stream.ch:
 		if !ok {
-			return eventStream{}, errIncompleteStream
+			return eventStream{}, incompleteStreamError(ctx)
 		}
 		if event.Kind == aistudio.EventError {
 			return eventStream{}, event.Err
@@ -216,10 +221,29 @@ func consumeStreamEvents(ctx context.Context, events <-chan aistudio.Event, emit
 // collectStreamEvents 收集事件并逐个交给 emit，streamed 为真时 emit 写出的正文、思考与内联媒体不留在结果中
 func collectStreamEvents(ctx context.Context, stream eventStream, emit func(aistudio.Event) error, streamed bool) (result generationResult, resultErr error) {
 	result.streamed = streamed
+	var firstAt time.Time
+	var firstOutput int64
+	var frameUsage *aistudio.Usage
 	defer func() {
+		if resultErr == nil {
+			return
+		}
+		// 失败时可能还没有权威用量，保留最近一帧的累计值供多候选日志汇总。
+		if result.usage == nil && frameUsage != nil {
+			usage := *frameUsage
+			result.usage = &usage
+		}
+		setAccessLogPartialResult(ctx, firstAt, firstOutput, result.usage, len(result.toolCalls))
 		SetAccessLogError(ctx, resultErr)
 	}()
 	handle := func(event aistudio.Event) error {
+		if firstAt.IsZero() && event.HasContent() {
+			firstAt = time.Now()
+			firstOutput = outputTokens(event.FrameUsage)
+		}
+		if event.FrameUsage != nil {
+			frameUsage = event.FrameUsage
+		}
 		if err := result.apply(event); err != nil {
 			return err
 		}
@@ -243,7 +267,7 @@ func collectStreamEvents(ctx context.Context, stream eventStream, emit func(aist
 		case event, ok := <-stream.ch:
 			if !ok {
 				if !result.finished {
-					return result, errIncompleteStream
+					return result, incompleteStreamError(ctx)
 				}
 				return result, nil
 			}
