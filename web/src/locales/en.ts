@@ -2599,6 +2599,11 @@ export const messages: Record<TranslationKey, string> = {
   'quota.today': 'today',
   'quota.capLabel': 'Daily limit per account',
   'quota.capLabelShort': 'Daily limit',
+  'quota.forecastLabel': 'Daily forecast per account',
+  'quota.predicted': 'Forecast',
+  'quota.forecastSamples': 'Samples: {count}',
+  'quota.forecastHint':
+    'About {value} requests per day. Average of {count} account-days with a plan limit for this model and tier in the last 14 quota days. Actual usage varies with request size.',
   'quota.paid': 'paid',
   'quota.free': 'free',
   'quota.lowered': 'down {pct}',

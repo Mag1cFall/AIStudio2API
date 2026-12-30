@@ -255,6 +255,17 @@ func usageLimitReset(message string) (time.Duration, bool) {
 	return time.Duration(hours)*time.Hour + time.Duration(minutes)*time.Minute, true
 }
 
+// DailyPlanReset 只采纳重置时间接近配额日边界的套餐限额。报文只精确到分钟，
+// 账本还可能记录的是后续换号成功的时间，允许少量偏差。
+func DailyPlanReset(message string, at time.Time) bool {
+	text := strings.ToLower(message)
+	if !strings.Contains(text, "usage limit") || isSearchQuotaEvidence(text) {
+		return false
+	}
+	wait, ok := usageLimitReset(text)
+	return ok && wait > 0 && at.Add(wait).Sub(nextQuotaDay(at)).Abs() <= 10*time.Minute
+}
+
 // planLimitCooldown 按同一范围上一次套餐限额冷却计算本次冷却；上一次仍未结束时沿用它
 func planLimitCooldown(previous CooldownState, exists bool, now time.Time, reason string) CooldownState {
 	level := 1

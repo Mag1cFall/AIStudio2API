@@ -2647,6 +2647,11 @@ export const messages: Record<TranslationKey, string> = {
   'quota.today': 'aujourd’hui',
   'quota.capLabel': 'Plafond par compte et par jour',
   'quota.capLabelShort': 'Plafond/jour',
+  'quota.forecastLabel': 'Prévision par compte et par jour',
+  'quota.predicted': 'Prévision',
+  'quota.forecastSamples': 'Échantillons : {count}',
+  'quota.forecastHint':
+    'Environ {value} requêtes par jour. Moyenne de {count} observations sur les 14 derniers jours pour ce modèle et ce forfait, une par compte et par jour où le plafond a été atteint. Le résultat varie selon la taille des requêtes.',
   'quota.paid': 'payant',
   'quota.free': 'gratuit',
   'quota.lowered': 'en baisse de {pct}',

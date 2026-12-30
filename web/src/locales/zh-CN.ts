@@ -2458,6 +2458,11 @@ export const messages = {
   'quota.today': '今日',
   'quota.capLabel': '单号每日上限',
   'quota.capLabelShort': '单号每日上限',
+  'quota.forecastLabel': '单号每日预测',
+  'quota.predicted': '预测',
+  'quota.forecastSamples': '{count} 个样本',
+  'quota.forecastHint':
+    '预计每天约 {value} 次。按近 14 个配额日同模型、同档位触发套餐限额的 {count} 个样本计算。每个账号每天计一次，实际可用次数会随请求大小变化。',
   'quota.paid': '付费',
   'quota.free': '免费',
   'quota.lowered': '下调 {pct}',

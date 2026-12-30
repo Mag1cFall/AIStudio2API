@@ -2587,6 +2587,11 @@ export const messages: Record<TranslationKey, string> = {
   'quota.today': '今日',
   'quota.capLabel': '1 アカウントの 1 日上限',
   'quota.capLabelShort': '1 日の上限',
+  'quota.forecastLabel': '1 アカウントの 1 日予測',
+  'quota.predicted': '予測',
+  'quota.forecastSamples': '標本数 {count}',
+  'quota.forecastHint':
+    '1 日約 {value} 回。直近 14 日間で同じモデルとプランの利用上限に達した {count} 件の平均です。各アカウントは 1 日 1 件として集計し、実際の回数はリクエストのサイズによって変わります。',
   'quota.paid': '有料',
   'quota.free': '無料',
   'quota.lowered': '{pct} 減少',

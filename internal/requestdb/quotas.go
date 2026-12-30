@@ -25,8 +25,9 @@ const (
 	quotaLimitAge  = 30 * 24 * time.Hour
 )
 
-// quotaRowsWhere 选出额度统计要逐条读取的请求：报文写明每日指标（名称均以 _per_user 结尾）的撞限请求与声明了 Google 搜索的请求，索引 requests_quota 以它为条件
-const quotaRowsWhere = `(instr(attempts, '_per_user') OR instr(error, '_per_user') OR instr(upstream_calls, '"search":true'))`
+// quotaRowsWhere 与 requests_quota 索引共用，读取每日指标、套餐重置和搜索记录。
+const quotaRowsWhere = `(instr(attempts, '_per_user') OR instr(error, '_per_user')
+ OR instr(attempts, 'resets in ') OR instr(error, 'resets in ') OR instr(upstream_calls, '"search":true'))`
 
 // quotaArchiveKey 标识历史配额日扫描缓存：当前配额日的起点、最早一条记录的时刻，以及起点前一小时的记录数（零点前完成的请求可能在零点后才写入）
 type quotaArchiveKey struct {
@@ -50,6 +51,9 @@ type quotaAccountBucket struct {
 	// limitTime 与 limitTier 是当日最后一次撞每日限额的毫秒时间戳与账户当时的权益档位
 	limitTime int64
 	limitTier string
+	// 同一账号在同一配额日多次遇到套餐限额只贡献一个样本。
+	planTime int64
+	planTier string
 }
 
 type quotaDayBucket struct {
@@ -105,7 +109,14 @@ func (scan *quotaScan) classify(message string) (string, int64) {
 
 // hits 从 attempts 与终态 error 提取每次撞限对应的账户、当时的权益档位与实际成员模型，attempts 已有该账户与模型的撞限时不取终态 error
 // 历史记录的尝试不含 model 字段时回退为请求行记录的模型
-func (scan *quotaScan) hits(rowAccount, rowModel string, status int, attemptsRaw, errorRaw string) []account429Hit {
+func (scan *quotaScan) hits(at int64, rowAccount, rowModel string, status int, attemptsRaw, errorRaw string) []account429Hit {
+	classify := func(message string) (string, int64) {
+		// 套餐窗口取决于这条记录的时间，不能按相同报文复用分类。
+		if aistudio.DailyPlanReset(message, time.UnixMilli(at)) {
+			return "plan", 0
+		}
+		return scan.classify(message)
+	}
 	var hits []account429Hit
 	seen := map[[3]string]int{}
 	add := func(acc, mod, tier, kind string, limit int64) {
@@ -124,7 +135,7 @@ func (scan *quotaScan) hits(rowAccount, rowModel string, status int, attemptsRaw
 		seen[key] = len(hits)
 		hits = append(hits, account429Hit{account: acc, model: mod, tier: tier, kind: kind, rpdLim: limit})
 	}
-	if attemptsRaw != "" && strings.Contains(attemptsRaw, "429") {
+	if attemptsRaw != "" && (strings.Contains(attemptsRaw, "429") || strings.Contains(attemptsRaw, "resets in ")) {
 		var arr []struct {
 			Account string `json:"account"`
 			Tier    string `json:"tier"`
@@ -136,14 +147,14 @@ func (scan *quotaScan) hits(rowAccount, rowModel string, status int, attemptsRaw
 				if item.Account == "" {
 					continue
 				}
-				if !strings.Contains(item.Error, "HTTP 429") && !strings.Contains(strings.ToLower(item.Error), "quota exceeded") {
+				if !strings.Contains(item.Error, "HTTP 429") && !strings.Contains(strings.ToLower(item.Error), "quota exceeded") && !strings.Contains(item.Error, "resets in ") {
 					continue
 				}
 				mod := item.Model
 				if strings.TrimSpace(mod) == "" {
 					mod = rowModel
 				}
-				kind, limit := scan.classify(item.Error)
+				kind, limit := classify(item.Error)
 				add(item.Account, mod, item.Tier, kind, limit)
 			}
 		}
@@ -153,8 +164,8 @@ func (scan *quotaScan) hits(rowAccount, rowModel string, status int, attemptsRaw
 		return hit.account == acc && hit.model == normalizeQuotaModelID(rowModel)
 	})
 	if status == 429 && acc != "" && !recorded {
-		if errorRaw != "" && (strings.Contains(errorRaw, "429") || strings.Contains(strings.ToLower(errorRaw), "quota")) {
-			kind, limit := scan.classify(errorRaw)
+		if errorRaw != "" {
+			kind, limit := classify(errorRaw)
 			add(acc, rowModel, "", kind, limit)
 		} else if len(hits) == 0 {
 			add(acc, rowModel, "", "other", 0)
@@ -225,6 +236,12 @@ func (scan *quotaScan) addHits(qday string, at int64, hits []account429Hit) {
 			continue
 		}
 		used := scan.bucket(qday, hit.model).account(hit.account)
+		if hit.kind == "plan" {
+			if at >= used.planTime {
+				used.planTime, used.planTier = at, hit.tier
+			}
+			continue
+		}
 		used.tpd = used.tpd || hit.kind == "tpd"
 		if at < used.limitTime {
 			continue
@@ -279,7 +296,7 @@ func (store *Store) scanQuotas(ctx context.Context, fromMS, toMS int64, loc *tim
 			continue
 		}
 		scan.countSearches(calls, attempts, message)
-		scan.addHits(qday(at), at, scan.hits(account, model, status, attempts, message))
+		scan.addHits(qday(at), at, scan.hits(at, account, model, status, attempts, message))
 	}
 	return scan, errors.Join(rows.Err(), rows.Close())
 }
@@ -343,7 +360,19 @@ func (store *Store) Quotas(ctx context.Context, now time.Time) (api.QuotaReport,
 	}
 	models := make([]api.QuotaModelSummary, 0, len(days))
 	limits := []api.QuotaLimit{}
+	var samples []api.QuotaPlanSample
+	firstDay := quotaStart.AddDate(0, 0, 1-quotaLimitDays).Format(time.DateOnly)
 	for _, model := range slices.Sorted(maps.Keys(days)) {
+		for day, bucket := range days[model] {
+			if day < firstDay || day > todayQDay {
+				continue
+			}
+			for id, account := range bucket.accts {
+				if account.planTime > 0 && account.ok > 0 && !account.tpd && account.rpdLimit == 0 {
+					samples = append(samples, api.QuotaPlanSample{Account: id, Model: model, Tier: account.planTier, QDay: day, Requests: account.ok})
+				}
+			}
+		}
 		limits = append(limits, quotaLimits(model, days[model], now)...)
 		if summary := quotaSummary(model, days[model], todayQDay); summary.TotalOK > 0 {
 			hour := recent.bucket("", model)
@@ -359,13 +388,17 @@ func (store *Store) Quotas(ctx context.Context, now time.Time) (api.QuotaReport,
 	}
 	slices.SortFunc(searches, func(a, b api.QuotaSearchUsage) int { return strings.Compare(a.Account, b.Account) })
 
+	slices.SortFunc(samples, func(a, b api.QuotaPlanSample) int {
+		return cmp.Or(strings.Compare(a.Model, b.Model), strings.Compare(a.QDay, b.QDay), strings.Compare(a.Account, b.Account))
+	})
 	return api.QuotaReport{
-		Searches:   searches,
-		TodayQDay:  todayQDay,
-		QuotaStart: quotaStart.UTC(),
-		NextReset:  nextReset.UTC(),
-		Models:     models,
-		Limits:     limits,
+		PlanSamples: samples,
+		Searches:    searches,
+		TodayQDay:   todayQDay,
+		QuotaStart:  quotaStart.UTC(),
+		NextReset:   nextReset.UTC(),
+		Models:      models,
+		Limits:      limits,
 	}, nil
 }
 
