@@ -20,12 +20,11 @@ const columnClasses = [
   'grid grid-cols-1 gap-x-8 @3xl:grid-cols-2',
   'grid grid-cols-1 gap-x-10 @md:grid-cols-2 @3xl:grid-cols-3',
 ]
-// columnsOf 是一栏内的列数：只有一栏时三列；两栏时可用的与只写名称的两列；其余一列，右侧要写时刻或原因
+// 已用次数随时可见。需要同时显示剩余或恢复时间时，给每一行留足宽度。
 function columnsOf(group: Group): 1 | 2 | 3 {
   if (groups.value.length === 1) return 3
   if (groups.value.length > 2) return 1
-  const bare = !counted(group) && group.items.every((item) => !note(group, item))
-  return group.status === 'available' || bare ? 2 : 1
+  return group.status === 'available' && !counted(group) ? 2 : 1
 }
 // headCells 是写“剩余”的栏头列数，没有露出的行或不写剩余次数时为 0
 const headCells = (group: Group) =>
@@ -41,22 +40,11 @@ function headClass(group: Group, column: number): string {
 const opened = ref(new Set<Detail['status']>())
 // limit 是一栏先露出的个数：四行，只有一栏时六行
 const limit = (group: Group) => columnsOf(group) * (groups.value.length === 1 ? 6 : 4)
-// idle 是一个账户今天没用过也没有受限的模型，合成一行写数量
-const idle = (item: Detail) => props.view === 'account' && item.requests === 0 && item.until === 0
 
+// 按账户查看时直接列出每个模型，未使用的也能查看单号上限。
 function shown(group: Group): Detail[] {
-  if (opened.value.has(group.status)) return group.items
-  const items = group.items.filter((item) => !idle(item))
-  return items.length <= limit(group) ? items : items.slice(0, limit(group) - 1)
-}
-
-// rest 是一栏里没有露出的数量，全是今天没用过的模型时写明
-function rest(group: Group): string {
-  const count = group.items.length - shown(group).length
-  if (count === 0) return ''
-  return group.items.filter(idle).length === count
-    ? `${t('quota.unusedToday')} ${integer(count)}`
-    : `+${integer(count)}`
+  if (props.view === 'account' || opened.value.has(group.status)) return group.items
+  return group.items.length <= limit(group) ? group.items : group.items.slice(0, limit(group) - 1)
 }
 
 // reveal 列出一栏的全部内容，高度平滑过渡
@@ -94,11 +82,10 @@ const unknownTip = (item: Detail) =>
     t(props.view === 'model' && props.row.exhausted > 0 ? 'quota.capNotGiven' : 'quota.capNone'),
   ].join('\n')
 
-// note 是不写剩余次数时一行右侧的文字：恢复时刻、不可用的原因或今日用量
-function note(group: Group, item: Detail): { text: string; count?: number } | undefined {
-  if (item.until > 0) return together(group) ? undefined : { text: at(item.until, props.now) }
-  if (item.reason && props.view === 'model') return { text: item.reason }
-  return item.requests > 0 ? { text: t('quota.used'), count: item.requests } : undefined
+// 已用次数单独展示，恢复时间相同时仍只在栏头写一次。
+function note(group: Group, item: Detail): string {
+  if (item.until > 0) return together(group) ? '' : at(item.until, props.now)
+  return props.view === 'model' ? item.reason : ''
 }
 </script>
 
@@ -138,45 +125,59 @@ function note(group: Group, item: Detail): { text: string; count?: number } | un
           class="pt-1 sm:max-h-69 sm:overflow-y-auto"
           :class="columnClasses[columnsOf(group) - 1]"
         >
-          <li v-for="item in shown(group)" :key="item.key" class="flex h-8 items-center gap-2">
-            <span v-tooltip="nameTip(item)" class="min-w-0 flex-1 truncate text-gray-200">{{
-              name(item)
-            }}</span>
-            <template v-if="counted(group)">
+          <li
+            v-for="item in shown(group)"
+            :key="item.key"
+            class="@container flex min-h-8 flex-wrap items-center justify-end gap-x-2 gap-y-0.5 py-1"
+          >
+            <span
+              v-tooltip="nameTip(item)"
+              class="min-w-0 flex-1 basis-28 truncate text-gray-200"
+              >{{ name(item) }}</span
+            >
+            <span
+              v-tooltip="hint(item)"
+              class="shrink-0 whitespace-nowrap text-gray-400 tabular-nums"
+            >
+              {{ t('quota.used') }}
+              <span class="font-medium text-gray-200">{{ integer(item.requests) }}</span>
+              <span v-if="view === 'account' && item.forecast" class="ml-2 text-blue-300"
+                >{{ t('quota.predicted') }} ≈{{ integer(item.forecast.value) }}</span
+              >
+              <template v-else-if="view === 'account' && item.reqCap">
+                / {{ item.reqCap.estimated || item.reqCap.since ? '≈' : ''
+                }}{{ integer(item.reqCap.value) }}
+              </template>
+            </span>
+            <span v-if="counted(group)" class="flex shrink-0 items-center gap-2">
               <template v-if="item.remaining">
                 <span
                   v-if="item.status === 'available'"
-                  class="h-1 shrink-0 overflow-hidden rounded-full bg-raised"
-                  :class="columnsOf(group) === 2 ? 'w-16' : 'w-20'"
+                  class="h-1 w-8 shrink-0 overflow-hidden rounded-full bg-raised @min-[21rem]:w-16"
                   ><span
                     class="block h-full rounded-full bg-green-500"
                     :style="{ width: `${share(item)! * 100}%` }"
                   ></span
                 ></span>
-                <span
-                  v-tooltip="hint(item)"
-                  class="min-w-8 text-right text-gray-200 tabular-nums"
-                  >{{ rough(item.remaining.count) }}</span
+                <span v-tooltip="hint(item)" class="min-w-8 text-right text-gray-200 tabular-nums"
+                  >{{ item.forecast ? '≈' : '' }}{{ rough(item.remaining.count) }}</span
                 >
               </template>
               <span v-else v-tooltip="unknownTip(item)" class="text-gray-500">{{
                 t('quota.unknown')
               }}</span>
-            </template>
-            <span v-else-if="note(group, item)" class="shrink-0 text-gray-500 tabular-nums"
-              >{{ note(group, item)!.text
-              }}<template v-if="note(group, item)!.count">
-                {{ ' ' }}<span class="text-gray-200">{{ integer(note(group, item)!.count!) }}</span>
-              </template></span
-            >
+            </span>
+            <span v-else-if="note(group, item)" class="shrink-0 text-gray-500 tabular-nums">{{
+              note(group, item)
+            }}</span>
           </li>
-          <li v-if="rest(group)">
+          <li v-if="shown(group).length < group.items.length">
             <button
               type="button"
               class="flex h-8 items-center text-gray-500 tabular-nums hover:text-gray-200"
               @click="reveal(group, $event)"
             >
-              {{ rest(group) }}
+              +{{ integer(group.items.length - shown(group).length) }}
             </button>
           </li>
         </ul>

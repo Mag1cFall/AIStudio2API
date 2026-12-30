@@ -53,17 +53,20 @@ const usedTip = (row: Row) =>
       ])
 
 // left 是预估剩余次数，有账户不知道上限时带加号
-const left = (row: Row) =>
-  row.remaining === null
-    ? t('quota.unknown')
-    : `${rough(row.remaining, row.partial)}${row.partial ? '+' : ''}`
+function left(row: Row): string {
+  if (row.remaining === null) return t('quota.unknown')
+  const forecast = row.details.some(
+    (item) => item.forecast && item.remaining && item.status !== 'exhausted',
+  )
+  return `${forecast ? '≈' : ''}${rough(row.remaining, row.partial)}${row.partial ? '+' : ''}`
+}
 
 function leftTip(row: Row): string {
   const count = row.details.filter(
     (detail) => detail.status !== 'unavailable' && detail.remaining === null,
   ).length
   if (count === 0) return ''
-  if (row.details.some((detail) => detail.reqCap || detail.tokenCap))
+  if (row.details.some((detail) => detail.reqCap || detail.tokenCap || detail.forecast))
     return fill(t('quota.leftPartial'), { count })
   return t(row.exhausted > 0 ? 'quota.capNotGiven' : 'quota.capNone')
 }

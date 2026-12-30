@@ -2567,6 +2567,11 @@ export const messages: Record<TranslationKey, string> = {
   'quota.today': '오늘',
   'quota.capLabel': '계정당 일일 한도',
   'quota.capLabelShort': '일일 한도',
+  'quota.forecastLabel': '계정당 일일 예상량',
+  'quota.predicted': '예상',
+  'quota.forecastSamples': '표본 {count}개',
+  'quota.forecastHint':
+    '하루 약 {value}회입니다. 최근 14일 중 같은 모델과 등급에서 요금제 제한에 도달한 표본 {count}개의 평균입니다. 계정별 하루 한 번만 집계하며 실제 횟수는 요청 크기에 따라 달라집니다.',
   'quota.paid': '유료',
   'quota.free': '무료',
   'quota.lowered': '{pct} 하향',

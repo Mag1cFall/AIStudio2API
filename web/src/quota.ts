@@ -1,6 +1,13 @@
 import { apiVisible } from '@/apiModels'
 import { splitReason } from '@/cooldowns'
-import type { Account, Cooldown, QuotaLimit, QuotaModelSummary, ServiceConfig } from '@/types'
+import type {
+  Account,
+  Cooldown,
+  QuotaLimit,
+  QuotaModelSummary,
+  QuotaReport,
+  ServiceConfig,
+} from '@/types'
 
 // QuotaStatus 是账户在一个模型上的额度状态：available 可以接收请求，cooling 短时冷却，exhausted 额度用尽，unavailable 账户本身不可用
 export type QuotaStatus = 'available' | 'cooling' | 'exhausted' | 'unavailable'
@@ -318,8 +325,80 @@ export function limitChange(limits: TierLimit[]): number {
   return Math.abs(change) >= 12 ? change : 0
 }
 
+export interface QuotaForecast {
+  value: number
+  samples: number
+}
+
+// 同模型、同档位按账号和配额日去重。当天的实时冷却与账本有重叠，使用最新成功计数。
+export function planForecasts(
+  pool: Map<string, PoolModel>,
+  config: ServiceConfig | null,
+  report: QuotaReport,
+  usage: (account: string, model: string) => QuotaUsage,
+  now: number,
+): Map<string, Map<string, QuotaForecast>> {
+  const observations = new Map<string, Map<string, Map<string, number>>>()
+  const add = (model: string, id: string, tier: string, day: string, requests: number) => {
+    if (!tier || tier === 'Unknown' || !Number.isSafeInteger(requests) || requests <= 0) return
+    const tiers = observations.get(model) ?? new Map<string, Map<string, number>>()
+    const samples = tiers.get(tier) ?? new Map<string, number>()
+    const key = day + '|' + id
+    samples.set(key, Math.max(samples.get(key) ?? 0, requests))
+    tiers.set(tier, samples)
+    observations.set(model, tiers)
+  }
+  const accounts = new Map<string, string>()
+  const reset = Date.parse(report.next_reset)
+  for (const [model, { entries }] of pool) {
+    for (const { account, status, cooldown } of entries) {
+      accounts.set(account.id, account.benefit_tier)
+      if (
+        status !== 'exhausted' ||
+        !cooldown ||
+        splitReason(cooldown.reason).category !== '套餐限额'
+      )
+        continue
+      const until = cooldownUntil(cooldown)
+      if (reset > now && Math.abs(until - reset) <= 10 * 60_000) {
+        add(
+          model,
+          account.id,
+          account.benefit_tier,
+          report.today_qday,
+          usage(account.id, model).requests,
+        )
+      }
+    }
+  }
+  for (const item of report.plan_samples ?? []) {
+    const model = quotaModel(item.model, pool, config)
+    const tier = item.tier || accounts.get(item.account)
+    if (!tier) continue
+    const today = item.qday === report.today_qday
+    add(
+      model,
+      item.account,
+      tier,
+      item.qday,
+      today ? Math.max(item.requests, usage(item.account, model).requests) : item.requests,
+    )
+  }
+  const result = new Map<string, Map<string, QuotaForecast>>()
+  for (const [model, tiers] of observations) {
+    const byTier = new Map<string, QuotaForecast>()
+    for (const [tier, samples] of tiers) {
+      const sum = Array.from(samples.values()).reduce((a, b) => a + b, 0)
+      byTier.set(tier, { value: Math.round(sum / samples.size), samples: samples.size })
+    }
+    result.set(model, byTier)
+  }
+  return result
+}
+
 // AccountQuota 是一个账户在一个模型上的今日用量、每日上限与预估剩余，remaining 为 null 表示上限未知或账户不可用
 export interface AccountQuota extends QuotaUsage, QuotaCaps {
+  forecast?: QuotaForecast | undefined
   remaining: QuotaRemaining | null
 }
 
@@ -331,9 +410,16 @@ export function accountQuota(
   limits: TierLimit[],
   summary: QuotaModelSummary | undefined,
   now: number,
+  forecasts?: ReadonlyMap<string, QuotaForecast>,
 ): AccountQuota {
   const exhausted = status === 'exhausted'
   const caps = accountCaps(limits, account, used, exhausted, now)
+  // 预测只用于补全缺失的模型额度，避免与明确的次数上限或 Token 上限重复计算。
+  const forecast = !caps.reqCap && !caps.tokenCap ? forecasts?.get(account.benefit_tier) : undefined
+  if (forecast) {
+    const count = exhausted ? 0 : Math.max(0, forecast.value - used.requests)
+    return { ...used, ...caps, forecast, remaining: status === 'unavailable' ? null : { count } }
+  }
   const byTier = new Map(
     limits.flatMap((item) => (item.requests ? [[item.tier, item.requests]] : [])),
   )
@@ -372,9 +458,10 @@ export function modelQuota(
   limits: TierLimit[],
   summary: QuotaModelSummary | undefined,
   now: number,
+  forecasts?: ReadonlyMap<string, QuotaForecast>,
 ): ModelQuota {
   const accounts = entries.map(({ account, status }) =>
-    accountQuota(account, status, usage(account.id), limits, summary, now),
+    accountQuota(account, status, usage(account.id), limits, summary, now, forecasts),
   )
   const usable = accounts.filter((_, index) => entries[index]!.status !== 'unavailable')
   const known = usable.flatMap((item) => item.remaining?.count ?? [])

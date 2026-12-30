@@ -275,12 +275,22 @@ type RequestBody struct {
 
 // QuotaReport 是按太平洋配额日汇总的各模型用量、每日限额观测与当日搜索次数
 type QuotaReport struct {
-	TodayQDay  string              `json:"today_qday"`
-	QuotaStart time.Time           `json:"quota_start"`
-	NextReset  time.Time           `json:"next_reset"`
-	Models     []QuotaModelSummary `json:"models"`
-	Limits     []QuotaLimit        `json:"limits"`
-	Searches   []QuotaSearchUsage  `json:"searches"`
+	TodayQDay   string              `json:"today_qday"`
+	QuotaStart  time.Time           `json:"quota_start"`
+	NextReset   time.Time           `json:"next_reset"`
+	Models      []QuotaModelSummary `json:"models"`
+	Limits      []QuotaLimit        `json:"limits"`
+	Searches    []QuotaSearchUsage  `json:"searches"`
+	PlanSamples []QuotaPlanSample   `json:"plan_samples,omitempty"`
+}
+
+// QuotaPlanSample 是触发套餐限额的账号在该配额日的成功次数，独立于上游给出的限额。
+type QuotaPlanSample struct {
+	Account  string `json:"account"`
+	Model    string `json:"model"`
+	Tier     string `json:"tier,omitempty"`
+	QDay     string `json:"qday"`
+	Requests int64  `json:"requests"`
 }
 
 // QuotaSearchUsage 是一个账号在当前配额日声明了 Google 搜索的上游成功调用次数，每次都计入上游的每日搜索限额

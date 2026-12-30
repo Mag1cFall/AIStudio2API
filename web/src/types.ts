@@ -667,12 +667,22 @@ export interface QuotaLimit {
   old?: boolean
 }
 
+// 触发套餐限额的配额日内成功调用总数。不能作为上游明确给出的次数上限。
+export interface QuotaPlanSample {
+  account: string
+  model: string
+  tier?: string
+  qday: string
+  requests: number
+}
+
 export interface QuotaReport {
   today_qday: string
   quota_start: string
   next_reset: string
   models: QuotaModelSummary[]
   limits: QuotaLimit[]
+  plan_samples?: QuotaPlanSample[]
   searches: QuotaSearchUsage[]
 }
 

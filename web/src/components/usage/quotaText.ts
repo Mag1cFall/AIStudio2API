@@ -1,5 +1,5 @@
 import { useI18n } from '@/i18n'
-import { recoveryRelative, recoveryTime } from '@/quota'
+import { recoveryRelative, recoveryTime, type QuotaForecast } from '@/quota'
 import { useUsageFormat } from './format'
 import { byTokens, type Detail, type Row } from './quotaRows'
 
@@ -59,6 +59,8 @@ export function useQuotaText() {
 
   // hint 是展开后一个账户的次数的依据：今日用量，上限来自旧记录或同档账户时写明
   function hint(detail: Detail): string {
+    if (detail.forecast)
+      return [usedToday(detail.requests), forecastHint(detail.forecast)].join('\n')
     const cap = byTokens(detail) ? detail.tokenCap : detail.reqCap
     return [
       clauses([usedToday(detail.requests), byTokens(detail) ? t('quota.tokenBased') : '']),
@@ -97,9 +99,16 @@ export function useQuotaText() {
 
   // tokenCap 是取两位有效数字的 Token 上限
   const tokenCap = (tokens: number) => compact(Number(tokens.toPrecision(2)))
+  const forecastHint = (forecast: QuotaForecast) =>
+    fill(t('quota.forecastHint'), {
+      count: integer(forecast.samples),
+      value: integer(forecast.value),
+    })
 
   // capParts 是各档位每天的上限，只写数字：付费各档相同时合写，全部相同时不写档位；次数与 Token 都有时写次数，档位未知的账户不列；known 为假的是上限未知的档位
-  function capParts(row: Row): { who: string; cap: string; known: boolean }[] {
+  function capParts(
+    row: Row,
+  ): { who: string; cap: string; known: boolean; forecast?: QuotaForecast | undefined }[] {
     const known = [...new Set(row.details.map((detail) => detail.tier))].filter(
       (tier) => tier !== 'Unknown',
     )
@@ -107,16 +116,23 @@ export function useQuotaText() {
       const own = row.details.filter((detail) => detail.tier === tier)
       const requests = own.find((detail) => detail.reqCap)?.reqCap?.value
       const tokens = own.find((detail) => detail.tokenCap)?.tokenCap?.value
+      const forecast =
+        requests || tokens ? undefined : own.find((detail) => detail.forecast)?.forecast
       return {
         tier,
-        known: Boolean(requests || tokens),
+        forecast,
+        known: Boolean(requests || tokens || forecast),
         cap: requests
           ? integer(requests)
           : tokens
             ? fill(t('quota.inputTokens'), { count: tokenCap(tokens) })
-            : t('quota.unknown'),
+            : forecast
+              ? '≈' + fill(t('quota.reqCount'), { count: integer(forecast.value) })
+              : t('quota.unknown'),
       }
     })
+    if (tiers.some((tier) => tier.forecast))
+      return tiers.map((tier) => ({ ...tier, who: tiers.length > 1 ? tier.tier : '' }))
     const same = (list: typeof tiers) => new Set(list.map(({ cap }) => cap)).size === 1
     if (same(tiers) || tiers.length === 0)
       return [{ who: '', cap: tiers[0]?.cap ?? t('quota.unknown'), known: true }]
@@ -149,12 +165,14 @@ export function useQuotaText() {
         free: tier === 'Free',
         who: fill(t('quota.tierAccount'), { tier }),
         cap: capText(requests?.value, tokens?.value),
+        forecast: requests || tokens ? undefined : own.find((detail) => detail.forecast)?.forecast,
         date: since ? monthDay(since) : '',
       }
     })
-    if (tiers.every(({ cap }) => cap === ''))
+    if (tiers.every(({ cap, forecast }) => !cap && !forecast))
       return [t(row.exhausted > 0 ? 'quota.capNotGiven' : 'quota.capNone')]
     const merge = (list: typeof tiers, who: string) => {
+      if (list.some((item) => item.forecast)) return list
       const same = new Set(list.map(({ cap, date }) => `${cap}\n${date}`)).size === 1
       return same ? [{ ...list[0]!, who }] : list
     }
@@ -165,7 +183,8 @@ export function useQuotaText() {
       all.length === 1
         ? all
         : [...merge(paid, t('quota.paidAccount')), ...merge(free, t('quota.freeAccount'))]
-    return groups.map(({ who, cap, date }) => {
+    return groups.map(({ who, cap, date, forecast }) => {
+      if (forecast) return [who, forecastHint(forecast)].join(' · ')
       if (cap === '') return fill(t('quota.capUnknown'), { who })
       const dated = date ? fill(t('quota.capDated'), { cap, date }) : cap
       return fill(t('quota.capPerDay'), { who, cap: dated })

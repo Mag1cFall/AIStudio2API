@@ -2646,6 +2646,11 @@ export const messages: Record<TranslationKey, string> = {
   'quota.today': 'heute',
   'quota.capLabel': 'Limit je Konto und Tag',
   'quota.capLabelShort': 'Limit/Tag',
+  'quota.forecastLabel': 'Tagesprognose je Konto',
+  'quota.predicted': 'Prognose',
+  'quota.forecastSamples': 'Stichproben: {count}',
+  'quota.forecastHint':
+    'Etwa {value} Anfragen pro Tag. Mittelwert aus {count} Kontotagen mit erreichtem Tariflimit für dieses Modell und diese Stufe in den letzten 14 Kontingenttagen. Die Anzahl hängt von der Anfragegröße ab.',
   'quota.paid': 'bezahlt',
   'quota.free': 'kostenlos',
   'quota.lowered': 'gesenkt um {pct}',

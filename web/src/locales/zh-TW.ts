@@ -2465,6 +2465,11 @@ export const messages: Record<TranslationKey, string> = {
   'quota.today': '今日',
   'quota.capLabel': '單帳號每日上限',
   'quota.capLabelShort': '單帳號每日上限',
+  'quota.forecastLabel': '單帳號每日預估',
+  'quota.predicted': '預估',
+  'quota.forecastSamples': '{count} 筆樣本',
+  'quota.forecastHint':
+    '預估每天約 {value} 次。取近 14 個配額日相同模型和等級達到方案上限的 {count} 筆樣本，每個帳號每天計一次。實際次數會隨請求大小變動。',
   'quota.paid': '付費',
   'quota.free': '免費',
   'quota.lowered': '下調 {pct}',

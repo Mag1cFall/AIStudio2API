@@ -7,6 +7,7 @@ import {
   accountQuota,
   accountRemaining,
   modelQuota,
+  planForecasts,
   poolAccounts,
   poolModels,
   quotaModel,
@@ -165,6 +166,11 @@ const noUsage: QuotaUsage = { requests: 0, inputTokens: 0 }
 const usageOf = (account: string, model: string) =>
   today.value.accounts.get(account)?.get(model) ?? noUsage
 
+const forecasts = computed(() => {
+  if (!quotas.value || pairsError.value || quotasError.value) return undefined
+  return planForecasts(pool.value, config.value, quotas.value, usageOf, now.value)
+})
+
 // searchDetail 是账户的 Google 搜索额度一行，今日没有声明过搜索且没有搜索冷却时为 undefined
 function searchDetail(account: Account): Detail | undefined {
   const used = quotas.value?.searches.find((item) => item.account === account.id)
@@ -224,6 +230,7 @@ const modelRows = computed<Row[]>(() =>
       limitsByModel.value.get(model.id) ?? [],
       quotaByModel.value.get(model.id),
       now.value,
+      forecasts.value?.get(model.id),
     )
     return {
       ...model,
@@ -304,6 +311,7 @@ const accountRows = computed<Row[]>(() =>
               limitsByModel.value.get(id) ?? [],
               quotaByModel.value.get(id),
               now.value,
+              forecasts.value?.get(id),
             ),
           }))
           .sort(byRecoveryOrUsage),
