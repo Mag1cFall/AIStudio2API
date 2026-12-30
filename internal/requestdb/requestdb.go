@@ -40,6 +40,7 @@ const hourMS = int64(time.Hour / time.Millisecond)
 
 // rollupColumns 是小时与本地日汇总表的列，start 是分段起点
 const rollupColumns = `
+ -- usageRows
  start INTEGER NOT NULL, model TEXT NOT NULL, account TEXT NOT NULL, channel TEXT NOT NULL, protocol TEXT NOT NULL,
  api_key TEXT NOT NULL, state TEXT NOT NULL, status INTEGER NOT NULL, requests INTEGER NOT NULL,
  input_tokens INTEGER NOT NULL, cached_tokens INTEGER NOT NULL, reasoning_tokens INTEGER NOT NULL, reply_tokens INTEGER NOT NULL,
@@ -481,13 +482,13 @@ func (store *Store) write(batch []write) (err error) {
 			}
 			if inserted, err := result.RowsAffected(); err != nil {
 				return err
-			} else if inserted == 1 {
+			} else if inserted == 1 && !isCountTokensPath(row.Path) {
 				value := rowEntry(row)
 				day, _ := localDay(value.time)
 				hour := floorDiv(value.time, hourMS) * hourMS
 				collect(hours, keyOf(hour, value), value)
 				collect(days, keyOf(day, value), value)
-				if row.Model != "" && !isCountTokensPath(row.Path) {
+				if row.Model != "" {
 					var calls []api.UpstreamCall
 					if row.UpstreamCalls != nil {
 						calls = row.UpstreamCalls
@@ -741,7 +742,7 @@ SELECT start FROM distinct_starts WHERE start IS NOT NULL`)
 
 func (store *Store) emptyRollups() ([]string, error) {
 	var requests bool
-	if err := store.db.QueryRow(`SELECT EXISTS (SELECT 1 FROM requests)`).Scan(&requests); err != nil || !requests {
+	if err := store.db.QueryRow(`SELECT EXISTS (SELECT 1 FROM requests WHERE ` + usageRows + `)`).Scan(&requests); err != nil || !requests {
 		return nil, err
 	}
 	var empty []string
@@ -757,7 +758,7 @@ func (store *Store) emptyRollups() ([]string, error) {
 		if table == "attempt_hours" || table == "attempt_days" {
 			if hasAttemptRows == nil {
 				var ok bool
-				if err := store.db.QueryRow(`SELECT EXISTS (SELECT 1 FROM requests WHERE model != '' AND (account != '' OR (upstream_calls != '' AND upstream_calls != '[]') OR (attempts != '' AND attempts != '[]')))`).Scan(&ok); err != nil {
+				if err := store.db.QueryRow(`SELECT EXISTS (SELECT 1 FROM requests WHERE ` + usageRows + ` AND model != '' AND (account != '' OR (upstream_calls != '' AND upstream_calls != '[]') OR (attempts != '' AND attempts != '[]')))`).Scan(&ok); err != nil {
 					return nil, err
 				}
 				hasAttemptRows = &ok

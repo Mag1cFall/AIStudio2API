@@ -394,7 +394,7 @@ func publicText(message string) string {
 	return emailPattern.ReplaceAllString(i18n.Translate("en", message), "[account]")
 }
 
-// publicReason 返回请求失败写给 API 客户端的英文原因：上游错误取上游原始消息，账户都在冷却时写明最早恢复时间与该冷却的原因，略去原因中上游当时给出的等待时长，账户都不可调度时按状态给出账户数，网络错误写出连接的地址与原因，其余 5xx 只取最内层原因
+// publicReason 返回请求失败写给 API 客户端的英文原因：上游错误取上游原始消息，账户都在冷却时写明最早恢复时间与该冷却的原因，略去原因中上游当时给出的等待时长，账户都不可调度时按状态给出账户数，网络错误写出连接的地址与原因，其余 5xx 只取最内层原因；声明 MCP 服务器的请求没有重试时写明原因
 func publicReason(err error) string {
 	var (
 		notReady *aistudio.AccountsNotReadyError
@@ -402,8 +402,11 @@ func publicReason(err error) string {
 		stream   *aistudio.StreamInterruptedError
 		rpc      *aistudio.RPCError
 		network  *url.Error
+		unresent *aistudio.UnresentError
 	)
 	switch {
+	case errors.As(err, &unresent):
+		return strings.TrimSuffix(publicReason(unresent.Err), ".") + "; " + publicText("MCP 工具可能已经执行，没有自动重试")
 	case errors.As(err, &notReady):
 		return notReadyReason(notReady)
 	case errors.As(err, &cooling):

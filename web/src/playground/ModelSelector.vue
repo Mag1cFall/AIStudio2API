@@ -12,6 +12,7 @@ import ModelRow from './ModelRow.vue'
 import { categoryLabels, categoryOrder, hasCategory, hasCode, type ModelCategory } from './catalog'
 import { pageKindOf, pageRoutes, unsavedKinds } from './media/kinds'
 import { hasReleasedElements } from './periodic'
+import { phone } from './platform'
 import { periodicTableLoader } from './preload'
 import {
   agentModelID,
@@ -208,7 +209,7 @@ function choose(model: Model): void {
         <input
           v-model="search"
           ms-input
-          autofocus
+          :autofocus="!phone"
           class="has-icon"
           type="text"
           :placeholder="t('pg.searchModels')"

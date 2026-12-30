@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	stdhttp "net/http"
+	"net/http/httptrace"
 	"os"
 	"slices"
 	"strings"
@@ -626,6 +627,102 @@ func TestCheckFailsOtherRequests(t *testing.T) {
 					t.Error(err)
 				}
 				group.Wait()
+			})
+		})
+	}
+}
+
+// TestDialBackup 核对新连接 5 秒没有建好时另建一条：第一条一直没有回应时用另一条，两条都不通时在第一条到期时返回，5 秒内建好时只拨一次
+func TestDialBackup(t *testing.T) {
+	for _, test := range []struct {
+		name  string
+		waits []time.Duration
+		fails bool
+		dials int
+		took  time.Duration
+	}{
+		{"第一条没有回应", []time.Duration{30 * time.Second, 200 * time.Millisecond}, false, 2, backupDialDelay + 200*time.Millisecond},
+		{"第一条较慢但先建好", []time.Duration{6 * time.Second, 20 * time.Second}, false, 2, 6 * time.Second},
+		{"两条都不通", []time.Duration{30 * time.Second, 30 * time.Second}, true, 2, 30 * time.Second},
+		{"正常", []time.Duration{300 * time.Millisecond}, false, 1, 300 * time.Millisecond},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var dials, open atomic.Int64
+				start := time.Now()
+				conn, err := dialBackup(t.Context(), nil, func(ctx context.Context, _ *connectionTiming) (net.Conn, error) {
+					n := dials.Add(1)
+					select {
+					case <-time.After(test.waits[n-1]):
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					}
+					if test.fails || test.waits[n-1] == 30*time.Second {
+						return nil, context.DeadlineExceeded
+					}
+					open.Add(1)
+					client, _ := net.Pipe()
+					return client, nil
+				})
+				if took := time.Since(start); took != test.took || (err != nil) != test.fails || (conn == nil) != test.fails {
+					t.Fatalf("用时 %v、错误 %v，应用时 %v", took, err, test.took)
+				}
+				synctest.Wait()
+				if dials.Load() != int64(test.dials) || !test.fails && open.Load() != 1 {
+					t.Fatalf("拨号 %d 次、建好 %d 条，应拨 %d 次", dials.Load(), open.Load(), test.dials)
+				}
+			})
+		})
+	}
+}
+
+// stagedDialer 用 connect 建好 TCP、再用 tunnel 建好隧道，取消时与 net.Dialer 一样报告 TCP 连接以错误结束
+type stagedDialer struct{ connect, tunnel time.Duration }
+
+func (dialer stagedDialer) DialContext(ctx context.Context, _, _ string) (net.Conn, error) {
+	trace := httptrace.ContextClientTrace(ctx)
+	trace.ConnectStart("tcp", "")
+	select {
+	case <-time.After(dialer.connect):
+	case <-ctx.Done():
+	}
+	trace.ConnectDone("tcp", "", ctx.Err())
+	select {
+	case <-time.After(dialer.tunnel):
+	case <-ctx.Done():
+	}
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	client, _ := net.Pipe()
+	return client, nil
+}
+
+// TestDialBackupTiming 核对两条连接同时在拨时，请求的建连时刻全部取自所用的那条
+func TestDialBackupTiming(t *testing.T) {
+	for _, test := range []struct {
+		name                     string
+		dialers                  []stagedDialer
+		connect, done, tunnelled time.Duration
+	}{
+		{"另一条先建好", []stagedDialer{{30 * time.Second, 0}, {100 * time.Millisecond, 900 * time.Millisecond}}, backupDialDelay, backupDialDelay + 100*time.Millisecond, backupDialDelay + time.Second},
+		{"第一条先建好", []stagedDialer{{100 * time.Millisecond, 5900 * time.Millisecond}, {20 * time.Second, 0}}, 0, 100 * time.Millisecond, 6 * time.Second},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var dials atomic.Int64
+				start, timing := time.Now(), &connectionTiming{dialed: true}
+				conn, err := dialBackup(t.Context(), timing, func(ctx context.Context, timing *connectionTiming) (net.Conn, error) {
+					return timing.dialer(test.dialers[dials.Add(1)-1], true).DialContext(ctx, "tcp", "")
+				})
+				synctest.Wait()
+				if err != nil || conn == nil || !timing.dialed {
+					t.Fatalf("没有建好连接：%v", err)
+				}
+				connect, done, tunnelled := timing.connectStart.Sub(start), timing.connectDone.Sub(start), timing.tunneled.Sub(start)
+				if connect != test.connect || done != test.done || tunnelled != test.tunnelled {
+					t.Fatalf("TCP 开始 %v、结束 %v、隧道 %v，应为 %v、%v、%v", connect, done, tunnelled, test.connect, test.done, test.tunnelled)
+				}
 			})
 		})
 	}

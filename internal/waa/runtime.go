@@ -51,6 +51,12 @@ type Pointer struct {
 	clicked time.Time
 	// streamed 是流式回答中最近一次派发指针下元素变化事件的时刻
 	streamed time.Time
+	// landing 是账户点击落点的偏好
+	landing rhythm.Landing
+	// fraction 是指针在 at 处目标落点矩形中的位置，按宽高比例
+	fraction [2]float64
+	// frame 是账户显示器一帧的时长
+	frame time.Duration
 }
 
 // Clicked 返回最近一次派发可信 click 的时刻
@@ -61,8 +67,12 @@ func (pointer *Pointer) Clicked() time.Time {
 }
 
 // NewPointer 返回刚载入的页面上的位置：指针还没进入页面，焦点在提示词输入框
-func NewPointer() *Pointer {
-	return &Pointer{focus: "prompt"}
+// landing 为账户点击落点的偏好，frameRate 为账户显示器刷新率（Hz，不大于 0 时按 60）
+func NewPointer(landing rhythm.Landing, frameRate int) *Pointer {
+	if frameRate <= 0 {
+		frameRate = 60
+	}
+	return &Pointer{focus: "prompt", landing: landing, fraction: [2]float64{0.5, 0.5}, frame: time.Second / time.Duration(frameRate)}
 }
 
 // Runtime 在共享 SpiderMonkey 分片中持有一份与官网页面同形态的 BotGuard VM 生命周期
@@ -241,65 +251,68 @@ const pageControlsFactoryScript = `(() => {
       default: return null;
     }
   };
-  const spotOf = (s, name, iw, ih, rounds) => {
+  const rerunIcon = (left, box, top) => [Math.fround(left + box - 81 + 25 / 60), Math.fround(top - 10.5 - 5 / 60), Math.fround(15 + 11 / 60), Math.fround(15 + 11 / 60)];
+  const landOn = (rect, f) => [Math.round(rect[0] + rect[2] * f[0]), Math.round(rect[1] + rect[3] * f[1])];
+  const spotOf = (s, name, iw, ih, rounds, f) => {
     const section = Math.max(iw - 520, 220);
     const box = Math.min(section, 1000);
     const left = 220 + (section - box) / 2;
     switch (name) {
       case 'prompt':
-        return { target: s.textarea, point: [Math.round(left + box / 2), Math.round(ih - 94.5)], nodes: [s.textarea, s.promptBox], rects: [[left + 25, ih - 105, box - 50, 21], [left + 25, ih - 105, box - 50, 36]] };
+        return { target: s.textarea, point: landOn([left + 25, ih - 105, box - 50, 21], f), nodes: [s.textarea, s.promptBox], rects: [[left + 25, ih - 105, box - 50, 21], [left + 25, ih - 105, box - 50, 36]] };
       case 'run': {
         const x = Math.fround(left + box - 126.2);
         const y = ih - 59;
         const button = [x, y, Math.fround(101.2), 32];
-        return { target: s.runLabel, point: [Math.round(x + Math.fround(101.2) / 2), y + 16], nodes: [s.runLabel, s.run, s.runBox], rects: [[Math.fround(x + 45), y + 6, Math.fround(24.2), 20], button, button] };
+        return { target: s.runLabel, point: landOn([x + 45, y + 6, 11.2, 20], f), nodes: [s.runLabel, s.run, s.runBox], rects: [[Math.fround(x + 45), y + 6, Math.fround(24.2), 20], button, button] };
       }
       case 'turn': {
         const top = Math.min(197.5 + 212 * (rounds - 1), ih - 307.5);
-        return { target: s.turnP, point: [Math.round(left + box / 2), Math.round(top + 62.75)], nodes: [s.turn], rects: [[left, top, box, 125.5]] };
+        return { target: s.turnP, point: landOn([left, top, box, 125.5], f), nodes: [s.turn], rects: [[left, top, box, 125.5]] };
       }
       case 'rerun': {
         const top = Math.min(197.5 + 212 * (rounds - 1), ih - 307.5);
-        const icon = [Math.fround(left + box - 81 + 25 / 60), Math.fround(top - 10.5 - 5 / 60), Math.fround(15 + 11 / 60), Math.fround(15 + 11 / 60)];
-        return { target: s.rerunPath, point: [Math.round(left + box - 73), Math.round(top - 3)], nodes: [s.rerunPath, s.rerunG, s.rerunSvg, s.rerun, s.turnDiv], rects: [icon, icon, [left + box - 83, top - 13, 20, 20], [left + box - 89, top - 19, 32, 32], [left + box - 133, top - 23, 120, 40]] };
+        const icon = rerunIcon(left, box, top);
+        return { target: s.rerunPath, point: landOn(icon, f), nodes: [s.rerunPath, s.rerunG, s.rerunSvg, s.rerun, s.turnDiv], rects: [icon, icon, [left + box - 83, top - 13, 20, 20], [left + box - 89, top - 19, 32, 32], [left + box - 133, top - 23, 120, 40]] };
       }
       case 'content': {
         const top = Math.min(197.5 + 212 * (rounds - 1), ih - 307.5);
-        return { target: s.turnWrap, point: [Math.round(left + box - 73), Math.round(top - 3)], nodes: [s.turnWrap], rects: [[left, 88, box, top + 81.5]] };
+        return { target: s.turnWrap, point: landOn(rerunIcon(left, box, top), f), nodes: [s.turnWrap], rects: [[left, 88, box, top + 81.5]] };
       }
       case 'answer': {
         const top = Math.min(197.5 + 212 * (rounds - 1), ih - 307.5);
-        return { target: s.turnP, point: [Math.round(left + box - 73), Math.round(top - 3)], nodes: [s.turnP, s.turnWrap], rects: [[left, 88, box, top + 81.5], [left, 88, box, top + 81.5]] };
+        return { target: s.turnP, point: landOn(rerunIcon(left, box, top), f), nodes: [s.turnP, s.turnWrap], rects: [[left, 88, box, top + 81.5], [left, 88, box, top + 81.5]] };
       }
       case 'result': {
         const top = Math.min(197.5 + 212 * (rounds - 1), ih - 307.5);
         const fieldRect = [left + 26, top + 231.5, Math.fround(box - 120 - 1 / 3), 32];
         const formRect = [left + 14, top + 193.5, box - 28, 82];
-        return { target: s.field, point: [Math.round(left + 26 + (box - 120 - 1 / 3) / 2), Math.round(top + 247.5)], nodes: [s.field, s.fieldWrap2, s.fieldWrap1, s.fieldHost, s.form], rects: [fieldRect, fieldRect, fieldRect, [left + 26, top + 205.5, Math.fround(box - 120 - 1 / 3), 58], formRect] };
+        return { target: s.field, point: landOn(fieldRect, f), nodes: [s.field, s.fieldWrap2, s.fieldWrap1, s.fieldHost, s.form], rects: [fieldRect, fieldRect, fieldRect, [left + 26, top + 205.5, Math.fround(box - 120 - 1 / 3), 58], formRect] };
       }
       case 'submit': {
         const top = Math.min(197.5 + 212 * (rounds - 1), ih - 307.5);
         const formRect = [left + 14, top + 193.5, box - 28, 82];
-        return { target: s.send, point: [Math.round(left + box - 86 - 1 / 3 + (60 + 1 / 3) / 2), Math.round(top + 247.5)], nodes: [s.send, s.form], rects: [[Math.fround(left + box - 86 - 1 / 3), top + 231.5, Math.fround(60 + 1 / 3), 32], formRect] };
+        const sendRect = [Math.fround(left + box - 86 - 1 / 3), top + 231.5, Math.fround(60 + 1 / 3), 32];
+        return { target: s.send, point: landOn(sendRect, f), nodes: [s.send, s.form], rects: [sendRect, formRect] };
       }
       case 'newchat':
-        return { target: s.toolbarSpan, point: [iw - 372, 32], nodes: [s.toolbarSpan, s.toolbar], rects: [[iw - 384, 20, 24, 24], [iw - 392, 12, 40, 40]] };
+        return { target: s.toolbarSpan, point: landOn([iw - 384, 20, 24, 24], f), nodes: [s.toolbarSpan, s.toolbar], rects: [[iw - 384, 20, 24, 24], [iw - 392, 12, 40, 40]] };
       case 'backdrop':
-        return { target: s.backdrop, point: [iw - 372, 32], nodes: [s.backdrop], rects: [[0, 0, iw, ih]] };
+        return { target: s.backdrop, point: landOn([iw - 384, 20, 24, 24], f), nodes: [s.backdrop], rects: [[0, 0, iw, ih]] };
       case 'discard': {
         const dp = [Math.round(iw / 2 + 137), Math.round(ih / 2 + 33.5)];
-        return { target: s.discardSpan, point: dp, nodes: [s.discardSpan, s.discard, s.dialog], rects: [[dp[0] - 63, dp[1] - 10, 126, 20], [dp[0] - 75, dp[1] - 18, 150, 36], [iw / 2 - 280, ih / 2 - 110, 560, 220]] };
+        return { target: s.discardSpan, point: landOn([dp[0] - 63, dp[1] - 10, 126, 20], f), nodes: [s.discardSpan, s.discard, s.dialog], rects: [[dp[0] - 63, dp[1] - 10, 126, 20], [dp[0] - 75, dp[1] - 18, 150, 36], [iw / 2 - 280, ih / 2 - 110, 560, 220]] };
       }
       case 'category': {
         const dp = [Math.round(iw / 2 + 137), Math.round(ih / 2 + 33.5)];
-        return { target: s.category, point: dp, nodes: [s.category], rects: [[dp[0] - 120, dp[1] - 40, 240, 80]] };
+        return { target: s.category, point: landOn([dp[0] - 63, dp[1] - 10, 126, 20], f), nodes: [s.category], rects: [[dp[0] - 120, dp[1] - 40, 240, 80]] };
       }
       default: {
         const col = iw - 300;
         const rect = settingRect(name, iw, col);
         const node = s.settingsNodes[name];
         const target = s.settingsTargets[name];
-        return { target, point: [Math.round(rect[0] + rect[2] / 2), Math.round(rect[1] + rect[3] / 2)], nodes: target === node ? [node, s.settingsRoot] : [target, node, s.settingsRoot], rects: target === node ? [rect, [col, 0, 300, ih]] : [rect, rect, [col, 0, 300, ih]] };
+        return { target, point: landOn(rect, f), nodes: target === node ? [node, s.settingsRoot] : [target, node, s.settingsRoot], rects: target === node ? [rect, [col, 0, 300, ih]] : [rect, rect, [col, 0, 300, ih]] };
       }
     }
   };
@@ -323,18 +336,18 @@ const pageControlsFactoryScript = `(() => {
     s.textarea.dispatchEvent(new s.g.Event('change', { bubbles: true }));
     return s.textarea.value === text;
   };
-  const doMouse = (s, input, from, to, blurred, focused, rounds, types) => {
+  const doMouse = (s, input, from, to, blurred, focused, rounds, types, fx0, fy0, fx1, fy1) => {
     ensurePrompt(s);
     ensureFunc(s);
     ensureSettings(s);
     ensureNewChat(s);
     ensureTurn(s);
     const iw = s.g.innerWidth, ih = s.g.innerHeight;
-    const spot = spotOf(s, to, iw, ih, rounds);
+    const spot = spotOf(s, to, iw, ih, rounds, [fx1, fy1]);
     let leftTarget = null;
     let movement;
     if (from) {
-      const fromSpot = from === to ? spot : spotOf(s, from, iw, ih, rounds);
+      const fromSpot = from === to ? spot : spotOf(s, from, iw, ih, rounds, [fx0, fy0]);
       leftTarget = fromSpot.target;
       movement = from === to ? [0, 0] : [spot.point[0] - fromSpot.point[0], spot.point[1] - fromSpot.point[1]];
     } else {
@@ -362,7 +375,7 @@ const pageControlsFactoryScript = `(() => {
     const s = { g };
     return {
       prompt: text => doPrompt(s, text),
-      mouse: (input, from, to, blurred, focused, rounds, types) => doMouse(s, input, from, to, blurred, focused, rounds, types),
+      mouse: (input, from, to, blurred, focused, rounds, types, fx0, fy0, fx1, fy1) => doMouse(s, input, from, to, blurred, focused, rounds, types, fx0, fy0, fx1, fy1),
       key: (input, text, types, target) => doKey(s, input, text, types, target),
       clear: () => doClear(s),
       setStorage: (k, v) => g.localStorage.setItem(k, v),
@@ -380,9 +393,6 @@ type pointerStep struct {
 	action string
 	to     string
 }
-
-// streamFrame 是 Firefox 在内容移动后为静止指针补发离开与进入事件的最小间隔，即 60 Hz 下的一帧
-const streamFrame = 16 * time.Millisecond
 
 // click 返回以可信指针移到 to、按账户节奏的单次采样按下再抬起的各步
 func (runtime *Runtime) click(to string) []pointerStep {
@@ -415,14 +425,16 @@ func (runtime *Runtime) pasteKeys() []keyStep {
 	}
 }
 
-// events 返回 step 在当前位置上 Firefox 依次派发的事件与事件涉及的位置，并把位置更新为操作之后
+// events 返回 step 在当前位置上 Firefox 依次派发的事件、事件涉及的位置与指针在两处落点矩形中的比例，并把位置更新为操作之后
+// 指针移到另一目标时按账户落点偏好取新的落点，其余操作指针不动
 // 按下时焦点移到指针下的元素，确认框的 Discard and continue 按钮不取得焦点
 // Run 按钮切换为 Stop 或切换回 Run 时指针下为新按钮
 // Rerun 后最后一轮被移除时指针下为对话区，焦点随按钮移除而不在页面元素上，不派发 focusout
-func (pointer *Pointer) events(step pointerStep, at time.Time) (from, to, blurred, focused string, rounds int, types []string) {
+func (pointer *Pointer) events(step pointerStep, at time.Time) (from, to, blurred, focused string, rounds int, types []string, fromFraction, toFraction [2]float64) {
 	pointer.mu.Lock()
 	defer pointer.mu.Unlock()
 	from, to, blurred, focused, rounds = pointer.at, pointer.at, pointer.focus, pointer.focus, pointer.rounds
+	fromFraction, toFraction = pointer.fraction, pointer.fraction
 	switch step.action {
 	case "move":
 		to = step.to
@@ -433,6 +445,9 @@ func (pointer *Pointer) events(step pointerStep, at time.Time) (from, to, blurre
 			types = []string{"pointerover", "pointermove", "mouseover", "mousemove"}
 		default:
 			types = []string{"pointerout", "pointerover", "pointermove", "mouseout", "mouseover", "mousemove"}
+		}
+		if from != to {
+			toFraction[0], toFraction[1] = pointer.landing.Fraction()
 		}
 	case "press":
 		types = []string{"pointerdown", "mousedown"}
@@ -476,7 +491,7 @@ func (pointer *Pointer) events(step pointerStep, at time.Time) (from, to, blurre
 		default:
 			return
 		}
-		if at.Sub(pointer.streamed) < streamFrame {
+		if at.Sub(pointer.streamed) < pointer.frame {
 			return
 		}
 		pointer.streamed = at
@@ -495,7 +510,7 @@ func (pointer *Pointer) events(step pointerStep, at time.Time) (from, to, blurre
 		from = ""
 		types = []string{"pointerover", "mouseover"}
 	}
-	pointer.at, pointer.focus = to, focused
+	pointer.at, pointer.focus, pointer.fraction = to, focused, toFraction
 	return
 }
 
@@ -584,7 +599,7 @@ func newRuntime(ctx context.Context, options Options, prelude string) (*Runtime,
 	}
 	pointer := options.Pointer
 	if pointer == nil {
-		pointer = NewPointer()
+		pointer = NewPointer(rhythm.Landing{}, options.Profile.FrameRate)
 	}
 	runtime := &Runtime{loop: loop, results: make(map[float64]func(string)), pointer: pointer, rhythm: options.Rhythm}
 	ready := make(chan error, 1)
@@ -1396,12 +1411,13 @@ func (runtime *Runtime) Streamed() {
 
 // pointerInput 在事件循环中按 step 与页面当前的指针和焦点位置派发可信鼠标与焦点事件
 func (runtime *Runtime) pointerInput(step pointerStep) error {
-	from, to, blurred, focused, rounds, types := runtime.pointer.events(step, runtime.loop.wall())
+	from, to, blurred, focused, rounds, types, fromFraction, toFraction := runtime.pointer.events(step, runtime.loop.wall())
 	if len(types) == 0 {
 		return nil
 	}
 	state := runtime.agent
-	value, err := state.invoke(runtime.mouse, 0, mozjs.Object(state.mouseInput), mozjs.String(from), mozjs.String(to), mozjs.String(blurred), mozjs.String(focused), mozjs.Number(float64(rounds)), mozjs.String(strings.Join(types, ",")))
+	value, err := state.invoke(runtime.mouse, 0, mozjs.Object(state.mouseInput), mozjs.String(from), mozjs.String(to), mozjs.String(blurred), mozjs.String(focused), mozjs.Number(float64(rounds)), mozjs.String(strings.Join(types, ",")),
+		mozjs.Number(fromFraction[0]), mozjs.Number(fromFraction[1]), mozjs.Number(toFraction[0]), mozjs.Number(toFraction[1]))
 	if err != nil {
 		state.release(err)
 		return fmt.Errorf("派发鼠标事件: %w", err)
@@ -1413,14 +1429,15 @@ func (runtime *Runtime) pointerInput(step pointerStep) error {
 // pointerInputTimed 仅在分片线程调用，以单次 cgo 完成设表、可信鼠标事件派发、任务后处理与读取结束时钟
 func (runtime *Runtime) pointerInputTimed(started, pace, limit float64, step pointerStep) (float64, error) {
 	at := time.Now().Add(time.Duration((started - mozjs.Now()) * float64(time.Millisecond)))
-	from, to, blurred, focused, rounds, types := runtime.pointer.events(step, at)
+	from, to, blurred, focused, rounds, types, fromFraction, toFraction := runtime.pointer.events(step, at)
 	if len(types) == 0 {
 		return started, nil
 	}
 	state := runtime.agent
 	state.depth++
 	_, clockEnd, err := state.cx.RunTimedCall(started, pace, limit, runtime.mouse, 0, state.track, state.notify, false,
-		mozjs.Object(state.mouseInput), mozjs.String(from), mozjs.String(to), mozjs.String(blurred), mozjs.String(focused), mozjs.Number(float64(rounds)), mozjs.String(strings.Join(types, ",")))
+		mozjs.Object(state.mouseInput), mozjs.String(from), mozjs.String(to), mozjs.String(blurred), mozjs.String(focused), mozjs.Number(float64(rounds)), mozjs.String(strings.Join(types, ",")),
+		mozjs.Number(fromFraction[0]), mozjs.Number(fromFraction[1]), mozjs.Number(toFraction[0]), mozjs.Number(toFraction[1]))
 	state.depth--
 	if err != nil {
 		state.release(err)

@@ -2,6 +2,7 @@ package setup
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -168,15 +169,18 @@ func renewRemote(ctx context.Context, renewals []remoteRenewal, output io.Writer
 	return nil
 }
 
-func pushTo(client *http.Client) func(context.Context, *renewalState) error {
-	return func(ctx context.Context, state *renewalState) error { return pushRenewal(ctx, client, state) }
+// pushTo 返回 renewRemote 的推送函数，续签记录没有代理的账户经调用时的系统代理签发新会话
+func pushTo(client *http.Client, systemProxy func() string) func(context.Context, *renewalState) error {
+	return func(ctx context.Context, state *renewalState) error {
+		return pushRenewal(ctx, client, state, cmp.Or(state.renewal.Proxy, systemProxy()))
+	}
 }
 
-// pushRenewal 凭续签凭据把会话 Cookie 写入远程实例；state 中没有签发不到 renewalInterval、尚未推送成功的会话时先以本机 Chrome 来源与 OAuth 材料签发新会话
-func pushRenewal(ctx context.Context, client *http.Client, state *renewalState) error {
+// pushRenewal 凭续签凭据把会话 Cookie 写入远程实例；state 中没有签发不到 renewalInterval、尚未推送成功的会话时先经 proxy 以本机 Chrome 来源与 OAuth 材料签发新会话
+func pushRenewal(ctx context.Context, client *http.Client, state *renewalState, proxy string) error {
 	renewal := state.renewal
 	if state.cookies == nil || time.Since(state.mintedAt) >= renewalInterval {
-		cookies, _, err := chromeauth.Refresh(ctx, renewal.Source, renewal.OAuth, renewal.Proxy)
+		cookies, _, err := chromeauth.Refresh(ctx, renewal.Source, renewal.OAuth, proxy)
 		if err != nil {
 			return err
 		}

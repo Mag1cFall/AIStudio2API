@@ -3,6 +3,7 @@ package aistudio
 import (
 	"context"
 	"errors"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -13,12 +14,14 @@ import (
 const proxyFailureThreshold = 3
 
 // ProxyPool 把未固定代理的账户按绑定数均衡分配到代理池，代理连续出错后改绑其他可用代理
-// 全部导出方法并发安全且接受 nil 接收者；mu 保护 entries 及各条目的健康状态，*Locked 方法须持有 mu
-// 加锁顺序：ProxyPool.mu -> AccountPool.mu / Account.runtimeMu；Probe 在锁外并发执行探活
+// 全部导出方法并发安全且接受 nil 接收者；mu 保护 entries、各条目的健康状态与 reserved，*Locked 方法须持有 mu
+// 加锁顺序：ProxyPool.mu -> AccountPool.mu / Account.runtimeMu；Check 在锁外并发执行探活
 type ProxyPool struct {
 	mu      sync.Mutex
 	pool    *AccountPool
 	entries []*proxyEntry
+	// reserved 是为正在添加的账户预留的各代理绑定数
+	reserved map[string]int
 }
 
 // proxyEntry 表示代理池中的一个代理与其健康状态
@@ -47,7 +50,7 @@ func NewProxyPool(pool *AccountPool, proxies []string) *ProxyPool {
 			entries = append(entries, &proxyEntry{proxy: proxy})
 		}
 	}
-	return &ProxyPool{pool: pool, entries: entries}
+	return &ProxyPool{pool: pool, entries: entries, reserved: make(map[string]int)}
 }
 
 // Assign 为未固定代理的账户绑定代理：保留指向可用代理的已有绑定，其余账户选绑定数最少的可用代理并写入运行状态，返回绑定变化的账户
@@ -206,11 +209,35 @@ func (p *ProxyPool) Next() string {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	return p.nextLocked()
+}
+
+// Reserve 为正在添加的账户选定代理并计入该代理的绑定数，返回代理与取消预留的函数，代理池为空时代理为空字符串
+func (p *ProxyPool) Reserve() (string, func()) {
+	if p == nil {
+		return "", func() {}
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	proxy := p.nextLocked()
+	if proxy == "" {
+		return "", func() {}
+	}
+	p.reserved[proxy]++
+	return proxy, sync.OnceFunc(func() {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		p.reserved[proxy]--
+	})
+}
+
+// nextLocked 返回绑定数与预留数之和最少的可用代理，代理池为空时返回空字符串
+func (p *ProxyPool) nextLocked() string {
 	if len(p.entries) == 0 {
 		return ""
 	}
 	available := p.availableLocked()
-	counts := make(map[string]int, len(available))
+	counts := maps.Clone(p.reserved)
 	p.pool.mu.Lock()
 	for _, account := range p.pool.accounts {
 		if bound := account.boundProxy.Load(); bound != nil && strings.TrimSpace(account.Config.Proxy) == "" {
@@ -320,10 +347,18 @@ func (p *ProxyPool) otherAvailableLocked(target *proxyEntry) bool {
 	return false
 }
 
-// Probe 用 check 逐个检测代理，失败的代理标为不可用，恢复的代理重新参与分配，返回绑定变化的账户
+// Probe 检测各代理后重新分配绑定，返回绑定变化的账户
 func (p *ProxyPool) Probe(ctx context.Context, check func(context.Context, string) error) ([]string, error) {
+	if err := p.Check(ctx, check); err != nil {
+		return nil, err
+	}
+	return p.Assign()
+}
+
+// Check 用 check 逐个检测代理，失败的代理标为不可用，恢复的代理标为可用；账户的绑定保持原样
+func (p *ProxyPool) Check(ctx context.Context, check func(context.Context, string) error) error {
 	if p == nil {
-		return nil, nil
+		return nil
 	}
 	p.mu.Lock()
 	proxies := make([]string, len(p.entries))
@@ -340,7 +375,7 @@ func (p *ProxyPool) Probe(ctx context.Context, check func(context.Context, strin
 	}
 	wait.Wait()
 	if ctx.Err() != nil {
-		return nil, ctx.Err()
+		return ctx.Err()
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -361,7 +396,7 @@ func (p *ProxyPool) Probe(ctx context.Context, check func(context.Context, strin
 		entry.failures = 0
 		entry.lastError = ""
 	}
-	return p.assignLocked()
+	return nil
 }
 
 // Status 返回各代理的可用性与当前绑定账户数

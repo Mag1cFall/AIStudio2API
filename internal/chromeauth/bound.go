@@ -54,7 +54,7 @@ func RotateBoundCookies(ctx context.Context, state aistudio.StorageState, extens
 	}
 	// signed 是对挑战的签名，取得后重发只发带签名的一轮
 	signed := ""
-	err = withReconnect(ctx, proxyURL, priority, func(client *http.Client) error {
+	err = withReconnect(ctx, identity.account, proxyURL, priority, func(client *http.Client) error {
 		if signed == "" {
 			status, header, err := send(client, "")
 			if err != nil || status == http.StatusOK {

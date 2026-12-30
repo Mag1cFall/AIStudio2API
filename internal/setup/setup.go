@@ -62,15 +62,20 @@ type setupOptions struct {
 	remote       string
 	token        string
 	renew        bool
+	// proxies 在本机导入且 PROXY 有多个代理时为各账户分配出口，其余情况为 nil
+	proxies *aistudio.ProxyPool
+	// poolProxy 是保存账户时绑定的代理池代理
+	poolProxy string
 }
 
+// accountTarget 是导入账户的保存位置，Save 的 poolProxy 是账户绑定的代理池代理，没有时为空
 type accountTarget interface {
-	Save(ctx context.Context, accountConfig aistudio.AccountConfig, state aistudio.StorageState, fingerprintDirectory string) (string, error)
+	Save(ctx context.Context, accountConfig aistudio.AccountConfig, state aistudio.StorageState, fingerprintDirectory string, poolProxy string) (string, error)
 }
 
-// Run 执行本机 Chrome 导入、文件导入或隔离登录，结果写入本机账户目录或远程实例
+// Run 执行本机 Chrome 导入、文件导入或隔离登录，结果写入本机账户目录或远程实例；systemProxy 返回当前的系统代理，没有时为空
 // 上传到远程实例的账户若含 Chrome OAuth 材料，则留在前台持续续签
-func Run(ctx context.Context, cfg config.Config, args []string) error {
+func Run(ctx context.Context, cfg config.Config, args []string, systemProxy func() string) error {
 	camoufoxnative.ConfigureSource(cfg.CamoufoxPath, cfg.CamoufoxVersion)
 	options, err := parseSetupFlags(args, cfg)
 	if err != nil {
@@ -84,8 +89,10 @@ func Run(ctx context.Context, cfg config.Config, args []string) error {
 		if err != nil {
 			return err
 		}
-		return renewRemote(ctx, renewals, i18n.Stdout, pushTo(client))
+		return renewRemote(ctx, renewals, i18n.Stdout, pushTo(client, systemProxy))
 	}
+	renewalProxy := options.egress
+	options.applySystemProxy(systemProxy)
 	input := bufio.NewReader(os.Stdin)
 	var target accountTarget
 	var remote *remoteTarget
@@ -96,14 +103,17 @@ func Run(ctx context.Context, cfg config.Config, args []string) error {
 				return err
 			}
 		}
-		remote = &remoteTarget{client: client, origin: options.remote, token: token, proxy: options.egress}
+		remote = &remoteTarget{client: client, origin: options.remote, token: token, proxy: renewalProxy}
 		target = remote
 	} else {
 		if err := validateSetupRoot(cfg.AuthStates); err != nil {
 			return err
 		}
-		target = localTarget{store: aistudio.NewAccountStore(cfg.AuthStates)}
-		options.locale, options.timezone = exitEnvironment(ctx, options)
+		store := aistudio.NewAccountStore(cfg.AuthStates)
+		target = localTarget{store: store}
+		if options.proxies, err = exitPool(ctx, store, options.proxy, config.ProxyList(cfg.Proxy)); err != nil {
+			return err
+		}
 	}
 	importErr := importAccounts(ctx, cfg, target, options, input)
 	if remote == nil || len(remote.renewals) == 0 {
@@ -112,27 +122,31 @@ func Run(ctx context.Context, cfg config.Config, args []string) error {
 	if err := saveRenewals(remote.renewals); err != nil || importErr != nil {
 		return errors.Join(importErr, err)
 	}
-	return renewRemote(ctx, remote.renewals, i18n.Stdout, pushTo(client))
+	return renewRemote(ctx, remote.renewals, i18n.Stdout, pushTo(client, systemProxy))
 }
 
 func importAccounts(ctx context.Context, cfg config.Config, target accountTarget, options setupOptions, input io.Reader) error {
+	if options.storageState == "" && options.cookies == "" && options.cdp == "" && !options.login {
+		return importChromeAccounts(ctx, cfg, target, options, input, i18n.Stdout)
+	}
+	options = options.nextExit()
+	if options.remote == "" {
+		options.locale, options.timezone = exitEnvironment(ctx, options)
+	}
 	if options.storageState != "" {
 		return importStorageState(ctx, target, options)
 	}
 	if options.cookies != "" || options.cdp != "" {
 		return importCookies(ctx, target, options)
 	}
-	if options.login {
-		if !camoufoxnative.HasDisplay() {
-			return camoufoxnative.ErrNoDisplay
-		}
-		driver, err := defaultSetupLoginDriver(ctx, options.egress)
-		if err != nil {
-			return err
-		}
-		return importIsolatedLogin(ctx, target, options, driver)
+	if !camoufoxnative.HasDisplay() {
+		return camoufoxnative.ErrNoDisplay
 	}
-	return importChromeAccounts(ctx, cfg, target, options, input, i18n.Stdout)
+	driver, err := defaultSetupLoginDriver(ctx, options.egress)
+	if err != nil {
+		return err
+	}
+	return importIsolatedLogin(ctx, target, options, driver)
 }
 
 type localTarget struct {
@@ -144,6 +158,7 @@ func (target localTarget) Save(
 	accountConfig aistudio.AccountConfig,
 	state aistudio.StorageState,
 	fingerprintDirectory string,
+	poolProxy string,
 ) (string, error) {
 	account, publishLease, err := target.store.Create(accountConfig, state)
 	if err != nil {
@@ -152,6 +167,11 @@ func (target localTarget) Save(
 	if fingerprintDirectory != "" {
 		if err := camoufoxnative.PersistAccountFingerprint(fingerprintDirectory, account.Directory); err != nil {
 			return "", errors.Join(err, target.store.Delete(account), publishLease.Release())
+		}
+	}
+	if poolProxy != "" {
+		if err := publishLease.BindProxy(poolProxy); err != nil {
+			return "", errors.Join(fmt.Errorf("保存账户绑定的代理: %w", err), target.store.Delete(account), publishLease.Release())
 		}
 	}
 	return account.Config.Label, publishLease.Release()
@@ -172,6 +192,7 @@ func (target *remoteTarget) Save(
 	accountConfig aistudio.AccountConfig,
 	state aistudio.StorageState,
 	fingerprintDirectory string,
+	_ string,
 ) (string, error) {
 	if extension, exists, err := state.AuthExtension(); err == nil && exists && extension.Bound != nil {
 		extension.Bound = nil
@@ -242,16 +263,16 @@ func readPairingToken(input *bufio.Reader, output io.Writer) (string, error) {
 	return token, nil
 }
 
-// remoteOrigin 校验远程实例地址只含协议、主机与反向代理的子目录，不以 / 结尾，非本机地址必须使用 HTTPS
+// remoteOrigin 校验远程实例地址只含协议、主机与反向代理的子目录，不以 / 结尾；HTTP 只用于本机与局域网 IP 地址
 func remoteOrigin(raw string) (string, error) {
 	parsed, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil || parsed.Host == "" || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
 		return "", fmt.Errorf("--remote 必须是远程实例的 origin，例如 https://example.com")
 	}
 	ip := net.ParseIP(parsed.Hostname())
-	loopback := strings.EqualFold(parsed.Hostname(), "localhost") || ip != nil && ip.IsLoopback()
-	if parsed.Scheme != "https" && (parsed.Scheme != "http" || !loopback) {
-		return "", fmt.Errorf("--remote 必须使用 HTTPS；只有本机地址可以使用 HTTP")
+	local := strings.EqualFold(parsed.Hostname(), "localhost") || ip != nil && (ip.IsLoopback() || ip.IsPrivate())
+	if parsed.Scheme != "https" && (parsed.Scheme != "http" || !local) {
+		return "", fmt.Errorf("--remote 必须使用 HTTPS；只有本机与局域网地址可以使用 HTTP")
 	}
 	return parsed.Scheme + "://" + parsed.Host + strings.TrimRight(parsed.EscapedPath(), "/"), nil
 }
@@ -282,7 +303,7 @@ func importStorageState(ctx context.Context, target accountTarget, options setup
 		}
 		label = strings.ToLower(strings.TrimSpace(verification.Email))
 	}
-	saved, err := target.Save(ctx, setupAccountConfig(label, options), state, "")
+	saved, err := target.Save(ctx, setupAccountConfig(label, options), state, "", options.poolProxy)
 	if err != nil {
 		return err
 	}
@@ -326,7 +347,7 @@ func importCookies(ctx context.Context, target accountTarget, options setupOptio
 	if err := checkAccess(ctx, email, &state, options.egress, options.authUser); err != nil {
 		return err
 	}
-	saved, err := target.Save(ctx, setupAccountConfig(email, options), state, "")
+	saved, err := target.Save(ctx, setupAccountConfig(email, options), state, "", options.poolProxy)
 	if err != nil {
 		return err
 	}
@@ -356,7 +377,7 @@ func importIsolatedLogin(
 	if _, err := aistudio.NewSigner().Authorization(result.StorageState); err != nil {
 		return fmt.Errorf("认证状态无法用于 AI Studio: %w", err)
 	}
-	saved, err := target.Save(ctx, setupAccountConfig(result.Email, options), result.StorageState, loginDirectory)
+	saved, err := target.Save(ctx, setupAccountConfig(result.Email, options), result.StorageState, loginDirectory, options.poolProxy)
 	if err != nil {
 		return err
 	}
@@ -396,7 +417,18 @@ func importChromeAccounts(ctx context.Context, cfg config.Config, target account
 	if err != nil {
 		return err
 	}
-	getVerifier := chromeauth.NewLazyVerifier(ctx, options.egress)
+	accounts := make([]setupOptions, len(selected))
+	exits := make(map[string]importExit)
+	for index := range selected {
+		account := options.nextExit()
+		accounts[index] = account
+		if _, exists := exits[account.egress]; !exists {
+			exits[account.egress] = importExit{
+				environment: sync.OnceValues(func() (string, string) { return exitEnvironment(ctx, account) }),
+				verifier:    chromeauth.NewLazyVerifier(ctx, account.egress),
+			}
+		}
+	}
 	var saving sync.Mutex
 	var group sync.WaitGroup
 	failures := make([]error, len(selected))
@@ -412,7 +444,7 @@ func importChromeAccounts(ctx context.Context, cfg config.Config, target account
 					failures[index] = ctx.Err()
 					return
 				}
-				failures[index] = importChromeAccount(ctx, cfg, target, options, session, selected[index], getVerifier, &saving, output)
+				failures[index] = importChromeAccount(ctx, cfg, target, accounts[index], session, selected[index], exits[accounts[index].egress], &saving, output)
 			}
 		})
 	}
@@ -420,13 +452,19 @@ func importChromeAccounts(ctx context.Context, cfg config.Config, target account
 	return errors.Join(failures...)
 }
 
-// importChromeAccount 复用会话与公共头验证器导入、校验并保存单个 Chrome 账号，saving 串行化保存与输出
-func importChromeAccount(ctx context.Context, cfg config.Config, target accountTarget, options setupOptions, session *chromeauth.Session, account chromeauth.Account, getVerifier func() (*chromeauth.Verifier, error), saving *sync.Mutex, output io.Writer) error {
+// importExit 是经同一出口导入的 Chrome 账号共用的语言时区查询与公共头验证器
+type importExit struct {
+	environment func() (string, string)
+	verifier    func() (*chromeauth.Verifier, error)
+}
+
+// importChromeAccount 复用会话与同一出口的 exit 导入、校验并保存单个 Chrome 账号，saving 串行化保存与输出
+func importChromeAccount(ctx context.Context, cfg config.Config, target accountTarget, options setupOptions, session *chromeauth.Session, account chromeauth.Account, exit importExit, saving *sync.Mutex, output io.Writer) error {
 	result, err := session.ImportAccount(ctx, options.egress, account)
 	if err != nil {
 		return fmt.Errorf("导入 %s: %w", account.Profile, err)
 	}
-	verifier, err := getVerifier()
+	verifier, err := exit.verifier()
 	if err != nil {
 		return fmt.Errorf("验证 %s: %w", result.Email, err)
 	}
@@ -439,11 +477,14 @@ func importChromeAccount(ctx context.Context, cfg config.Config, target accountT
 		}
 		return fmt.Errorf("验证 %s: %w", result.Email, err)
 	}
+	if options.remote == "" {
+		options.locale, options.timezone = exit.environment()
+	}
 	saving.Lock()
 	defer saving.Unlock()
 	accountConfig := setupAccountConfig(result.Email, options)
 	accountConfig.Note = aistudio.TruncateAccountNote(result.DisplayName)
-	if _, err := target.Save(ctx, accountConfig, result.State, ""); err != nil {
+	if _, err := target.Save(ctx, accountConfig, result.State, "", options.poolProxy); err != nil {
 		return err
 	}
 	fmt.Fprintf(output, "已导入: %s (%s)，%d 个模型\n", result.Email, result.Profile, verification.ModelCount)
@@ -613,7 +654,38 @@ func parseSetupFlags(args []string, cfg config.Config) (setupOptions, error) {
 	return options, nil
 }
 
-// exitEnvironment 返回账户语言与时区：未用 --locale、--timezone 指定的项按 setup 出口的地理位置填写，查询出口失败时取本机的语言与时区并写入 WARN 日志
+// applySystemProxy 在 --proxy 与 PROXY 都未设置时以系统代理为本次 setup 的出口，不写入账户配置
+func (options *setupOptions) applySystemProxy(systemProxy func() string) {
+	if options.egress == "" {
+		options.egress = systemProxy()
+	}
+}
+
+// exitPool 返回为本机导入的账户分配出口的代理池：检测各代理，绑定数取自 store 中已有账户保存的绑定，已有账户只读；指定了 --proxy 或 PROXY 不足两个代理时为 nil
+func exitPool(ctx context.Context, store *aistudio.AccountStore, accountProxy string, proxies []string) (*aistudio.ProxyPool, error) {
+	if accountProxy != "" || len(proxies) < 2 {
+		return nil, nil
+	}
+	accounts, err := store.Load()
+	if err != nil {
+		return nil, err
+	}
+	for _, account := range accounts {
+		account.SetPoolProxy(account.SavedPoolProxy())
+	}
+	pool := aistudio.NewProxyPool(aistudio.NewAccountPool(accounts, 1), proxies)
+	return pool, pool.Check(ctx, egress.Check)
+}
+
+// nextExit 返回导入下一个账户所用的选项，有代理池时以绑定账户最少的可用代理为出口与账户绑定的代理
+func (options setupOptions) nextExit() setupOptions {
+	if proxy, _ := options.proxies.Reserve(); proxy != "" {
+		options.egress, options.poolProxy = proxy, proxy
+	}
+	return options
+}
+
+// exitEnvironment 返回账户语言与时区：未用 --locale、--timezone 指定的项按 options.egress 的地理位置填写，查询出口失败时取本机的语言与时区并写入 WARN 日志
 func exitEnvironment(ctx context.Context, options setupOptions) (string, string) {
 	exit, err := egress.Environment(ctx, options.egress, options.locale, options.timezone)
 	if err != nil {

@@ -236,6 +236,7 @@ func sourceIdentity(source aistudio.AuthSource, proxy string) (chromeIdentity, s
 		return chromeIdentity{}, "", err
 	}
 	identity, err := readChromeIdentity(root, source.Profile)
+	identity.account = source.Email
 	return identity, proxyURL, err
 }
 
@@ -277,6 +278,7 @@ func importAccount(ctx context.Context, chromeRoot string, proxy string, account
 			return ImportResult{}, err
 		}
 	}
+	identity.account = account.Email
 	cookies, bound, err := fetchGoogleCookies(ctx, identity, gaiaID, token, wrappedKey, proxy)
 	if err != nil {
 		return ImportResult{}, err

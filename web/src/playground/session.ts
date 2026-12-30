@@ -397,6 +397,10 @@ function createSession(temporary = false, links: SessionLinks = {}, initial?: Pa
   const currentModel = scope.run(() =>
     computed(() => models().find((model) => model.id === session.settings.model)),
   )!
+  // countModel 是统计 token 用的模型，读到服务配置中的本地 API 密钥之前为空
+  const countModel = scope.run(() =>
+    computed(() => (useConsole().loading.config ? undefined : currentModel.value)),
+  )!
 
   const draftSource = () =>
     links.draft ? links.draft() : { text: session.draft, attachments: session.attachments }
@@ -716,7 +720,7 @@ function createSession(temporary = false, links: SessionLinks = {}, initial?: Pa
     tokenTimer = 0
     tokenController?.abort()
     tokenController = undefined
-    const model = currentModel.value
+    const model = countModel.value
     const hasSystem = hasSystemInput()
     if (!hasSystem) session.systemTokens = null
     if (model === undefined || (session.turns.length === 0 && !hasSystem)) {
@@ -767,7 +771,7 @@ function createSession(temporary = false, links: SessionLinks = {}, initial?: Pa
     draftController?.abort()
     draftController = undefined
     const text = draftSource().text
-    const model = currentModel.value
+    const model = countModel.value
     if (text.trim() === '' || model === undefined) {
       session.draftTokens = 0
       return
@@ -792,7 +796,7 @@ function createSession(temporary = false, links: SessionLinks = {}, initial?: Pa
 
   // countAttachment 与官网一致：附件加入时单独统计它的 token 数，写入片段的 tokenCount；已上传 Drive 的视频按视频设置抽帧计数
   async function countAttachment(part: Part): Promise<void> {
-    const model = currentModel.value
+    const model = countModel.value
     if (model === undefined) return
     const request = {}
     attachmentCounts.set(toRaw(part), request)
@@ -1272,10 +1276,15 @@ function createSession(temporary = false, links: SessionLinks = {}, initial?: Pa
       { deep: true },
     )
     watch(
-      () => currentModel.value?.id,
+      () => countModel.value?.id,
       () => {
         scheduleTokens()
         scheduleDraftTokens()
+        // 读到服务配置之前加入的附件还没有计数
+        for (const part of draftSource().attachments) {
+          if (part.tokenCount === undefined && !attachmentCounts.has(toRaw(part)))
+            void countAttachment(part)
+        }
       },
       { immediate: true },
     )
@@ -1440,9 +1449,12 @@ const running = computed(
   () => queued.value !== undefined || panes.some((pane) => pane.session.running),
 )
 
-const loaded = () => useConsole().models.value.length > 0 && !main.session.loading
+const loaded = () => {
+  const { loading, models } = useConsole()
+  return models.value.length > 0 && !loading.config && !main.session.loading
+}
 
-// whenReady 在各窗格的模型可用时执行 send：模型目录或对话还没载入时等载入后执行，服务没有运行、没有账户或模型不在目录中时说明原因
+// whenReady 在各窗格的模型可用时执行 send：模型目录、服务配置或对话还没载入时等载入后执行，服务没有运行、没有账户或模型不在目录中时说明原因
 // 没有账户时服务无法启动，状态同为 stopped，先说明没有账户
 function whenReady(
   targets: readonly Pick<ReturnType<typeof createSession>, 'session' | 'currentModel'>[],

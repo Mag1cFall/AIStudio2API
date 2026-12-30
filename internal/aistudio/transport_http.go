@@ -156,6 +156,20 @@ func ContextWithAccountLease(ctx context.Context, lease *AccountLease) context.C
 	return context.WithValue(ctx, accountLeaseContextKey{}, lease)
 }
 
+// authRenewalSkipKey 是认证失败时不续签的请求上下文键
+type authRenewalSkipKey struct{}
+
+// ContextWithoutAuthRenewal 返回认证失败时不续签、直接返回认证失败原因的请求上下文
+func ContextWithoutAuthRenewal(ctx context.Context) context.Context {
+	return context.WithValue(ctx, authRenewalSkipKey{}, true)
+}
+
+// AuthRenewalSkipped 报告 ctx 是否由 ContextWithoutAuthRenewal 标记
+func AuthRenewalSkipped(ctx context.Context) bool {
+	skipped, _ := ctx.Value(authRenewalSkipKey{}).(bool)
+	return skipped
+}
+
 // AccountLeaseFromContext 返回当前请求上下文携带的账户租约（缺失或账户为空时返回 false）
 func AccountLeaseFromContext(ctx context.Context) (*AccountLease, bool) {
 	lease, ok := ctx.Value(accountLeaseContextKey{}).(*AccountLease)

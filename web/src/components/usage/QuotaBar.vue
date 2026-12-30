@@ -31,8 +31,7 @@ const tip = (row: Row) =>
       ><span
         class="font-semibold"
         :class="row.available === 0 ? 'text-red-400' : 'text-gray-200'"
-        >{{ row.available }}</span
-      ><span class="text-gray-500"> / {{ row.total }}</span></span
+        >{{ row.available }}</span><span class="text-gray-500"> / {{ row.total }}</span></span
     >
   </span>
 </template>

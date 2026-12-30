@@ -89,6 +89,10 @@ const geminiConfig = computed(
 const connected = computed(() => state.status === 'connecting' || state.status === 'live')
 const toolsLocked = computed(() => connected.value && !live.canUpdateTools.value)
 const can = (code: number) => hasCode(currentModel.value, code)
+// canShare 表示模型接受共享的屏幕或标签页音频且浏览器能共享，手机浏览器都不能
+const canShare = computed(
+  () => can(Capability.LiveScreen) && 'getDisplayMedia' in (navigator.mediaDevices ?? {}),
+)
 const inputs = computed(inputParagraphs)
 const outputs = computed(outputParagraphs)
 const chips = computed(() => {
@@ -97,7 +101,7 @@ const chips = computed(() => {
     items.push({ source: 'mic', icon: 'mic', label: t('pg.talk') })
   if (conversation.value && can(Capability.LiveCamera))
     items.push({ source: 'camera', icon: 'webcam', label: t('pg.webcam') })
-  if (can(Capability.LiveScreen))
+  if (canShare.value)
     items.push({
       source: conversation.value ? 'screen' : 'tab',
       icon: 'screenShare',
@@ -112,7 +116,7 @@ const streamButtons = computed(() => {
     items.push({ source: 'mic', icon: 'mic', label: t('pg.microphone') })
   if (conversation.value && can(Capability.LiveCamera))
     items.push({ source: 'camera', icon: 'webcam', label: t('pg.camera') })
-  if (can(Capability.LiveScreen))
+  if (canShare.value)
     items.push({
       source: conversation.value ? 'screen' : 'tab',
       icon: 'screenShare',
@@ -134,7 +138,13 @@ const handset = useMediaQuery('(max-width: 768px)')
 const statusText = computed(() => {
   if (state.status === 'connecting') return t('pg.streamConnecting')
   if (state.status === 'live') return t('pg.streamLive')
+  if (state.dropped) return t('pg.streamDropped').replace('{reason}', logText(state.error))
   return state.error ? logText(state.error) : t('pg.streamStart')
+})
+// restartHint 是会话断开后重新开始的操作，对话模型还可以打开相机或发送消息
+const restartHint = computed(() => {
+  if (!state.dropped) return ''
+  return conversation.value ? t('pg.streamRestart') : t('pg.streamRestartMic')
 })
 const canRun = computed(
   () =>
@@ -504,7 +514,17 @@ onUnmounted(() => live.disconnect())
         <div v-if="!zero" class="stream-status" role="status">
           <div class="stream-status-divider left"><hr /></div>
           <div class="stream-status-content">
-            <span v-tooltip.overflow="statusText" class="stream-status-text">{{ statusText }}</span>
+            <div class="stream-status-lines">
+              <span v-tooltip.overflow="statusText" class="stream-status-text">{{
+                statusText
+              }}</span>
+              <span
+                v-if="restartHint"
+                v-tooltip.overflow="restartHint"
+                class="stream-status-hint"
+                >{{ restartHint }}</span
+              >
+            </div>
             <button
               v-if="connected"
               v-tooltip="t('pg.disconnect')"
@@ -638,6 +658,16 @@ onUnmounted(() => live.disconnect())
               @pointerup="endVideoDrag"
               @pointercancel="endVideoDrag"
             ></video>
+            <button
+              v-if="state.sources.includes('camera') && state.cameras.length > 1"
+              type="button"
+              ms-button
+              class="ms-button-icon flip-camera-button"
+              :aria-label="t('pg.switchCamera')"
+              @click="live.flipCamera()"
+            >
+              <UiIcon name="switchCamera" :size="18" />
+            </button>
             <div
               v-for="handle in ['tl', 'tr', 'bl', 'br'] as const"
               :key="handle"
@@ -669,8 +699,7 @@ onUnmounted(() => live.disconnect())
           href="https://ai.google.dev/gemini-api/terms"
           target="_blank"
           rel="noopener"
-          >{{ t('pg.liveDisclaimerTerms') }}</a
-        >{{ part }}
+          >{{ t('pg.liveDisclaimerTerms') }}</a>{{ part }}
       </template>
     </p>
     <p class="disclaimer-text">{{ t('pg.liveDisclaimerPrivacy') }}</p>
@@ -1120,12 +1149,28 @@ onUnmounted(() => live.disconnect())
   background: var(--color-v3-surface);
 }
 
-.stream-status-text {
+.stream-status-lines {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.stream-status-text,
+.stream-status-hint {
   overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.stream-status-text {
   color: var(--color-v3-text);
   font-size: 14px;
   line-height: 21px;
-  text-overflow: ellipsis;
+}
+
+.stream-status-hint {
+  color: var(--color-v3-text-var);
+  font-size: 12px;
+  line-height: 18px;
 }
 
 .bidi-input {
@@ -1229,6 +1274,23 @@ onUnmounted(() => live.disconnect())
   cursor: move;
 }
 
+.flip-camera-button {
+  position: absolute;
+  right: 8px;
+  bottom: 8px;
+  z-index: 1;
+  background-color: var(--color-v3-surface-container);
+  color: var(--color-v3-text);
+}
+
+:where(:root[data-theme='dark']) .flip-camera-button {
+  background-color: var(--color-v3-surface-container-high);
+}
+
+.flip-camera-button:is(:hover, :focus-visible) {
+  background-color: var(--color-v3-surface-container-highest);
+}
+
 .resize-handle {
   position: absolute;
   width: 20px;
@@ -1328,7 +1390,7 @@ onUnmounted(() => live.disconnect())
     max-width: 200px;
   }
 
-  .footer.zero-state .streaming-buttons-container {
+  .footer.zero-state.translation-mode .streaming-buttons-container {
     display: none;
   }
 }

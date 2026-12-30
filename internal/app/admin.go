@@ -239,7 +239,9 @@ func (admin *runtimeAdmin) CreateAccount(ctx context.Context, input api.AccountC
 	if err := config.ValidateProxy(accountConfig.Proxy); err != nil {
 		return api.AdminAccount{}, invalidAccount(err)
 	}
-	environment := admin.accountEnvironment(ctx, admin.effectiveProxy(accountConfig.Proxy), input.Locale, timezone)()
+	loginProxy, release := admin.reserveProxy(accountConfig.Proxy)
+	defer release()
+	environment := admin.accountEnvironment(ctx, loginProxy, input.Locale, timezone)()
 	accountConfig.Locale, accountConfig.Timezone = environment.Locale, environment.Timezone
 	directory, cleanupLoginDir, err := camoufoxnative.CreateLoginTempDir()
 	if err != nil {
@@ -270,8 +272,9 @@ func (admin *runtimeAdmin) CreateAccount(ctx context.Context, input api.AccountC
 			return nil, nil, invalidAccount(valErr)
 		}
 		target, done := admin.accountCommit()
-		account, upsertErr := target.upsertAccount(saveCtx, accountConfig.Label, accountConfig, logged.StorageState, directory)
+		account, upsertErr := target.upsertAccount(saveCtx, accountConfig.Label, accountConfig, logged.StorageState, directory, loginProxy)
 		done()
+		release()
 		if upsertErr != nil {
 			return nil, nil, upsertErr
 		}
@@ -280,7 +283,7 @@ func (admin *runtimeAdmin) CreateAccount(ctx context.Context, input api.AccountC
 	window := &windowCheck{}
 	result, err := admin.login.Login(ctx, aistudio.IsolatedLoginRequest{
 		Directory: directory,
-		Proxy:     admin.effectiveProxy(accountConfig.Proxy),
+		Proxy:     loginProxy,
 		Locale:    accountConfig.Locale,
 		Timezone:  accountConfig.Timezone,
 		View:      view,
@@ -569,7 +572,7 @@ func accountRestricted(email string, reason string) error {
 	return &adminOperationError{status: http.StatusForbidden, code: "account_restricted", message: fmt.Sprintf("%s 服务受限，未导入：%s", email, reason)}
 }
 
-// ImportChromeAccountBatch 在单次管理任务中复用一次账号发现、主密钥、出口环境与官网公共头，并发（最多 chromeauth.MaxImportConcurrency 路）导入所选 Chrome 账号
+// ImportChromeAccountBatch 在单次管理任务中复用一次账号发现与主密钥，经同一出口的账户复用一次出口环境与官网公共头，并发（最多 chromeauth.MaxImportConcurrency 路）导入所选 Chrome 账号
 // 单个账户失败仅标记对应条目为 failed，其余账户照常完成并保存
 func (admin *runtimeAdmin) ImportChromeAccountBatch(ctx context.Context, input api.ChromeImportInput, update func(index int, change func(*api.AccountTaskItem))) {
 	failAll := func(err error) {
@@ -596,7 +599,6 @@ func (admin *runtimeAdmin) ImportChromeAccountBatch(ctx context.Context, input a
 		failAll(invalidAccount(err))
 		return
 	}
-	effectiveProxy := admin.effectiveProxy(accountProxy)
 	session, err := chromeauth.OpenSession(root)
 	if err != nil {
 		failAll(err)
@@ -608,8 +610,24 @@ func (admin *runtimeAdmin) ImportChromeAccountBatch(ctx context.Context, input a
 		return
 	}
 	existing := admin.accountIDs()
-	environment := sync.OnceValue(admin.accountEnvironment(ctx, effectiveProxy, input.Locale, timezone))
-	getVerifier := chromeauth.NewLazyVerifier(ctx, effectiveProxy)
+	// importExit 是经同一代理导入的账户共用的语言时区查询与访问检查
+	type importExit struct {
+		environment func() egress.Exit
+		verifier    func() (*chromeauth.Verifier, error)
+	}
+	var exitMu sync.Mutex
+	exits := make(map[string]importExit)
+	exitFor := func(proxy string) importExit {
+		exitMu.Lock()
+		defer exitMu.Unlock()
+		if _, exists := exits[proxy]; !exists {
+			exits[proxy] = importExit{
+				environment: sync.OnceValue(admin.accountEnvironment(ctx, proxy, input.Locale, timezone)),
+				verifier:    chromeauth.NewLazyVerifier(ctx, proxy),
+			}
+		}
+		return exits[proxy]
+	}
 	var group sync.WaitGroup
 	jobs := make(chan int, len(input.AccountIDs))
 	for index := range input.AccountIDs {
@@ -630,9 +648,12 @@ func (admin *runtimeAdmin) ImportChromeAccountBatch(ctx context.Context, input a
 					item.State = "running"
 					item.Step = api.TaskStepReading
 				})
-				account, err := admin.importSingleChromeAccount(ctx, session, accountID, accountProxy, effectiveProxy, existing, recorded, environment, getVerifier, &saveMu, seen, func(step string) {
+				proxy, release := admin.reserveProxy(accountProxy)
+				exit := exitFor(proxy)
+				account, err := admin.importSingleChromeAccount(ctx, session, accountID, accountProxy, proxy, existing, recorded, exit.environment, exit.verifier, &saveMu, seen, func(step string) {
 					update(index, func(item *api.AccountTaskItem) { item.Step = step })
 				})
+				release()
 				if err != nil {
 					admin.requests.logStage("auth", "ERROR", api.LogStage{Name: "账户导入", State: "failed"}, "账户导入失败", "duration", time.Since(startedAt), "error", err)
 					code := apiErrorCode(err)
@@ -720,7 +741,7 @@ func (admin *runtimeAdmin) importSingleChromeAccount(
 	reportStep(api.TaskStepSaving)
 	saveMu.Lock()
 	target, done := admin.accountCommit()
-	account, err := target.upsertAccount(ctx, accountConfig.Label, accountConfig, result.State, "")
+	account, err := target.upsertAccount(ctx, accountConfig.Label, accountConfig, result.State, "", effectiveProxy)
 	done()
 	saveMu.Unlock()
 	if err != nil {
@@ -744,11 +765,13 @@ func (admin *runtimeAdmin) ImportAccountState(ctx context.Context, input api.Acc
 	if err != nil {
 		return api.AdminAccount{}, invalidAccount(err)
 	}
-	environment := admin.accountEnvironment(ctx, admin.effectiveProxy(input.Proxy), input.Locale, timezone)
+	proxy, release := admin.reserveProxy(input.Proxy)
+	defer release()
+	environment := admin.accountEnvironment(ctx, proxy, input.Locale, timezone)
 	stage("INFO", api.LogStage{Step: 1, Steps: 2}, "检查 AI Studio 访问")
 	api.ReportTaskStep(ctx, api.TaskStepChecking)
 	if label == "" {
-		verification, err := chromeauth.VerifyAuthUser(ctx, &input.StorageState, admin.effectiveProxy(input.Proxy), input.AuthUser)
+		verification, err := chromeauth.VerifyAuthUser(ctx, &input.StorageState, proxy, input.AuthUser)
 		if errors.Is(err, chromeauth.ErrSignedOut) {
 			return api.AdminAccount{}, &adminOperationError{status: http.StatusBadRequest, code: "signed_out", message: err.Error()}
 		}
@@ -784,7 +807,7 @@ func (admin *runtimeAdmin) ImportAccountState(ctx context.Context, input api.Acc
 	} else if exists && strings.TrimSpace(extension.Source.Email) != "" {
 		email = extension.Source.Email
 	}
-	signedIn, err := admin.checkAccountAccess(ctx, email, &input.StorageState, admin.effectiveProxy(input.Proxy), input.AuthUser)
+	signedIn, err := admin.checkAccountAccess(ctx, email, &input.StorageState, proxy, input.AuthUser)
 	if err != nil {
 		return api.AdminAccount{}, err
 	}
@@ -813,7 +836,7 @@ func (admin *runtimeAdmin) ImportAccountState(ctx context.Context, input api.Acc
 			status: http.StatusConflict, code: "account_exists", message: "账户已存在: " + existing,
 		}
 	}
-	account, err := target.upsertAccount(ctx, email, accountConfig, input.StorageState, fingerprintDirectory)
+	account, err := target.upsertAccount(ctx, email, accountConfig, input.StorageState, fingerprintDirectory, proxy)
 	if err == nil {
 		if input.RenewalToken != "" {
 			err = target.savePairingRenewal(account.ID, input.RenewalToken)
@@ -857,11 +880,12 @@ func (admin *runtimeAdmin) upsertAccount(
 	accountConfig aistudio.AccountConfig,
 	state aistudio.StorageState,
 	fingerprintDirectory string,
+	loginProxy string,
 ) (*aistudio.Account, error) {
 	if existing := admin.accountID(id); existing != "" {
 		return admin.updateImportedAccount(ctx, existing, accountConfig.AuthUser, accountConfig.Note, state, fingerprintDirectory)
 	}
-	return admin.addAccount(accountConfig, state, fingerprintDirectory)
+	return admin.addAccount(accountConfig, state, fingerprintDirectory, loginProxy)
 }
 
 // accountID 返回与 id 不区分大小写相同的已有账户 ID，没有时为空
@@ -929,6 +953,7 @@ func (admin *runtimeAdmin) addAccount(
 	accountConfig aistudio.AccountConfig,
 	state aistudio.StorageState,
 	fingerprintDirectory string,
+	loginProxy string,
 ) (created *aistudio.Account, resultErr error) {
 	account, publishLease, err := admin.store.Create(accountConfig, state)
 	if errors.Is(err, aistudio.ErrAccountExists) {
@@ -947,9 +972,7 @@ func (admin *runtimeAdmin) addAccount(
 			return nil, errors.Join(err, admin.store.Delete(account))
 		}
 	}
-	if strings.TrimSpace(account.Config.Proxy) == "" {
-		account.SetPoolProxy(admin.proxies.Next())
-	}
+	admin.bindNewAccountProxy(account, loginProxy)
 	if err := admin.workers.Add(account); err != nil {
 		return nil, errors.Join(err, admin.store.Delete(account))
 	}
@@ -1860,7 +1883,7 @@ func (admin *runtimeAdmin) refreshSystemProxy() bool {
 	case admin.directCheck.TryLock():
 		go func() {
 			defer admin.directCheck.Unlock()
-			if checkProxy(admin.lifecycle, "") == nil {
+			if egress.Check(admin.lifecycle, "") == nil {
 				admin.followSystemProxy()
 			}
 		}()
@@ -1929,6 +1952,28 @@ func (admin *runtimeAdmin) effectiveProxy(accountProxy string) string {
 		return proxy
 	}
 	return admin.currentGlobalProxy()
+}
+
+// reserveProxy 为正在添加的账户选定出口：填写的代理，其次在代理池中预留的代理，代理池为空时为全局代理；返回出口与取消预留的函数
+func (admin *runtimeAdmin) reserveProxy(accountProxy string) (string, func()) {
+	if proxy := strings.TrimSpace(accountProxy); proxy != "" {
+		return proxy, func() {}
+	}
+	if proxy, release := admin.proxies.Reserve(); proxy != "" {
+		return proxy, release
+	}
+	return admin.currentGlobalProxy(), func() {}
+}
+
+// bindNewAccountProxy 把没有固定代理的新账户绑定到添加时所用的代理，该代理已移出代理池或不可用时重新分配
+func (admin *runtimeAdmin) bindNewAccountProxy(account *aistudio.Account, loginProxy string) {
+	if strings.TrimSpace(account.Config.Proxy) != "" {
+		return
+	}
+	if !admin.proxies.Available(loginProxy) {
+		loginProxy = admin.proxies.Next()
+	}
+	account.SetPoolProxy(loginProxy)
 }
 
 func (admin *runtimeAdmin) loginRequest(account *aistudio.Account, directory string) aistudio.IsolatedLoginRequest {

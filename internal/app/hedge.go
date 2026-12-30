@@ -15,11 +15,14 @@ import (
 // firstEventSampleLimit 是每个模型与通道保留的近期原请求首事件样本数
 const firstEventSampleLimit = 200
 
-// firstEventSampleAge 是首事件样本参与统计的最长时间
+// firstEventSampleAge 是优先参与统计的首事件样本的最长时间
 const firstEventSampleAge = 24 * time.Hour
 
-// firstEventMinSamples 是自适应阈值需要的最少样本数，不足时不发起备用请求
+// firstEventMinSamples 是自适应阈值需要的最少样本数，firstEventSampleAge 内不足时取最近这么多个，仍不足时不发起备用请求
 const firstEventMinSamples = 20
+
+// firstEventSeedLimit 是启动时从请求账本补入样本至少读取的最近记录数
+const firstEventSeedLimit = 5000
 
 // hedgeLimit 是同时进行的备用请求数上限
 const hedgeLimit = 4
@@ -37,7 +40,7 @@ type firstEventSample struct {
 }
 
 // firstEventStats 按模型与通道保存近期原请求的首事件等待，备用请求不计入
-// mu 保护 samples；每键最多保留 firstEventSampleLimit 条，统计时仅计入 firstEventSampleAge 内样本
+// mu 保护 samples；每键按时间顺序最多保留 firstEventSampleLimit 条
 type firstEventStats struct {
 	mu      sync.Mutex
 	samples map[firstEventKey][]firstEventSample
@@ -56,10 +59,17 @@ func (stats *firstEventStats) observe(model, channel string, at time.Time, wait 
 	stats.samples[key] = samples[max(0, len(samples)-firstEventSampleLimit):]
 }
 
-// p95 返回模型与通道 firstEventSampleAge 内样本的 p95 与样本数
+// p95 返回模型与通道 firstEventSampleAge 内样本的 p95 与样本数，不足 firstEventMinSamples 个时改取最近 firstEventMinSamples 个
 func (stats *firstEventStats) p95(model, channel string, now time.Time) (time.Duration, int) {
 	stats.mu.Lock()
-	waits := recentWaits(stats.samples[firstEventKey{model: model, channel: channel}], now)
+	samples := stats.samples[firstEventKey{model: model, channel: channel}]
+	waits := recentWaits(samples, now)
+	if len(waits) < firstEventMinSamples {
+		waits = waits[:0]
+		for _, sample := range samples[max(0, len(samples)-firstEventMinSamples):] {
+			waits = append(waits, sample.wait)
+		}
+	}
 	stats.mu.Unlock()
 	return percentile95(waits), len(waits)
 }
@@ -125,11 +135,11 @@ func percentile95(waits []time.Duration) time.Duration {
 	return waits[(len(waits)*95+99)/100-1]
 }
 
-// canHedge 判断请求是否允许在等待首事件超时后发起备用请求，后台任务与助手模型不发起备用请求，回复工具按每次尝试实际是否启用判断
+// canHedge 判断请求是否允许在等待首事件超时后发起备用请求，后台任务、助手模型与声明 MCP 服务器的请求不发起备用请求，回复工具按每次尝试实际是否启用判断
 // 没有设置备用请求模型时，目录能力含 output_continuation 的模型发起备用请求
 func (service *trackedService) canHedge(request aistudio.GenerateRequest, assistant bool, modelID string) bool {
 	policy := service.currentFirstEventPolicy()
-	if request.Background || assistant || !policy.hedgeAuto && policy.hedgeAfter <= 0 {
+	if request.Background || assistant || request.Tools.Unrepeatable() || !policy.hedgeAuto && policy.hedgeAfter <= 0 {
 		return false
 	}
 	if len(policy.hedgeModels) == 0 {
@@ -281,6 +291,9 @@ func (service *trackedService) awaitFirstEvent(
 			failed(hedge, primaryDone != nil && primary.lease.Account().ID == hedge.lease.Account().ID)
 		case <-check:
 			check = nil
+			if primary.answering.Load() {
+				continue
+			}
 			if service.hedges.Add(1) > hedgeLimit {
 				service.hedges.Add(-1)
 				check = time.After(schedulingRecheck)
@@ -325,12 +338,19 @@ func (service *trackedService) supersede(requestCtx context.Context, requestID s
 	}()
 }
 
-// seedFirstEvents 从请求账本读取 firstEventSampleAge 内的全部记录补入首事件样本
+// seedFirstEvents 从请求账本读取最近 firstEventSeedLimit 条记录补入首事件样本，它们都在 firstEventSampleAge 内时改为读取该时段的全部记录
 func (manager *runtimeManager) seedFirstEvents(ctx context.Context) error {
-	now := time.Now()
-	page, err := manager.ledger.Records(ctx, api.UsageRecordQuery{From: now.Add(-firstEventSampleAge), To: now, Limit: 1 << 20})
+	query := api.UsageRecordQuery{To: time.Now(), Limit: firstEventSeedLimit}
+	page, err := manager.ledger.Records(ctx, query)
 	if err != nil {
 		return err
+	}
+	query.From = query.To.Add(-firstEventSampleAge)
+	if page.NextCursor != "" && page.Items[len(page.Items)-1].Time.After(query.From) {
+		query.Limit = 1 << 20
+		if page, err = manager.ledger.Records(ctx, query); err != nil {
+			return err
+		}
 	}
 	manager.requests.firstEvents.seed(page.Items)
 	return nil

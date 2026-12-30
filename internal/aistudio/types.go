@@ -523,7 +523,9 @@ type GenerateRequest struct {
 
 // TokenCountRequest 表示计数请求
 type TokenCountRequest struct {
-	Model    string    `json:"model"`
+	Model string `json:"model"`
+	// Members 是模型组中可以计数的成员，按优先级排列，非空时以所选账户支持的成员代替 Model
+	Members  []string  `json:"-"`
 	System   []string  `json:"system,omitempty"`
 	Contents []Content `json:"contents"`
 	Tools    Tools     `json:"tools,omitempty"`

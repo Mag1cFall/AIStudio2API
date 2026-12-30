@@ -15,6 +15,7 @@ import symbol_attach_money from '@material-symbols/svg-300/outlined/attach_money
 import symbol_audio_file from '@material-symbols/svg-300/outlined/audio_file.svg?raw'
 import symbol_bar_chart from '@material-symbols/svg-300/outlined/bar_chart.svg?raw'
 import symbol_cable from '@material-symbols/svg-300/outlined/cable.svg?raw'
+import symbol_cameraswitch from '@material-symbols/svg-300/outlined/cameraswitch.svg?raw'
 import symbol_casino from '@material-symbols/svg-300/outlined/casino.svg?raw'
 import symbol_chat from '@material-symbols/svg-300/outlined/chat.svg?raw'
 import symbol_chat_bubble from '@material-symbols/svg-300/outlined/chat_bubble.svg?raw'
@@ -260,6 +261,7 @@ export const icons = {
   editNote: symbol_edit_note,
   schedule: symbol_schedule,
   webcam: symbol_videocam,
+  switchCamera: symbol_cameraswitch,
   screenShare: symbol_screenshot_monitor,
   globe: symbol_language,
   help: symbol_help,

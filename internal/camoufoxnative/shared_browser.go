@@ -622,7 +622,6 @@ func (worker *Worker) setupContainer(ctx context.Context, options Options, finge
 	host := worker.host
 	config := maps.Clone(fingerprint)
 	applyLaunchConfig(config, runtime.GOOS)
-	prepareAccountLaunchConfig(config, options.Headless)
 	applyAccountProfileLaunchConfig(config, worker.profile)
 
 	rawProxy := strings.TrimSpace(options.Proxy)
@@ -912,12 +911,18 @@ func buildContainerFingerprintPrefs(ucid uint32, config map[string]any, profile 
 	if !ok || dpr <= 0 {
 		dpr = 1
 	}
+	// 内容区原点按外窗与内窗之差推出：左右与下边框各占宽度差的一半，与 SpiderMonkey 宿主和独立浏览器模式相同；wx、wy 是界面在其下方的窗口原点
+	wx, wy := sx, sy+oh-innerH-chromeH
+	if ow > innerW {
+		side := (ow - innerW) / 2
+		wx, wy = sx+side, wy-side
+	}
 	// 对齐 Gecko AppUnitsPerDevPixel 在设备像素整数域相加后再换算为 CSS 像素的 mozInnerScreenX/Y
-	innerScreenX := float64(sx)
-	innerScreenY := float64(sy) + float64(chromeH)
+	innerScreenX := float64(wx)
+	innerScreenY := float64(wy) + float64(chromeH)
 	if dpr != 1 {
-		devX := math.Round(float64(sx) * dpr)
-		devY := math.Round(float64(sy) * dpr)
+		devX := math.Round(float64(wx) * dpr)
+		devY := math.Round(float64(wy) * dpr)
 		devChromeH := math.Floor(float64(chromeH) * dpr)
 		innerScreenX = float64(float32(devX / dpr))
 		innerScreenY = float64(float32((devY + devChromeH) / dpr))

@@ -9,7 +9,12 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
+	"strings"
 	"testing"
+	"testing/synctest"
+
+	"github.com/Mag1cFall/AIStudio2API/internal/camoufoxnative"
 )
 
 // termsUpstream 是按官网规则校验 AcceptTerms 的本地上游：field 12 为绑定条款原文摘要的 proof 时回 200 与 []，否则回 403 协议错误码 7
@@ -92,5 +97,145 @@ func TestAcceptTermsSkipsAcceptedAccount(t *testing.T) {
 	}
 	if len(upstream.bodies) != 0 {
 		t.Fatalf("上游收到 %q，期望不发送", upstream.bodies)
+	}
+}
+
+// acceptingPage 是上游对 AcceptTerms 返回 200 与 [] 的 SpiderMonkey 页面
+type acceptingPage struct {
+	*goWAARuntime
+}
+
+func (acceptingPage) SendProtected(context.Context, string, http.Header, protectedBody) (*camoufoxnative.ProtectedResponse, error) {
+	return &camoufoxnative.ProtectedResponse{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {JSONProtobufContentType}}, Body: io.NopCloser(strings.NewReader("[]"))}, nil
+}
+
+// TestAcceptedTermsLoggingExtension 经 Worker 发送的 AcceptTerms 成功后页面不重新请求 GetLoggingContext，此后请求的 X-Goog-Ext-519733851-Bin 与官网同一页面一致
+// 两组前后扩展头取自未同意条款的账户在官网 onboarding 同意前的 AcceptTerms 与同意后同一页面的 GenerateContent、CountTokens
+func TestAcceptedTermsLoggingExtension(t *testing.T) {
+	for _, test := range []struct {
+		logging, before, after string
+	}{
+		{`[0,"RCH",1,null,null,0,4,0,null,0,1,"CH",null,0,1,null,null,0,1]`, "CAASA1JDSBgBMAA4BEAAUABYAWICQ0hwAHgBkAEAmAEB", "CAASA1JDSBgBMAE4BEAAUARYAWICQ0hwAXgBkAEAmAEB"},
+		{`[0,"D",null,null,null,0,4,0,null,0,2,"MY",null,0,1,null,null,0,1]`, "CAASAUQwADgEQABQAFgCYgJNWXAAeAGQAQCYAQE=", "CAASAUQwATgEQABQBFgCYgJNWXABeAGQAQCYAQE="},
+	} {
+		logging, err := newPageLogging([]byte(test.logging))
+		if err != nil {
+			t.Fatal(err)
+		}
+		runtime := &goWAARuntime{headers: http.Header{}}
+		runtime.logging.Store(logging)
+		worker := &NativeWorker{runtime: acceptingPage{runtime}}
+		headers, _ := worker.ProtocolHeaders(context.Background(), "")
+		if got := headers.Get("X-Goog-Ext-519733851-Bin"); got != test.before {
+			t.Fatalf("同意前扩展头 %s，期望 %s", got, test.before)
+		}
+		response, err := worker.SendProtected(context.Background(), ProtectedRequest{URL: makerSuiteRPCURL + "AcceptTerms", Headers: headers, Body: []byte(`["users/me"]`), Proof: "!proof"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		response.Body.Close()
+		headers, _ = worker.ProtocolHeaders(context.Background(), "")
+		if got := headers.Get("X-Goog-Ext-519733851-Bin"); got != test.after {
+			t.Fatalf("同意后扩展头 %s，期望 %s", got, test.after)
+		}
+		if request, _, err := acceptTermsBody(runtime.PageCatalog().Logging); err != nil || request != nil {
+			t.Fatalf("同意后的日志上下文仍需同意条款：%v %v", request, err)
+		}
+	}
+}
+
+// TestTermsFollowLoggingExtensions 同意条款后各阶段的 X-Goog-Ext-519733851-Bin 与官网同一页面一致
+// 期望值取自官网 onboarding 现场：AcceptTerms、官网同意后立即发出的 UpdateUserPreferences 等三条、写入条款版本之后的请求，
+// 以及日志上下文 field 1 为真的账户列出带结算账户的项目详情之后的 ListCloudApiKeys
+func TestTermsFollowLoggingExtensions(t *testing.T) {
+	for _, test := range []struct {
+		logging, before, issued, accepted, billed string
+	}{
+		{`[0,"B",null,null,null,0,4,0,null,0,3,"JP",null,0,1,null,null,0,1]`, "CAASAUIwADgEQABQAFgDYgJKUHAAeAGQAQCYAQE=", "CAASAUIwATgEQABQAFgDYgJKUHABeAGQAQCYAQE=", "CAASAUIwATgEQABQBFgDYgJKUHABeAGQAQCYAQE=", ""},
+		{`[1,"L",null,null,null,0,4,0,null,0,null,"JP",null,0,1,null,null,0,1]`, "CAESAUwwADgEQABQAGICSlBwAHgBkAEAmAEB", "CAESAUwwATgEQABQAGICSlBwAXgBkAEAmAEB", "CAESAUwwATgEQABQBGICSlBwAXgBkAEAmAEB", "CAASAUIwATgEQABQBFgDYgJKUHABeAGQAQCYAQE="},
+	} {
+		encode := func(body []byte) string {
+			if body == nil {
+				return ""
+			}
+			logging, err := newPageLogging(body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return logging.extension
+		}
+		accepted := acceptedLoggingContext([]byte(test.logging))
+		for name, pair := range map[string][2]string{
+			"同意前":     {encode([]byte(test.logging)), test.before},
+			"同意后立即":   {encode(issuedLoggingContext([]byte(test.logging))), test.issued},
+			"写入条款版本后": {encode(accepted), test.accepted},
+			"发现结算账户后": {encode(billedLoggingContext(accepted)), test.billed},
+		} {
+			if pair[0] != pair[1] {
+				t.Errorf("%s %s 扩展头 %s，期望 %s", test.logging, name, pair[0], pair[1])
+			}
+		}
+	}
+}
+
+// TestBilledProject 官网列出的已导入项目详情中有项目关联结算账户时为真，page size 6 的列表不带结算账户名
+func TestBilledProject(t *testing.T) {
+	details := `[[["projects/100000000001","sample-project-1",null,["billingAccounts/000000-000000-000001",1,null,5],null,50],["projects/100000000002","gen-lang-client-0000000001","Default Gemini Project",[],1,20]]]`
+	listed := `[[["projects/100000000001","sample-project-1",null,[null,null,null,5],null,50],["projects/100000000002","gen-lang-client-0000000001","Default Gemini Project",[],1,20]]]`
+	if !billedProject([]byte(details)) || billedProject([]byte(listed)) {
+		t.Fatal("结算账户判断与官网不一致")
+	}
+	if names := cloudProjectNames([]byte(listed)); !slices.Equal(names, []string{"projects/100000000001", "projects/100000000002"}) {
+		t.Fatalf("项目名 %v", names)
+	}
+	imported := `[null,null,null,null,[["projects/100000000001"],["projects/100000000002",1],["projects/100000000003"]]]`
+	if names, err := importedProjectNames([]byte(imported)); err != nil || !slices.Equal(names, []string{"projects/100000000001", "projects/100000000002", "projects/100000000003"}) {
+		t.Fatalf("已导入项目名 %v %v", names, err)
+	}
+}
+
+// TestImportedProjectNames ListImportedProjects 响应明确没有项目时为空列表，响应无法按官网结构解析时返回错误而不当作没有项目
+func TestImportedProjectNames(t *testing.T) {
+	for _, raw := range []string{`[]`, `[null,null,null,null,[]]`} {
+		if names, err := importedProjectNames([]byte(raw)); err != nil || len(names) != 0 {
+			t.Errorf("%s 的已导入项目 %v %v，期望空列表", raw, names, err)
+		}
+	}
+	for _, raw := range []string{`null`, `<html></html>`, `{"projects":[]}`, `[null,null,null,null,"projects/100000000001"]`, `[null,null,null,null,[{"name":"projects/100000000001"}]]`, `[null,null,null,null,[[100000000001]]]`} {
+		if names, err := importedProjectNames([]byte(raw)); err == nil {
+			t.Errorf("%s 的已导入项目 %v，期望解析错误", raw, names)
+		}
+	}
+}
+
+// TestTermsKeysFollowDetails 与官网页面一样，onboarding 列出 API key 时只带已取得详情的已导入项目，详情请求失败时不列出 API key
+func TestTermsKeysFollowDetails(t *testing.T) {
+	for _, test := range []struct {
+		details string
+		keys    [][]string
+	}{
+		{"", nil},
+		{`[[["projects/100000000002","sample-project-2",null,[],1,20]]]`, [][]string{{"projects/100000000002"}}},
+		{`[[["projects/100000000001","sample-project-1",null,[],1,20],["projects/100000000002","sample-project-2",null,[],1,20]]]`, [][]string{{"projects/100000000001", "projects/100000000002"}}},
+	} {
+		synctest.Test(t, func(t *testing.T) {
+			var keys [][]string
+			projects := &termsProjects{onboarding: true, details: map[string]bool{}, send: func(context.Context, string, any) []byte {
+				if test.details == "" {
+					return nil
+				}
+				return []byte(test.details)
+			}, protected: func(_ context.Context, method string, body []any, _ int, _ string) ([]byte, error) {
+				if method != "ListCloudApiKeys" {
+					t.Fatalf("受保护请求 %s", method)
+				}
+				keys = append(keys, body[3].([]string))
+				return []byte(`[]`), nil
+			}}
+			projects.loaded(t.Context(), []string{"projects/100000000001", "projects/100000000002"})
+			if !slices.EqualFunc(keys, test.keys, slices.Equal) {
+				t.Errorf("详情 %q 之后列出 API key 的项目 %v，期望 %v", test.details, keys, test.keys)
+			}
+		})
 	}
 }

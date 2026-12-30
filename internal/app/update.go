@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -39,7 +40,7 @@ const releaseCheckInterval = time.Hour
 // releaseRetryInterval 为检查失败且上游未给出恢复时刻时的自动重查间隔
 const releaseRetryInterval = 5 * time.Minute
 
-// releaseCheckTimeout 是读取一次最新发行版本的总时限
+// releaseCheckTimeout 是读取最新发行版本时连接上两次收到数据之间的最长间隔
 const releaseCheckTimeout = 10 * time.Second
 
 // githubRelease 为 GitHub 最新正式发行版本中用到的字段
@@ -239,16 +240,26 @@ func (u *selfUpdater) statusLocked() api.UpdateStatus {
 	return status
 }
 
-// fetchRelease 在 releaseCheckTimeout 内经 releases/latest 跳转与 releases.atom 读取最新正式版
+// fetchRelease 经 releases/latest 跳转与 releases.atom 读取最新正式版，超过 releaseCheckTimeout 收不到数据时失败
 // 不走 api.github.com；失败时返回错误分类与建议重查时刻（UTC）
 func (u *selfUpdater) fetchRelease(ctx context.Context) (*githubRelease, string, time.Time, error) {
-	fetchCtx, cancel := context.WithTimeout(ctx, releaseCheckTimeout)
+	fetchCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	silence := time.AfterFunc(releaseCheckTimeout, cancel)
+	defer silence.Stop()
 	transport, err := u.newTransport()
 	if err != nil {
 		return nil, "", u.currentTime().Add(releaseRetryInterval).UTC(), fmt.Errorf("读取最新发行版本: %w", err)
 	}
 	defer transport.CloseIdleConnections()
+	dial := transport.DialContext
+	transport.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+		conn, err := dial(ctx, network, address)
+		if err != nil {
+			return nil, err
+		}
+		return receivingConn{conn, func() { silence.Reset(releaseCheckTimeout) }}, nil
+	}
 	client := &http.Client{Transport: transport}
 	noRedirect := &http.Client{
 		Transport: transport,
@@ -266,7 +277,7 @@ func (u *selfUpdater) fetchRelease(ctx context.Context) (*githubRelease, string,
 	if err != nil {
 		now := u.currentTime()
 		retryAt := now.Add(releaseRetryInterval).UTC()
-		if errors.Is(fetchCtx.Err(), context.DeadlineExceeded) {
+		if fetchCtx.Err() != nil && ctx.Err() == nil {
 			err = fmt.Errorf("GitHub 在 %d 秒内没有响应", int(releaseCheckTimeout/time.Second))
 			return nil, "", retryAt, fmt.Errorf("读取最新发行版本: %w", err)
 		}
@@ -323,11 +334,21 @@ func (u *selfUpdater) fetchReleaseNotes(ctx context.Context, client *http.Client
 	if response.StatusCode != http.StatusOK {
 		return "", time.Time{}, readUpdateHTTPError(response, u.currentTime())
 	}
-	body, err := io.ReadAll(io.LimitReader(response.Body, 4<<20))
-	if err != nil {
-		return "", time.Time{}, err
+	return parseReleaseAtom(io.LimitReader(response.Body, 4<<20), tag)
+}
+
+// receivingConn 每收到一段数据调用一次 received
+type receivingConn struct {
+	net.Conn
+	received func()
+}
+
+func (conn receivingConn) Read(p []byte) (int, error) {
+	n, err := conn.Conn.Read(p)
+	if n > 0 {
+		conn.received()
 	}
-	return parseReleaseAtom(body, tag)
+	return n, err
 }
 
 // download 经 releases/download 直链将目标发行包读入内存，同时按字节更新下载进度
@@ -454,10 +475,6 @@ func tagFromReleasePath(rawPath string) string {
 	return strings.TrimSpace(tag)
 }
 
-type atomFeed struct {
-	Entries []atomEntry `xml:"entry"`
-}
-
 type atomEntry struct {
 	ID      string     `xml:"id"`
 	Updated string     `xml:"updated"`
@@ -469,13 +486,25 @@ type atomLink struct {
 	Href string `xml:"href,attr"`
 }
 
-// parseReleaseAtom 在 releases.atom 中精确匹配 tag 对应的条目，原样返回 GitHub 渲染后的 HTML 说明与发布时间
-func parseReleaseAtom(data []byte, tag string) (string, time.Time, error) {
-	var feed atomFeed
-	if err := xml.Unmarshal(data, &feed); err != nil {
-		return "", time.Time{}, err
-	}
-	for _, entry := range feed.Entries {
+// parseReleaseAtom 在 releases.atom 中精确匹配 tag 对应的条目，读到它即停止，原样返回 GitHub 渲染后的 HTML 说明与发布时间
+func parseReleaseAtom(feed io.Reader, tag string) (string, time.Time, error) {
+	decoder := xml.NewDecoder(feed)
+	for {
+		token, err := decoder.Token()
+		if errors.Is(err, io.EOF) {
+			return "", time.Time{}, nil
+		}
+		if err != nil {
+			return "", time.Time{}, err
+		}
+		start, ok := token.(xml.StartElement)
+		if !ok || start.Name.Local != "entry" {
+			continue
+		}
+		var entry atomEntry
+		if err := decoder.DecodeElement(&entry, &start); err != nil {
+			return "", time.Time{}, err
+		}
 		if !atomEntryMatchesTag(entry, tag) {
 			continue
 		}
@@ -487,7 +516,6 @@ func parseReleaseAtom(data []byte, tag string) (string, time.Time, error) {
 		}
 		return strings.TrimSpace(entry.Content), publishedAt, nil
 	}
-	return "", time.Time{}, nil
 }
 
 func atomEntryMatchesTag(entry atomEntry, tag string) bool {

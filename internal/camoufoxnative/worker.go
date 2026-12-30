@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -148,6 +149,8 @@ type Worker struct {
 	userContextID     uint32
 	windowOuterW      int
 	windowOuterH      int
+	// window0 是独立浏览器模式下让默认上下文报出指纹窗口几何的设置，共用浏览器模式为空
+	window0           defaultContextWindow
 	containerPrefKeys []string
 	proxyRelay        *proxydial.Relay
 	// workerBoosts 记录本账户在共享宿主上的活跃提帧计数，由 host.frameMu 保护
@@ -212,6 +215,7 @@ func Start(ctx context.Context, options Options) (*Worker, error) {
 			return nil, err
 		}
 	} else {
+		worker.window0 = newDefaultContextWindow(fingerprint)
 		for {
 			err := worker.launch(ctx, options, fingerprint)
 			if err == nil {
@@ -375,6 +379,80 @@ func placeWindow(ctx context.Context, client *bidiClient) error {
 		"clientWindow": window["clientWindow"], "state": "normal", "x": windowsWindowPosition, "y": windowsWindowPosition + windowsChromeHeight - hostChromeHeight,
 	})
 	return err
+}
+
+// defaultContextWindow 是独立浏览器模式下默认上下文（编号 0）的页面报出账户指纹窗口几何所需的设置
+type defaultContextWindow struct {
+	// prefs 是 Camoufox 按上下文读的外窗与窗口位置默认值 roverfox.s.win_ow_0、win_oh_0、win_sx_0、win_sy_0
+	prefs map[string]string
+	// x、y、width、height 是指纹内容区的屏幕坐标与内窗尺寸，CSS 像素；width 为 0 时不移动窗口
+	x, y, width, height int
+}
+
+// newDefaultContextWindow 由账户指纹得出默认上下文的窗口设置
+// 内容区原点按外窗与内窗之差推出：左右与下边框各占宽度差的一半，与 SpiderMonkey 宿主相同
+func newDefaultContextWindow(config map[string]any) defaultContextWindow {
+	sx, okSX := integer(config, "window.screenX")
+	sy, okSY := integer(config, "window.screenY")
+	ow, okOW := integer(config, "window.outerWidth")
+	oh, okOH := integer(config, "window.outerHeight")
+	iw, okIW := integer(config, "window.innerWidth")
+	ih, okIH := integer(config, "window.innerHeight")
+	var window defaultContextWindow
+	if !okSX || !okSY || !okOW || !okOH || ow <= 0 || oh <= 0 {
+		return window
+	}
+	window.prefs = map[string]string{
+		"win_ow_0": strconv.Itoa(ow),
+		"win_oh_0": strconv.Itoa(oh),
+		"win_sx_0": strconv.Itoa(sx),
+		"win_sy_0": strconv.Itoa(sy),
+	}
+	if okIW && okIH && iw > 0 && ih > 0 && ow >= iw && oh >= ih {
+		side := (ow - iw) / 2
+		window.x, window.y, window.width, window.height = sx+side, sy+oh-ih-side, iw, ih
+	}
+	return window
+}
+
+// defaultContextWindowExpression 在浏览器主窗口写入默认上下文的窗口偏好，再移动并缩放主窗口，使选中标签页内容区的屏幕坐标与尺寸等于指纹
+// 内窗、mozInnerScreenX/Y、iframe 与指针事件的屏幕坐标由真实窗口给出，外窗与窗口位置由偏好报出
+// 约束：缩放后浏览器界面的高度会变，每次缩放后重新量，最多缩放 3 次，尺寸一致后再移动；差值不到半个 CSS 像素即为一致
+const defaultContextWindowExpression = `(() => {
+  const def = Services.prefs.getDefaultBranch("roverfox.s.");
+  for (const [k, v] of Object.entries(%s)) def.setStringPref(k, v);
+  const target = %s;
+  if (!target.width) return;
+  for (let pass = 0; pass < 3; pass++) {
+    const r = gBrowser.selectedBrowser.getBoundingClientRect();
+    const dw = target.width - r.width, dh = target.height - r.height;
+    if (Math.abs(dw) >= 0.5 || Math.abs(dh) >= 0.5) {
+      window.resizeTo(Math.round(window.outerWidth + dw), Math.round(window.outerHeight + dh));
+      continue;
+    }
+    const dx = target.x - (window.mozInnerScreenX + r.left), dy = target.y - (window.mozInnerScreenY + r.top);
+    if (Math.abs(dx) >= 0.5 || Math.abs(dy) >= 0.5) window.moveTo(Math.round(window.screenX + dx), Math.round(window.screenY + dy));
+    return;
+  }
+})()`
+
+// applyDefaultContextWindow 在首次导航前让默认上下文的页面报出账户指纹的窗口几何；共用浏览器模式由容器偏好负责
+func (worker *Worker) applyDefaultContextWindow(ctx context.Context) error {
+	if worker.window0.prefs == nil {
+		return nil
+	}
+	prefs, err := json.Marshal(worker.window0.prefs)
+	if err != nil {
+		return err
+	}
+	target, err := json.Marshal(map[string]int{"x": worker.window0.x, "y": worker.window0.y, "width": worker.window0.width, "height": worker.window0.height})
+	if err != nil {
+		return err
+	}
+	if _, err := worker.chromeEvaluate(ctx, fmt.Sprintf(defaultContextWindowExpression, prefs, target)); err != nil {
+		return fmt.Errorf("设置 Camoufox 窗口几何: %w", err)
+	}
+	return nil
 }
 
 // interactiveFrameRate 是无头 Worker 未指定账户刷新率时的默认软件 vsync 频率（Hz）
@@ -994,6 +1072,13 @@ func (worker *Worker) PageCatalog() PageCatalog {
 	worker.mu.Lock()
 	defer worker.mu.Unlock()
 	return worker.pageCatalog
+}
+
+// SetLoggingContext 以页内改写后的 GetLoggingContext 响应替换当前页面目录中的日志上下文
+func (worker *Worker) SetLoggingContext(body []byte) {
+	worker.mu.Lock()
+	defer worker.mu.Unlock()
+	worker.pageCatalog.Logging = body
 }
 
 // DriveAccessToken 返回当前页面冷启动时观察到的 Drive access token、取得时刻与是否被 401 拒绝
@@ -1797,6 +1882,7 @@ func (worker *Worker) bootstrap(ctx context.Context, options Options, storage st
 	if err := parallel(
 		func() error { return client.installLocalStorage(ctx, contextID, storage.Origins) },
 		func() error { return worker.restoreCookies(ctx, storage.Cookies) },
+		func() error { return worker.applyDefaultContextWindow(ctx) },
 	); err != nil {
 		return err
 	}

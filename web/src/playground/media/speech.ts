@@ -573,7 +573,12 @@ function speechRequest(
   return state.settings.protocol === 'openai-speech'
     ? [
         '/v1/audio/speech',
-        { ...openAISpeechBody(model.id, blocks), response_format: 'pcm', stream_format: 'sse' },
+        {
+          ...openAISpeechBody(model.id, blocks),
+          temperature: temperature.value,
+          response_format: 'pcm',
+          stream_format: 'sse',
+        },
       ]
     : [
         `/v1beta/models/${encodeURIComponent(model.id)}:streamGenerateContent?alt=sse`,

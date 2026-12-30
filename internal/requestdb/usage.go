@@ -444,7 +444,7 @@ func (store *Store) scan(ctx context.Context, part segment, filters api.UsageFil
  input_audio_tokens, input_media_tokens, cached_audio_tokens, cached_media_tokens,
  output_image_tokens, output_video_tokens, output_audio_tokens, output_image_count, output_song_count,
  audio_seconds, audio_video_seconds
- FROM requests WHERE time >= ? AND time < ?`+clause, args...)
+ FROM requests WHERE time >= ? AND time < ? AND `+usageRows+clause, args...)
 	if err != nil {
 		return err
 	}
@@ -668,7 +668,7 @@ func (store *Store) Usage(ctx context.Context, query api.UsageQuery) (api.UsageR
 		}
 	}
 	var latest sql.NullInt64
-	if err := store.db.QueryRowContext(ctx, `SELECT MAX(time) FROM requests`).Scan(&latest); err != nil {
+	if err := store.db.QueryRowContext(ctx, `SELECT MAX(time) FROM requests WHERE `+usageRows).Scan(&latest); err != nil {
 		return api.UsageReport{}, err
 	}
 	if latest.Valid {
@@ -718,6 +718,9 @@ func (store *Store) UsagePairs(ctx context.Context, query api.UsageQuery) ([]api
 	}
 	return sortUsagePairs(totals), nil
 }
+
+// usageRows 选出计入用量的请求，与 isCountTokensPath 取反一致：只计 token 的请求不进入统计、请求记录与导出
+const usageRows = `path NOT LIKE '%:countTokens' AND path NOT LIKE '%/count_tokens' AND path NOT LIKE '%/input_tokens'`
 
 // isCountTokensPath 判断请求路径属于只计 token、不消耗生成额度的 CountTokens 入口
 func isCountTokensPath(path string) bool {
@@ -986,8 +989,11 @@ func (store *Store) options(ctx context.Context, segments []segment) (map[string
 	}
 	for _, part := range segments {
 		table, column := part.source.table()
-		rows, err := store.db.QueryContext(ctx, `SELECT DISTINCT `+strings.Join(api.UsageDimensions, ", ")+` FROM `+table+
-			` WHERE `+column+` >= ? AND `+column+` < ?`, part.from, part.to)
+		statement := `SELECT DISTINCT ` + strings.Join(api.UsageDimensions, ", ") + ` FROM ` + table + ` WHERE ` + column + ` >= ? AND ` + column + ` < ?`
+		if part.source == fromRequests {
+			statement += ` AND ` + usageRows
+		}
+		rows, err := store.db.QueryContext(ctx, statement, part.from, part.to)
 		if err != nil {
 			return nil, err
 		}

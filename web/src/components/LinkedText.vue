@@ -26,7 +26,6 @@ function label(url: string): string {
       target="_blank"
       rel="noreferrer"
       class="underline underline-offset-2 hover:text-red-200"
-      >{{ label(piece.text) }}</a
-    ><template v-else>{{ piece.text }}</template></template
+      >{{ label(piece.text) }}</a><template v-else>{{ piece.text }}</template></template
   >
 </template>

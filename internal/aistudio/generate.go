@@ -17,9 +17,6 @@ import (
 
 var errStopSequenceMatched = errors.New("stop sequence matched")
 
-// regenerations 是上游以函数调用格式错误、意外的工具调用或响应格式异常结束、流中断或流尾 5xx 错误且客户端没有收到内容时重新生成的次数上限
-const regenerations = 3
-
 type tokenCountResult struct {
 	count TokenCount
 	err   error
@@ -685,44 +682,64 @@ func applySpeechTranscript(contents []Content, model Model, speech *SpeechConfig
 	if model.Capabilities["speech_metadata"] {
 		return SplitSpeakerSegments(contents, speech, model)
 	}
-	result := foldSpeechMetadata(contents)
-	for contentIndex, content := range result {
-		parts := append([]Part(nil), content.Parts...)
-		for partIndex, part := range parts {
-			text := strings.TrimSpace(part.Text)
-			if text == "" || strings.HasPrefix(text, "## Transcript:") {
-				continue
-			}
-			parts[partIndex].Text = "## Transcript:\n" + text
-			result[contentIndex].Parts = parts
-			return result, speech
-		}
-	}
-	return result, speech
+	return foldSpeechMetadata(contents, speech), speech
 }
 
-// foldSpeechMetadata 将分段说话人与风格拼回台词文本，供不支持 speech_metadata 的 TTS 模型使用
-func foldSpeechMetadata(contents []Content) []Content {
-	result := append([]Content(nil), contents...)
-	for contentIndex, content := range result {
-		if !slices.ContainsFunc(content.Parts, func(part Part) bool { return part.SpeechMetadata != nil }) {
+// foldSpeechMetadata 按官网把各段文字合成一段，供不支持 speech_metadata 的 TTS 模型使用：说明、## Transcript: 标题与台词依次排列
+// 各句的风格与对话中间的说明行写作“说话人: [风格] 台词”，没有说话人的风格归入说明；双人时标题在首句台词之前，已有标题时不再添加
+func foldSpeechMetadata(contents []Content, speech *SpeechConfig) []Content {
+	result := slices.Clone(contents)
+	var styles []string
+	// script 指向首段文字
+	var script *Part
+	for index, content := range result {
+		var lines []string
+		parts := []Part{{}}
+		for _, part := range content.Parts {
+			text, metadata := strings.TrimSpace(part.Text), part.SpeechMetadata
+			switch {
+			case text == "":
+				parts = append(parts, part)
+				continue
+			case metadata == nil:
+			case metadata.Speaker != "" && metadata.Style != "":
+				text = metadata.Speaker + ": [" + metadata.Style + "] " + text
+			case metadata.Speaker != "":
+				text = metadata.Speaker + ": " + text
+			case metadata.Style != "" && !slices.Contains(styles, metadata.Style):
+				styles = append(styles, metadata.Style)
+			}
+			lines = append(lines, text)
+		}
+		if len(lines) == 0 {
 			continue
 		}
-		parts := append([]Part(nil), content.Parts...)
-		for index, part := range parts {
-			if part.SpeechMetadata == nil {
-				continue
-			}
-			if part.SpeechMetadata.Speaker != "" {
-				part.Text = part.SpeechMetadata.Speaker + ": " + part.Text
-			}
-			if part.SpeechMetadata.Style != "" {
-				part.Text = part.SpeechMetadata.Style + "\n\n" + part.Text
-			}
-			part.SpeechMetadata = nil
-			parts[index] = part
+		parts[0].Text = strings.Join(lines, "\n")
+		if result[index].Parts = parts; script == nil {
+			script = &parts[0]
 		}
-		result[contentIndex].Parts = parts
+	}
+	if script == nil {
+		return result
+	}
+	directions, heading, transcript := cutTranscript(script.Text)
+	if strings.TrimSpace(transcript) == "" {
+		directions, heading, transcript = "", "", script.Text
+	}
+	if len(speech.Speakers) > 0 {
+		names := newSpeechScript(result, speech.Speakers, 0)
+		if heading == "" {
+			start := names.transcriptStart(transcript)
+			directions, transcript = transcript[:start], transcript[start:]
+		}
+		transcript = names.inlineDirections(transcript)
+	}
+	if heading == "" && !strings.Contains(transcript, "## Transcript:") {
+		heading = "## Transcript:\n"
+	}
+	script.Text = directions + heading + transcript
+	if len(styles) > 0 {
+		script.Text = strings.Join(styles, "\n") + "\n\n" + script.Text
 	}
 	return result
 }
@@ -884,6 +901,8 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 	request.Contents = alignTurnImages(request.Contents, entry.model)
 	wireRequest := request
 	wireRequest.Config.StopSequences = nil
+	state := generationState(ctx)
+	ctx = ContextWithGenerationState(ctx, state, request.Tools)
 	// accountCtx 是发送请求所用的上下文，续写轮换账户后为新账户的上下文
 	accountCtx := ctx
 	switched := func(next context.Context, accountID string) {
@@ -979,12 +998,13 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 				finish = &value
 				return nil
 			default:
+				reportUpstreamEvent(ctx, event, false)
 				if event.Kind == EventGrounding {
 					output.locateSegments(event.Grounding)
 				}
 				hiddenTool := serverToolHidden(request, event)
 				if hiddenTool && !serverSideInvocations(request.Tools, entry.defaults.ImageRoute) {
-					// 只为取得 URL context 读取状态而开启的工具步骤与不开启时一样不输出，签名属于工具步骤，回传时上游不接受
+					// 只由服务开启而返回的工具步骤与不开启时一样不输出，签名属于工具步骤，回传时上游不接受
 					return nil
 				}
 				if !hiddenTool || !serverToolReplayable(event) {
@@ -1037,25 +1057,30 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 		}
 		err := decodeStream(observeStreamActivity(ctx, response.Body), roundEmit())
 		response.finish(err)
+		retry := regeneration{switchable: !build && !assistant, state: state}
 		// 写代码助手的调用块错误已在 trajectory 内重答，这里只重新生成发送与读取失败
-		for regenerated := 0; regenerated < regenerations && regenerable(ctx, err, finish, committed) && (err != nil || !assistant); regenerated++ {
-			if err != nil {
-				reportRegeneration(ctx, regenerated+1, err.Error())
-			} else {
-				reportRegeneration(ctx, regenerated+1, fmt.Sprintf("结束原因 %s", finish.FinishReason))
+		for ctx.Err() == nil && !committed && (err != nil || !assistant) {
+			next, endErr := retry.next(accountCtx, err, finish, response != nil, sentOutput)
+			if next == nil {
+				err = endErr
+				break
 			}
 			stopClose()
-			_ = response.Body.Close()
+			if response != nil {
+				_ = response.Body.Close()
+			}
 			usage, finish, held, turn, roundUsage, output, roundParts = nil, nil, nil, modelTurn{}, nil, Output{}, nil
 			contractState = contract.newState(ctx)
+			matcher = newStopSequenceMatcher(request.Config.StopSequences)
+			if next != accountCtx {
+				lease, _ := AccountLeaseFromContext(next)
+				switched(next, lease.Account().ID)
+			}
 			if response, decodeStream, err = sendRequest(); err != nil {
-				if ctx.Err() == nil {
-					_ = send(Event{Kind: EventError, Err: err})
-				}
-				return
+				stopClose = func() bool { return false }
+				continue
 			}
 			stopClose = closeOnCancel(response)
-			matcher = newStopSequenceMatcher(request.Config.StopSequences)
 			err = decodeStream(observeStreamActivity(ctx, response.Body), roundEmit())
 			response.finish(err)
 		}
@@ -1081,20 +1106,16 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 			wireRequest.turnToken = ""
 			usage, finish, roundUsage, roundParts = nil, nil, nil, nil
 			response, decodeStream, err = sendRequest()
-			for err != nil && retryableAccountError(err) {
-				accounts, ok := accountCtx.Value(continuationAccountsKey{}).(ContinuationAccounts)
-				if !ok {
+			for replayed := false; err != nil; {
+				next, endErr := resendAccount(accountCtx, err, &replayed)
+				if next == nil {
+					err = endErr
 					break
 				}
-				next, switchErr := accounts(accountCtx, err)
-				if switchErr != nil {
-					if !errors.Is(switchErr, ErrNoEligibleAccount) {
-						err = errors.Join(err, switchErr)
-					}
-					break
+				if next != accountCtx {
+					lease, _ := AccountLeaseFromContext(next)
+					switched(next, lease.Account().ID)
 				}
-				lease, _ := AccountLeaseFromContext(next)
-				switched(next, lease.Account().ID)
 				response, decodeStream, err = sendRequest()
 			}
 			if err != nil {
@@ -1235,18 +1256,66 @@ func abnormalGenerationFinish(reason string) bool {
 	return false
 }
 
-// regenerable 表示上游以函数调用格式错误、意外的工具调用或响应格式异常结束、流在完成帧之前中断或流尾为 5xx 错误，且本次生成还没有不能丢弃的输出
-func regenerable(ctx context.Context, err error, finish *Event, committed bool) bool {
-	if err != nil {
-		var interrupted *StreamInterruptedError
-		var rpcError *RPCError
-		if ctx.Err() != nil || !errors.As(err, &interrupted) && !(errors.As(err, &rpcError) && rpcError.StatusCode >= http.StatusInternalServerError) {
-			return false
-		}
-	} else if finish == nil || !abnormalGenerationFinish(finish.FinishReason) {
-		return false
+// regeneration 决定没有完成的生成能否重新发送，次数记在请求共用的 state 中，switchable 表示可以换到其他账户
+type regeneration struct {
+	switchable bool
+	state      *GenerationState
+}
+
+// next 返回没有完成的生成重新发送所用的上下文，不重新发送时返回 nil 与结束这次生成的错误
+// streamed 表示已收到响应头，delivered 表示调用方已收到事件，还没有收到时被账户拒绝的失败由调用方换号
+func (r *regeneration) next(ctx context.Context, err error, finish *Event, streamed bool, delivered bool) (context.Context, error) {
+	failed := regenerable(err, finish, streamed) || (delivered || r.state.regenerated.Load() > 0) && generationNotFound(err)
+	rejected := r.switchable && delivered && accountRejected(err, streamed)
+	if (failed || rejected) && !Resendable(ctx, err) {
+		return nil, NotResent(ctx, err)
 	}
-	return !committed
+	if failed {
+		if number := r.state.claim(); number > 0 {
+			next, reason := ctx, ""
+			if err == nil {
+				reason = fmt.Sprintf("结束原因 %s", finish.FinishReason)
+			} else {
+				reason = err.Error()
+				if r.switchable && !errors.Is(err, errMissingFinishFrame) {
+					if next = regenerationAccount(ctx, err, delivered); next == nil {
+						return nil, err
+					}
+				}
+			}
+			reportRegeneration(ctx, int(number), reason)
+			return next, nil
+		}
+	}
+	if rejected {
+		return continuationAccount(ctx, err)
+	}
+	return nil, err
+}
+
+// regenerable 表示上游以函数调用格式错误、意外的工具调用或响应格式异常结束、流在完成帧之前结束、连接断开，或流尾为 5xx 错误；streamed 表示已收到响应头
+func regenerable(err error, finish *Event, streamed bool) bool {
+	if err == nil {
+		return finish != nil && abnormalGenerationFinish(finish.FinishReason)
+	}
+	return errors.Is(err, errMissingFinishFrame) || connectionLost(err) || streamed && upstreamFailed(err)
+}
+
+// accountRejected 表示换到其他账户后可以重新生成的失败；流尾 5xx 由 regenerable 处理，streamed 表示已收到响应头
+func accountRejected(err error, streamed bool) bool {
+	return err != nil && retryableAccountError(err) && !(streamed && upstreamFailed(err))
+}
+
+// generationNotFound 表示上游以 404、协议错误码 5 拒绝生成请求；同一请求中模型已经开始回答时，这一错误来自账户的页面会话或目录，不表示模型不存在
+func generationNotFound(err error) bool {
+	var rpcError *RPCError
+	return errors.As(err, &rpcError) && rpcError.StatusCode == http.StatusNotFound && rpcError.Code == 5
+}
+
+// upstreamFailed 表示上游返回 5xx
+func upstreamFailed(err error) bool {
+	var rpcError *RPCError
+	return errors.As(err, &rpcError) && rpcError.StatusCode >= http.StatusInternalServerError
 }
 
 // countStopInput 并发计数请求输入，供本地命中 stop sequence 后补全用量
@@ -1401,16 +1470,79 @@ func (c *Client) sendPlayground(ctx context.Context, request GenerateRequest, en
 
 type continuationAccountsKey struct{}
 
-// ContinuationAccounts 在续写轮以可换账户的错误失败后返回改由其他账户发送该轮的上下文
+// ContinuationAccounts 在续写轮或重新生成以可换账户的错误失败后返回改由其他账户发送的上下文，没有时返回 ErrNoEligibleAccount
 type ContinuationAccounts func(context.Context, error) (context.Context, error)
 
-// ContextWithContinuationAccounts 返回续写轮可经 accounts 换账户发送的上下文
+// ContextWithContinuationAccounts 返回续写轮与重新生成可经 accounts 换账户发送的上下文
 func ContextWithContinuationAccounts(ctx context.Context, accounts ContinuationAccounts) context.Context {
 	return context.WithValue(ctx, continuationAccountsKey{}, accounts)
 }
 
+type regenerationAccountsKey struct{}
+
+// RegenerationAccounts 在连接断开、上游 5xx 或 404 后返回改由能立即使用的其他账户发送的上下文，没有时返回 ErrNoEligibleAccount，原账户仍可使用
+// delivered 为 false 表示调用方还没有收到事件，有其他账户时返回 err，由调用方换号
+type RegenerationAccounts func(ctx context.Context, err error, delivered bool) (context.Context, error)
+
+// ContextWithRegenerationAccounts 返回连接断开、上游 5xx 或 404 后可经 accounts 换账户发送的上下文
+func ContextWithRegenerationAccounts(ctx context.Context, accounts RegenerationAccounts) context.Context {
+	return context.WithValue(ctx, regenerationAccountsKey{}, accounts)
+}
+
+// continuationAccount 返回以可换账户的错误失败后改由其他账户发送的上下文，换不了时返回 nil 与结束生成的错误
+func continuationAccount(ctx context.Context, err error) (context.Context, error) {
+	accounts, ok := ctx.Value(continuationAccountsKey{}).(ContinuationAccounts)
+	if !ok {
+		return nil, err
+	}
+	next, switchErr := accounts(ctx, err)
+	if switchErr == nil {
+		return next, nil
+	}
+	if !errors.Is(switchErr, ErrNoEligibleAccount) {
+		err = errors.Join(err, switchErr)
+	}
+	return nil, err
+}
+
+// regenerationAccount 返回连接断开、上游 5xx 或 404 后重新发送所用的上下文，没有能立即使用的其他账户时为 ctx，由调用方换号时为 nil
+func regenerationAccount(ctx context.Context, err error, delivered bool) context.Context {
+	accounts, ok := ctx.Value(regenerationAccountsKey{}).(RegenerationAccounts)
+	if !ok {
+		return ctx
+	}
+	next, switchErr := accounts(ctx, err, delivered)
+	switch {
+	case switchErr == nil:
+		return next
+	case errors.Is(switchErr, ErrNoEligibleAccount):
+		return ctx
+	}
+	return nil
+}
+
+// resendAccount 返回续写轮发送失败后重发所用的上下文，不能重发时返回 nil 与结束生成的错误
+// 连接断开或上游返回 404、协议错误码 5 且没有能立即使用的其他账户时在原账户重发一次，replayed 记下已重发
+func resendAccount(ctx context.Context, err error, replayed *bool) (context.Context, error) {
+	if !generationState(ctx).resendable(err) {
+		return nil, NotResent(ctx, err)
+	}
+	if retryableAccountError(err) {
+		return continuationAccount(ctx, err)
+	}
+	if ctx.Err() != nil || !connectionLost(err) && !generationNotFound(err) {
+		return nil, err
+	}
+	next := regenerationAccount(ctx, err, true)
+	if next == nil || next == ctx && *replayed {
+		return nil, err
+	}
+	*replayed = *replayed || next == ctx
+	return next, nil
+}
+
 // decodePlaygroundRounds 解码 GenerateContent 响应流并按上游 continuation token 自动续写
-// 续写轮遇可换账户错误时经 ContinuationAccounts 换号重发并回调 switched，无可用账户时返回上游错误
+// 续写轮发送失败时经 resendAccount 换号或在原账户重发，换号后回调 switched，不能重发时返回上游错误
 // 续写协议与用量合并依据见 docs/protocol.md「5. 增量流、思考、usage、来源与错误」
 func (c *Client) decodePlaygroundRounds(ctx context.Context, request GenerateRequest, defaults GenerationDefaults, runtime RequestContext, source io.Reader, finishRound func(error), emit func(Event) error, switched func(context.Context, string)) error {
 	total := int64(0)
@@ -1477,25 +1609,21 @@ func (c *Client) decodePlaygroundRounds(ctx context.Context, request GenerateReq
 		}
 		closeRound()
 		response, err := c.doProtectedParts(ctx, request, body, proofAt, bodyParts, proofPart, meta)
-		for err != nil && retryableAccountError(err) {
-			accounts, ok := ctx.Value(continuationAccountsKey{}).(ContinuationAccounts)
-			if !ok {
+		for replayed := false; err != nil; {
+			next, endErr := resendAccount(ctx, err, &replayed)
+			if next == nil {
+				err = endErr
 				break
 			}
-			next, switchErr := accounts(ctx, err)
-			if switchErr != nil {
-				if !errors.Is(switchErr, ErrNoEligibleAccount) {
-					err = errors.Join(err, switchErr)
-				}
-				break
-			}
-			ctx = next
-			lease, _ := AccountLeaseFromContext(ctx)
-			request.AccountID, request.continuationProof = lease.Account().ID, ""
-			switched(ctx, request.AccountID)
-			if c.contextProvider != nil {
-				if runtime, err = c.contextProvider.RequestContext(ctx, request.AccountID); err != nil {
-					return fmt.Errorf("读取 AI Studio 请求上下文: %w", err)
+			if next != ctx {
+				ctx = next
+				lease, _ := AccountLeaseFromContext(ctx)
+				request.AccountID, request.continuationProof = lease.Account().ID, ""
+				switched(ctx, request.AccountID)
+				if c.contextProvider != nil {
+					if runtime, err = c.contextProvider.RequestContext(ctx, request.AccountID); err != nil {
+						return fmt.Errorf("读取 AI Studio 请求上下文: %w", err)
+					}
 				}
 			}
 			if body, proofAt, bodyParts, proofPart, meta, err = encodeGenerateContentPrepared(request, defaults, runtime); err != nil {

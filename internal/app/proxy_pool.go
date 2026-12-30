@@ -3,7 +3,6 @@ package app
 import (
 	"context"
 	"errors"
-	"net"
 	"net/url"
 	"strings"
 	"time"
@@ -11,35 +10,11 @@ import (
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
 	"github.com/Mag1cFall/AIStudio2API/internal/api"
 	"github.com/Mag1cFall/AIStudio2API/internal/camoufoxnative"
-	"github.com/Mag1cFall/AIStudio2API/internal/proxydial"
+	"github.com/Mag1cFall/AIStudio2API/internal/egress"
 )
 
 // proxyProbeInterval 为代理池后台定时探测的间隔
 const proxyProbeInterval = 5 * time.Minute
-
-// proxyProbeTarget 为代理探测建立 TCP 隧道的目标地址
-const proxyProbeTarget = "aistudio.google.com:443"
-
-// checkProxy 经代理向 AI Studio 建立 TCP 隧道（单次拨号超时 15s），proxy 为空时直连，建连成功即判定出口可用并关闭连接
-func checkProxy(ctx context.Context, proxy string) error {
-	var dialer proxydial.ContextDialer = &net.Dialer{}
-	if proxy = strings.TrimSpace(proxy); proxy != "" {
-		parsed, err := url.Parse(proxy)
-		if err != nil {
-			return err
-		}
-		if dialer, err = proxydial.Dialer(parsed); err != nil {
-			return err
-		}
-	}
-	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	defer cancel()
-	connection, err := dialer.DialContext(ctx, "tcp", proxyProbeTarget)
-	if err != nil {
-		return err
-	}
-	return connection.Close()
-}
 
 // networkReachable 判断启用账户的出口中是否有能连到 AI Studio 的
 func (service *trackedService) networkReachable(ctx context.Context) bool {
@@ -50,7 +25,7 @@ func (service *trackedService) networkReachable(ctx context.Context) bool {
 			continue
 		}
 		checked[proxy] = true
-		if checkProxy(ctx, proxy) == nil {
+		if egress.Check(ctx, proxy) == nil {
 			return true
 		}
 	}
@@ -64,7 +39,7 @@ func proxyNetworkError(ctx context.Context, err error) bool {
 		return false
 	}
 	var transportError *url.Error
-	return errors.As(err, &transportError) || errors.Is(err, camoufoxnative.ErrProxyUnreachable) || strings.Contains(err.Error(), "NetworkError when attempting to fetch resource")
+	return errors.As(err, &transportError) || errors.Is(err, camoufoxnative.ErrProxyUnreachable) || strings.Contains(err.Error(), aistudio.BrowserNetworkError)
 }
 
 // reportProxyFailure 记录经 proxy 的网络错误，代理被判定不可用时改绑其上的账户，使用系统代理时重新读取系统代理
@@ -87,7 +62,7 @@ func (service *trackedService) probeProxyPool(ctx context.Context) {
 	}
 	service.enterLaunchStep("probe_proxies")
 	service.requests.logStage("service", "INFO", api.LogStage{Name: "生成服务启动"}, "检测代理池", "proxies", proxies)
-	changed, err := service.proxies.Probe(ctx, checkProxy)
+	changed, err := service.proxies.Probe(ctx, egress.Check)
 	if err != nil && ctx.Err() == nil {
 		service.requests.log("service", "WARN", "代理改绑失败", "error", err)
 	}
@@ -104,7 +79,7 @@ func (admin *runtimeAdmin) probeProxies(ctx context.Context) {
 			return
 		case <-ticker.C:
 		}
-		changed, err := admin.proxies.Probe(ctx, checkProxy)
+		changed, err := admin.proxies.Probe(ctx, egress.Check)
 		if err != nil && ctx.Err() == nil {
 			admin.requests.log("service", "WARN", "代理改绑失败", "error", err)
 		}
@@ -153,7 +128,7 @@ func (admin *runtimeAdmin) stopProxyProbe() {
 }
 
 func (admin *runtimeAdmin) runProxyProbeOnce(ctx context.Context) {
-	changed, err := admin.proxies.Probe(ctx, checkProxy)
+	changed, err := admin.proxies.Probe(ctx, egress.Check)
 	if err != nil && ctx.Err() == nil {
 		admin.requests.log("service", "WARN", "代理改绑失败", "error", err)
 	}

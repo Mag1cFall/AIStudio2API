@@ -61,6 +61,7 @@ type openAISpeechRequest struct {
 	ResponseFormat string          `json:"response_format"`
 	Speed          float64         `json:"speed"`
 	Instructions   string          `json:"instructions"`
+	Temperature    *float64        `json:"temperature"`
 	// StreamFormat 为 sse 时以 speech.audio.delta 与 speech.audio.done 事件输出，省略或为 audio 时返回音频文件
 	StreamFormat string `json:"stream_format"`
 }
@@ -816,6 +817,7 @@ func (s *server) handleOpenAISpeech(w http.ResponseWriter, r *http.Request) {
 		Config: aistudio.GenerationConfig{
 			ResponseModalities: []aistudio.ResponseModality{aistudio.ResponseModalityAudio},
 			SpeechConfig:       &aistudio.SpeechConfig{VoiceName: voice},
+			Temperature:        request.Temperature,
 		},
 	})
 	if err != nil {

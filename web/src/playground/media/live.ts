@@ -26,6 +26,12 @@ function liveVariantOf(model: Model | undefined): LiveVariant {
 
 export type LiveSource = 'mic' | 'camera' | 'screen' | 'tab'
 
+// Camera 是一个可以切换到的摄像头，facing 为朝向，浏览器没有给出时为空
+interface Camera {
+  deviceId: string
+  facing?: string
+}
+
 export interface LiveSettings {
   systemInstruction: string
   voice: string
@@ -180,9 +186,13 @@ const state = reactive({
   status: 'idle' as LiveStatus,
   sources: [] as LiveSource[],
   preview: undefined as MediaStream | undefined,
+  // cameras 在摄像头打开后读取，此前浏览器不给出全部设备
+  cameras: [] as Camera[],
   interim: '',
   draft: '',
   error: '',
+  // dropped 表示进行中的会话不是由用户结束，error 为断开的原因
+  dropped: false,
   // denied 是打不开过的麦克风与摄像头，与官网一致保留到页面重新加载
   denied: [] as LiveSource[],
   disclaimer: false,
@@ -208,6 +218,8 @@ let settleReady: ((connected: boolean) => void) | undefined
 let sessionEpoch = 0
 let sessionToken = ''
 let reconnect = false
+// timeLimit 表示上游已到达单次会话的时长上限
+let timeLimit = false
 let turnID = 0
 let outputOpen = false
 let modelAudio: Uint8Array<ArrayBuffer>[] = []
@@ -240,7 +252,7 @@ function selectModel(id: string): void {
   state.settings = defaultSettings(currentModel.value)
   state.turns = []
   clearTranscripts()
-  state.error = ''
+  clearError()
 }
 
 function resetSettings(): void {
@@ -392,9 +404,13 @@ function onMessage(message: LiveServerMessage): void {
       return
     case 'go_away':
       reconnect = sessionToken !== ''
+      timeLimit = message.time_left === '0s'
       return
     case 'error':
-      state.error = message.error ?? message.code ?? 'error'
+      state.error =
+        message.code === 'session_lost'
+          ? useI18n().t('pg.streamLost')
+          : (message.error ?? message.code ?? 'error')
       return
   }
   if (variant.value === 'conversation') onConversationMessage(message)
@@ -567,11 +583,23 @@ function respond(part: Extract<LivePart, { type: 'call' }>): void {
   else part.sent = true
 }
 
-// connect 打开会话并在 setup_complete 后返回 true
-function connect(): Promise<boolean> {
-  if (ready) return ready
+function clearError(): void {
   state.error = ''
+  state.dropped = false
+}
+
+// closeReason 返回连接在没有错误消息时关闭的原因
+function closeReason(code: number): TranslationKey {
+  if (timeLimit) return 'pg.streamTimeLimit'
+  return code === 1000 ? 'pg.streamClosed' : 'pg.streamOffline'
+}
+
+// connect 打开会话并在 setup_complete 后返回 true，resuming 表示接续断开的会话
+function connect(resuming = false): Promise<boolean> {
+  if (ready) return ready
+  clearError()
   state.status = 'connecting'
+  timeLimit = false
   const frame = setupFrame()
   sentTools = JSON.stringify(toolsUpdate())
   ready = new Promise<boolean>((resolve) => {
@@ -587,7 +615,7 @@ function connect(): Promise<boolean> {
       }
       onMessage(message)
     }
-    current.onclose = () => {
+    current.onclose = (event) => {
       if (socket !== current) return
       socket = undefined
       ready = undefined
@@ -595,10 +623,12 @@ function connect(): Promise<boolean> {
       resolve(false)
       if (reconnect && state.status === 'live') {
         reconnect = false
-        void connect()
+        void connect(true)
         return
       }
       stopSources()
+      state.dropped = resuming || state.status === 'live'
+      if (state.dropped) state.error ||= useI18n().t(closeReason(event.code))
       state.status = state.status === 'connecting' && !state.error ? 'idle' : 'ended'
     }
   })
@@ -629,7 +659,7 @@ function newSession(): void {
   state.turns = []
   clearTranscripts()
   state.interim = ''
-  state.error = ''
+  clearError()
   state.status = 'idle'
 }
 
@@ -710,7 +740,41 @@ async function startAudio(stream: MediaStream, source: 'mic' | 'tab'): Promise<v
   state.sources = [...state.sources.filter((item) => item !== 'mic' && item !== 'tab'), source]
 }
 
-// startVideo 预览摄像头或屏幕并替换正在采集的画面，每秒发送一帧 JPEG
+// maxFrameBytes 是一帧 JPEG 的最大字节数，编码为 base64 后留在服务单条消息 8 MiB 的上限以内
+const maxFrameBytes = 6_000_000
+
+// sendFrame 把视频当前画面按给定尺寸编码为 JPEG 发出，超过 maxFrameBytes 时缩小后重新编码
+function sendFrame(
+  video: HTMLVideoElement,
+  canvas: HTMLCanvasElement,
+  width: number,
+  height: number,
+): void {
+  canvas.width = width
+  canvas.height = height
+  canvas.getContext('2d')!.drawImage(video, 0, 0, width, height)
+  canvas.toBlob(
+    (blob) => {
+      if (!blob) return
+      if (blob.size > maxFrameBytes) {
+        const scale = 0.95 * Math.sqrt(maxFrameBytes / blob.size)
+        sendFrame(video, canvas, Math.floor(width * scale), Math.floor(height * scale))
+        return
+      }
+      void blob.arrayBuffer().then((buffer) =>
+        send({
+          type: 'image',
+          mime_type: 'image/jpeg',
+          data: bytesToBase64(new Uint8Array(buffer)),
+        }),
+      )
+    },
+    'image/jpeg',
+    0.8,
+  )
+}
+
+// startVideo 预览摄像头或屏幕并替换正在采集的画面，每秒以原始尺寸发送一帧 JPEG
 function startVideo(stream: MediaStream, source: 'camera' | 'screen'): void {
   window.clearInterval(frameTimer)
   videoStream?.getTracks().forEach((track) => track.stop())
@@ -723,35 +787,59 @@ function startVideo(stream: MediaStream, source: 'camera' | 'screen'): void {
   const canvas = document.createElement('canvas')
   frameTimer = window.setInterval(() => {
     if (video.videoWidth === 0) return
-    const scale = Math.min(1, 1024 / Math.max(video.videoWidth, video.videoHeight))
-    canvas.width = Math.round(video.videoWidth * scale)
-    canvas.height = Math.round(video.videoHeight * scale)
-    canvas.getContext('2d')!.drawImage(video, 0, 0, canvas.width, canvas.height)
-    canvas.toBlob(
-      (blob) =>
-        void blob?.arrayBuffer().then((buffer) =>
-          send({
-            type: 'image',
-            mime_type: 'image/jpeg',
-            data: bytesToBase64(new Uint8Array(buffer)),
-          }),
-        ),
-      'image/jpeg',
-      0.8,
-    )
+    sendFrame(video, canvas, video.videoWidth, video.videoHeight)
   }, 1000)
   stream.getVideoTracks()[0]!.addEventListener('ended', () => stopSource(source))
   state.sources = [
     ...state.sources.filter((item) => item !== 'camera' && item !== 'screen'),
     source,
   ]
+  if (source === 'camera') void readCameras()
 }
 
-// openSource 打开一路实时输入的采集流，浏览器拒绝或没有设备时返回 undefined，麦克风与摄像头记入 denied
-async function openSource(source: LiveSource): Promise<MediaStream | undefined> {
+// readCameras 读取可用的摄像头，与官网一样同一朝向只保留一个
+async function readCameras(): Promise<void> {
+  const cameras: Camera[] = []
+  for (const device of await navigator.mediaDevices.enumerateDevices()) {
+    if (device.kind !== 'videoinput') continue
+    const facings = (device as InputDeviceInfo).getCapabilities?.().facingMode ?? []
+    if (facings.length === 0) cameras.push({ deviceId: device.deviceId })
+    for (const facing of facings)
+      if (!cameras.some((camera) => camera.facing === facing))
+        cameras.push({ deviceId: device.deviceId, facing })
+  }
+  state.cameras = cameras
+}
+
+// flipCamera 与官网一样换到朝向相反的摄像头，浏览器没有给出朝向时换到下一个；会话保持连接
+async function flipCamera(): Promise<void> {
+  const current = videoStream
+  const track = current?.getVideoTracks()[0]
+  if (!track || track.readyState === 'ended') return
+  const { deviceId, facingMode } = track.getSettings()
+  const facing = facingMode === 'user' ? 'environment' : 'user'
+  const position = state.cameras.findIndex((camera) => camera.deviceId === deviceId)
+  const next =
+    state.cameras.find((camera) => camera.facing === facing) ??
+    state.cameras[(position + 1) % state.cameras.length]
+  // 手机同一时间只能打开一个摄像头
+  track.stop()
+  const stream = await openSource('camera', next)
+  if (videoStream !== current) stream?.getTracks().forEach((item) => item.stop())
+  else if (stream) startVideo(stream, 'camera')
+  else stopSource('camera')
+}
+
+// openSource 打开一路实时输入的采集流，浏览器拒绝或没有设备时返回 undefined，麦克风与摄像头记入 denied；camera 为空时摄像头优先取后置
+async function openSource(source: LiveSource, camera?: Camera): Promise<MediaStream | undefined> {
   try {
     if (source === 'mic') return await navigator.mediaDevices.getUserMedia({ audio: audioInput() })
-    if (source === 'camera') return await navigator.mediaDevices.getUserMedia({ video: true })
+    if (source === 'camera') {
+      const { deviceId, facing = 'environment' } = camera ?? {}
+      return await navigator.mediaDevices.getUserMedia({
+        video: deviceId && !camera?.facing ? { deviceId } : { facingMode: { ideal: facing } },
+      })
+    }
     return await navigator.mediaDevices.getDisplayMedia({ video: true, audio: source === 'tab' })
   } catch {
     if ((source === 'mic' || source === 'camera') && !state.denied.includes(source))
@@ -766,7 +854,7 @@ async function toggleSource(source: LiveSource): Promise<void> {
     return
   }
   if (requireDisclaimer()) return
-  state.error = ''
+  clearError()
   const epoch = sessionEpoch
   try {
     const stream = await openSource(source)
@@ -812,6 +900,7 @@ export function useLive() {
     requireDisclaimer,
     acknowledgeDisclaimer,
     toggleSource,
+    flipCamera,
     disconnect,
     newSession,
     respond,

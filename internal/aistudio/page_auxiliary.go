@@ -838,6 +838,9 @@ type cookieBarRecord struct {
 	UUID     string `json:"uuid"`
 }
 
+// welcomeSeenPreference 是把 has_seen_g1_welcome_dialog 记为已看过的 UpdateUserPreferences 请求体
+const welcomeSeenPreference = `[[null,null,null,null,null,null,null,null,null,null,null,1],[["has_seen_g1_welcome_dialog"]]]`
+
 // dismissOverlays 在页面启动完成后关闭启动弹层
 // Google AI 方案账户未看过欢迎框时发 UpdateUserPreferences；2a.json 就绪且需显示提示条时发拒绝记录
 func (runtime *goWAARuntime) dismissOverlays(ctx context.Context) {
@@ -846,8 +849,7 @@ func (runtime *goWAARuntime) dismissOverlays(ctx context.Context) {
 	}
 	tier, _ := decodeBenefitTier(runtime.pageCatalog.Tier)
 	if tier.HeaderValue() != "" && !welcomeSeen(runtime.preferences) {
-		body := `[[null,null,null,null,null,null,null,null,null,null,null,1],[["has_seen_g1_welcome_dialog"]]]`
-		runtime.sendPageRPCs(ctx, runtime.headers.Get("x-goog-api-key"), runtime.headers.Get("x-aistudio-visit-id"), runtime.headers.Get("x-goog-ext-519733851-bin"), []pageRPC{{"UpdateUserPreferences", body}})
+		runtime.sendPageRPCs(ctx, runtime.headers.Get("x-goog-api-key"), runtime.headers.Get("x-aistudio-visit-id"), runtime.currentLoggingExtension(), []pageRPC{{"UpdateUserPreferences", welcomeSeenPreference}})
 	}
 	if !closedBefore(ctx, runtime.cookieBarReady()) {
 		return
@@ -1105,7 +1107,7 @@ func (runtime *goWAARuntime) acknowledge(ctx context.Context, disclaimer bidiDis
 		return
 	}
 	headers.Set("X-AIStudio-Visit-Id", runtime.headers.Get("x-aistudio-visit-id"))
-	if extension := runtime.headers.Get("x-goog-ext-519733851-bin"); extension != "" {
+	if extension := runtime.currentLoggingExtension(); extension != "" {
 		headers.Set("X-Goog-Ext-519733851-Bin", extension)
 	}
 	headers.Set("Priority", "u=0")

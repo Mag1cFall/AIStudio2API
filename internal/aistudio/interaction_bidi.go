@@ -21,6 +21,11 @@ var interactionTurnTimer = func(d time.Duration) (<-chan time.Time, func() bool)
 	return timer.C, timer.Stop
 }
 
+// InteractionAnswer 判断事件是否为 Interactions Live 模型的回答：模型转写、思考文本或搜索来源；音频不算，全双工模型不说话时也持续下发音频
+func (kind BidiEventKind) InteractionAnswer() bool {
+	return kind == BidiEventOutputTranscription || kind == BidiEventThought || kind == BidiEventGrounding
+}
+
 // forwardInteractionEvents 转发 Interactions Live 会话事件：一轮由模型转写、思考文本或搜索来源开始，此后这三类消息与非全双工模型含非零样本的音频重置计时，模型输出停止 interactionTurnSilence 后补发 generationComplete 与 turnComplete
 // 全双工模型不说话时持续下发全零或低电平音频，它的音频不计时；上游的状态消息、函数调用与打断结束本轮计时
 func (s *BidiSession) forwardInteractionEvents() {
@@ -34,19 +39,19 @@ func (s *BidiSession) forwardInteractionEvents() {
 			if !ok || !s.forwardEvent(event) {
 				return
 			}
-			switch event.Kind {
-			case BidiEventMedia:
+			switch kind := event.Kind; {
+			case kind == BidiEventMedia:
 				if s.duplex || !speaking || event.Media == nil || !slices.ContainsFunc(event.Media.Data, func(b byte) bool { return b != 0 }) {
 					break
 				}
 				stop()
 				due, stop = interactionTurnTimer(interactionTurnSilence)
-			case BidiEventOutputTranscription, BidiEventThought, BidiEventGrounding:
+			case kind.InteractionAnswer():
 				speaking = true
 				s.modelSpeaking.Store(true)
 				stop()
 				due, stop = interactionTurnTimer(interactionTurnSilence)
-			case BidiEventToolCall, BidiEventInterrupted, BidiEventTurnComplete:
+			case kind == BidiEventToolCall || kind == BidiEventInterrupted || kind == BidiEventTurnComplete:
 				speaking = false
 				s.modelSpeaking.Store(false)
 				s.releaseHeldAudio()

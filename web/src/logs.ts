@@ -105,12 +105,12 @@ export function logDuration(entry: AdminLog, key = 'duration'): number | undefin
   return value === undefined ? undefined : parseGoDuration(value)
 }
 
-// attemptMessages 是上游尝试失败后换账户重试的日志消息
-const attemptMessages = new Set(['账号切换', '续写轮账号切换'])
+// attemptMessage 是上游尝试失败后换账户重试的日志消息
+const attemptMessage = '账号切换'
 
 // isAttempt 判断日志是否记录一次失败后换账户的上游尝试
 export function isAttempt(entry: AdminLog): boolean {
-  return attemptMessages.has(entry.message)
+  return entry.message === attemptMessage
 }
 
 // waitMessage 与 resumeMessage 是流式输出中模型停顿与恢复输出的日志消息
@@ -257,6 +257,11 @@ function groupStage(rows: LogRow[], stages: Map<string, StageRow>, entry: AdminL
   rows.push(row)
   stages.set(key, row)
   return true
+}
+
+// countsTokens 判断请求是否只计算 token 数，路径与用量统计排除的相同
+export function countsTokens(path: string | undefined): boolean {
+  return /(:countTokens|\/count_tokens|\/input_tokens)$/.test(path ?? '')
 }
 
 // cachedSources 缓存每条 LogRow 已计算过的账户来源列表，同一行对象直接复用

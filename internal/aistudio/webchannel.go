@@ -29,6 +29,31 @@ const (
 
 var errBidiWebChannelClosed = errors.New("bidi WebChannel closed")
 
+// ErrBidiSessionLost 表示上游不再认识进行中的 Live 会话：WebChannel 以 HTTP 400 “Unknown SID” 拒绝会话的请求，重发同一请求仍被拒绝，只能重新建立会话
+var ErrBidiSessionLost error = bidiSessionLostError{}
+
+type bidiSessionLostError struct{}
+
+func (bidiSessionLostError) Error() string {
+	return "AI Studio 丢失了这个 Live 会话（Unknown SID），请开始新的会话"
+}
+
+func (bidiSessionLostError) HTTPStatus() int {
+	return http.StatusServiceUnavailable
+}
+
+func (bidiSessionLostError) ErrorCode() string {
+	return "session_lost"
+}
+
+// webChannelError 解码 WebChannel 的非 200 响应
+func webChannelError(statusCode int, body []byte) error {
+	if statusCode == http.StatusBadRequest && bytes.Contains(body, []byte("Unknown SID")) {
+		return ErrBidiSessionLost
+	}
+	return DecodeRPCError("BidiGenerateContent", statusCode, body)
+}
+
 type bidiBackchannelNetworkError struct {
 	err error
 }
@@ -53,11 +78,10 @@ type BidiProtectedTransport interface {
 
 // BidiSession 保存一条 Google WebChannel 双向会话，可并发发送客户端帧与消费服务端事件
 // 协议与帧序（见 docs/protocol.md「Live 与 Robotics WebSocket」）：
-// - rid（请求序）初始化于 [10000, 99999]，握手及每次前向 POST 收到 ACK 后递增
-// - offset（ofs）记录前向通道已 ACK 的累计消息数，按批量大小递增
+// - rid（请求序）初始化于 [10000, 99999]，握手收到响应后与每次前向 POST 发出时递增
+// - offset（ofs）记录前向通道已发出的累计消息数，按批量大小递增
 // - aid（数组序）记录已解码的最高下行包序号，重复或乱序旧包（aid <= s.aid）丢弃
-// 锁归属与锁序（sendMu → stateMu / headerMu；outboxMu、releaseMu 不嵌套其他锁）：
-// - sendMu：串行化前向通道 HTTP POST（postBatch）
+// 锁归属（各锁互不嵌套）：
 // - outboxMu：outbox 与 outboxErr；headerMu：headers（Cookie 轮换写、发请求读）
 // - stateMu：aid、rid、offset、latestResumptionToken 及 qualification* 资格状态
 // - releaseMu：releaseErr（由 runBackchannel 退出时写、Close 等待 done 后读）
@@ -94,7 +118,6 @@ type BidiSession struct {
 	aid                    int64
 	rid                    int64
 	offset                 int64
-	sendMu                 sync.Mutex
 	latestResumptionToken  string
 	functionNamesToWire    map[string]string
 	functionNamesToOrig    map[string]string
@@ -106,7 +129,9 @@ type BidiSession struct {
 	outbox     []bidiOutgoing
 	outboxErr  error
 	outboxWake chan struct{}
-	outboxOnce sync.Once
+	// stopBackchannel 在前向通道得知会话丢失时停止后向长连接，由 outboxMu 保护
+	stopBackchannel context.CancelFunc
+	outboxOnce      sync.Once
 
 	events      chan BidiEvent
 	wireEvents  chan BidiEvent
@@ -119,8 +144,12 @@ type BidiSession struct {
 	closeOnce   sync.Once
 }
 
-// bidiForwardBatchLimit 是官网前向通道单次 POST 携带的最大消息数
-const bidiForwardBatchLimit = 25
+const (
+	// bidiForwardBatchLimit 是官网前向通道单次 POST 携带的最大消息数
+	bidiForwardBatchLimit = 25
+	// bidiForwardRequestLimit 是官网前向通道同时在途的最大 POST 数
+	bidiForwardRequestLimit = 3
+)
 
 // bidiOutgoing 表示等待前向通道发送的一条 WebChannel 消息
 type bidiOutgoing struct {
@@ -376,7 +405,7 @@ func (s *BidiSession) SendMedia(ctx context.Context, mimeType string, data []byt
 	return s.sendProtected(ctx, body, proofAt, binding, "", s.modelAccessScope != "", false)
 }
 
-// SendMediaEnd 发送官网实时媒体结束帧并等待此前排队的媒体帧送达
+// SendMediaEnd 发送官网实时媒体结束帧并等待送达
 // Interactions Live 会话自动语音检测时补发静音让上游处理已发送的音频，手动检测时不发送
 func (s *BidiSession) SendMediaEnd(ctx context.Context) error {
 	if s.interaction {
@@ -402,7 +431,7 @@ func (s *BidiSession) sendInteractionActivity(ctx context.Context, activity stri
 	return s.enqueueMessages(ctx, messages, false)
 }
 
-// SendActivityStart 发送手动活动开始信号并等待前序帧送达
+// SendActivityStart 发送手动活动开始信号并等待送达
 func (s *BidiSession) SendActivityStart(ctx context.Context) error {
 	if s.interaction {
 		_, err := s.interactionActivityMessages("activity_start", "", nil)
@@ -417,7 +446,7 @@ func (s *BidiSession) SendActivityStart(ctx context.Context) error {
 	return s.sendProtected(ctx, body, proofAt, binding, "", false, true)
 }
 
-// SendActivityEnd 发送手动活动结束信号并等待前序媒体帧送达
+// SendActivityEnd 发送手动活动结束信号并等待送达
 func (s *BidiSession) SendActivityEnd(ctx context.Context) error {
 	if s.interaction {
 		return s.sendInteractionActivity(ctx, "activity_end")
@@ -524,10 +553,13 @@ func (s *BidiSession) SendContextUpdate(ctx context.Context, update BidiContextU
 	return err
 }
 
-// Close 取消网络读取并等待账户租约释放
+// Close 取消网络读取并等待账户租约释放，上游已丢失的会话不再发送结束请求
 func (s *BidiSession) Close() error {
 	s.closeOnce.Do(func() {
-		if s.ctx.Err() == nil {
+		s.outboxMu.Lock()
+		lost := errors.Is(s.outboxErr, ErrBidiSessionLost)
+		s.outboxMu.Unlock()
+		if s.ctx.Err() == nil && !lost {
 			s.closeErr = s.terminate()
 		}
 		s.cancel()
@@ -636,7 +668,7 @@ func (t *WorkerProtectedTransport) OpenBidiProtected(
 	var settle func(string, bool)
 	if err == nil {
 		settle = beginUpstreamCall(ctx, lease, session.model)
-		err = session.postBatch(setupCtx, []bidiOutgoing{{payload: prepared.Payload()}})
+		err = session.postBatch(setupCtx, []bidiOutgoing{{payload: prepared.Payload()}}, session.nextForward(1))
 	}
 	if err == nil {
 		err = session.awaitSetup(setupCtx)
@@ -740,7 +772,7 @@ func (s *BidiSession) post(ctx context.Context, stage string, query url.Values, 
 		return nil, nil, fmt.Errorf("读取 bidi WebChannel %s: %w", stage, err)
 	}
 	if response.StatusCode != http.StatusOK {
-		return nil, nil, DecodeRPCError("BidiGenerateContent", response.StatusCode, body)
+		return nil, nil, webChannelError(response.StatusCode, body)
 	}
 	return response.Header, body, s.mergeCookies(response, requestURL)
 }
@@ -843,8 +875,9 @@ func (s *BidiSession) enqueueMessage(ctx context.Context, payload []byte, qualif
 	}
 }
 
-// runForwardChannel 像官网 WebChannel 一样把排队消息合并为多条 req 的 POST 发送
+// runForwardChannel 像官网 WebChannel 一样把排队消息合并为多条 req 的 POST 发送，最多 bidiForwardRequestLimit 个同时在途，请求头按 RID 顺序写入连接
 func (s *BidiSession) runForwardChannel() {
+	slots := make(chan struct{}, bidiForwardRequestLimit)
 	for {
 		select {
 		case <-s.ctx.Done():
@@ -853,35 +886,47 @@ func (s *BidiSession) runForwardChannel() {
 		case <-s.outboxWake:
 		}
 		for {
+			slots <- struct{}{}
 			s.outboxMu.Lock()
 			count := min(len(s.outbox), bidiForwardBatchLimit)
 			batch := append([]bidiOutgoing(nil), s.outbox[:count]...)
 			s.outbox = s.outbox[count:]
 			s.outboxMu.Unlock()
 			if count == 0 {
+				<-slots
 				break
 			}
-			err := s.postBatch(s.ctx, batch)
-			for _, entry := range batch {
-				if entry.done != nil {
-					entry.done <- err
+			order := s.nextForward(count)
+			written := make(chan struct{})
+			wrote := sync.OnceFunc(func() { close(written) })
+			go func() {
+				err := s.postBatch(withRequestWroteHeaders(s.ctx, wrote), batch, order)
+				if err != nil {
+					s.failOutbox(err)
 				}
-			}
-			if err != nil {
-				s.failOutbox(err)
-				return
-			}
+				wrote()
+				<-slots
+				for _, entry := range batch {
+					if entry.done != nil {
+						entry.done <- err
+					}
+				}
+			}()
+			<-written
 		}
 	}
 }
 
-// failOutbox 让尚未发送与后续排队的消息返回前向通道错误
+// failOutbox 让尚未发送与后续排队的消息返回前向通道错误，会话丢失时停止后向长连接，由它报出 ErrBidiSessionLost
 func (s *BidiSession) failOutbox(err error) {
 	s.outboxMu.Lock()
 	pending := s.outbox
 	s.outbox = nil
 	if s.outboxErr == nil {
 		s.outboxErr = err
+	}
+	if errors.Is(err, ErrBidiSessionLost) && s.stopBackchannel != nil {
+		s.stopBackchannel()
 	}
 	s.outboxMu.Unlock()
 	for _, entry := range pending {
@@ -891,11 +936,23 @@ func (s *BidiSession) failOutbox(err error) {
 	}
 }
 
-// postBatch 在 sendMu 下串行发送一批前向消息（req0..reqN），ACK 成功后递增 rid 与 offset
-// 若任一步骤失败，回滚本批登记的资格计数，不推进 rid 与 offset
-func (s *BidiSession) postBatch(ctx context.Context, batch []bidiOutgoing) (resultErr error) {
-	s.sendMu.Lock()
-	defer s.sendMu.Unlock()
+// forwardOrder 是一个前向 POST 的序号：aid 为发出时已解码的最高下行包序号，offset 为它之前的累计消息数
+type forwardOrder struct {
+	aid, rid, offset int64
+}
+
+// nextForward 为携带 count 条消息的前向 POST 分配序号，按发出顺序调用
+func (s *BidiSession) nextForward(count int) forwardOrder {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	order := forwardOrder{aid: s.aid, rid: s.rid, offset: s.offset}
+	s.rid++
+	s.offset += int64(count)
+	return order
+}
+
+// postBatch 以序号 order 发送一批前向消息（req0..reqN）并等待 ACK，任一步骤失败时回滚本批登记的资格计数
+func (s *BidiSession) postBatch(ctx context.Context, batch []bidiOutgoing, order forwardOrder) (resultErr error) {
 	qualifying := 0
 	for _, entry := range batch {
 		if entry.qualifies {
@@ -916,22 +973,17 @@ func (s *BidiSession) postBatch(ctx context.Context, batch []bidiOutgoing) (resu
 		stopSession()
 		cancel()
 	}()
-	s.stateMu.Lock()
-	aid := s.aid
-	rid := s.rid
-	offset := s.offset
-	s.stateMu.Unlock()
 	query := url.Values{
 		"VER":        []string{"8"},
 		"gsessionid": []string{s.gsessionID},
 		"SID":        []string{s.sid},
-		"RID":        []string{strconv.FormatInt(rid, 10)},
-		"AID":        []string{strconv.FormatInt(aid, 10)},
+		"RID":        []string{strconv.FormatInt(order.rid, 10)},
+		"AID":        []string{strconv.FormatInt(order.aid, 10)},
 		"zx":         []string{newWebChannelZX()},
 		"t":          []string{"1"},
 	}
 	var form strings.Builder
-	form.WriteString("count=" + strconv.Itoa(len(batch)) + "&ofs=" + strconv.FormatInt(offset, 10))
+	form.WriteString("count=" + strconv.Itoa(len(batch)) + "&ofs=" + strconv.FormatInt(order.offset, 10))
 	for index, entry := range batch {
 		form.WriteString("&req" + strconv.Itoa(index) + "___data__=" + url.QueryEscape(string(entry.payload)))
 	}
@@ -939,14 +991,7 @@ func (s *BidiSession) postBatch(ctx context.Context, batch []bidiOutgoing) (resu
 	if err != nil {
 		return err
 	}
-	if err := parseWebChannelACK(bytes.NewReader(body)); err != nil {
-		return err
-	}
-	s.stateMu.Lock()
-	s.rid++
-	s.offset += int64(len(batch))
-	s.stateMu.Unlock()
-	return nil
+	return parseWebChannelACK(bytes.NewReader(body))
 }
 
 // runBackchannel 持续维持下行长轮询，建连后遇网络错误退避 250ms 以最新 aid 续连
@@ -992,10 +1037,19 @@ func (s *BidiSession) runBackchannel(ready chan<- error) {
 		}
 		close(s.done)
 	}()
+	ctx, stop := context.WithCancel(s.ctx)
+	defer stop()
+	s.outboxMu.Lock()
+	s.stopBackchannel = stop
+	s.outboxMu.Unlock()
 	first := true
 	for s.ctx.Err() == nil {
-		_, err := s.readBackchannel(first, reportReady)
+		_, err := s.readBackchannel(ctx, first, reportReady)
 		first = false
+		if ctx.Err() != nil && s.ctx.Err() == nil {
+			streamErr = ErrBidiSessionLost
+			return
+		}
 		if err != nil {
 			if errors.Is(err, errBidiWebChannelClosed) {
 				terminalEvent = true
@@ -1022,7 +1076,7 @@ func (s *BidiSession) runBackchannel(ready chan<- error) {
 	}
 }
 
-func (s *BidiSession) readBackchannel(first bool, ready func(error)) (int, error) {
+func (s *BidiSession) readBackchannel(ctx context.Context, first bool, ready func(error)) (int, error) {
 	s.stateMu.Lock()
 	aid := s.aid
 	s.stateMu.Unlock()
@@ -1038,7 +1092,7 @@ func (s *BidiSession) readBackchannel(first bool, ready func(error)) (int, error
 		"t":          []string{"1"},
 	}
 	requestURL := s.webChannelURL() + "?" + query.Encode()
-	request, err := http.NewRequestWithContext(s.ctx, http.MethodGet, requestURL, nil)
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, requestURL, nil)
 	if err != nil {
 		return 0, fmt.Errorf("创建 bidi WebChannel backchannel: %w", err)
 	}
@@ -1056,7 +1110,7 @@ func (s *BidiSession) readBackchannel(first bool, ready func(error)) (int, error
 		if readErr != nil {
 			return 0, readErr
 		}
-		return 0, DecodeRPCError("BidiGenerateContent", response.StatusCode, body)
+		return 0, webChannelError(response.StatusCode, body)
 	}
 	if err := s.mergeCookies(response, requestURL); err != nil {
 		return 0, err

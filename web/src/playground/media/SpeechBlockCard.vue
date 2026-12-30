@@ -285,6 +285,10 @@ defineExpose({ focus })
 }
 
 @media screen and (max-width: 600px) {
+  .block-header {
+    flex-wrap: wrap;
+  }
+
   .chip-row {
     display: contents;
   }

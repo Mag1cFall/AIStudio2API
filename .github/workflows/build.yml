@@ -83,18 +83,11 @@ jobs:
           go build -mod=readonly -trimpath -tags netgo,osusergo -ldflags="-s -w -linkmode external -extldflags '-static -Wl,--strip-all -Wl,--gc-sections' -X github.com/Mag1cFall/AIStudio2API/internal/app.version=$VERSION" -o dist/bin/aistudio2api ./cmd/aistudio2api
       - name: Package
         run: |
-          bash build/delta/target.sh "$VERSION" linux-${{ matrix.arch }} dist/bin/aistudio2api dist & delta=$!
           name="aistudio2api-$VERSION-linux-${{ matrix.arch }}"
           mkdir "dist/$name"
           cp dist/bin/aistudio2api "dist/$name/"
           tar -cf - -C dist "$name" | 7z a -tgzip -mx=9 -mfb=258 -mpass=1 -si "dist/$name.tar.gz" > /dev/null
           gh release upload "$VERSION" --clobber dist/*.tar.gz
-          wait "$delta"
-      - uses: actions/upload-artifact@v7
-        with:
-          name: update-linux-${{ matrix.arch }}
-          path: dist/update-*.json
-          retention-days: 1
 
   build-android:
     runs-on: ubuntu-24.04
@@ -123,18 +116,11 @@ jobs:
           go build -mod=readonly -trimpath -ldflags="-s -w -extldflags -Wl,--gc-sections -X github.com/Mag1cFall/AIStudio2API/internal/app.version=$VERSION" -o dist/bin/aistudio2api ./cmd/aistudio2api
       - name: Package
         run: |
-          bash build/delta/target.sh "$VERSION" android-arm64 dist/bin/aistudio2api dist & delta=$!
           name="aistudio2api-$VERSION-android-arm64"
           mkdir "dist/$name"
           cp dist/bin/aistudio2api "dist/$name/"
           tar -cf - -C dist "$name" | 7z a -tgzip -mx=9 -mfb=258 -mpass=1 -si "dist/$name.tar.gz" > /dev/null
           gh release upload "$VERSION" --clobber dist/*.tar.gz
-          wait "$delta"
-      - uses: actions/upload-artifact@v7
-        with:
-          name: update-android-arm64
-          path: dist/update-*.json
-          retention-days: 1
 
   build-windows:
     runs-on: ubuntu-24.04
@@ -168,18 +154,11 @@ jobs:
           go build -mod=readonly -trimpath -tags desktop,production -ldflags="-s -w -H windowsgui -extldflags '-Wl,--gc-sections -Wl,--icf=safe' -X github.com/Mag1cFall/AIStudio2API/internal/app.version=$VERSION" -o dist/bin/aistudio2api.exe ./cmd/aistudio2api
       - name: Package
         run: |
-          bash build/delta/target.sh "$VERSION" windows-amd64 dist/bin/aistudio2api.exe dist & delta=$!
           name="aistudio2api-$VERSION-windows-amd64"
           mkdir "dist/$name"
           cp dist/bin/aistudio2api.exe "dist/$name/"
           (cd dist && 7z a -tzip -mm=Deflate -mx=9 -mfb=258 -mpass=1 "$name.zip" "$name" > /dev/null)
           gh release upload "$VERSION" --clobber dist/*.zip
-          wait "$delta"
-      - uses: actions/upload-artifact@v7
-        with:
-          name: update-windows
-          path: dist/update-*.json
-          retention-days: 1
 
   # macOS runner 核少，不含 cgo 的包在 Linux 上编译，desktop-macos 解开编译缓存后由 Go 直接复用
   darwin-packages:
@@ -293,38 +272,6 @@ jobs:
           wait "$arm64"
           wait "$amd64"
 
-  # macOS runner 核少且排队久，命令行版的差分在 Linux 上与桌面打包同时生成
-  update-macos:
-    runs-on: ubuntu-24.04
-    permissions:
-      actions: read
-      contents: write
-    strategy:
-      matrix:
-        arch: [amd64, arm64]
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-go@v7
-        with:
-          go-version-file: go.mod
-          cache: false
-      - name: Package
-        run: |
-          name="aistudio2api-$VERSION-darwin-${{ matrix.arch }}"
-          until gh release download "$VERSION" --clobber --pattern "$name.tar.gz" 2> /dev/null; do
-            state=$(gh api "repos/$GH_REPO/actions/runs/$GITHUB_RUN_ID/jobs" -q '.jobs[] | select(.name == "desktop-macos").conclusion // ""')
-            [[ -z "$state" || "$state" == success ]] || { echo "::error::desktop-macos 没有产出 $name.tar.gz（$state）"; exit 1; }
-            sleep 15
-          done
-          tar -xzf "$name.tar.gz"
-          mkdir dist
-          bash build/delta/target.sh "$VERSION" darwin-${{ matrix.arch }} "$name/aistudio2api" dist
-      - uses: actions/upload-artifact@v7
-        with:
-          name: update-darwin-${{ matrix.arch }}
-          path: dist/update-*.json
-          retention-days: 1
-
   desktop-linux:
     runs-on: ubuntu-22.04
     permissions:
@@ -354,33 +301,17 @@ jobs:
           bash build/linux/deb.sh dist/bin/aistudio2api "${VERSION#v}" amd64 "dist/aistudio2api-$VERSION-linux-amd64.deb" & deb=$!
           image="dist/aistudio2api-$VERSION-linux-amd64.AppImage"
           bash build/linux/appimage.sh dist/bin/aistudio2api "$image"
-          bash build/delta/target.sh "$VERSION" linux-amd64-appimage "$image" dist & delta=$!
           wait "$deb"
           gh release upload "$VERSION" --clobber "$image" dist/*.deb
-          wait "$delta"
-      - uses: actions/upload-artifact@v7
-        with:
-          name: update-appimage
-          path: dist/update-*.json
-          retention-days: 1
 
   release:
-    needs: [build-linux, build-android, build-windows, desktop-macos, update-macos, desktop-linux]
+    needs: [build-linux, build-android, build-windows, desktop-macos, desktop-linux]
     runs-on: ubuntu-24.04
     permissions:
       actions: read
       checks: read
       contents: write
     steps:
-      - uses: actions/download-artifact@v8
-        with:
-          path: dist
-          pattern: update-*
-          merge-multiple: true
-      - name: Upload Update Manifest
-        run: |
-          jq -s '{tag: .[0].tag, targets: map(.targets) | add}' dist/update-*.json > dist/update-manifest.json
-          gh release upload "$VERSION" --clobber dist/update-manifest.json
       - name: Publish Release
         run: |
           checks=$(gh run list --workflow checks.yml --commit "$GITHUB_SHA" --json databaseId,conclusion -q '(map(select(.conclusion == "success")) + .)[0].databaseId // empty')

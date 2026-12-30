@@ -110,6 +110,19 @@ function modelAccounts(model: Model): string[] {
   return modelAccountBindings(props.config?.model_accounts ?? '').get(model.id) ?? []
 }
 
+// planMark 标出订阅不满足详情中模型 access_modes 的账户，权益未知的账户不标
+function planMark(id: string): { text: string; tip: string } | undefined {
+  const modes = detail.value?.access_modes ?? []
+  const tier = props.accounts.find((account) => account.id === id)?.benefit_tier
+  if (modes.length === 0 || !tier || tier === 'Unknown' || tier === 'Ultra') return undefined
+  const plan = modes.includes(3) ? 'Pro' : 'Ultra'
+  if (tier === plan) return undefined
+  return {
+    text: t('models.accountPlan').replace('{plan}', plan),
+    tip: t('models.accountPlanHelp'),
+  }
+}
+
 async function setModelAccounts(model: Model, ids: string[]): Promise<void> {
   if ((latestConfig ?? props.config) === null) return
   savingDetail.value = true
@@ -695,6 +708,7 @@ function modelSummary(model: Model): string {
           <AccountFilterMenu
             :accounts="accounts"
             :selected="modelAccounts(detail)"
+            :mark="planMark"
             :disabled="savingDetail"
             @change="setModelAccounts(detail!, $event)"
           />

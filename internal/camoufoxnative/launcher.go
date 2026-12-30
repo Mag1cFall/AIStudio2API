@@ -130,7 +130,7 @@ func launchBrowser(ctx context.Context, options Options, config map[string]any) 
 	}
 	config = maps.Clone(config)
 	applyLaunchConfig(config, runtime.GOOS)
-	prepareAccountLaunchConfig(config, options.Headless)
+	prepareAccountLaunchConfig(config)
 	if options.StorageStatePath != "" {
 		if prof, err := loadAccountProfile(options.StorageStatePath); err == nil {
 			applyAccountProfileLaunchConfig(config, prof)

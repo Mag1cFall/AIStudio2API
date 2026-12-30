@@ -3,8 +3,11 @@ package aistudio
 import (
 	"context"
 	"encoding/json"
+	"regexp"
 	"slices"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 // replyToolName 是回复工具注入的内部函数名
@@ -193,6 +196,83 @@ func replyToolCallArgs(arguments json.RawMessage) (string, bool, bool) {
 func replyToolText(arguments json.RawMessage) (string, bool) {
 	content, _, ok := replyToolCallArgs(arguments)
 	return content, ok
+}
+
+// replyListItem 匹配列表项的开头
+var replyListItem = regexp.MustCompile(`^\s*(?:[-*+]\s|[•·]|\d{1,9}(?:[.)]\s|[、．]))`)
+
+// replyHTMLRow 匹配 HTML 表格与列表中的一行
+var replyHTMLRow = regexp.MustCompile(`^\s*</?(?:t[rdh]|thead|tbody|li|d[td]|option)\b`)
+
+// replyText 记录已交付正文的结尾，用来决定下一段怎样相接
+type replyText struct {
+	// started 表示已有正文
+	started bool
+	// fenced 表示 line 之前有未闭合的代码块
+	fenced bool
+	// line 为最后一个换行之后的文字
+	line []byte
+}
+
+// add 计入一段已交付的正文
+func (text *replyText) add(value string) {
+	text.started = text.started || value != ""
+	for line, rest, found := strings.Cut(value, "\n"); ; line, rest, found = strings.Cut(rest, "\n") {
+		if text.line = append(text.line, line...); !found {
+			return
+		}
+		text.fenced = text.fenced != isCodeFence(string(text.line))
+		text.line = text.line[:0]
+	}
+}
+
+// join 计入一段新的正文并返回带段间衔接的文字
+func (text *replyText) join(value string) string {
+	if last := string(text.line); text.started && last != "" && value != "" && !strings.HasPrefix(value, "\n") && !strings.HasPrefix(value, "\r") {
+		value = replySeparator(last, value, text.fenced != isCodeFence(last)) + value
+	}
+	text.add(value)
+	return value
+}
+
+// isCodeFence 判断一行是否为代码块的开始或结束
+func isCodeFence(line string) bool {
+	mark, ok := strings.CutPrefix(strings.TrimSpace(line), "```")
+	return ok && !strings.Contains(strings.TrimLeft(mark, "`"), "`")
+}
+
+// replySeparator 返回两段正文之间补的内容：同一个代码块、表格、列表或引用之内不断开，断在句中时直接相接，其余为空行
+// last 为上一段的末行，fenced 表示它在代码块内
+func replySeparator(last, next string, fenced bool) string {
+	first, _, _ := strings.Cut(next, "\n")
+	both := func(prefix string) bool {
+		return strings.HasPrefix(strings.TrimSpace(last), prefix) && strings.HasPrefix(strings.TrimSpace(first), prefix)
+	}
+	rows := func(row *regexp.Regexp) bool { return row.MatchString(last) && row.MatchString(first) }
+	switch {
+	case fenced, both("|"), rows(replyListItem), rows(replyHTMLRow):
+		return "\n"
+	case both(">"):
+		return "\n>\n"
+	case splitsSentence(last, first):
+		return ""
+	}
+	return "\n\n"
+}
+
+// splitsSentence 判断两段的分界是否在一句话中间：后一段以不能开头的标点开始，前一段以顿号或逗号结束，或分界处有一个空格且前一段没有句末标点
+func splitsSentence(last, first string) bool {
+	head, _ := utf8.DecodeRuneInString(first)
+	if strings.ContainsRune("，、；：）」』”》】,", head) {
+		return true
+	}
+	body := strings.TrimSuffix(last, " ")
+	tail, _ := utf8.DecodeLastRuneInString(body)
+	if strings.ContainsRune("，、", tail) {
+		return true
+	}
+	spaced := body != last || len(first) > 1 && first[0] == ' ' && first[1] != ' '
+	return spaced && (unicode.IsLetter(tail) || unicode.IsDigit(tail) || tail == ',')
 }
 
 // replyToolContinuationResults 判断本轮输出是否仅含 final 调用且末段 more=true

@@ -159,8 +159,7 @@ function proxyText(proxies: string[]): string {
             'cursor-help underline decoration-yellow-400/50 decoration-dotted underline-offset-4',
           ]"
           @click="tapTooltip"
-          >{{ part.text }}</span
-        ><span v-else :class="part.tone">{{ part.text }}</span></template
+          >{{ part.text }}</span><span v-else :class="part.tone">{{ part.text }}</span></template
       >
     </span>
     <div

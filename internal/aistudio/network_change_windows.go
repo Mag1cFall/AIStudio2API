@@ -1,6 +1,8 @@
 package aistudio
 
 import (
+	"net"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -65,6 +67,30 @@ func currentAddresses() (string, bool) {
 		return *addresses, true
 	}
 	return "", false
+}
+
+// enabledAddress 返回 address 是否在已启用的网卡上，读取失败时返回 true；网线拔出后 Windows 的路由仍指向原来的网卡
+func enabledAddress(address net.IP) bool {
+	interfaces, err := net.Interfaces()
+	if err != nil {
+		return true
+	}
+	for _, item := range interfaces {
+		if item.Flags&net.FlagUp == 0 {
+			continue
+		}
+		addresses, err := item.Addrs()
+		if err != nil {
+			return true
+		}
+		if slices.ContainsFunc(addresses, func(found net.Addr) bool {
+			network, ok := found.(*net.IPNet)
+			return ok && network.IP.Equal(address)
+		}) {
+			return true
+		}
+	}
+	return false
 }
 
 // unbiasedInterruptTime 返回开机后不含睡眠的时长；Go 的单调时钟在 Windows 上含睡眠

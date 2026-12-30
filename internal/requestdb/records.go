@@ -39,7 +39,7 @@ func recordWhere(query api.UsageRecordQuery, before *api.UsageCursor) (string, [
 		where = ` WHERE r.time >= ? AND r.time < ?`
 		args = append(make([]any, 0, 2+len(filterArgs)+3), fromMS, toMS)
 	}
-	where += strings.ReplaceAll(clause, " AND ", " AND r.")
+	where += ` AND ` + usageRows + strings.ReplaceAll(clause, " AND ", " AND r.")
 	args = append(args, filterArgs...)
 	if query.Status != 0 {
 		where += ` AND r.status = ?`
@@ -47,8 +47,9 @@ func recordWhere(query api.UsageRecordQuery, before *api.UsageCursor) (string, [
 	}
 	if query.Search != "" {
 		pattern := "%" + strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(query.Search) + "%"
-		where += ` AND (r.id LIKE ? ESCAPE '\' OR r.error LIKE ? ESCAPE '\')`
-		args = append(args, pattern, pattern)
+		where += ` AND (r.id LIKE ? ESCAPE '\' OR r.error LIKE ? ESCAPE '\' OR r.account LIKE ? ESCAPE '\'
+			OR r.model LIKE ? ESCAPE '\' OR r.model_group LIKE ? ESCAPE '\')`
+		args = append(args, pattern, pattern, pattern, pattern, pattern)
 	}
 	return where, args
 }

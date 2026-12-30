@@ -129,9 +129,9 @@ OAuthMultilogin 按账号是否设备绑定选择授权头：
 
 `MultiOAuth` 的交换过程：
 
-1. 第一次 assertion 为 `DBSC_CHALLENGE_IF_REQUIRED`，响应提供 challenge
+1. 第一次 assertion 为 `DBSC_CHALLENGE_IF_REQUIRED`；服务端要求设备挑战时响应提供 challenge，不要求时直接返回明文 Cookie
 2. 第二次 assertion 的 JWT header 使用 `ES256` 与 `DEVICE_BOUND_SESSION_CREDENTIALS_ASSERTION`，payload 绑定 Google OAuth client、challenge、设备公钥 issuer 和临时 HPKE 公钥
-3. 响应中的 Cookie 密文使用 X25519、HKDF-SHA256 与 AES-128-GCM 解密
+3. 响应带 `token_binding_directed_response` 时使用 X25519、HKDF-SHA256 与 AES-128-GCM 解密 Cookie，未带该字段时按明文使用；服务端返回 `RETRY` 时最多尝试 3 次
 
 Google 对部分账户强制设备绑定会话。OAuthMultilogin 响应的 `device_bound_session_info` 为 `GOOGLE_COM` 登记一个 DBSC 会话：
 
@@ -180,10 +180,10 @@ Chrome 导入状态保存在 `storage-state.json` 的 `aistudio2api` 扩展中�
 
 #### 提前续签
 
-从 Chrome 导入而没有 DBSC 会话登记的会话约 3 周后失效。服务每 30 秒在后台检查一次会话已签发多久，到时提前重新签发登录：
+从 Chrome 导入而没有 DBSC 会话登记的会话约 1 至 3 周后失效。服务每 30 秒在后台检查一次会话已签发多久，到时提前重新签发登录：
 
 - 签发时间为 `SID` 的到期时间减 400 天，即签发时写入的有效期上限；检查只读取账户状态，不发请求
-- 签发满 12 至 16 天（天数按账户 ID 错开）且账户空闲满 5 分钟时，以保存的 OAuth 材料重新签发一次；服务启动 5 分钟后开始，一次一个账户，两次至少相隔 5 分钟
+- 签发满 5 至 7 天（天数按账户 ID 错开）且账户空闲满 5 分钟时，以保存的 OAuth 材料重新签发一次；服务启动 5 分钟后开始，一次一个账户，两次至少相隔 5 分钟
 - 续签失败时当前会话继续使用，24 小时后再试；Google 拒绝续签材料时账户行显示“登录快到期”，`AdminAccount` 带 `login_expiring: true`
 
 #### 认证恢复
@@ -204,7 +204,7 @@ Chrome 导入状态保存在 `storage-state.json` 的 `aistudio2api` 扩展中�
 | --- | --- |
 | 自动启动生成服务失败 | 5 秒起倍增，最长 30 秒 |
 | 启动后没有 Worker 就绪 | 每 5 秒检查一次网络，连通后重试；网络连通而仍然失败时间隔倍增，最长 30 秒 |
-| 账户的模型目录读取失败 | 30 秒 |
+| 账户的模型目录读取失败 | 30 秒起倍增，最长 5 分钟；任一账户读取成功后，其余账户 30 秒内重试 |
 
 Google 拒绝登录材料，或本机不能续签（例如在 Linux 上使用从 Chrome 导入的账户）时，服务以账户的指纹、出口与保存的 Cookie 打开 AI Studio 新对话页：
 
@@ -367,7 +367,27 @@ resource value 为 `{kind?,name?,mime?,size?,purpose?,created_at,video?:{model,s
 | 11 | 条款版本，未设置时省略 |
 | 12 | WAA proof，绑定内容为 `accept_terms <field 3> <field 7> <field 11> <field 9>`（省略的字段写 `0`）的十六进制 SHA-256 |
 
-服务在每个账户本进程的首次目录同步前读取 `GetLoggingContext`，需要同意时按 field 10 选择 field 9，以不订阅邮件经账户的 WAA 运行时发送带 proof 的 `AcceptTerms`；成功后本进程内不再读取，失败时本次目录同步失败，下次同步重新读取。
+官网在 `AcceptTerms` 成功后不重新请求 `GetLoggingContext`，在页内改写日志上下文，同一页面此后请求的 `x-goog-ext-519733851-bin` 由改写后的值编码：field 6 置为真；请求带 field 7 时 field 14 置为真；field 10 为空或 0 时置为 field 7 的条款版本。扩展头 field 6 为 0 时 `GenerateContent` 返回 403 协议错误码 7。
+
+`AcceptTerms` 返回约 0.5 s 后，官网在同一页面发出下列请求；前三条带写入 field 10 之前的扩展头，此后的请求带写入后的值：
+
+| 请求 | 请求体 | 发出条件 |
+| --- | --- | --- |
+| `UpdateUserPreferences` | field 12 为 `1`，field mask `has_seen_g1_welcome_dialog` | 总是 |
+| `ListImportedProjects` | `[]` | 总是 |
+| `ListCloudProjects` | `[6]`（page size 6） | field 10 原为空或 0 |
+| `ImportProjects` | `[[项目名...]]` | 上一条返回 1 到 5 个项目，导入全部；返回 6 个时不导入 |
+| `ListCloudProjects` | `[null,null,null,1,null,[项目名]]` | `ListImportedProjects` 或 `ImportProjects` 返回后，列出其中尚未取得详情的已导入项目 |
+| `ListCloudProjects` | `[null,null,null,1,null,[项目名],1]` | `ImportProjects` 返回了此前未导入的项目，与上一条同时发出 |
+| `ListCloudApiKeys` | `[100,null,1,[已取得详情的已导入项目名],proof]`，proof 绑定项目名排序后以 `,` 连接的 SHA-256 | onboarding 表单提交，每次详情返回后；没有已取得详情的项目时不发 |
+| `CreateCloudProject` | `[proof,"Default Gemini Project",1]`，proof 绑定空串的 SHA-256 | `ListImportedProjects` 为空 |
+| `GenerateCloudApiKey` | `[项目 ID,proof,null,"Default Gemini API Key"]`，proof 直接以项目 ID 为摘要 | 新建项目成功 |
+
+其中一条请求失败或响应无法解析时，官网不发出依赖它的请求：`ListImportedProjects` 失败时不新建项目，详情请求失败的项目不进入 `ListCloudApiKeys`。
+
+详情中有项目的 field 4（结算信息）field 1 结算账户名非空且 field 2 状态不为 2、且日志上下文 field 1 为真时，官网把日志上下文 field 1 置为否、field 2 置为 `"B"`、field 11 置为 `3`，此后请求的扩展头随之改变。生成页载入时不列出云项目。onboarding 向导完成后单页跳转回进入 onboarding 前的地址。
+
+服务在每个账户本进程的首次目录同步前读取 `GetLoggingContext`，需要同意时以不订阅邮件同意条款：SpiderMonkey 后端按 field 10 选择 field 9，经账户的 WAA 运行时发送带 proof 的 `AcceptTerms`，成功后在账户现有的全部页面上照官网改写日志上下文，并在账户主页面上于后台照上表发送随后的请求（新建项目成功后不发 `GenerateCloudApiKey`，返回 401 时不续签账户认证）、改写结算字段；Camoufox 后端像用户一样在页面上完成，onboarding 向导依次点 Get started、Skip、勾选同意条款与 Continue，条款对话框勾选同意条款后提交，由页面应用发送 `AcceptTerms` 并更新自己的日志上下文。成功后本进程内不再读取，失败时本次目录同步失败，下次同步重新读取。
 
 ### Google AI 方案欢迎对话框
 
@@ -443,7 +463,7 @@ snapshot 的底层输入是四槽数组，首槽承载 binding：
 
 返回值是 `!` 开头的 proof，写入原请求的以下槽位，其他槽位保持不变：
 
-- `GenerateContent`、`CreateInteractionStream`、`CreateInteraction` 与 `GetInteractionStream`：field 5
+- `GenerateContent`、`CreateInteractionStream`、`CreateInteraction`、`GetInteractionStream` 与 `GetInteraction`：field 5
 - Build 代理：field 3
 - Build 写代码助手：`StreamRunAgentTask` 写入 field 4（binding 为 `<appletId> <文本或附件连接>`），`CodeAssistantOffline` 写入 field 2
 - Bidi 的每个客户端 wire：field 6
@@ -1089,7 +1109,7 @@ ListModels 能力码 91（目录能力 `output_continuation`）的模型分轮�
 - 每个续写轮在日志中记一条“上游调用”，模式后附 `续写=<轮次>`
 - 请求经两轮以上仍以 `max_tokens` 结束时，日志记一条提示，说明可在设置中调大长输出每轮上限
 
-续写 token 可由其他账户接续：续写轮以 401、403、429 或 5xx 失败时，未指定账户、不含文件与内联媒体的请求换到本请求续写轮尚未失败的其他账户，以该账户的新 proof 重发同一续写轮，之后各轮沿用这个 proof。额度失败的账户按额度冷却规则冷却，用量明细记为最后生成的账户。
+续写 token 可由其他账户接续：续写轮以 401、403、429 或 5xx 失败、账户在发送前进入冷却或连接断开时，未指定账户、不含文件与内联媒体的请求换到本请求尚未用过的其他账户（连接断开或返回 404、协议错误码 5 时只换到空闲账户，没有时在原账户重发一次），以该账户的新 proof 重发同一续写轮，之后各轮沿用这个 proof。额度失败的账户按额度冷却规则冷却，用量明细记为最后生成的账户。
 
 ### Finish 与错误
 
@@ -1109,18 +1129,36 @@ ListModels 能力码 91（目录能力 `output_continuation`）的模型分轮�
 
 Build 通道的 Gemini API 终止原因去掉 `FINISH_REASON_` 前缀后转为上表的同名小写原因，上表没有的名称为 `provider_<小写名称>`。
 
-以下两项同时成立时，服务在同一账户上以同一请求重新生成，最多再生成 3 次，之后按最后一次的终止原因或中断错误结束：
+以下两项同时成立时，服务以同一请求重新生成。一个请求合计最多再生成 3 次，换到其他账户重新生成的也计入，之后按最后一次的终止原因或中断错误结束：
 
 - 上游以 `malformed_function_call`、`unexpected_tool_call` 或 `malformed_response` 结束，或流在完成帧之前中断、以 5xx 流尾状态结束
 - 这次生成没有输出正文、函数调用与媒体；不输出给客户端的搜索、网址上下文、地图与文件检索步骤不计入，MCP 调用计入
+
+重新生成所用的账户：
+
+- 以上述终止原因结束，或流正常关闭而没有完成帧时，留在原账户
+- 连接断开、以 5xx 流尾状态结束，或重新生成的请求返回 404、协议错误码 5 时，换到能立即使用的其他账户，原账户不冷却；没有空闲账户（含换号间隔内被其他请求占用），或换号次数已达 `MAX_ACCOUNT_SWITCHES` 时留在原账户，不排队
+- 重新生成的请求以 401、403、429 被拒或账户在发送前进入冷却时，按额度与账户规则冷却原账户（401 确认登录失效后停用）后换号，其他账户都忙时排队等待；其他账户都接不了时回到本次请求中只断开过连接的账户，仍没有时以该错误结束
+- 指定账户、引用上传文件或带内联媒体的流式请求，以及 Build 通道的请求，重新生成时留在原账户
+- 还没有内容输出给客户端时（非流式请求，或没有要求输出思考），换号后由新账户从头执行请求，其他账户都失败时在原账户再试一次；带内联媒体的请求同样换号，媒体在新账户重新上传。3 次用完后不再回到原账户，还有没用过的账户时按首个事件之前的规则换号
+- 上游已调用 MCP 工具，或 agent 后台任务已开始输出时，请求不再发往任何账户，非流式请求同样以该错误结束，已执行的操作不会重复
+- 换号与首个事件之前的换号按同样的规则计入 `MAX_ACCOUNT_SWITCHES` 与 `MAX_QUOTA_SWITCHES`，次数共用；请求记录与用量归最后生成的账户，之前的账户记入各次尝试
+- 客户端取消后不重新生成，也不换号
+
+MCP 请求的重发：MCP 工具由上游执行，请求发往上游两次，工具可能执行两次。声明 MCP 服务器的请求在收到工具步骤之前失败时，重新生成、换号与恢复后的重放都按以下规则判断：
+
+- 上游已有回应（5xx 状态，或 200 响应头之后的断开、流尾错误与缺少完成帧），或请求已发出而首个事件超时时，不再发送，以原错误结束，并写明 MCP 工具可能已经执行、没有自动重试
+- 请求没有发出、上游以 4xx 拒绝，或发出后没有任何回应就断开连接时，照常重发
+- 上游正常结束、只是结束原因可以重新生成时，没有工具步骤表示工具没有执行，照常重新生成
+
+经 `CreateInteractionStream` 生成的模型按同样的规则重新生成；Deep Research 与 `background` 任务的流中断时重新连接原任务，不重新生成。
 
 重新生成时的输出规则：
 
 - 被重新生成取代的那一次的网页来源、引用与思考签名丢弃
 - 非流式请求丢弃被取代那一次的思考；流式请求已输出的思考保留，之后接着输出重新生成那一次的思考
 - 每次重新生成从头匹配停止序列，上一次暂存的停止序列前缀丢弃
-- 重新生成的请求发送失败时，本次生成以该错误结束
-- 每次重新生成在请求日志中记一条“重新生成”，写明第几次与原因（中断错误或结束原因）
+- 每次重新生成在请求日志中记一条“重新生成”，写明第几次与原因（中断错误或结束原因）；换号时记一条“账号切换”，因账户被拒而换号的只记这一条
 
 两个通道第一次带终止原因的帧中的内容事件标记为结束帧，自动续写中转入下一轮的帧不标记；Gemini 流式输出把结束帧的内容放进最后一块。
 
@@ -1214,12 +1252,14 @@ Interactions 的 `google_search`、`google_maps`、`computer_use`、`mcp_server`
 
 - 客户端设置 `includeServerSideToolInvocations`
 - 请求同时携带函数声明与 Google 工具、MCP
-- 请求声明 URL context
+- 请求声明 URL context 或 MCP 服务器
 
 声明 URL context 时：
 
 - Playground 只在 `URL_CONTEXT` 工具结果的 `url_metadata` 中给出各网址的读取状态，响应末帧的 grounding 只有读取成功的来源链接
 - 服务只在客户端要求工具步骤或有函数调用时输出这些步骤与签名；回传工具步骤的签名时上游返回 400 `Invalid thought signature`
+
+只声明 MCP 服务器时同样不输出这些步骤与签名，服务据此得知工具已经执行，不再重新发送请求。
 
 编码器将全部函数声明合并为一个 Tool entry；Google Search 与 Image Search 合并为一个 search entry 并分别占用 `searchTypes` 索引 `0/1`；Code Execution、URL Context 与 Maps 各占一个 entry。Google Maps 与 Code Execution/URL Context 构成互斥工具组，每个请求选择其中一组。Anthropic server tool 的定义规则见“Anthropic Messages”节。
 
@@ -1417,7 +1457,7 @@ Drive token、上传和下载使用文件所属账户的固定出口。文件 ID
 - `GenerateContent` 返回 404 且请求引用了已上传的内联附件时，服务以 `GET https://www.googleapis.com/drive/v3/files/<ID>` 查询这些文件，解除已不存在的文件的绑定，在同一账户重新上传后重试一次
 - 引用了已上传内联附件的请求没有收到响应头就结束时，下列情况使这些文件的缓存到期，下一次发送相同附件重新上传；其余情况继续复用：
   - 请求超时（`REQUEST_TIMEOUT` 或 `FIRST_EVENT_TIMEOUT`），错误同时说明附件可能没有被上游处理
-  - 请求被取消，且引用同一文件的请求在取消前等响应头累计达到该模型与通道近 24 小时首字等待的 p95；p95 不足 20 秒或样本少于 20 个时按 20 秒，该文件的请求收到首事件后重新累计
+  - 请求被取消，且引用同一文件的请求在取消前等响应头累计达到该模型与通道近 24 小时首字等待的 p95（不足 20 个样本时取最近 20 个）；p95 不足 20 秒或总共不到 20 个样本时按 20 秒，该文件的请求收到首事件后重新累计
   - 备用请求先返回首事件，且它与原请求在同一账户，或原请求已等满上一条的时长
 - 文件接口上传的文件由用户管理，服务不重新上传；引用它们的请求在收到响应头前超时时，错误提示重新上传该文件
 
@@ -1480,7 +1520,7 @@ speech config：
 - TTS 模型的请求没有设置声音时使用模型目录 field 89 第二项的默认声音，目录未给出时为 `Zephyr`
 - 多说话人为 `[null,null,[null,[[speaker,[[voiceName]]],...],mode?]]`，mode `1` 为 `VERBATIM`、`2` 为 `CONVERSATIONAL`
 
-文本 Part field 41 为 SpeechMetadata `[speaker?, style?]`；能力码 85 的 TTS 模型要求多说话人请求的每个文本 Part 带 speaker，且台词不写 `## Transcript:`。相邻且 MIME 相同的音频 Part 按到达顺序拼接。图片宽高比、图片分辨率与 TTS voice 必须来自当前模型能力选项。
+文本 Part field 41 为 SpeechMetadata `[speaker?, style?]`；能力码 85 的 TTS 模型要求多说话人请求的每个文本 Part 带 speaker，且台词不写 `## Transcript:`。其他 TTS 模型的文字合为一个 Part，依次为说明、`## Transcript:\n` 与台词；双人时标题在首句台词之前，已有标题时不再添加；各句的风格与对话中间的说明行写作 `说话人: [风格] 台词`。相邻且 MIME 相同的音频 Part 按到达顺序拼接。图片宽高比、图片分辨率与 TTS voice 必须来自当前模型能力选项。
 
 ### Imagen
 
@@ -1622,24 +1662,25 @@ Interaction 请求的内容转换：
 
 ### 后台 Interaction 任务
 
-模型目录 field 79 的 kind 为 `1` 或 `2` 且 background 为真时，经两个 RPC 生成：`CreateInteraction` 创建任务，`GetInteractionStream` 按 interaction ID 读取任务的增量与终态。
+模型目录 field 79 的 kind 为 `1` 或 `2` 且 background 为真时，经 `CreateInteraction` 创建任务，再经 `GetInteractionStream` 按 interaction ID 读取任务的增量与终态；取流重接次数用完后以 `GetInteraction` 查询任务。
 
 - kind `1` 为 agent，如 `deep-research-preview-04-2026`、`deep-research-max-preview-04-2026`、`antigravity-preview-09-2026`
 - kind `2` 为模型，如被迁移账户的 `gemini-4-*`；`GENERATE_CONTENT_ACCOUNTS` 列出的账户上改经 `GenerateContent` 生成
 
-两个 RPC 的 WAA proof 都位于 field 5：
+三个 RPC 的 WAA proof 都位于 field 5：
 
 - `CreateInteraction` 的 binding 为发送的 user/model 文本与内联附件 Base64 按内容顺序以空格连接，工具步骤不参与 binding
-- `GetInteractionStream` 的 binding 为 interaction ID
+- `GetInteractionStream` 与 `GetInteraction` 的 binding 为 interaction ID
 
-两个请求依次为：
+三个请求依次为：
 
 ```json
 [null, 1, 1, <INTERACTION>, "<WAA_PROOF>", 1]
 ["<INTERACTION_ID>", 1, null, null, "<WAA_PROOF>", 1, "models/<MODEL_OR_AGENT>", 1]
+["<INTERACTION_ID>", null, null, null, "<WAA_PROOF>", 1, "models/<MODEL_OR_AGENT>", 1]
 ```
 
-`GetInteractionStream` 末尾第 8 项为可选的 `used_hosted_project` 标志，仅在 `CreateInteraction` 响应 field 30 为真时发送 `1`，否则省略。
+`GetInteractionStream` 与 `GetInteraction` 末尾第 8 项为可选的 `used_hosted_project` 标志，仅在 `CreateInteraction` 响应 field 30 为真时发送 `1`，否则省略。
 
 | interaction 索引 | 内容 |
 | ---: | --- |
@@ -1721,6 +1762,8 @@ agent 目标的 step 列表只包含用户内容：历史中的模型轮、服�
   - 退避按指数增长：基准 `1s`、单次上限 `30s`、75%–100% 抖动；连续没有新进展时最多重接 5 次，其中码 `4` 与 `16` 合计最多 3 次；一次取流收到的事件多于以往时次数重新计算
   - 建流返回 HTTP `403` 且不是写明拒绝原因的确定性拒绝时，按任务刚创建尚未可见同样退避重接，最多 3 次
   - 重接的流从头重放，按步骤与类型核对已输出的文字、媒体、引用与工具事件，只输出没有输出过的部分；重放与已输出的内容不同时以断开时的错误结束
+  - 重接次数用完后（建流 `403` 用完的除外）以 `GetInteraction` 查询同一任务：第一次立即发送，之后按同样的退避，最多 20 次；RPC 码 `14`、`4` 与连接断开时继续查询，连续失败超过 5 次或遇到其他错误时停止。没有等到终态时以最后一次取流的错误结束
+  - `GetInteraction` 的响应就是 interaction：索引 1 为状态，索引 12 为用量，索引 25 为步骤列表。状态 `3` 与 `6` 时取最后一个用户步骤（step field 1）之后的模型输出（step field 2）：内容 field 1 为 `[文字, 注解列表]`，field 2 至 5 为媒体，注解与媒体和取流的增量同形。只输出没有输出过的正文、媒体与引用；没有正文或正文与已输出的不同时以最后一次取流的错误结束
   - 云端明确进入终态 `failed` / `cancelled` 时直接结束，不重接也不发送取消
 - 生成请求的 context 在终态前取消（同步请求的客户端断开连接；公开后台模式下客户端断开不取消，经公开接口取消或删除该后台响应、取消该后台交互时取消）、本地命中 stop sequence 而任务未到终态、遇到不能重接的非终态错误或重接次数用完时，服务以 `["interactions/<INTERACTION_ID>", <1|null>, "models/<MODEL_OR_AGENT>"]`（按 JSPB 规则省略末尾空项）幂等发送 `CancelInteraction` 停止上游任务；取消在后台以同一账户发送，调用方释放账户租约后取得请求槽位，期限 1 分钟；返回 RPC 码 `5 NOT_FOUND`（任务刚创建尚未可见）且距首次发送不到 2 秒时，与官网前端一样按 `1s`、`2s` 退避重试（上限 `8s`）
 
@@ -1761,11 +1804,11 @@ Playground 目录没有的 embedding、Live 与实时音乐模型只经 Build：
 
 前向发送规则（与官网页面一致）：
 
-- 客户端消息按到达顺序排队，同一时间只有一个前向 POST，在途期间到达的消息合并进下一个 POST，每个 POST 最多 25 条
-- audio 与 image 帧入队即返回；text、tool_response、media_end 等待自身所在 POST 的 ACK，因此 media_end 返回时此前的媒体帧均已送达
+- 客户端消息按到达顺序排队，最多 3 个前向 POST 同时在途，在途已满期间到达的消息合并进下一个 POST，每个 POST 最多 25 条，按 `RID` 顺序写入同一连接
+- audio 与 image 帧入队即返回；text、tool_response、media_end 等待自身所在 POST 的 ACK
 - 前向 POST 失败后，队列内与后续发送均返回该错误
 - 成功响应是三个整数的 ACK 数组，三个槽只校验整数形状，第二槽与本地 RID、AID 或 ofs 无关
-- HTTP 200 且 ACK 合法后提交 `RID+1` 与 `ofs+N`；失败、取消或 ACK 无效时保持原值
+- 每个 POST 发出时 `RID` 加 1、`ofs` 加本次条数 N
 
 backchannel 使用 `RID=rpc`、当前 SID、gsessionid 与 AID。每个网络帧为十进制长度、LF 和对应 JSON 文本，长度按 UTF-16 码元计数：
 
@@ -1900,6 +1943,7 @@ setup 与每个后续客户端 wire 都在发送前把 fresh WAA proof 写入外
 
 - 没有输入约 2 分钟后上游以 code 10 与 `Session closed due to client inactivity.` 结束会话
 - 实时翻译会话持续约 10 分钟时上游以 code 14 与 `The service is currently unavailable.` 结束会话
+- 上游偶尔丢失进行中的会话：前向请求返回 HTTP 400 的 HTML 错误页，正文含 `Unknown SID`，后向长连接仍开着，只收到 `noop`；重发同一请求得到同样的结果
 
 ### Interactions Live 会话
 
@@ -1935,6 +1979,7 @@ setup 与每个后续客户端 wire 都在发送前把 fresh WAA proof 写入外
 | 7 | grounding metadata | grounding |
 
 - 上游在一轮回答结束时不发送状态消息：一轮从模型转写、思考文本或搜索来源开始，此后这三类消息与含非零样本的音频都算模型输出（全双工模型不说话时持续下发全零或低电平音频，它的音频不算）；没有等待中的函数调用时，模型输出停止 4 秒即发出 generation complete 与 turn complete，之后的模型输出属于新的一轮；上游发来状态消息时以它为准
+- 模型转写的 transcriptId 在一次回答内相同，每次回答换新的：回答途中收到新的文本时，上游在 1 至 2 秒内停下原来的回答，接着在同一轮里以新的 transcriptId 回答新的文本
 - 全双工模型（目录能力码 `99`）的 `clientContent` 与官网一样逐个 part 发送实时输入：媒体为 field 2，文本为 field 3
 
 setup 只有上表五个字段，标准 Live、`/v1/live` 与 Live Interactions 三个入口的其余字段按下表处理：
@@ -2272,7 +2317,7 @@ GET/DELETE /v1beta/files/{file}
 
 `GET /api/usage/pairs` 接受同样的 `from`、`to` 与维度筛选，返回范围内账户与模型的组合，按请求数降序、账户与模型升序排列，管理页的用量排名展开一行时以该行取值作为筛选读取。
 
-`GET /api/usage/records` 与 `records.csv` 接受同样的 `from`、`to` 与维度筛选，另有 `status`（HTTP 状态码）与 `q`（匹配请求 ID 或错误文本的子串）。记录按完成时间与 ID 倒序；`limit` 为 1 到 200，默认 50；`next_cursor` 原样传回 `cursor` 读取更早的一页。
+`GET /api/usage/records` 与 `records.csv` 接受同样的 `from`、`to` 与维度筛选，另有 `status`（HTTP 状态码）与 `q`（匹配请求 ID、账户、模型、模型组或错误文本的子串，不区分大小写）。记录按完成时间与 ID 倒序；`limit` 为 1 到 200，默认 50；`next_cursor` 原样传回 `cursor` 读取更早的一页。
 
 `attempts` 列出本次请求在最终结果之前未成功的上游尝试（`account`、`channel`、`error`、`duration_ms`）。CSV 导出范围内全部符合条件的记录，以 `=`、`+`、`-`、`@`、制表符或回车开头的文本加单引号前缀。
 
@@ -2489,7 +2534,7 @@ Worker 进程故障、Worker 被替换与协议 Code 5 会重建当前账户 Wor
 
 重试过程：
 
-- 全账户后台同步结束后启动单个 30 秒 ticker（Go 定时器），每次按启动期同步的方式重新载入排序后的待重试账户的会话页面，并在任务开始时复核该 ID 仍在 pending 集合中
+- 全账户后台同步结束后启动单个 30 秒 ticker（Go 定时器），每次按启动期同步的方式重新载入排序后的待重试账户的会话页面；同一账户连续失败时间隔依次为 30 秒、1、2、4 分钟，之后每 5 分钟一次，任一账户读到非空目录后其余账户在下一次重试，并在任务开始时复核该 ID 仍在 pending 集合中
 - 错误或空目录继续保留；每个非空成功立即更新账户缓存与公共目录快照、发布 `accounts` 和 `models`，并在 `RUNNING` 状态触发 Worker 预热
 - 批次结束时，`auth_required` 集合发生变化会补发当前账户与模型快照；即时单账户同步无论成功或失败都立即发布当前快照
 - 启动期同步、单账户同步与 30 秒重试中的每个账户读取占用该账户的一个普通并发槽位，与生成请求和 Worker 启动共用 `PER_ACCOUNT_CONCURRENCY`
@@ -3664,11 +3709,14 @@ Content 字段为 `role` 与 `parts`。Part oneof：
 - 能力码 85 的模型要求多说话人配置恰好两人、每段文字标出其中一人，文字逐字朗读。服务把未带 speaker 的文字按行拆成分段，每句都归到一位说话人，不因写法返回错误：
   - `名字: 台词` 开始新分段，续行并入上一分段；名字不分大小写，冒号可为全角，可带列表符号、Markdown 加粗与斜体；名字后括号里的内容（`Joe (laughing):`、`Jane [calm]:`）是这一句的风格
   - 不在配置中的名字依次分给没有台词的说话人，出现次数多的优先；没有空位时，台词由上一位说话人朗读，名字不念。`speechMetadata.speaker` 按同样的规则处理
-  - `Style:`、`Pace:`、`Scene:`、`语气：`、`场景：` 这类说明行不朗读，作为其后各句的风格；首个说话人之前的要求、标题、备注与 Markdown 小节同样作为风格；带时间或比分的句子（`At 10:30 in a cafe.`）在这些说明之后也作为风格，写在最前面时照常朗读
+  - `Style:`、`Pace:`、`Scene:`、`语气：`、`场景：` 这类说明行不朗读，作为其后各句的风格；`SFX:` 与 3.8 TTS 支持的 132 种语言中同义的标题（`Стиль:`、`Tonfall:`、`말투:`）相同，标题可带编号、括号、并列的几项与说话人的名字（`Scene 2:`、`[Стиль: шёпотом]`、`Tone & Pace:`、`Jane's tone:`）
+  - 标题读起来是一句话时照常朗读（`I love your style:`、`他的语气很冲：`）；标题也是人名或日常用词时（`Stimmung:`、`Настроение:`），只在后面是简短的描述时当作说明，后面是一句话或数字时照常朗读；其他标题的行照常朗读
+  - 首个说话人之前的要求、标题、备注与 Markdown 小节同样作为风格；带时间或比分的句子（`At 10:30 in a cafe.`）在这些说明之后也作为风格，写在最前面时照常朗读
   - 对话中间的标题、备注与步骤（`Note:`、`Chapter 2:`、`Step 1:`）连同标题一起朗读；冒号两侧都是数字的时间、比分与网址不当作名字
-  - 没有说话人标记的文字由第一位说话人朗读
+  - 没有说话人标记的文字由第一位说话人朗读。其中只有一行带冒号标题时：标题在首行（`Tom: Hi.`），或名字后、台词开头用括号写了语气的（`Tom (laughing): Hi.`、`Tom: [laughs] Hi.`），按说话人处理，名字不念；标题在句子之后的（`Hello.` 之后的 `Price: 100 dollars.`）连同标题整段朗读
+  - 没有说话人标记或只用一个声音时，`## Transcript:`、`#### TRANSCRIPT` 这类标题之前的内容作为风格，只朗读标题之后的台词；标题之后没有台词时按原文朗读
   - 只配置一位说话人时补上第二位：取文字中的另一个名字，音色为目录默认音色，与第一位相同时为 `Zephyr`
-- 旧 TTS 模型把 `speechMetadata` 写回 `speaker: 台词` 前缀与 `style\n\n` 说明段落
+- 旧 TTS 模型把 `speechMetadata` 写回文字：带说话人时为 `speaker: [style] 台词`，不带时 `style` 写在 `## Transcript:` 之前
 - `audioTranscriptionConfig.mode:"SMART"` 与 `wordTimestamp` 或 `diarization` 互斥；language code `detect` 归一为空自动检测
 
 单声音 speech config：
@@ -4053,10 +4101,11 @@ File 为 `{name:"files/<id>",displayName,mimeType,sizeBytes,createTime,updateTim
 | `response_format` | 默认 `mp3`；支持 `mp3`、`opus`、`aac`、`flac`、`wav`、`pcm` |
 | `speed` | `0.25..4.0` |
 | `instructions` | 文本 part 的 `speechMetadata.style` |
+| `temperature` | 可选，`0..2`，省略时为模型默认值 |
 | `stream_format` | `audio`（默认）返回音频文件；`sse` 以 SSE 返回；其他取值返回 `400 invalid_request` |
 
 - `speed` 省略、`0` 或 `1` 为正常语速，其他值以 `Speak at <speed> times the normal speaking rate.` 追加到语音风格
-- 旧 TTS 模型以 `instructions + "\n\n" + input` 形成提示
+- 旧 TTS 模型的提示为 `instructions + "\n\n## Transcript:\n" + input`，`input` 已带该标题时不再添加
 
 `mp3`、`opus`、`aac` 与 `pcm` 在生成过程中边编码边返回，客户端收到第一段即可播放；`wav` 与 `flac` 的文件头含总长度，生成结束后整段返回。已返回一部分后生成出错时连接中断，不会正常结束。
 
@@ -4080,7 +4129,7 @@ File 为 `{name:"files/<id>",displayName,mimeType,sizeBytes,createTime,updateTim
 
 响应设置 `Content-Type`，整段返回时另设 `Content-Length`。
 
-旧 TTS 模型的语音请求按官网 wire 在首个文本前写入 `## Transcript:\n`，AUDIO-only generation config 不写默认 `maxOutputTokens`；`responseModalities` 与 `speechConfig` 分别写入官网 wire 的对应槽位。
+旧 TTS 模型的语音请求按官网 wire 在台词前写入 `## Transcript:\n`，AUDIO-only generation config 不写默认 `maxOutputTokens`；`responseModalities` 与 `speechConfig` 分别写入官网 wire 的对应槽位。
 
 ### Imagen
 
@@ -4359,7 +4408,7 @@ duration、aspect ratio 与 resolution 的取值：
   - `serverContent`：`modelTurn` 的文本、请求了 `includeThoughts` 时的 `thought: true` 思考文本与 `inlineData` part、`groundingMetadata`、`inputTranscription`、`outputTranscription`、`interimInputTranscription`、`generationComplete`、`turnComplete`、`interrupted`
     - `inputTranscription` 与 `outputTranscription` 只在 setup 请求了对应转写时发送
   - `toolCall`（`functionCalls` 的 `id`、`name`、`args`）与 `toolCallCancellation`（`ids`）
-  - `goAway`（可选 `timeLeft`）；上游 WebChannel 返回 `google.rpc.Code` `0`（`OK`）时按正常结束关闭，`1`（`CANCELLED`，上游到达单连接时长上限，约 2 分钟）时：走 Interactions Live 会话的模型在 setup 带 `contextWindowCompression`（`/v1/live` 为 `context_window_compression`）时，服务紧接着以已有对话的文字记录重建上游会话，客户端连接不断，新会话的 `setupComplete` 不转发，此前的画面与音频不带入新会话；重建期间客户端发来的输入按顺序在新会话上发送，手动语音检测的 `activityStart` 在新会话上恢复；重建失败时以写明上游原因的错误关闭；其余情况发出 `timeLeft: "0s"` 的 `goAway` 后以 1000 正常关闭
+  - `goAway`（可选 `timeLeft`）；上游 WebChannel 返回 `google.rpc.Code` `0`（`OK`）时按正常结束关闭，`1`（`CANCELLED`，上游到达单连接时长上限，约 2 分钟）时：走 Interactions Live 会话的模型在 setup 带 `contextWindowCompression`（`/v1/live` 为 `context_window_compression`）时，服务紧接着以已有对话的文字记录重建上游会话，客户端连接不断，新会话的 `setupComplete` 不转发，此前的画面与音频不带入新会话；对话记录含函数调用的名称与参数，客户端在重建后交回此前调用的函数结果时，内容以 `{"arguments":<调用参数>,"result":<原内容>}` 发送，因为上游接受不认识的调用 ID，但新会话的模型只能按顺序猜测结果属于哪次调用；上游丢失会话（`Unknown SID`）时在同样条件下重建，模型还没有回答的输入（含函数结果）按原顺序在新会话上重发，其中用户的文本与语音不写进对话记录，`realtimeInput` 的音频为最近 30 秒内发来的、图像为最近一张；重建期间客户端发来的输入按顺序在新会话上发送，手动语音检测的 `activityStart` 在新会话上恢复；重建失败时以写明上游原因的错误关闭；其余情况发出 `timeLeft: "0s"` 的 `goAway` 后以 1000 正常关闭
   - 请求了 `sessionResumption` 时的 `sessionResumptionUpdate`（`newHandle`、`resumable`）
 - 会话结束与出错都以 WebSocket 关闭帧表示，关闭码与官方 Live API 一致，原因为英文错误文本，超过 123 字节时保留放得下的完整句子：
 
@@ -4534,7 +4583,7 @@ setup 之后的客户端对象统一字段为 `type`、可选 `text`、`mime_typ
 | `usage`、`provider` | `raw` |
 | `error` | `error`、`code`、`retryable`、可选 `raw` |
 
-首帧或后续客户端字段无效时发送 `{type:"error",code:"invalid_request",error:"..."}`。权益不足、候选账户均在冷却与生成服务已停止时，`code` 与 HTTP 错误表的 OpenAI 列相同。上游错误保留原始 `error` 内容。客户端单帧上限 8 MiB，超限发送 WebSocket close code 1009。每次写操作上限 10 秒；会话结束等待读取和发送 goroutine（Go 协程）的上限各 5 秒。
+首帧或后续客户端字段无效时发送 `{type:"error",code:"invalid_request",error:"..."}`。权益不足、候选账户均在冷却与生成服务已停止时，`code` 与 HTTP 错误表的 OpenAI 列相同。上游丢失会话而没有重建时 `code` 为 `session_lost`，重新连接即可开始新的会话。上游错误保留原始 `error` 内容。客户端单帧上限 8 MiB，超限发送 WebSocket close code 1009。每次写操作上限 10 秒；会话结束等待读取和发送 goroutine（Go 协程）的上限各 5 秒。
 
 流式端点使用 `text/event-stream`，每个 SSE frame 以空行结束；Gemini 不带 `alt=sse` 的请求返回 JSON 数组：
 

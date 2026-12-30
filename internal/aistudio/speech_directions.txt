@@ -1,0 +1,133 @@
+Acehnese (Arab script): سوارا??|لهجه|سوءاسانا?|فراساءن?|قوات سوارا|چارا توتو|سيكف?
+Afrikaans: styl|praatstyl|stemtoon|praattempo|aksent|stemming??|atmosfeer|gemoedstoestand|emosie|gevoel?|toneel|klankeffek|klankeffekte?|regisseursnota|regisseursnotas|stemsterkte|agtergrondklank|spesiale effekte|regie-aanwysing|agtergrondgeluide?|stembuiging|toonhoogte|dialek
+Akan: kasa kwan|nnebea|kasa bɔbea|atenka?|abufuo?|kwankyerɛfo nsɛm|nne ano|awerɛhow?|ahummɔbɔ?|nnamyɛ?|ɔyɛkyerɛ akwankyerɛ|ɔyɛkyerɛ beae|kasa su|kasa ahoɔhare|adwene mu tebea|nne mu atenka
+Amharic: ዘይቤ|የአነጋገር ዘይቤ|ስልት?|ድምፀት|የድምፅ ቃና|የአነጋገር ፍጥነት|ቅላጼ|የአነጋገር ቅላጼ|የመንፈስ ሁኔታ|ትዕይንት|የአዘጋጁ ማስታወሻ|የአነጋገር ስልት|የመድረክ ትዕዛዝ|ድባብ?|የመድረክ መመሪያ|የዳይሬክተሩ ማስታወሻ|የጀርባ ድምፅ|የዳይሬክተር ማስታወሻ|የትዕይንት መግለጫ|የድባብ ድምፅ|የንግግር ዘይቤ|የንግግር ፍጥነት|የድምፅ ቅላጼ
+Armenian: ոճ?|խոսքի ոճ|տոն??|ձայնի տոն|հնչերանգ|տեմպ?|խոսքի արագություն|առոգանություն|շեշտադրություն|բարբառ?|տրամադրություն?|մթնոլորտ?|զգացմունք|հույզ|էմոցիա|տեսարան??|ձայնային էֆեկտ|ռեժիսորի նշումներ|ռեժիսորական նշում|կատարման ձև|ձայնի ուժգնություն|ինտոնացիա|ակցենտ?|ֆոնային ձայն|ռեժիսորի նշում|ձայնի բարձրություն|խոսքի տեմպ
+Assamese: শৈলী|কোৱাৰ ধৰণ|সুৰ??|কণ্ঠস্বৰ|মাতৰ সুৰ|কথাৰ গতি|লয়|উচ্চাৰণ?|মেজাজ??|পৰিবেশ?|মনোভাৱ|আবেগ|ভাৱাবেগ|অনুভূতি|দৃশ্য??|শব্দ সংকেত|পৰিচালকৰ টোকা|শব্দৰ মাত্ৰা|কণ্ঠ|স্বৰ?|অভিনয় নিৰ্দেশনা|নেপথ্য ধ্বনি|ধ্বনি সংকেত|স্বৰভংগী|কণ্ঠৰ সুৰ|মাতৰ তীব্ৰতা|ভাৱ?|পৰিৱেশ?|দৃশ্যপট|সংলাপ প্ৰক্ষেপণ|ধ্বনি প্ৰভাৱ
+Awadhi: आवाज कै सुर|लहजा|उच्चारण|बोली??|मिजाज?|माहौल?|जज्बात?|दृश्य??|नजारा?|ध्वनि प्रभाव|निर्देशक कै नोट|आवाज कै जोर|बोलै कै ढंग|बोलै कै अंदाज|अंदाज?|निर्देशक कै टिप्पणी|स्वर??
+Balinese: wangun baos|laras baos|logat|kahanan manah?|adegan|efek suara|catetan sutradara|émosi?|intonasi|témpo?|pituduh panggung|soroh baos?|emosi
+Bangla: বলার ভঙ্গি|কণ্ঠস্বর|স্বরভঙ্গি|বলার গতি|উচ্চারণভঙ্গি|টান??|উচ্চারণ?|আবহ|পরিবেশ?|আবহশব্দ|পরিচালকের নির্দেশ|শব্দের মাত্রা|মঞ্চনির্দেশ|মঞ্চ নির্দেশনা|পরিচালকের নোট|বলার ধরন|স্বরক্ষেপণ|কণ্ঠভঙ্গি|আঞ্চলিক টান|মঞ্চ নির্দেশ|স্বগতোক্তি|কণ্ঠস্বরের ধরন|স্বরের ধরন
+Banjar (Arab script): ݢايا?|ݢايا باچاءن|نادا سوارا|تمڤو باچاءن|لوݢت|سواسان?|کاءداءن هاتي|ڤراساءن?|راس هاتي|اديݢن|ايڤيک سوارا|چاتتن سوترادارا|چارا باچ|کوات سوارا|سواسان هاتي|اراهن سوترادارا|اراهن ڤڠݢوڠ|ݢايا سوارا|تمڤو سوارا|ايڤيک بوڽي
+Banjar (Latn script): gaya bapander|nada suara|hancap lambat|suasana|rasa hati?|parasaan?|catatan sutradara|pasan sutradara|arahan sutradara
+Bashkir: һөйләү стиле|стиль|тауыш тоны|тон??|темп|акцент|мөхит??|тойғо?|хис-тойғолар?|сәхнә?|күренеш??|тауыш эффекты|режиссер иҫкәрмәһе|һөйләү манераһы|тауыш көсө|интонация|ремарка|эмоция|атмосфера??|фон тауышы|автор иҫкәрмәһе|тауыш тембры
+Basque: estiloa?|doinua?|tonua?|ahots-tonua|erritmoa?|azentua?|emozioa?|sentimendua?|eszena|agertokia|soinu efektua|soinu efektuak|zuzendariaren oharra|zuzendariaren oharrak|ahots-bolumena|intonazioa|soinu-efektua|soinu-efektuak|giro-soinua|aldartea?|eszenako oharra|hizkera?|euskalkia?|atzeko soinua
+Belarusian: стыль?|стыль маўлення|тон голасу|інтанацыя|тэмп?|тэмп маўлення|акцэнт?|вымаўленне?|эмоцыя|пачуццё?|сцэна?|гукавы эфект|заўвага рэжысёра|рэмарка|сіла голасу|фонавы гук|заўвага аўтара|каментар рэжысёра|манера маўлення|эмацыйны стан
+Bemba: imilandile?|musango wa kulandilamo|ulubilo lwa kulanda|ifyebo fya kwa katungulula|inshila ya kulandilamo|icipimo ce shiwi|ukupumya?|umusango wa kulanda|inshila ya kulanda|imibele ya mutima?
+Bhojpuri: भाव??|निर्देशक के नोट|मनोभाव
+Bosnian: stil??|stil govora|način izvođenja|boja glasa|tonalitet|brzina govora|ritam?|akcenat?|naglasak?|izgovor?|raspoloženje?|atmosfera??|emocija|osjećaj?|scena??|prizor|zvučni efekat|napomena reditelja|režijska opaska|način izgovora|jačina glasa|didaskalija|pozadinski zvuk|napomena režisera|dijalekt
+Buginese: gaya mabbicara|gaya ada|perasaang?|sadda laing|cara mabbicara|cara mapowada|catatang sutradara
+Bulgarian: стил??|стил на говорене|тон на гласа|темпо|скорост на говорене|произношение|настроение??|емоция|чувство??|сцена??|звуков ефект|бележка на режисьора|сила на звука|сила на гласа|ритъм|обстановка|фонов шум|ефекти?|режисьорска бележка|сценична ремарка|маниер на говорене
+Burmese: အပြောပုံစံ?|လေသံ?|အသံနေအသံထား?|အပြောအမြန်နှုန်း|လေယူလေသိမ်း?|အငွေ့အသက်?|စိတ်ခံစားမှု?|စိတ်လှုပ်ရှားမှု?|ဇာတ်ဝင်ခန်း?|ဒါရိုက်တာမှတ်ချက်|အသံအထူးပြုလုပ်ချက်|စိတ်အခြေအနေ?|အသံအနေအထား?|ဇာတ်ညွှန်းမှတ်ချက်
+Cantonese: 風格|說話風格|演繹風格|語氣|語調|語速|節奏??|口音|腔調|心情??|氣氛|氛圍|情緒|感情??|情感|場景|幕??|音效?|聲音效果?|導演備註|導演指示|背景音|環境音?|導演筆記
+Catalan: estil|estil de parla|to de veu|ritme??|accent??|pronúncia|estat d'ànim|ambient??|emoció|sentiment|escena??|escenari??|efecte de so|efectes sonors|notes de direcció|acotació|nota del director|indicació escènica|efecte sonor|actitud?
+Cebuano: estilo|paagi sa pagsulti|tono sa tingog|kadasig?|kusog sa pagsulti|kahimtang sa buot|pagbati?|emosyon|talan-awon?|eksena?|epekto sa tingog|pahinumdom sa direktor|giya sa direktor|paagi sa pagbasa|kusog sa tingog|tulin?|nota sa direktor|gikusgon sa pagsulti
+Central Kurdish: شێواز?|شێوازی قسەکردن|تۆن|تۆنی دەنگ|ڕیتم|لەحجە?|شێوەزار|کەش??|مەزاج?|هەست??|شوێنی دیمەن|دەنگی پاشبنەما|کاریگەریی دەنگی|تێبینیی دەرهێنەر|سەرنجی دەرهێنەر|شێوازی وتن|چۆنیەتیی دەربڕین|بەرزیی دەنگ|باری دەروونی|ئاستی دەنگ|ڕێنماییی دەرهێنەر|هەستوسۆز?
+Chhattisgarhi: सीन?|आवाज के उतार-चढ़ाव
+Chinese (Hans script): 风格|语调|语气?|语速|节奏?|氛围?|情绪基调|情绪?|场景??|音色|腔调
+Chinese (Hant script): 表演風格|心境|場次??|效果音?|演繹方式|角色情緒|語氣提示
+Crimean Tatar: üslüp|tarz|laf tarzı|ses tonu|telâffuz|şive|keyf??|vaziyet??|eyecan|sahne|ses effekti|rejissör qaydları|rejissör esletmesi|aytış tarzı|aytuv|ses küçü|ses yüksekligi|sahne körünüşi
+Croatian: način govora|ton glasa|akcent|ugođaj?|zvučni efekt|napomena redatelja|uputa redatelja|uputa glumcu|redateljska napomena|redateljska uputa|intonacija
+Czech: styl mluvy|tón??|tón hlasu|rychlost řeči|přízvuk|dialekt|nálada?|atmosféra|emoce|scéna??|prostředí|zvukový efekt|ruchy|poznámka režiséra|režijní poznámka|scénická poznámka|zvukové efekty|vnitřní hlas|jevištní poznámka|režijní pokyn|intonace|barva hlasu|zabarvení hlasu|tempo řeči|nářečí|místo děje|zvuková kulisa|poznámka k přednesu|rytmus?|zvuky?
+Danish: talestil|tonefald|stemmeleje|stemning??|atmosfære|følelse|scene|lydeffekt|lydeffekter|regibemærkning|regibemærkninger|fremførsel|betoning|stemmeføring|klang
+Dutch: stijl|spreekstijl|spreektempo|sfeer?|emotie|scène|geluidseffect|sfx|regieaanwijzing|aantekening regisseur|achtergrondgeluid?|toneelaanwijzing|spelaanwijzing|toonzetting|intonatie|dialect|omgevingsgeluid?|geluidseffecten?|opmerking regisseur|stemkleur|regienotitie|klankkleur
+Dyula: kan cogo|dusukunnata?|kɛyɔrɔ?|kan fanga
+Dzongkha: བཟོ་རྣམ|སྐད་གདངས|གདངས??|མགྱོགས་ལྷོད|སྐད་སྒྲ?|སེམས་ཁམས|གནས་སྟངས??|ཚོར་བ|སེམས་ཚོར|འཁྲབ་གཞི|འཁྲབ་ཁྲིད་དྲན་ཐོ
+Egyptian Arabic: الأسلوب|النبرة|نبرة الصوت|سرعة الإلقاء|الإيقاع??|اللهجة?|اللكنة?|طريقة النطق|المزاج?|الجو العام|المشاعر??|الإحساس?|مؤثر صوتي|مؤثرات صوتية|صوت في الخلفية|ملاحظات المخرج|ملحوظة إخراجية|طريقة الإلقاء|أسلوب الأداء|علو الصوت|طبقة الصوت|انفعال?|توجيه مسرحي|الحالة النفسية?|ملاحظة المخرج|إرشادات مسرحية|الخلفية الصوتية
+English: style|speaking style|tone of voice|pace??|pronunciation|mood??|atmosphere|emotion|feeling?|sound effect|director's note|director's notes|pitch|inflection|cadence|timbre|vocal fry|rhythm|intonation|expression|attitude?|sound cue|sound effects
+Estonian: stiil?|kõnestiil|hääletoon|kõnetempo|aktsent|hääldus|murrak|meeleolu?|õhkkond|emotsioon|stseen|heliefekt|heliefektid?|lavastaja märkus|esitusviis|lavajuhis|taustaheli?|intonatsioon|rütm?|atmosfäär?|režissööri märkus
+Filipino: paraan ng pagsasalita|tono ng boses|tiyempo?|bilis ng pagsasalita|punto??|lagay ng loob?|damdamin?|tagpuan?|paalala ng direktor|himig?
+Finnish: tyyli|puhetyyli|sävy|äänensävy|tahti?|puhenopeus|aksentti|tunnelma?|mieliala|tunne|tunnetila|kohtaus??|äänitehoste|tehoste?|ohjaajan ohje|näyttämöohje|esitystapa|puhetapa|rytmi|taustaääni|taustamelu?|ohjaajan huomautus|näyttelijänohje
+French: style vocal|tonalité?|ton de voix|rythme?|prononciation?|ambiance?|atmosphère?|émotion?|bruitage?|effet sonore|didascalie|humeur?
+Galician: estilo de voz|ton de voz|ritmo|acento|pronuncia|estado de ánimo|ambiente?|emoción?|escenario?|efecto de son|efectos sonoros|notas de dirección|ruído?|indicación escénica|acoutación|acoutacións|nota de dirección|nota do director|rexistro
+Ganda: engeri y'enjogera|ettondo ly'eddoboozi|embiro z'enjogera|enjatula|embeera??|embeera y'omwoyo|enneewulira|ekitundu??|ekifo ky'omuzanyo|amaloboozi g'ennyongeza|ebirowoozo by'omuteesiteesi|engeri y'okwogera|obunene bw'eddoboozi
+Georgian: სტილი|მეტყველების სტილი|ტონი|ხმის ტონი|ტემპი|აქცენტი|კილოკავი|განწყობა??|ატმოსფერო?|ემოცია|სცენა|მოქმედების ადგილი|ხმის ეფექტი|რეჟისორის შენიშვნა|შესრულების მანერა|ხმის სიმძლავრე|ინტონაცია|ხმის სიმაღლე|ფონური ხმა|სცენური მითითება|ავტორის შენიშვნა|დიალექტი|კილო|რიტმი?
+German: sprechstil|tonfall|sprechtempo|akzent?|aussprache?|stimmung??|atmosphäre?|szene?|schauplatz|soundeffekt?|regieanweisung|hinweis der regie|bühnenanweisung|rhythmus?|stimmlage|klangfarbe|hintergrundgeräusch?|regiehinweis|gefühlslage
+Greek: ύφος|στιλ|τρόπος ομιλίας|τόνος??|τόνος φωνής|ρυθμός|προφορά|διάθεση?|ατμόσφαιρα|συναίσθημα|σκηνή??|ηχητικό εφέ|σημείωση σκηνοθέτη|οδηγία σκηνοθέτη|ένταση φωνής|ένταση ήχου|σκηνοθετική οδηγία|εφέ?|εσωτερικός μονόλογος|σκηνοθετική σημείωση|εφέ ήχου|εξωτερικός ήχος
+Guarani: ñe'ẽ pu|ñe'ẽ pya'ekue|ñe'ẽ ryapu|temiandu?|ñeñandu?|moakãhára jehai|tyapu hatãngue|ñe'ẽpohýi?
+Gujarati: શૈલી|બોલવાની શૈલી|સૂર??|અવાજનો સૂર|લહેકો|બોલવાની ગતિ|ઉચ્ચારણ|બોલી|સ્થાનિક ઉચ્ચાર|મિજાજ|વાતાવરણ??|લાગણી?|દ્રશ્ય|ધ્વનિ અસર|પૃષ્ઠભૂમિ અવાજ|દિગ્દર્શકની નોંધ|અવાજનું પ્રમાણ|લાગણીનો સૂર|અવાજની તીવ્રતા|ભાવાભિવ્યક્તિ|મનોભાવ|લય|દ્રશ્ય વર્ણન
+Haitian Creole: fason pale|kadans|aksan|anbyans?|santiman?|sèn|efè son|nòt direktè a|enstriksyon metè an sèn|nivo vwa|direksyon sèn|bwi de fon|atitid?|nòt sèn
+Halh Mongolian: хэв маяг?|ярианы хэв маяг|өнгө аяс|хоолойн өнгө|аяс|ярианы хурд|хэмнэл?|аялга?|дуудлага??|уур амьсгал?|сэтгэл санаа?|орчин??|сэтгэл хөдлөл|сэтгэлийн хөдөлгөөн|үзэгдэл?|тайз?|дууны эффект|дуу авиа|найруулагчийн тэмдэглэл|найруулагчийн тайлбар|хэлэх маяг|дууны чанга|чанга сул|дууны өнгө|арын чимээ
+Hausa: salo|salon magana|sautin murya|yanayin murya|gudun magana|saurin magana|yanayin rai|motsin rai|fage|ƙarar sauti|bayanin darakta|umarnin darakta|yadda za a faɗa|hanyar furtawa|ƙarfin murya|fushi?|murna?|tausayi?|umarnin fage|ƙarar murya
+Hebrew: סגנון|סגנון דיבור|טון??|נימה|נימת דיבור|קצב??|מבטא|אווירה?|מצב רוח?|רגש|סצנה|אפקט קולי|אפקטים קוליים|הערת במאי|הערות בימוי|הוראות בימוי|אופן דיבור|עוצמת קול|הוראת בימוי|הוראת במה|אפקט סאונד|אנחה?|טון דיבור|קצב דיבור|אינטונציה|הערת בימוי|תיאור סצנה|מצב רגשי
+Hindi: बोलने की शैली|मिज़ाज?|निर्देशक की टिप्पणी|ध्वनि स्तर|पार्श्व ध्वनि|मनोदशा|बोलने की गति|संवाद शैली|आवाज़ का स्तर
+Hungarian: stílus|beszédstílus|hangnem??|tónus|hanghordozás|tempó??|beszédtempó|akcentus|kiejtés|hangulat|légkör??|érzelem|érzelmek|jelenet|helyszín?|hangeffektus?|hangeffekt?|zörej?|rendezői utasítás|rendezői megjegyzés|színpadi utasítás|háttérzaj?|zaj?|hangszín|ritmus
+Icelandic: stíll??|raddblær|raddtónn|tónn?|talhraði|taktur??|hreimur?|framburður?|andrúmsloft?|sena??|hljóðáhrif?|athugasemd leikstjóra|bakgrunnshljóð?
+Igbo: ụdị okwu?|ụda olu?|ọsọ okwu|olumba?|ọnọdụ obi?|mmetụta obi?|ebe ihe na-eme|ụda pụrụ iche|ihe ndetu onye nduzi|ndetu onye nduzi|ụzọ nkwupụta|ogo ụda olu|ntụziaka onye nduzi|ụda ndabere|ụdị olu?|mgbanwe olu|ọnọdụ ebe?
+Iloko: wagas ti panagsao|tono ti timek|kapaspas ti sao|punto ti pagsasao|kasasaad ti rikna|rikna?|emosion|senario?|epekto ti uni|palagip ti direktor|pigsa ti timek|ayug?|nota ti direktor
+Indonesian: gaya bicara|kecepatan bicara|aksen|atmosfer?|perasaan?|latar??|deskripsi adegan
+Iranian Persian: سبک??|شیوه بیان|لحن|تن صدا|لحن بیان|ریتم?|سرعت بیان|گویش|حال و هوا?|فضا??|صحنه??|موقعیت??|افکت صوتی|صدای محیط|یادداشت کارگردان|توضیح صحنه|نحوه بیان|شیوه اجرا|بلندی صدا|حجم صدا|دستور صحنه|حالت صدا|شدت صدا|صداگذاری?
+Italian: stile?|stile di recitazione|tono di voce|accento??|umore|emozione|ambientazione|effetto sonoro|effetti sonori|rumore di fondo|note di regia|nota del regista|indicazione di scena|voce?|cadenza|indicazioni di regia
+Japanese: 語り口|スタイル?|声の調子|トーン?|口調|テンポ?|話速|訛り|アクセント?|発音?|雰囲気?|ムード?|空気感|場面??|シーン?|舞台??|効果音?|音響効果|ト書き|演出指示|声色|声質|エフェクト?|演出メモ|抑揚|イントネーション?|声の高さ|シチュエーション?|監督メモ|声のトーン|感情表現
+Javanese: gaya micara|nada swara|wirama swara|dhialek?|swasana?|swasana ati?|rasaning ati?|rasa batin?|efek swara|cathetan sutradara|pituduh sutradara|patrap micara|kekuwatan swara|lagu ukara
+Kabyle: aɣanib|taɣara n umeslay|tazzla n wawal|tantala|liḥala??|aḥulfu|iḥulfan|asayes|imesli?|imeslan?|awennit n umseḍru|asusru n umeslay|lqis n taɣect
+Kamba: mũthemba wa kũneena|mĩtũkĩ ya kũneena|mwĩkalo?|wĩw'o?|wĩw'o wa ngoo?|mew'o?|maonĩ ma mũtongoi|ũndũ wa kũweta|ũnene wa wasya|mũvango wa ithaũ
+Kannada: ಶೈಲಿ?|ಮಾತಿನ ಶೈಲಿ|ಸ್ವರ?|ಧ್ವನಿಯ ಏರಿಳಿತ|ಗತಿ??|ಮಾತಿನ ವೇಗ|ಉಚ್ಚಾರಣೆ?|ಪ್ರಾದೇಶಿಕ ಶೈಲಿ|ಮನಸ್ಥಿತಿ?|ಭಾವನೆ?|ಭಾವ??|ರಂಗದೃಶ್ಯ|ಶಬ್ದ ಪರಿಣಾಮ|ಹಿನ್ನೆಲೆ ಶಬ್ದ|ನಿರ್ದೇಶಕರ ಟಿಪ್ಪಣಿ|ಹೇಳುವ ರೀತಿ|ಧ್ವನಿ ಮಟ್ಟ|ಶಬ್ದದ ಪ್ರಮಾಣ|ಪಾತ್ರದ ಅಭಿವ್ಯಕ್ತಿ|ಸಂಭಾಷಣಾ ಶೈಲಿ|ನಟನಾ ಸೂಚನೆ
+Kashmiri (Arab script): طرز|اندازِ بیان|طرزِ کلام|لہجہٕ|سُر??|بولنچ رفتار|تلفظ?|بولنُک لہجہٕ|جذبہٕ?|آواز ہُنٛد اثر|بولنُک طریقہٕ|آوازٕچ بُلندی|انداز??|جذبات?|پس منظرٕچ آواز
+Kashmiri (Deva script): आवाज़ुक रंग?|हिदायतकार सुंद नोट|डायरेक्टर सुंद हुकुम
+Kazakh: сөйлеу мәнері|үн??|дауыс ырғағы|қарқын?|көрініс?|сахна??|оқиға орны?|дыбыс әсері|режиссер ескертпесі|орындау мәнері|дауыс қаттылығы|автор ескертпесі|дыбыс эффектісі|фондық дыбыс|диалект?
+Khmer: រចនាប័ទ្ម?|សំនៀង?|ទឹកដមសំឡេង|ចង្វាក់និយាយ|ល្បឿននិយាយ|សំនៀងតំបន់|មនោសញ្ចេតនា?|ឈុតឆាក?|សំឡេងបន្ថែម|បែបផែនសំឡេង|ចំណាំរបស់អ្នកដឹកនាំ|សំឡេងផ្ទៃខាងក្រោយ|កំណត់ចំណាំអ្នកដឹកនាំ
+Kikuyu: mũtugo wa kwaria|mũtamĩkĩre|mũtamĩkĩre wa ciugo|ũnene wa mũgambo
+Kinyarwanda: uburyo??|uburyo bw'imvugo|ijwi??|umuvuduko w'imvugo|imvugire|umwuka??|imimerere??|amarangamutima|ibyumvikana?|icyitonderwa cy'umuyobozi|uburyo bwo kuvuga|agace?|amajwi y'inyuma
+Kongo: mutindu ya kutuba|mpila ya kutuba|mutindu ya ndinga|nswalu ya kutuba|ndinga ya bwala|mpeve ya kisika|mayindu ya ntima|kisika ya nsongolo|malongi ya ntwadisi|ngolo ya ndinga
+Korean: 말투|화법|스타일?|어조|목소리 톤|톤??|템포?|억양|사투리?|분위기?|감정??|장면|씬|효과음?|음향 효과|연출 메모|대사 처리|연기 톤|연출 노트|무대 지시|뉘앙스?|감정선
+Kyrgyz: сүйлөө стили|үн тону|сүйлөө темпи|көрүнүш??|окуя орду?|үн эффектиси|режиссёрдун эскертүүсү|айтуу ыкмасы|сүйлөө манерасы|үндүн көлөмү|үндүн катуулугу|фондук үн|автордук ремарка|үн коштоосу
+Lao: ຮູບແບບ?|ຮູບແບບການເວົ້າ|ນ້ຳສຽງ|ຈັງຫວະ??|ສຳນຽງ?|ບັນຍາກາດ?|ອາລົມ?|ຄວາມຮູ້ສຶກ?|ສາກ??|ສຽງປະກອບ|ສຽງເອັບເຟັກ|ໝາຍເຫດຜູ້ກຳກັບ|ວິທີການເວົ້າ|ລັກສະນະການເວົ້າ|ຄຳແນະນຳຜູ້ກຳກັບ
+Latgalian: stils|runys veids|izsaceišonuos veids|tūns|bolsa tūns|runys temps|akcents|izruna|emocejis|jiutys|darbeibys vīta|skaņu efekti|režisora pīzeimis|bolsa styprums|nūskaņa|garastāvūklis|bolsa skaļums|režisora nūruodis|skotuvis nūruodis
+Lingala: lolenge??|lolenge ya koloba|lolenge ya mongongo|elobeli?|lolenge ya kobimisa maloba|elimo??|mayoki?|eteni ya lisano|malako ya mokambi|makanisi ya mokambi|ndenge ya mongongo|maloba ya mokambi
+Lithuanian: stilius|kalbėjimo stilius|tonas|balso tonas|tempas|kalbėjimo tempas|akcentas|nuotaika?|emocijos?|garso efektas|garso efektai|režisieriaus pastaba|režisieriaus pastabos|balso garsumas|foninis garsas|kalbėjimo būdas|remarka|režisieriaus komentaras|režisieriaus nurodymas
+Luxembourgish: sproochstil|tounfall?|stëmmlag|aussprooch?|emotioun?|zeen?|bün?|regienotiz|regiehiweis|bünenuweisung|regieuweisung|regiebemierkung|hannergrondgeräisch?
+Macedonian: стил на говор|тон на гласот|боја на глас|брзина на говор|дијалект|изговор??|расположение?|емоција|звучен ефект|звуци?|режиска белешка|начин на изговор|дикција|гласност|дидаскалија|сценска белешка|режисерска белешка|дидаскалии|амбиент?|интонација
+Magahi: अंदाज़?|लहज़ा?|स्क्रिप्ट नोट
+Maithili: बोलनेक शैली|कथन शैली|स्वरक तान|बोलनेक गति|लय?|क्षेत्रीय उच्चारण|अंक??|नेपथ्य ध्वनि|निर्देशकक टिप्पणी|सम्भाषण शैली|आवाजक तीव्रता
+Malayalam: ശൈലി?|സംസാരശൈലി?|ശബ്ദഭാവം|ഉച്ചാരണം?|ഭാഷാശൈലി?|വികാരം?|വികാരഭാവം|രംഗം??|പശ്ചാത്തലശബ്ദം?|സംവിധായക കുറിപ്പ്|സംവിധായകന്റെ നിർദ്ദേശം|ദൃശ്യം?|സ്വരം?|അഭിനയനിർദ്ദേശം
+Maltese: ton tal-vuċi|ritmu?|aċċent?|burdata?|emozzjoni?|xena?|effett tal-ħoss|effetti tal-ħoss|noti tad-direttur|nota tad-direttur|qawwa tal-leħen|direzzjoni tal-palk|intonazzjoni
+Manipuri: ৱারী ৱাতাইগী মতৌ|খোন্থাং?|খোন্থোক??|খোন্থোক্কী মতৌ|ৱাফমগী খোংজেল|লমদমগী খোন্থোক|মশক মতৌ?|পুক্নিংগী ৱাখল্লোন?|ফাওরকপা?|তাঙ্কক?|মখোলগী খুদম|শব্দগী প্রভাব|ডিরেক্টরগী নোত|লমজিংবগী পাউতাক|নাট্যকারগী নোত|ৱাফম ফোংদোকপগী মতৌ|খোন্থাংগী থাক
+Marathi: बोलण्याची पद्धत|सूर??|स्वराचा सूर|उच्चार|लहेजा|मनःस्थिती|वातावरण??|प्रसंग?|ध्वनी प्रभाव|दिग्दर्शकाची टीप|दिग्दर्शकीय सूचना|संवादफेक|आवाजाची पातळी|आवाजाची तीव्रता|ध्वनी?|पात्राची मनःस्थिती
+Minangkabau (Arab script): ݢاي??|ݢاي باچ|تيمڤو|كچڤاتن باچ|كاداءن هاتي|ايموسي|ادݢن|ڤينتس??|ايفيك سوارا|چارا ماوچڤكن|ككواتن سوارا|كاريءه سوارا
+Minangkabau (Latn script): gaya mangecek|nada suaro|laju mangecek|raso hati?|efek bunyi|efek suaro|kuek suaro
+Mizo: zia|ṭawngkam zia|awki?|aw rawl|awphawi?|rilru awmdan?|rilru vei zawng?|chan tual|director thurawn|aw rin zawng
+Nepali: वाचन शैली|लवज|स्वरको भाव|गति र ताल|मनस्थिति|माहोल??|घटना स्थल|पृष्ठभूमि आवाज|निर्देशकको टिप्पणी|बोल्ने तरिका|आवाजको मात्रा|निर्देशकको नोट|बोल्ने शैली|स्वरको उतारचढाव
+Nigerian Fulfulde: mbaadi wolde|no wolwirtee|sawtu??|sawtu wolde|jaawle wolde|yaawnde wolde|mbolu diiwal|tinol ɓernde|nokkuure fijirde|sawtu nder fijirde|tinndinoore ardotooɗo|no yettintee|yettinol haala|toowngo sawtu|teddeeki sawtu|sifa haala
+North Azerbaijani: üslub|danışıq tərzi|səs tonu|ləhcə|əhval?|əhval-ruhiyyə|emosiya|hiss?|səhnə??|səs effekti|rejissor qeydi|müəllif qeydi|i̇fa tərzi|i̇fadə tərzi|səsin ucalığı|fon səsi|səhnə göstərişi|i̇ntonasiya|ritm|səs ucalığı
+Northern Sotho: mokgwa?|mokgwa wa go bolela|segalo|segalo sa lentswe|lebelo la polelo|mokgwa wa go bitša|boemo bja pelo|maikutlo?|tiragalo??|modumo wa morago|dintlha tša molaodi|tlhahlo ya molaodi|bogolo bja lentswe|modumo wa lentswe|kgalefo?|go hebaheba|go lla?|go sega?|tlhahlo ya sefaleng|tšhupetšo ya sefala|kgegeo
+Northern Uzbek: uslub|nutq uslubi|ohang|ovoz ohangi|sur'at??|nutq sur'ati|lahja|sheva?|muhit?|hissiyot|his-tuyg'u?|sahna?|ko'rinish??|tovush effekti|ovoz effekti|rejissyor eslatmasi|rejissyor ko'rsatmasi|aytish tarzi|ijro usuli|ovoz balandligi|tovush balandligi|sahna ko'rsatmasi|muallif izohi
+Norwegian Bokmål: tonefall|stemmeleie|sceneanvisning|regianvisning|regimerknad|regissørens notat|bakgrunnslyd?|regissørens merknad|regissørnotat|lydbilde|stemmebruk|humør?|innlevelse
+Norwegian Nynorsk: røyst|uttale|kjensle|lydeffektar|regikommentar|notat frå regissøren|scenetilvising|sceneinstruksjon|regimerknader|kjensler|toneleie
+Nyanja: kachitidwe ka mawu|kamvekedwe ka mawu|liwiro la kulankhula|katchulidwe ka mawu|mkhalidwe wa mtima?|kukhudzika mtima?|malangizo a wotsogolera|kukula kwa liwu
+Occitan: cadéncia|ambiància?|umor?|emocion|scèna|efièch sonòr|bruchs?|suspès|didascalia|nòta del realizator
+Odia: ଶୈଳୀ|କହିବା ଶୈଳୀ|ସ୍ୱର??|କଣ୍ଠସ୍ୱର|ସ୍ୱରର ଭଙ୍ଗୀ|କହିବା ଗତି|ଉଚ୍ଚାରଣ?|ଭାଷାଭଙ୍ଗୀ|ମନୋଭାବ?|ଆବେଗ|ଦୃଶ୍ୟ??|ଶବ୍ଦ ପ୍ରଭାବ|ଧ୍ୱନି ପ୍ରଭାବ|ନିର୍ଦ୍ଦେଶକଙ୍କ ଟିପ୍ପଣୀ|ଉପସ୍ଥାପନା ଶୈଳୀ|ସ୍ୱରର ଉଚ୍ଚତା|ଧ୍ୱନି ମାତ୍ରା|ପୃଷ୍ଠଭୂମି ଶବ୍ଦ|ସ୍ୱରର ଗତି|ଭାବ?
+Pangasinan: estilo na panagsalita|tono na boses|peles na pansalita|punto na panagsalita|kasasaad??|liknaan?|tanol na kaliber-liber|pabilin na direktor|paraan na panagsalita|biskeg na boses|kasil na boses
+Persian (Afghanistan): طرز بیان|آهنگ صدا|سرعت کلام|حالت??|روحیه?|هیجان??|جلوه صوتی|طرز ارائه|افکت?|میزان صدا|راهنمایی کارگردان
+Polish: styl wypowiedzi|styl gry?|ton głosu|tempo wypowiedzi|wymowa|nastrój?|klimat??|emocje?|miejsce akcji|efekt dźwiękowy|odgłos?|wskazówki reżysera|uwagi reżyserskie|notatka reżysera|sposób mówienia|sposób wykonania|siła głosu|tło dźwiękowe|barwa głosu|uwaga reżysera|intonacja|efekty dźwiękowe
+Portuguese: estilo de fala|tom de voz|cadência|sotaque|emoção|sentimento|cenário|efeito sonoro|sonoplastia|nota da direção|notas do diretor|entonação|modo de falar|volume da voz|nota do autor|indicação cênica|nota do diretor|efeitos sonoros
+Punjabi: ਅੰਦਾਜ਼?|ਬੋਲਣ ਦਾ ਅੰਦਾਜ਼|ਸ਼ੈਲੀ|ਲਹਿਜਾ?|ਆਵਾਜ਼ ਦਾ ਲਹਿਜਾ|ਉਚਾਰਨ?|ਬੋਲੀ ਦਾ ਲਹਿਜਾ|ਜਜ਼ਬਾਤ?|ਦ੍ਰਿਸ਼?|ਆਵਾਜ਼ ਪ੍ਰਭਾਵ|ਪਿੱਠਭੂਮੀ ਆਵਾਜ਼|ਧੁਨੀ ਪ੍ਰਭਾਵ|ਨਿਰਦੇਸ਼ਕ ਦੀਆਂ ਹਦਾਇਤਾਂ|ਆਵਾਜ਼ ਦਾ ਪੱਧਰ|ਭਾਵ?|ਬੋਲਣ ਦੀ ਰਫ਼ਤਾਰ|ਰੌਂਅ?
+Romanian: stil de vorbire|tonul vocii|atmosferă|stare de spirit|trăire|scenă??|efect sonor|sunet?|notă regizorală|indicație scenică|zgomot de fond|efecte speciale|timbru|viteză|stare|indicații scenice|note de regie|zgomot?|intonație|dispoziție
+Russian: стиль речи|манера речи|тон голоса|скорость речи|темп речи|эмоции|место действия|звуковой эффект|звук?|примечание режиссёра|манера подачи|уровень громкости|вздох?|режиссерская ремарка|шумовое оформление|комментарий режиссёра|фоновый звук|тембр|тембр голоса
+Santali: ᱨᱚᱲ ᱰᱷᱟᱸᱪ|ᱨᱚᱲ ᱛᱚᱦᱚᱨ|ᱟᱲᱟᱝ ᱨᱟᱹᱲ|ᱟᱲᱟᱝ??|ᱨᱚᱲ ᱜᱚᱛᱤ|ᱩᱪᱟᱹᱨᱚᱱ|ᱨᱚᱲ ᱩᱪᱟᱹᱨ|ᱢᱚᱱᱮ ᱦᱟᱞᱚᱛ|ᱵᱷᱟᱵᱽᱱᱟ??|ᱟᱹᱭᱠᱟᱹᱣ??|ᱮᱱᱮᱡ ᱴᱷᱟᱶ|ᱥᱟᱰᱮ ᱯᱨᱚᱵᱷᱟᱣ|ᱥᱟᱯᱲᱟᱣᱤᱡᱟᱜ ᱱᱳᱴ|ᱥᱩᱛᱨᱚᱫᱷᱟᱨᱟᱜ ᱠᱟᱛᱷᱟ|ᱨᱚᱲ ᱵᱷᱚᱝᱜᱤ|ᱞᱟᱹᱭ ᱵᱷᱚᱝ|ᱟᱲᱟᱝ ᱡᱩᱨ|ᱟᱲᱟᱝ ᱥᱟᱰᱮ
+Serbian: стил говора|тон гласа|брзина говора|акценат?|дијалекат?|расположење?|осећање?|звучни ефекат|режијска белешка|начин говора|јачина гласа|упутство за глумца|сценско упутство|позадински звук
+Sindhi: ڳالهائڻ جو طريقو|لهجو?|آواز جو لهجو|ڳالهائڻ جي رفتار|جذبو?|آواز جو اثر|صوتي اثر|هدايتڪار جا نوٽس|آواز جي بلندگي|هدايتڪار جو نوٽ|پسمنظر جو آواز
+Sinhala: විලාසය?|කථන විලාසය|නාදය??|කටහඬේ ස්වරය|ස්වරය|කථන වේගය|උච්චාරණය?|භාෂා විලාසය|මනෝභාවය|වාතාවරණය??|හැඟීම?|භාවය??|දර්ශනය??|දර්ශන තලය|ශබ්ද ප්‍රයෝගය|පසුබිම් ශබ්දය|අධ්‍යක්ෂක සටහන|අධ්‍යක්ෂක උපදෙස්|ප්‍රකාශන විලාසය|ශබ්ද මට්ටම|හඬ පරිමාව|කටහඬ?|ආවේගය
+Slovak: štýl??|štýl reči|tempo reči|prízvuk|emócia|obraz??|režijná poznámka|spôsob reči|ruch?|rýchlosť reči
+Slovenian: slog|slog govora|ton glasu|hitrost govora|naglas|poudarek?|vzdušje|razpoloženje|čustvo|zvočni učinek|zvočni efekti|režijska opomba|opomba režiserja|način podajanja|jakost glasu|šum?|narečje|ritem?|občutek?
+Somali: qaabka??|qaabka hadalka|habka hadalka|codka??|dhawaqa??|xawaaraha hadalka|lahjada?|dareenka??|qiiro?|muuqaalka??|muuqaal??|dhawaaq gaar ah|dhawaaqa dambe|laxanka?|laxanka codka?|mugga codka|tilmaanta agaasimaha
+South Azerbaijani: اوسلوب|بیان طرزی|سس لحنی|تئمپ|دانیشیق سۆرعتی|تلفّظ طرزی|حال-هاوا??|حیسّیات?|حیس?|سس ائفکتی|یان سس‌لر|رژیسور قئیدلری|دئ‌ییش طرزی|ایفا طرزی|سس اوجالیغی|سس یوکسکلیگی|سس سوییه‌سی|سس تونو|رژیسورون ایضاحی|صحنه گؤستریشی|فون سسی|آهنگ?|رژیسور نوتو
+Southern Pashto: د ږغ طرز|اهنګ?|احساسات?|ږغیز اثر|د ډایرکټر یادښتونه|د لارښود یادښتونه|د بیان ډول|د ویلو ډول|د ږغ لوړوالی|د غږ کچه|د صحنې لارښوونه|د ډایرکټر یادښت|د غږ لوړوالی|شالید ږغ|ږغیز اغېز|د خبرو سرعت|د خبرو طرز
+Southern Sotho: lebelo la puo|sebopeho sa puo|boemo ba pelo|modumo o eketswang|dintlha tsa motsamaisi|taelo ya motsamaisi|mokgwa wa phetelo|phahamo ya lentswe
+Spanish: tono de voz|efecto de sonido|atmósfera
+Standard Arabic (Arab script): نمط الأداء|نغمة الصوت|الأجواء العامة?|الحالة المزاجية|موقع الحدث?|مكان المشهد|توجيه للممثل|إرشاد إخراجي|طريقة الأداء|أسلوب الإلقاء|شدة الصوت|درجة الصوت|تأثير صوتي|خلفية صوتية|الحالة الشعورية|حوار داخلي
+Standard Arabic (Latn script): uslub al-kalam|namat|nabrah|nabrat al-sawt|iqa'??|sur'at al-ilqa'|lahjah?|mizaj?|al-jaww al-'amm|shu'ur?|ihsas?|mashhad|al-mashhad|mu'aththir sawti|mu'aththirat sawtiyyah|mulahazat al-mukhrij|tawjih al-mukhrij|tariqat al-ilqa'|mustawa al-sawt|quwwat al-sawt|hajm al-sawt
+Standard Latvian: runas stils|tonis?|balss tonis|runas temps|noskaņojums?|noskaņa?|atmosfēra?|emocijas?|skats??|skaņas efekts|fona troksnis|režisora piezīme|režijas norāde|balss skaļums|intonācija|vides skaņa|fona skaņa|runas veids
+Standard Malay: gaya percakapan|loghat|babak??|kesan bunyi|nota pengarah|catatan pengarah|cara penyampaian|rentak|kelantangan suara|bunyi latar
+Swahili: mtindo?|toni ya sauti|lafudhi?|athari za sauti|maelekezo ya mwongozaji
+Swati: sitayela?|lijubane lekukhuluma|kuvakala kwelivi|simomoya?|kutiva?|emaphuzu emcondzisi|kucaphelisa kwemcondzisi|kucina kwelivi|liphimbo?
+Swedish: talstil|röstläge|taltempo|uttal?|stämning??|atmosfär?|scen?|ljudeffekt?|bakgrundsljud?|miljö?
+Tajik: сабк|тарзи баён|услуб|оҳанг??|лаҳн|суръати гуфтор|лаҳҷа?|талаффуз?|муҳит?|эҳсос?|ҳаяҷон?|саҳна??|овози пасманзар|таъсири овоз|эзоҳи коргардон|қайди коргардон|тарзи иҷро|баландии овоз|нишондоди саҳна|садои пасманзар|рӯҳия?|овози замина|таъсири садо|дастури саҳна|ишораи саҳна|оҳанги гуфтор
+Tamil: பாணி|பேச்சு நடை|தொனி|குரல் தொனி|பேச்சு வேகம்|உச்சரிப்பு?|வட்டார வழக்கு?|மனநிலை?|சூழல்?|உணர்ச்சி|காட்சி??|காட்சி அமைப்பு|ஒலிக்குறிப்பு?|ஒலி விளைவு|பின்னணி ஒலி|இயக்குநர் குறிப்பு|கதைக்களம்?|குரல் ஏற்ற இறக்கம்|நடிப்பு குறிப்பு|காட்சி விளக்கம்|உணர்வு?
+Telugu: శైలి|మాట్లాడే శైలి|స్వరం??|కంఠస్వరం|యాస?|ఉచ్ఛారణ?|మనఃస్థితి|భావోద్వేగం|భావం??|సన్నివేశం|రంగం??|ధ్వని ప్రభావం|శబ్ద ప్రభావం|దర్శకుడి సూచనలు|దర్శకుని గమనిక|సంభాషణ తీరు|చెప్పే విధానం|ధ్వని స్థాయి|మాట తీరు|స్వర స్థాయి|భావ ప్రకటన|నేపథ్య ధ్వని|దృశ్యం|దర్శకుడి గమనిక
+Thai: น้ำเสียง?|โทนเสียง?|สำเนียง?|ฉาก??|เสียงประกอบ|เอฟเฟกต์เสียง|หมายเหตุผู้กำกับ|คิวเสียง?|คำบรรยายฉาก|เสียงเอฟเฟกต์
+Tigrinya: ቅዲ|ኣገባብ ዘረባ|ቃና ድምጺ|ቅልጣፈ|ፍጥነት ዘረባ|ኣደማምጻ|ሃዋህው??|ስምዒት?|ትርኢት?|መድረኽ??|ጽልዋ ድምጺ|መተሓሳሰቢ ዳይረክተር|ዓቐን ድምጺ|መጠነ ድምጺ|ዓይነት ድምጺ|ሜላ ኣዘራርባ|ድምጺ ድሕረ ባይታ
+Tosk Albanian: stili|stili i të folurit|ngjyrimi i zërit|toni i zërit|ritmi|tempoja|theksi|gjendja shpirtërore|emocioni|ndjenja|skena|efekti zanor|efektet zanore|tingulli?|shënimi i regjisorit|shënimet e regjisë|artikulimi|fuqia e zërit|fortësia e zërit|intonacioni
+Turkish: üslup?|konuşma tarzı|konuşma hızı|ruh hali?|ses efekti|yönetmen notu|reji notu|yönetmenin notu|i̇fade tarzı|ses düzeyi|arka plan sesi|sahne direktifi|sahne notu|tonlama?|tavır?|konuşma biçimi?|yönetmen talimatı|ritim?
+Uyghur: ئۇسلۇب?|سۆزلەش ئۇسلۇبى|ئاھاڭ??|ئاۋاز ئاھاڭى|سۆزلەش سۈرئىتى|تەلەپپۇز?|شىۋە?|كەيپىيات?|ھېسسىيات?|كۆرۈنۈش??|سەھنە??|ئاۋاز ئۈنۈمى|ئۈن ئۈنۈمى|رېژىسسور ئەسكەرتىشى|ئېيتىش ئۇسۇلى|ئاۋاز مىقدارى|ئاۋاز كۈچى|رېژىسسور ئىزاھاتى
+Vietnamese: phong cách?|tông giọng?|giọng điệu?|chất giọng?|giọng địa phương?|tâm trạng?|bầu không khí?|cảm xúc?|bối cảnh?|hiệu ứng âm thanh|ghi chú đạo diễn|chỉ dẫn đạo diễn|ngữ điệu?|chỉ dẫn sân khấu|tiếng nền|chuyển cảnh|âm thanh nền|nhấn giọng|ngắt nhịp
+Ukrainian: стиль мовлення|інтонація|настрій??|емоція?|емоції?|тон голосу|темп мовлення|звуковий ефект|ремарка режисера|примітка режисера

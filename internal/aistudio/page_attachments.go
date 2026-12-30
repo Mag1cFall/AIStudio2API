@@ -140,7 +140,7 @@ func (runtime *goWAARuntime) refreshAppFolderAsync(ctx context.Context, onFresh 
 		return
 	}
 	runtime.startBackground(ctx, func(bg context.Context) {
-		body := runtime.sendPageRPCs(bg, apiKey, visitID, runtime.headers.Get("x-goog-ext-519733851-bin"), []pageRPC{{method: "GetAppFolder", body: "[]"}})[0]
+		body := runtime.sendPageRPCs(bg, apiKey, visitID, runtime.currentLoggingExtension(), []pageRPC{{method: "GetAppFolder", body: "[]"}})[0]
 		if len(body) == 0 {
 			return
 		}

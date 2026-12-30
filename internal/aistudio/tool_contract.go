@@ -343,20 +343,19 @@ func validationSchema(value any) any {
 // toolContractState 保存单个生成流的工具约束校验、回复工具 final 解包与停止序列状态（单协程拥有，非并发安全）
 // 启用回复工具时，非 final 客户端工具调用先暂存在 pendingCalls，待正文收尾再统一发出，命中停止序列时丢弃
 type toolContractState struct {
-	ctx                   context.Context
-	contract              *toolContract
-	calls                 int
-	serverSideUsed        bool
-	failed                bool
-	usedReplyTool         bool
-	hasFinalText          bool
-	lastFinalEndedNewline bool
-	sawPlainText          bool
-	bypassReported        bool
-	matchedStop           string
-	pendingCalls          []Event
-	lastTextEvent         Event
-	matcher               *stopSequenceMatcher
+	ctx            context.Context
+	contract       *toolContract
+	calls          int
+	serverSideUsed bool
+	failed         bool
+	usedReplyTool  bool
+	sawPlainText   bool
+	bypassReported bool
+	matchedStop    string
+	pendingCalls   []Event
+	lastTextEvent  Event
+	text           replyText
+	matcher        *stopSequenceMatcher
 }
 
 // newState 为单次生成流构造校验与回复工具解包状态，contract 为 nil 时返回 nil
@@ -452,14 +451,7 @@ func (state *toolContractState) push(event Event, send func(Event) bool) bool {
 		state.usedReplyTool = true
 		reportReplyToolCall(state.ctx)
 		state.lastTextEvent = event
-		rawText := text
-		if rawText != "" {
-			if state.hasFinalText && !state.lastFinalEndedNewline && !strings.HasPrefix(rawText, "\n") && !strings.HasPrefix(rawText, "\r") {
-				text = "\n\n" + rawText
-			}
-			state.hasFinalText = true
-			state.lastFinalEndedNewline = strings.HasSuffix(rawText, "\n") || strings.HasSuffix(rawText, "\r")
-		}
+		text = state.text.join(text)
 		if state.matcher != nil {
 			var sequence string
 			text, sequence = state.matcher.write(text)
@@ -485,6 +477,7 @@ func (state *toolContractState) push(event Event, send func(Event) bool) bool {
 	if state.contract.replyTool && event.Kind == EventText && event.Text != "" {
 		state.sawPlainText = true
 		state.lastTextEvent = event
+		state.text.add(event.Text)
 		if state.matcher != nil {
 			text, sequence := state.matcher.write(event.Text)
 			if sequence != "" {
