@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"net/http"
 	"slices"
 	"strings"
@@ -616,13 +617,23 @@ const (
 // boundCaptchaBackoff 是后台 DBSC 刷新触发人机验证后的退避时长
 var boundCaptchaBackoff = time.Hour
 
+// renewBackoffRandN 是退避抖动所用的随机源，默认使用 math/rand/v2
+var renewBackoffRandN = rand.N[time.Duration]
+
+// renewBackoffDelay 对普通瞬时错误退避施加最多 20% 向下随机抖动（与 Chromium DBSC 一致），防止多账户同刻失败后挤在同一轮重试
+func renewBackoffDelay(delay time.Duration) time.Duration {
+	return delay - renewBackoffRandN(delay/5+1)
+}
+
 // boundRenewState 记录单个常驻账户在后台 DBSC 刷新中的被拒与退避状态
 type boundRenewState struct {
-	workerGen uint64
-	authGen   uint64
-	rejected  bool
-	backoff   time.Duration
-	nextAt    time.Time
+	workerGen  uint64
+	authGen    uint64
+	refreshGen uint64
+	rejected   bool
+	captcha    bool
+	backoff    time.Duration
+	nextAt     time.Time
 }
 
 // agingRenewGap 是开始维护会话后首次提前续签、两次提前续签之间，以及账户最近一次请求到提前续签之间的最短间隔
@@ -648,7 +659,7 @@ func (manager *accountWorkerManager) renewSessions(interval time.Duration) {
 					manager.saveReceivedCookies(accountID, worker)
 				}
 			}
-			manager.renewBoundOnce(bound, time.Now())
+			manager.renewBoundOnceClock(bound, time.Now)
 			manager.renewUnboundOnce()
 			lastAging = manager.renewAgingOnce(time.Now(), lastAging, tried)
 		}
@@ -682,21 +693,27 @@ func (manager *accountWorkerManager) saveBrowserCookies(accountID string, authGe
 }
 
 // recoverSession 为后台发现会话失效的账户恢复一次登录，有 Worker 时先重新载入页面确认，Google 拒绝登录材料时账户转为需要登录
-// 账户没有空闲槽位时返回 cause，由在途请求自行恢复
+// 忽略额度冷却以免处于冷却的空闲账户无法恢复；账户正忙时返回包装 ErrRenewalUnfinished 的错误供后台稍后重试
 func (manager *accountWorkerManager) recoverSession(accountID string, cause error) error {
 	ctx, cancel := context.WithTimeout(manager.lifecycle, manager.currentInitTimeout())
 	defer cancel()
-	lease, _, err := manager.pool.TryAcquireFor(ctx, aistudio.AccountSelection{AccountID: accountID})
+	lease, waitable, err := manager.pool.TryAcquireFor(ctx, aistudio.AccountSelection{AccountID: accountID, IgnoreQuotaCooldown: true})
 	if err != nil {
 		return errors.Join(cause, err)
 	}
 	if lease == nil {
+		if waitable {
+			return unfinishedRenewalError{err: cause}
+		}
 		return cause
 	}
 	defer lease.Release()
 	ctx = aistudio.ContextWithAccountLease(ctx, lease)
 	if manager.residentWorker(accountID) != nil {
 		_, err := manager.PageCatalog(ctx, accountID, true)
+		if err != nil && !aistudio.DefinitiveAuthenticationFailure(err) && renewalInterrupted(err) {
+			return unfinishedRenewalError{err: err}
+		}
 		return err
 	}
 	return manager.refresher.Recover(ctx, cause, lease.AuthGeneration())
@@ -715,20 +732,22 @@ func (manager *accountWorkerManager) renewAgingOnce(now time.Time, last time.Tim
 		if busy, used := manager.pool.Activity(accountID); busy || now.Sub(used) < agingRenewGap {
 			continue
 		}
+		if !manager.renewAging(accountID) {
+			continue
+		}
 		tried[accountID] = now
-		manager.renewAging(accountID)
 		return now
 	}
 	return last
 }
 
-// renewAging 为账户提前重新签发登录并重建原有的 Worker，续签失败时现有会话继续使用
-func (manager *accountWorkerManager) renewAging(accountID string) {
+// renewAging 为账户提前重新签发登录并重建原有的 Worker，续签失败时现有会话继续使用；未拿到租约时返回 false
+func (manager *accountWorkerManager) renewAging(accountID string) bool {
 	ctx, cancel := context.WithTimeout(manager.lifecycle, manager.currentInitTimeout())
 	defer cancel()
-	lease, _, err := manager.pool.TryAcquireFor(ctx, aistudio.AccountSelection{AccountID: accountID})
+	lease, _, err := manager.pool.TryAcquireFor(ctx, aistudio.AccountSelection{AccountID: accountID, IgnoreQuotaCooldown: true})
 	if err != nil || lease == nil {
-		return
+		return false
 	}
 	defer lease.Release()
 	ctx = aistudio.ContextWithAccountLease(ctx, lease)
@@ -740,6 +759,7 @@ func (manager *accountWorkerManager) renewAging(accountID string) {
 	if err == nil && resident {
 		_, _ = manager.PageCatalog(ctx, accountID, false)
 	}
+	return true
 }
 
 // renewUnboundOnce 对运行中的 SpiderMonkey 非设备绑定 Worker 在空闲期执行到期 RotateCookies
@@ -749,6 +769,7 @@ func (manager *accountWorkerManager) renewUnboundOnce() {
 		return
 	}
 	warm := manager.WarmAccountIDs()
+	manager.refresher.pruneUnboundSchedules(warm)
 	if len(warm) == 0 {
 		return
 	}
@@ -770,9 +791,31 @@ func (manager *accountWorkerManager) renewUnboundOnce() {
 		if worker == nil || !worker.IsSpiderMonkey() {
 			continue
 		}
-		err := manager.refresher.renewUnboundWorker(manager.lifecycle, accountID, generation, worker.PageLoadedAt(), worker.RotateSessionCookies)
+		state, authGen, ok := manager.pool.StorageStateSnapshot(accountID)
+		if !ok {
+			continue
+		}
+		err := manager.refresher.renewUnboundWorkerState(manager.lifecycle, accountID, state, authGen, generation, worker.PageLoadedAt(), worker.RotateSessionCookies)
+		if err == nil {
+			continue
+		}
+		if manager.lifecycle.Err() != nil {
+			return
+		}
+		_, latestAuthGen, ok := manager.pool.StorageStateSnapshot(accountID)
+		if !ok || manager.WorkerGeneration(accountID) != generation || latestAuthGen != authGen {
+			manager.refresher.resetUnboundSchedule(accountID)
+			continue
+		}
 		if aistudio.DefinitiveAuthenticationFailure(err) {
 			err = manager.recoverSession(accountID, err)
+			if err == nil {
+				manager.refresher.resetUnboundSchedule(accountID)
+				continue
+			}
+			if errors.Is(err, aistudio.ErrRenewalUnfinished) {
+				manager.refresher.recordUnboundFailure(accountID, authGen, generation, err, time.Now())
+			}
 		}
 		if err != nil {
 			if manager.lifecycle.Err() != nil {
@@ -783,19 +826,19 @@ func (manager *accountWorkerManager) renewUnboundOnce() {
 	}
 }
 
-// boundRenewBackoff 返回本次 DBSC 刷新失败后下次重试的退避时长
-func boundRenewBackoff(previous *boundRenewState, err error) time.Duration {
-	if errors.Is(err, chromeauth.ErrBoundCaptcha) {
-		return boundCaptchaBackoff
+// boundRenewBackoff 返回本次 DBSC 刷新失败后的基础退避时长及是否属于人机验证退避
+func boundRenewBackoff(previous *boundRenewState, err error) (time.Duration, bool) {
+	if errors.Is(err, chromeauth.ErrBoundCaptcha) || errors.Is(err, aistudio.ErrSessionCaptcha) {
+		return boundCaptchaBackoff, true
 	}
-	if previous == nil || previous.backoff < boundInitialBackoff {
-		return boundInitialBackoff
+	if previous == nil || previous.captcha || previous.backoff < boundInitialBackoff {
+		return boundInitialBackoff, false
 	}
-	return min(previous.backoff*2, boundMaxBackoff)
+	return min(previous.backoff*2, boundMaxBackoff), false
 }
 
-// renewBoundOnce 为常驻 Worker 中即将到期的 DBSC 会话执行一次后台刷新，会话被拒的代际跳过重试，瞬时失败按指数退避重试
-func (manager *accountWorkerManager) renewBoundOnce(states map[string]*boundRenewState, now time.Time) {
+// renewBoundOnceClock 以 nowFn 为每个账户分别取当前时刻执行一轮后台 DBSC 刷新，会话被拒的代际跳过重试，瞬时失败按指数退避重试
+func (manager *accountWorkerManager) renewBoundOnceClock(states map[string]*boundRenewState, nowFn func() time.Time) {
 	warm := manager.WarmAccountIDs()
 	if len(warm) == 0 || manager.refresher == nil || manager.pool == nil {
 		clear(states)
@@ -810,10 +853,16 @@ func (manager *accountWorkerManager) renewBoundOnce(states map[string]*boundRene
 		if manager.lifecycle.Err() != nil {
 			return
 		}
+		now := nowFn()
 		generation := manager.WorkerGeneration(accountID)
-		_, authGen, _ := manager.pool.StorageStateSnapshot(accountID)
+		_, authGen, ok := manager.pool.StorageStateSnapshot(accountID)
+		if !ok {
+			delete(states, accountID)
+			continue
+		}
+		refreshGen := manager.refresher.boundRefreshGen(accountID)
 		entry := states[accountID]
-		if entry != nil && (entry.workerGen != generation || entry.authGen != authGen) {
+		if entry != nil && (entry.workerGen != generation || entry.authGen != authGen || entry.refreshGen != refreshGen) {
 			delete(states, accountID)
 			entry = nil
 		}
@@ -830,14 +879,36 @@ func (manager *accountWorkerManager) renewBoundOnce(states map[string]*boundRene
 		if manager.lifecycle.Err() != nil {
 			return
 		}
+		// 刷新在途若账户已重新登录、Worker 已重建或请求路径已成功刷新，丢弃旧代际错误，避免对新会话误触发恢复或退避
+		_, latestAuthGen, ok := manager.pool.StorageStateSnapshot(accountID)
+		latestRefreshGen := manager.refresher.boundRefreshGen(accountID)
+		if !ok || manager.WorkerGeneration(accountID) != generation || latestAuthGen != authGen || latestRefreshGen != refreshGen {
+			delete(states, accountID)
+			continue
+		}
 		if errors.Is(err, camoufoxnative.ErrAuthenticationRequired) {
-			states[accountID] = &boundRenewState{workerGen: generation, authGen: authGen, rejected: true}
 			if err = manager.recoverSession(accountID, err); err == nil {
+				delete(states, accountID)
 				continue
 			}
-		} else {
-			backoff := boundRenewBackoff(entry, err)
-			states[accountID] = &boundRenewState{workerGen: generation, authGen: authGen, backoff: backoff, nextAt: now.Add(backoff)}
+			if !errors.Is(err, aistudio.ErrRenewalUnfinished) {
+				states[accountID] = &boundRenewState{workerGen: generation, authGen: authGen, refreshGen: refreshGen, rejected: true}
+				manager.requests.log(manager.accountLabel(accountID), "WARN", "后台刷新绑定会话失败", "error", err)
+				continue
+			}
+		}
+		backoff, captcha := boundRenewBackoff(entry, err)
+		delay := backoff
+		if !captcha {
+			delay = renewBackoffDelay(backoff)
+		}
+		states[accountID] = &boundRenewState{
+			workerGen:  generation,
+			authGen:    authGen,
+			refreshGen: refreshGen,
+			captcha:    captcha,
+			backoff:    backoff,
+			nextAt:     nowFn().Add(delay),
 		}
 		manager.requests.log(manager.accountLabel(accountID), "WARN", "后台刷新绑定会话失败", "error", err)
 	}

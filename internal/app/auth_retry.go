@@ -35,12 +35,13 @@ var unboundMinRotateInterval = 10 * time.Minute
 var unboundCaptchaBackoff = time.Hour
 
 // unboundRotationState 记录单个运行中 SpiderMonkey 非绑定 Worker 的定时 RotateCookies 调度状态
-// 失败按 5m 指数退避至 30m，触发人机验证退避 unboundCaptchaBackoff，已登出则置 stopped 停止轮换直至代际变化
+// 失败按 5m 指数退避至 30m（带 20% 抖动），触发人机验证退避 unboundCaptchaBackoff，已登出则置 stopped 停止轮换直至代际变化
 type unboundRotationState struct {
 	nextAt    time.Time
 	authGen   uint64
 	workerGen uint64
 	stopped   bool
+	captcha   bool
 	backoff   time.Duration
 }
 
@@ -72,6 +73,8 @@ type authRuntimeRefresher struct {
 	resetWorkerGeneration func(string, uint64) error
 	// boundLocks 是各账户会话刷新的互斥锁
 	boundLocks sync.Map
+	// boundRefreshGens 记录各账户成功写回新 DBSC Cookie 的递增序号，供后台退避状态感知请求路径的刷新
+	boundRefreshGens sync.Map
 	// unboundMu 保护 unboundSchedules
 	unboundMu        sync.Mutex
 	unboundSchedules map[string]*unboundRotationState
@@ -305,6 +308,29 @@ func authGeneration(ctx context.Context) uint64 {
 	return lease.AuthGeneration()
 }
 
+// unfinishedRenewalError 保持底层真实错误文本与最内层原因不变，同时标记本次会话刷新/恢复未完成以触发换号或退避重试
+type unfinishedRenewalError struct{ err error }
+
+func (e unfinishedRenewalError) Error() string { return e.err.Error() }
+
+func (e unfinishedRenewalError) Unwrap() []error {
+	return []error{e.err, aistudio.ErrRenewalUnfinished}
+}
+
+// boundRefreshGen 返回账户最近一次成功写回 DBSC Cookie 的序号
+func (refresher *authRuntimeRefresher) boundRefreshGen(accountID string) uint64 {
+	if value, ok := refresher.boundRefreshGens.Load(accountID); ok {
+		return value.(*atomic.Uint64).Load()
+	}
+	return 0
+}
+
+// noteBoundRefreshed 递增账户成功写回 DBSC Cookie 的序号
+func (refresher *authRuntimeRefresher) noteBoundRefreshed(accountID string) {
+	value, _ := refresher.boundRefreshGens.LoadOrStore(accountID, &atomic.Uint64{})
+	value.(*atomic.Uint64).Add(1)
+}
+
 // renewalInterrupted 判断续签失败是否只因网络、代理、Google 登录服务或账户正忙，再试可能成功；Google 拒绝登录材料与本机不能续签时返回 false
 func renewalInterrupted(err error) bool {
 	if errors.Is(err, chromeauth.ErrCredentialsRejected) {
@@ -312,7 +338,7 @@ func renewalInterrupted(err error) bool {
 	}
 	var request *url.Error
 	return errors.As(err, &request) || slices.ContainsFunc([]error{
-		camoufoxnative.ErrProxyUnreachable, aistudio.ErrSignInUnavailable, aistudio.ErrAccountLeased, context.Canceled, context.DeadlineExceeded,
+		camoufoxnative.ErrProxyUnreachable, aistudio.ErrSignInUnavailable, aistudio.ErrSessionCaptcha, chromeauth.ErrBoundCaptcha, aistudio.ErrAccountLeased, context.Canceled, context.DeadlineExceeded,
 	}, func(cause error) bool { return errors.Is(err, cause) })
 }
 
@@ -721,13 +747,17 @@ func (refresher *authRuntimeRefresher) ensureBound(ctx context.Context) error {
 		return err
 	}
 	account := lease.Account()
-	return refresher.ensureBoundWith(
+	err = refresher.ensureBoundWith(
 		ctx,
 		account.ID,
 		account.EffectiveProxy(refresher.currentGlobalProxy()),
 		lease.ReloadStorageState,
 		lease.MergeSetCookieHeadersChecked,
 	)
+	if err != nil && ctx.Err() == nil && !aistudio.DefinitiveAuthenticationFailure(err) && renewalInterrupted(err) {
+		return unfinishedRenewalError{err: err}
+	}
+	return err
 }
 
 // ensureBoundAccount 为指定账户刷新即将到期的 DBSC 会话并写回磁盘与当前 Worker
@@ -809,16 +839,33 @@ func (refresher *authRuntimeRefresher) ensureBoundWith(
 	if err != nil {
 		return fmt.Errorf("保存账户 %s DBSC 会话 Cookie: %w", accountID, err)
 	}
-	if !applied || refresher.mergeWorker == nil {
+	if !applied {
 		return nil
 	}
-	return refresher.mergeWorker(ctx, accountID, headers, extension.Bound.RefreshURL)
+	if refresher.mergeWorker != nil {
+		if err := refresher.mergeWorker(ctx, accountID, headers, extension.Bound.RefreshURL); err != nil {
+			return err
+		}
+	}
+	refresher.noteBoundRefreshed(accountID)
+	return nil
 }
 
 // resetUnboundSchedule 清除账户的非绑定轮换退避与停止记录，让新认证按默认节奏恢复轮换
 func (refresher *authRuntimeRefresher) resetUnboundSchedule(accountID string) {
 	refresher.unboundMu.Lock()
 	delete(refresher.unboundSchedules, accountID)
+	refresher.unboundMu.Unlock()
+}
+
+// pruneUnboundSchedules 清除已离开常驻热池的账户非绑定轮换退避记录
+func (refresher *authRuntimeRefresher) pruneUnboundSchedules(warm []string) {
+	refresher.unboundMu.Lock()
+	for id := range refresher.unboundSchedules {
+		if !slices.Contains(warm, id) {
+			delete(refresher.unboundSchedules, id)
+		}
+	}
 	refresher.unboundMu.Unlock()
 }
 
@@ -834,7 +881,23 @@ func (refresher *authRuntimeRefresher) renewUnboundWorker(
 		return nil
 	}
 	state, authGen, ok := refresher.pool.StorageStateSnapshot(accountID)
-	if !ok || state.DeviceBoundSession() || !state.HasUnboundSIDTSCookie() {
+	if !ok {
+		return nil
+	}
+	return refresher.renewUnboundWorkerState(ctx, accountID, state, authGen, workerGen, pageLoadedAt, rotate)
+}
+
+// renewUnboundWorkerState 复用已读取的认证快照与代际执行到期 RotateCookies
+func (refresher *authRuntimeRefresher) renewUnboundWorkerState(
+	ctx context.Context,
+	accountID string,
+	state aistudio.StorageState,
+	authGen uint64,
+	workerGen uint64,
+	pageLoadedAt time.Time,
+	rotate func(context.Context) (aistudio.RotateCookiesResult, error),
+) error {
+	if rotate == nil || state.DeviceBoundSession() || !state.HasUnboundSIDTSCookie() {
 		return nil
 	}
 	if extension, _, err := state.AuthExtension(); err != nil || extension.Bound != nil || extension.OAuth != nil {
@@ -939,18 +1002,23 @@ func (refresher *authRuntimeRefresher) recordUnboundFailure(accountID string, au
 		refresher.unboundSchedules[accountID] = entry
 	}
 	switch {
-	case errors.Is(err, aistudio.ErrSessionSignedOut):
+	case errors.Is(err, aistudio.ErrSessionSignedOut) && !errors.Is(err, aistudio.ErrRenewalUnfinished):
 		entry.stopped = true
+		entry.captcha = false
 	case errors.Is(err, aistudio.ErrSessionCaptcha):
+		entry.stopped = false
+		entry.captcha = true
 		entry.backoff = unboundCaptchaBackoff
 		entry.nextAt = now.Add(unboundCaptchaBackoff)
 	default:
-		if entry.backoff < 5*time.Minute {
-			entry.backoff = 5 * time.Minute
+		entry.stopped = false
+		if entry.captcha || entry.backoff < boundInitialBackoff {
+			entry.backoff = boundInitialBackoff
 		} else {
-			entry.backoff = min(entry.backoff*2, 30*time.Minute)
+			entry.backoff = min(entry.backoff*2, boundMaxBackoff)
 		}
-		entry.nextAt = now.Add(entry.backoff)
+		entry.captcha = false
+		entry.nextAt = now.Add(renewBackoffDelay(entry.backoff))
 	}
 }
 

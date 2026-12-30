@@ -160,7 +160,7 @@ func signBoundRefresh(key deviceBindingKey, challenge string) (string, error) {
 }
 
 // boundRefreshStatusError 按 Chromium 规则分类 DBSC 刷新非 200 状态码：
-// 3xx 跳转 /sorry 返回 ErrBoundCaptcha；其余 3xx 与 4xx（429 除外）包装 ErrBoundSessionRejected；429 与 5xx 返回普通错误
+// 3xx 跳转 /sorry 返回 ErrBoundCaptcha；其余 3xx 与 4xx（429 除外）包装 ErrBoundSessionRejected；429 与 5xx 包装 aistudio.ErrSignInUnavailable
 func boundRefreshStatusError(status int, location string) error {
 	if status >= 300 && status < 400 && isSorryRedirect(location) {
 		return fmt.Errorf("%w (HTTP %d)", ErrBoundCaptcha, status)
@@ -168,6 +168,9 @@ func boundRefreshStatusError(status int, location string) error {
 	err := fmt.Errorf("RotateBoundCookies 返回 HTTP %d", status)
 	if status >= 300 && status < 500 && status != http.StatusTooManyRequests {
 		return errors.Join(ErrBoundSessionRejected, err)
+	}
+	if status == http.StatusTooManyRequests || status >= http.StatusInternalServerError {
+		return fmt.Errorf("%w: %w", err, aistudio.ErrSignInUnavailable)
 	}
 	return err
 }
