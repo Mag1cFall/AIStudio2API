@@ -223,6 +223,10 @@ type GenerationDefaults struct {
 	PartMediaResolution bool
 	// AutoMediaProcessing 表示视频处理方式可取 AUTO（能力码 107）
 	AutoMediaProcessing bool
+	// AgenticVideo 表示视频处理方式可取 AGENTIC（能力码 69）
+	AgenticVideo bool
+	// DefaultMediaProcessing 是官网未改动视频设置时发送的视频处理方式，官网不发送时为空
+	DefaultMediaProcessing string
 	// EnhancedCivicAnswers 表示 ListModels 能力码含 18（官网 GenerateContent 在非音频模态下写 config[13]=1）
 	EnhancedCivicAnswers bool
 	// InteractionStream 表示官网经 CreateInteractionStream 生成的模型
@@ -739,6 +743,20 @@ func decodeCapabilityOptions(row []json.RawMessage, path string, evidence json.R
 	return options, nil
 }
 
+// defaultMediaProcessing 按官网取视频的默认处理方式：默认开启的能力码含 107 为 AUTO，含 69 为 AGENTIC，两种都支持而都不默认开启时为 STATIC，其余模型不发送
+func defaultMediaProcessing(capabilities map[string]bool) string {
+	auto, agentic := capabilities["capability_code_107"], capabilities["agentic_video"]
+	switch {
+	case auto && capabilities["default_capability_code_107"]:
+		return "AUTO"
+	case agentic && capabilities["default_capability_code_69"]:
+		return "AGENTIC"
+	case auto && agentic:
+		return "STATIC"
+	}
+	return ""
+}
+
 // decodeGenerationDefaults 从 ListModels 行提取生成默认值：6 maxOutput、8..10 temp/topP/topK、
 // 70[9] 默认视频分辨率、71[5..6] 默认与可选思考档位、90 默认图片分辨率
 func decodeGenerationDefaults(row []json.RawMessage, path string, evidence json.RawMessage, capabilities map[string]bool, routing InteractionRouting) (GenerationDefaults, error) {
@@ -747,6 +765,7 @@ func decodeGenerationDefaults(row []json.RawMessage, path string, evidence json.
 		ThinkingLevel: capabilities["thinking_level"], DefaultThinkingLevel: 2,
 		ImageRoute: capabilities["image_route"], OutputResolution: capabilities["output_resolution"], ImageBackground: capabilities["capability_code_102"],
 		PartMediaResolution: capabilities["capability_code_108"], AutoMediaProcessing: capabilities["capability_code_107"],
+		AgenticVideo: capabilities["agentic_video"], DefaultMediaProcessing: defaultMediaProcessing(capabilities),
 		EnhancedCivicAnswers: capabilities["capability_code_18"], MaxOutputTokensSupported: capabilities["capability_code_64"],
 		InteractionStream: routing.IsStream(), InteractionTask: routing.IsTask(),
 		InteractionAgent: routing.IsAgent(), InteractionModel: routing.IsModel(),

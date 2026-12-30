@@ -502,6 +502,8 @@ export interface ServiceConfig {
   fake_stream: boolean
   output_continuation_step: number
   youtube_links: boolean
+  // youtube_links_processing 是 YouTube 链接转换出的视频的处理方式：default 与官网相同，agentic 在支持的模型上使用 AGENTIC
+  youtube_links_processing: 'default' | 'agentic'
   // file_sharing 允许把上传的文件与生成的视频设为知道链接的任何人可查看，file_sharing_uploads 与 file_sharing_videos 让没有指定 share 的上传与视频任务也分享
   file_sharing: boolean
   file_sharing_uploads: boolean

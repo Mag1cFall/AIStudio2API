@@ -146,6 +146,7 @@ const sections: {
       'fake_stream',
       'output_continuation_step',
       'youtube_links',
+      'youtube_links_processing',
       'search_model_aliases',
       'discover_hidden_models',
       'google_search',
@@ -1776,6 +1777,25 @@ async function saveConfig(): Promise<void> {
             >
               <UiSwitch id="setting-youtube-links" v-model="form.youtube_links" />
             </SettingRow>
+            <div v-if="form.youtube_links" class="ml-1 border-l border-line pl-4">
+              <SettingRow
+                :label="t('settings.youtubeLinksProcessing')"
+                control-id="setting-youtube-links-processing"
+                :description="t('settings.youtubeLinksProcessingHelp')"
+                effect="immediate"
+                :changed="changedFields.has('youtube_links_processing')"
+                :env="environmentKey('youtube_links_processing')"
+              >
+                <UiSelect
+                  id="setting-youtube-links-processing"
+                  v-model="form.youtube_links_processing"
+                  :class="inputClass"
+                >
+                  <option value="default">{{ t('settings.youtubeLinksProcessingDefault') }}</option>
+                  <option value="agentic">{{ t('settings.youtubeLinksProcessingAgentic') }}</option>
+                </UiSelect>
+              </SettingRow>
+            </div>
             <SettingRow
               :label="t('settings.searchModelAliases')"
               control-id="setting-search-model-aliases"

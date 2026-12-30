@@ -91,6 +91,7 @@ var configFields = []configField{
 	boolField("NONSTREAM_KEEPALIVE", func(c *Config) *bool { return &c.NonstreamKeepalive }),
 	boolField("FAKE_STREAM", func(c *Config) *bool { return &c.FakeStream }),
 	boolField("YOUTUBE_LINKS", func(c *Config) *bool { return &c.YouTubeLinks }),
+	textField("YOUTUBE_LINKS_PROCESSING", func(c *Config) *string { return &c.YouTubeLinksProcessing }, lowerTrim),
 	boolField("FILE_SHARING", func(c *Config) *bool { return &c.FileSharing }),
 	boolField("FILE_SHARING_UPLOADS", func(c *Config) *bool { return &c.FileSharingUploads }),
 	boolField("FILE_SHARING_VIDEOS", func(c *Config) *bool { return &c.FileSharingVideos }),
@@ -164,6 +165,12 @@ const MediaOutputInline = "inline"
 // MediaOutputURL 表示生成的媒体保存到本地，Chat 与 Messages 正文以 URL 引用
 const MediaOutputURL = "url"
 
+// YouTubeLinksProcessingDefault 表示 YouTube 链接转换出的视频按官网的默认方式处理
+const YouTubeLinksProcessingDefault = "default"
+
+// YouTubeLinksProcessingAgentic 表示 YouTube 链接转换出的视频在支持的模型上使用 AGENTIC 处理
+const YouTubeLinksProcessingAgentic = "agentic"
+
 // MaxOutputContinuationStep 是长输出每轮上限可设的最大值，等于自动续写模型的输出总上限
 const MaxOutputContinuationStep = 1048576
 
@@ -202,6 +209,7 @@ type Config struct {
 	NonstreamKeepalive     bool
 	FakeStream             bool
 	YouTubeLinks           bool
+	YouTubeLinksProcessing string
 	StripThoughtSignatures bool
 	SearchModelAliases     bool
 	DiscoverHiddenModels   bool
@@ -296,6 +304,7 @@ func Default() Config {
 		ContinuationRewrite:    true,
 		ContinuationPrompt:     DefaultContinuationPrompt,
 		OutputContinuationStep: 32768,
+		YouTubeLinksProcessing: YouTubeLinksProcessingDefault,
 		UserMessageRewrite:     UserMessageRewriteOff,
 		AuthStates:             defaultAuthStates,
 		ListenAddr:             defaultListenAddr,
@@ -553,6 +562,12 @@ var configChecks = []configCheck{
 	{[]string{"MEDIA_OUTPUT"}, func(c Config) error {
 		if c.MediaOutput != MediaOutputInline && c.MediaOutput != MediaOutputURL {
 			return fmt.Errorf("MEDIA_OUTPUT 必须是 inline 或 url")
+		}
+		return nil
+	}},
+	{[]string{"YOUTUBE_LINKS_PROCESSING"}, func(c Config) error {
+		if c.YouTubeLinksProcessing != YouTubeLinksProcessingDefault && c.YouTubeLinksProcessing != YouTubeLinksProcessingAgentic {
+			return fmt.Errorf("YOUTUBE_LINKS_PROCESSING 必须是 default 或 agentic")
 		}
 		return nil
 	}},

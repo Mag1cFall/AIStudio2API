@@ -491,6 +491,7 @@ Camoufox 运行中与服务的 WebDriver BiDi 连接断开时，服务最多等 
 | `FAKE_STREAM` | 假流式输出 | `false` |
 | `OUTPUT_CONTINUATION_STEP` | 长输出每轮上限 | `32768` |
 | `YOUTUBE_LINKS` | YouTube 链接作为视频发送 | `false` |
+| `YOUTUBE_LINKS_PROCESSING` | YouTube 链接转换出的视频的处理方式 | `default` |
 | `FILE_SHARING` | 允许分享上传的文件与生成的视频 | `false` |
 | `FILE_SHARING_UPLOADS` | 没有指定 `share` 的上传也分享 | `true` |
 | `FILE_SHARING_VIDEOS` | 没有指定 `share` 的视频任务也分享结果视频 | `true` |
@@ -549,6 +550,7 @@ Camoufox 运行中与服务的 WebDriver BiDi 连接断开时，服务最多等 
 - `FAKE_STREAM`：流式请求按非流式取得完整结果后再以流式输出
 - `OUTPUT_CONTINUATION_STEP`：每轮最多输出的 token 数，1 到 1048576，默认 32768 与官网相同，规则见 [协议规范](protocol.md)「自动续写」；保存后下一次请求生效
 - `YOUTUBE_LINKS`：用户消息文本中的 YouTube 链接作为视频外部媒体发送
+- `YOUTUBE_LINKS_PROCESSING`：YouTube 链接转换出的视频的处理方式，`default` 与官网相同，`agentic` 在模型目录含 `agentic_video` 时使用 `AGENTIC`、其余模型同 `default`；保存后下一次请求生效
 - `STRIP_THOUGHT_SIGNATURES`：发往上游前去掉对话历史中的思考签名，函数调用带 `skip_thought_signature_validator`；保存后立即生效
 - `SEARCH_MODEL_ALIASES`：为支持搜索的模型提供 `-search` 型号，使用该型号时启用 Google 搜索；保存后立即作用于新请求
 - `DISCOVER_HIDDEN_MODELS`：把官网推荐模型页指向而 `ListModels` 没有列出的模型加入账户目录；保存后立即生效
@@ -596,7 +598,7 @@ Camoufox 运行中与服务的 WebDriver BiDi 连接断开时，服务最多等 
 | `camoufox_headed`、`camoufox_browser_mode` | 保存后作用于下一次新请求的 Camoufox 可见窗口与浏览器实例方式，账户有在途请求时待在途请求结束后切换 |
 | `camoufox_path`、`camoufox_version` | 下一次启动生成服务时使用的自定义 Camoufox 路径与下载版本（`GET /api/config` 同时返回 `camoufox_builtin_version`、`camoufox_firefox_major`、`camoufox_active_version`、`camoufox_version_warning` 与 `camoufox_unavailable_features`） |
 | `nonstream_keepalive`、`fake_stream` | 保存后立即作用于新请求的非流式保活与假流式设置 |
-| `youtube_links` | 保存后立即作用于新请求的 YouTube 链接识别设置 |
+| `youtube_links`、`youtube_links_processing` | 保存后立即作用于新请求的 YouTube 链接识别与视频处理方式设置 |
 | `search_model_aliases` | 保存后立即作用于新请求与模型列表的搜索后缀型号开关 |
 | `discover_hidden_models` | 保存后立即作用于模型目录的官网隐藏模型探测开关 |
 | `google_search` | 保存后立即作用于新请求的全模型 Google 搜索开关 |

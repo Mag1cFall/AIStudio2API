@@ -21,8 +21,8 @@ var (
 	spreadsheetLayers = map[string]int64{"CONTENT_LAYER_UNSPECIFIED": 0, "DATA": 1, "FORMULAS": 2, "VISUAL": 3}
 )
 
-// modelMediaSettings 按模型能力改写各附件的分辨率与 AUTO 处理方式，返回改写后的 contents 与请求级分辨率
-// 不能按附件设置分辨率的模型以全部附件共同的分辨率作请求级分辨率；不支持 AUTO 的模型省略它，按模型默认方式处理
+// modelMediaSettings 按模型能力改写各附件的分辨率与视频处理方式，返回改写后的 contents 与请求级分辨率
+// 不能按附件设置分辨率的模型以全部附件共同的分辨率作请求级分辨率；没有指定处理方式的视频与不支持 AUTO 的模型上的 AUTO 取官网的默认方式，不支持 AGENTIC 的模型省略 STATIC
 func modelMediaSettings(contents []Content, resolution string, defaults GenerationDefaults) ([]Content, string) {
 	if !defaults.PartMediaResolution {
 		resolution = cmp.Or(resolution, partMediaResolution(contents))
@@ -30,7 +30,9 @@ func modelMediaSettings(contents []Content, resolution string, defaults Generati
 	contents = slices.Clone(contents)
 	for index := range contents {
 		parts := contents[index].Parts
-		if !slices.ContainsFunc(parts, func(part Part) bool { return part.MediaResolution != "" || part.MediaProcessing == "AUTO" }) {
+		if !slices.ContainsFunc(parts, func(part Part) bool {
+			return part.MediaResolution != "" || part.MediaProcessing != "" || isVideoPart(part)
+		}) {
 			continue
 		}
 		parts = slices.Clone(parts)
@@ -41,10 +43,40 @@ func modelMediaSettings(contents []Content, resolution string, defaults Generati
 			if !defaults.AutoMediaProcessing && parts[number].MediaProcessing == "AUTO" {
 				parts[number].MediaProcessing = ""
 			}
+			if parts[number].MediaProcessing == "" && isVideoPart(parts[number]) {
+				parts[number].MediaProcessing = videoProcessing(parts[number], defaults)
+			}
+			if !defaults.AgenticVideo && parts[number].MediaProcessing == "STATIC" {
+				parts[number].MediaProcessing = ""
+			}
 		}
 		contents[index].Parts = parts
 	}
 	return contents, resolution
+}
+
+// isVideoPart 判断附件是否为视频
+func isVideoPart(part Part) bool {
+	switch {
+	case part.InlineData != nil:
+		return strings.HasPrefix(part.InlineData.MIME, "video/")
+	case part.File != nil:
+		return strings.HasPrefix(part.File.MIME, "video/")
+	default:
+		return part.ExternalMedia != nil && strings.HasPrefix(part.ExternalMedia.MIME, "video/")
+	}
+}
+
+// videoProcessing 返回没有指定处理方式的视频使用的方式，截取与帧率只在 STATIC 下有效
+func videoProcessing(part Part, defaults GenerationDefaults) string {
+	switch {
+	case part.autoYouTubeAgentic && defaults.AgenticVideo:
+		return "AGENTIC"
+	case part.VideoMetadata != nil && defaults.DefaultMediaProcessing != "":
+		return "STATIC"
+	default:
+		return defaults.DefaultMediaProcessing
+	}
 }
 
 func mediaOffset(value string) (int64, int64, error) {

@@ -3971,3 +3971,28 @@ func scriptJSON(value any) (string, error) {
 	}
 	return strings.TrimSuffix(buffer.String(), "\n"), nil
 }
+
+// withFileMIME 返回为没有写 MIME 的文件引用补上上传时 MIME 的 contents
+// 补写的引用是副本：显式缓存与续接历史的 FileRef 由多个请求共用
+func (pool *AccountPool) withFileMIME(ctx context.Context, contents []Content) []Content {
+	missing := func(part Part) bool { return part.File != nil && part.File.MIME == "" }
+	contents = slices.Clone(contents)
+	for index := range contents {
+		if !slices.ContainsFunc(contents[index].Parts, missing) {
+			continue
+		}
+		parts := slices.Clone(contents[index].Parts)
+		for number, part := range parts {
+			if !missing(part) {
+				continue
+			}
+			if _, metadata, err := pool.fileReferenceMetadata(ctx, strings.TrimSpace(part.File.ID), ""); err == nil {
+				file := *part.File
+				file.MIME = metadata.MIME
+				parts[number].File = &file
+			}
+		}
+		contents[index].Parts = parts
+	}
+	return contents
+}

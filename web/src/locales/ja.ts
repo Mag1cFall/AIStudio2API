@@ -2341,6 +2341,11 @@ export const messages: Record<TranslationKey, string> = {
   'settings.outputContinuationStepOfficial': '32768（AI Studio と同じ）',
   'settings.outputContinuationStepPresets': 'プリセットから選ぶ',
   'settings.youtubeLinksHelp': 'ユーザー メッセージ本文の YouTube リンクを動画としてモデルに送信',
+  'settings.youtubeLinksProcessing': '動画の処理方法',
+  'settings.youtubeLinksProcessingHelp':
+    '「AI Studio と同じ」は、選択したモデルの AI Studio での既定の方法で動画を読み取ります。「エージェント型」は、質問に必要な部分をモデルが選んで見るため、長い動画ではトークンが少なく済みますが、回答が遅くなることがあります',
+  'settings.youtubeLinksProcessingDefault': 'AI Studio と同じ',
+  'settings.youtubeLinksProcessingAgentic': 'エージェント型（モデルが対応している場合）',
   'settings.initTimeoutHelp': 'アカウントごとの WAA 初期化の最大時間。',
   'settings.requestTimeoutHelp':
     '上流からデータが届かない状態が続く最長時間。リクエスト開始から最初のデータまでも含みます。上流が出力を続けているリクエストには合計時間の上限はありません。',
