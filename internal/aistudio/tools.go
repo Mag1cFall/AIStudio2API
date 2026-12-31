@@ -531,14 +531,52 @@ func toolSchemaShape(value any) map[string]any {
 		result["type"], result["nullable"] = "string", true
 		result["description"] = "The value must be JSON null"
 	}
-	if types, ok := result["type"].([]any); ok && len(types) > 0 {
-		nullOnly := true
-		for _, name := range types {
-			nullOnly = nullOnly && strings.EqualFold(fmt.Sprint(name), "null")
+	if types, ok := result["type"].([]any); ok {
+		if len(types) == 0 {
+			delete(result, "type")
+		} else {
+			nonNull := make([]string, 0, len(types))
+			hasNull := false
+			allValid := true
+			for _, name := range types {
+				text, isString := name.(string)
+				if !isString {
+					allValid = false
+					break
+				}
+				if strings.EqualFold(text, "null") {
+					hasNull = true
+					continue
+				}
+				nonNull = append(nonNull, text)
+			}
+			if !allValid {
+				delete(result, "type")
+			} else if len(nonNull) == 0 {
+				result["type"], result["nullable"] = "string", true
+				result["description"] = "The value must be JSON null"
+			} else if len(nonNull) == 1 {
+				result["type"] = nonNull[0]
+				if hasNull {
+					result["nullable"] = true
+				}
+			} else {
+				delete(result, "type")
+				if hasNull {
+					result["nullable"] = true
+				}
+				if _, hasAnyOf := object["anyOf"]; !hasAnyOf {
+					variants := make([]any, 0, len(nonNull))
+					for _, tName := range nonNull {
+						variants = append(variants, map[string]any{"type": tName})
+					}
+					result["anyOf"] = variants
+				}
+			}
 		}
-		if nullOnly {
-			result["type"], result["nullable"] = "string", true
-			result["description"] = "The value must be JSON null"
+	} else if _, hasType := result["type"]; hasType {
+		if _, isString := result["type"].(string); !isString {
+			delete(result, "type")
 		}
 	}
 	if constant, exists := object["const"]; exists && constant == nil {
@@ -553,7 +591,19 @@ func toolSchemaShape(value any) map[string]any {
 		result["properties"] = children
 	}
 	if child, exists := object["items"]; exists {
-		result["items"] = toolSchemaShape(child)
+		if tupleItems, isTuple := child.([]any); isTuple {
+			branches := make([]any, 0, len(tupleItems))
+			for _, elem := range tupleItems {
+				branches = append(branches, toolSchemaShape(elem))
+			}
+			if len(branches) == 1 {
+				result["items"] = branches[0]
+			} else if len(branches) > 1 {
+				result["items"] = map[string]any{"anyOf": branches}
+			}
+		} else {
+			result["items"] = toolSchemaShape(child)
+		}
 	}
 	for _, key := range []string{"anyOf", "oneOf", "allOf"} {
 		if branches, ok := object[key].([]any); ok {
@@ -570,28 +620,46 @@ func toolSchemaShape(value any) map[string]any {
 // projectToolSchema 为 Playground 补齐无类型节点（type=0 兜底为 1=STRING 或首个联合分支类型）
 // 递归遍历 5(items)、6(properties)、16..18(oneOf/anyOf/allOf)、19(not) 槽位
 func projectToolSchema(wire []any) {
+	if len(wire) == 0 {
+		return
+	}
 	for _, index := range []int{5, 19} {
 		if len(wire) > index && wire[index] != nil {
-			projectToolSchema(wire[index].([]any))
+			if sub, ok := wire[index].([]any); ok {
+				projectToolSchema(sub)
+			}
 		}
 	}
 	if len(wire) > 6 && wire[6] != nil {
-		for _, property := range wire[6].([]any) {
-			projectToolSchema(property.([]any)[1].([]any))
+		if props, ok := wire[6].([]any); ok {
+			for _, property := range props {
+				if entry, ok := property.([]any); ok && len(entry) > 1 {
+					if propWire, ok := entry[1].([]any); ok {
+						projectToolSchema(propWire)
+					}
+				}
+			}
 		}
 	}
 	for _, index := range []int{16, 17, 18} {
 		if len(wire) <= index || wire[index] == nil {
 			continue
 		}
-		for _, variant := range wire[index].([]any) {
-			projectToolSchema(variant.([]any))
+		variants, ok := wire[index].([]any)
+		if !ok || len(variants) == 0 {
+			continue
+		}
+		for _, variant := range variants {
+			if vWire, ok := variant.([]any); ok {
+				projectToolSchema(vWire)
+			}
 		}
 		if wire[0] == int64(0) {
-			first := wire[index].([]any)[0].([]any)
-			wire[0] = first[0]
-			if first[0] == int64(5) && len(first) > 5 {
-				setWireField(wire, 5, first[5])
+			if first, ok := variants[0].([]any); ok && len(first) > 0 {
+				wire[0] = first[0]
+				if first[0] == int64(5) && len(first) > 5 {
+					wire = setWireField(wire, 5, first[5])
+				}
 			}
 		}
 	}
