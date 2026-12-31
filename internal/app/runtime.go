@@ -3334,7 +3334,21 @@ func (service *trackedService) generatePrepared(
 			service.requests.logRequestProgress(request.ID, accountLabel, "INFO", "排队结束", "waited", time.Since(queueStartedAt))
 		}
 		service.requests.logRequestProgress(request.ID, accountLabel, "INFO", "等待上游响应")
-		primary := service.startAttempt(requestCtx, attemptRequest, resourceID, attemptModel, fallbackReason, lease, attemptSelection, false, retry, fePolicy.firstEventTimeout)
+		attemptFirstEventTimeout := fePolicy.firstEventTimeout
+		if attemptFirstEventTimeout > 0 && (unbound || fileBound) {
+			canSwitch := int64(retry.failures) < service.maxAccountSwitches.Load()
+			if canSwitch {
+				copyRes := ""
+				if fileBound && !copyFiles {
+					copyRes = resourceID
+				}
+				_, canSwitch = service.classifySwitchableCandidates(requestCtx, selection, retry.attempted, copyRes)
+			}
+			if !canSwitch {
+				attemptFirstEventTimeout = 0
+			}
+		}
+		primary := service.startAttempt(requestCtx, attemptRequest, resourceID, attemptModel, fallbackReason, lease, attemptSelection, false, retry, attemptFirstEventTimeout)
 		var plan *hedgePlan
 		if pm.hedgeable && !primary.interaction.IsAgent() && !primary.replyTool && !hedged {
 			if delay, ok := service.hedgeDelay(attemptModel, string(lease.Channel())); ok {
@@ -3352,7 +3366,21 @@ func (service *trackedService) generatePrepared(
 					if media, _ := primary.unansweredMedia(time.Now()); media != nil && hedgeLease.Account().ID == primary.lease.Account().ID {
 						hedgeCtx = aistudio.ContextWithoutInlineMedia(requestCtx, media.files)
 					}
-					return service.startAttempt(hedgeCtx, hm.request, resourceID, hm.modelID, fallbackReason, hedgeLease, hedgeSelection, true, retry, fePolicy.firstEventTimeout)
+					hedgeFirstEventTimeout := fePolicy.firstEventTimeout
+					if hedgeFirstEventTimeout > 0 && (unbound || fileBound) {
+						canSwitch := int64(retry.failures) < service.maxAccountSwitches.Load()
+						if canSwitch {
+							copyRes := ""
+							if fileBound && !copyFiles {
+								copyRes = resourceID
+							}
+							_, canSwitch = service.classifySwitchableCandidates(requestCtx, selection, retry.attempted, copyRes)
+						}
+						if !canSwitch {
+							hedgeFirstEventTimeout = 0
+						}
+					}
+					return service.startAttempt(hedgeCtx, hm.request, resourceID, hm.modelID, fallbackReason, hedgeLease, hedgeSelection, true, retry, hedgeFirstEventTimeout)
 				}
 			}
 		}
@@ -3470,6 +3498,23 @@ func (service *trackedService) generatePrepared(
 			continue
 		}
 		if !last.sameAccount {
+			if unbound || fileBound {
+				copyRes := ""
+				if fileBound && !copyFiles {
+					copyRes = resourceID
+				}
+				eligible, usable := service.classifySwitchableCandidates(requestCtx, selection, retry.attempted, copyRes)
+				if !eligible || (!usable && earliestQuotaHit(quotaHits) == nil) {
+					if service.retryFallbackAccount(request.ID, modelID, retry, err) {
+						continue
+					}
+					break
+				}
+				if !usable {
+					// 剩余合格账户均处于超过排队上限的冷却期：继续下一轮由 acquireWarmLease 合并最早额度恢复时间，不误报账号切换。
+					continue
+				}
+			}
 			retry.lastSwitchFailureAt = last.failedAt
 		}
 		service.requests.logRequestProgress(request.ID, last.accountLabel, "WARN", "账号切换", attemptFields(modelID, err)...)
@@ -3513,6 +3558,53 @@ func (service *trackedService) generatePrepared(
 		clientCtx, requestCtx, func() { winner.cancel(); cancel() }, request.ID,
 		winner, destination, winnerModel,
 	)
+}
+
+// classifySwitchableCandidates 检查尚未尝试的启用账户中，是否还存在符合本次选择（含模型权益、渠道与 MODEL_ACCOUNTS 限制）的候选账户。
+// eligible 表示至少存在 1 个合格账户（含冷却中）；usable 表示至少存在 1 个当前可用或处于可排队短冷却期（<= cooldownQueueLimit）的账户。
+func (service *trackedService) classifySwitchableCandidates(
+	ctx context.Context,
+	base aistudio.AccountSelection,
+	attempted map[string]struct{},
+	copyResourceID string,
+) (eligible bool, usable bool) {
+	enabled := service.pool.EnabledAccounts()
+	remaining := make([]string, 0, len(enabled))
+	for _, id := range enabled {
+		if _, tried := attempted[id]; !tried {
+			remaining = append(remaining, id)
+		}
+	}
+	if len(remaining) == 0 {
+		return false, false
+	}
+	probe := base
+	probe.AccountID = ""
+	probe.AllowedAccountIDs = remaining
+	if copyResourceID != "" {
+		probe.ResourceID = ""
+		probe.CopyResourceID = copyResourceID
+	}
+	if len(probe.Models) > 0 {
+		models := make([]aistudio.AccountSelection, len(probe.Models))
+		for i, m := range probe.Models {
+			m.AccountID = ""
+			m.AllowedAccountIDs = remaining
+			if copyResourceID != "" {
+				m.ResourceID = ""
+				m.CopyResourceID = copyResourceID
+			}
+			models[i] = m
+		}
+		probe.Models = models
+	}
+	groups, err := service.pool.ClassifyCandidates(ctx, probe, nil)
+	if err != nil || !groups.Eligible {
+		return false, false
+	}
+	available := len(groups.WarmReady) + len(groups.StandbyReady) + len(groups.WarmAvailable) + len(groups.StandbyBusy) + len(groups.WarmBusy)
+	waitable := !groups.EarliestCooldown.Until.IsZero() && time.Until(groups.EarliestCooldown.Until) <= cooldownQueueLimit
+	return true, available > 0 || waitable
 }
 
 // markAttemptAccount 把访问日志与活动请求的执行账户与通道记为该租约
