@@ -76,7 +76,7 @@ func (tier BenefitTier) RequestHeaderValue() string {
 
 func (c *Client) setBenefitTier(accountID string, tier BenefitTier) {
 	c.tierMu.Lock()
-	c.tiers[accountID] = tier
+	c.tiers[strings.TrimSpace(accountID)] = tier
 	c.tierMu.Unlock()
 }
 

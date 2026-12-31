@@ -263,18 +263,22 @@ func (s StorageState) BoundCookieLifetime(session BoundSession, now time.Time) t
 	}
 	lifetime := time.Duration(1<<63 - 1)
 	for _, name := range session.Credentials {
-		remaining := time.Duration(0)
+		bestForName := time.Duration(0)
 		for _, cookie := range s.Cookies {
 			if cookie.PartitionKey != "" || cookie.Name != name || !strings.EqualFold(cookie.Domain, ".google.com") || cookie.Value == "" {
 				continue
 			}
+			var candidate time.Duration
 			if cookie.Expires < 0 || cookie.Expires > 9e9 {
-				remaining = lifetime
+				candidate = time.Duration(1<<63 - 1)
 			} else {
-				remaining = max(time.Unix(0, int64(cookie.Expires*1e9)).Sub(now), 0)
+				candidate = max(time.Unix(0, int64(cookie.Expires*1e9)).Sub(now), 0)
+			}
+			if candidate > bestForName {
+				bestForName = candidate
 			}
 		}
-		lifetime = min(lifetime, remaining)
+		lifetime = min(lifetime, bestForName)
 	}
 	return lifetime
 }

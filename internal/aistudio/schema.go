@@ -358,32 +358,36 @@ func normalizeNullableVariants(schema map[string]json.RawMessage) error {
 		var typeName string
 		if err := json.Unmarshal(raw, &typeName); err != nil {
 			var typeNames []string
-			if arrayErr := json.Unmarshal(raw, &typeNames); arrayErr != nil || len(typeNames) == 0 {
+			if arrayErr := json.Unmarshal(raw, &typeNames); arrayErr != nil {
 				return fmt.Errorf("schema.type 必须是字符串或字符串数组")
 			}
-			nonNull := make([]string, 0, len(typeNames))
-			nullable := false
-			for _, name := range typeNames {
-				if strings.EqualFold(name, "null") {
-					nullable = true
-					continue
-				}
-				nonNull = append(nonNull, name)
-			}
-			if len(nonNull) == 0 {
-				return fmt.Errorf("schema.type 必须包含非 null 类型")
-			}
-			schema["type"], _ = json.Marshal(nonNull[0])
-			if len(nonNull) > 1 {
+			if len(typeNames) == 0 {
 				delete(schema, "type")
-				variants := make([]map[string]string, 0, len(nonNull))
-				for _, name := range nonNull {
-					variants = append(variants, map[string]string{"type": name})
+			} else {
+				nonNull := make([]string, 0, len(typeNames))
+				nullable := false
+				for _, name := range typeNames {
+					if strings.EqualFold(name, "null") {
+						nullable = true
+						continue
+					}
+					nonNull = append(nonNull, name)
 				}
-				schema["anyOf"], _ = json.Marshal(variants)
-			}
-			if nullable {
-				schema["nullable"] = json.RawMessage("true")
+				if len(nonNull) == 0 {
+					return fmt.Errorf("schema.type 必须包含非 null 类型")
+				}
+				schema["type"], _ = json.Marshal(nonNull[0])
+				if len(nonNull) > 1 {
+					delete(schema, "type")
+					variants := make([]map[string]string, 0, len(nonNull))
+					for _, name := range nonNull {
+						variants = append(variants, map[string]string{"type": name})
+					}
+					schema["anyOf"], _ = json.Marshal(variants)
+				}
+				if nullable {
+					schema["nullable"] = json.RawMessage("true")
+				}
 			}
 		}
 	}
