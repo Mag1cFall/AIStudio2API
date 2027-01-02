@@ -25,12 +25,19 @@ type Exit struct {
 	Locale   string `json:"locale"`
 }
 
-// lookupURLs 是返回请求方公网 IP、国家代码与 IANA 时区的查询服务，同时请求
-var lookupURLs = []string{
-	"https://ipinfo.io/json",
-	"https://ipapi.co/json/",
-	"https://ipwho.is/",
-	"https://api.ip.sb/geoip",
+// lookupTarget 是一个返回请求方公网 IP、国家代码与 IANA 时区的查询服务
+type lookupTarget struct {
+	url string
+	cdn bool
+}
+
+// lookupTargets 同时请求；非 CDN 服务有有效结果时优先采用，全部失败后才使用 CDN 服务的结果
+var lookupTargets = []lookupTarget{
+	{url: "https://ipinfo.io/json"},
+	{url: "https://api.ipquery.io/?format=json"},
+	{url: "https://ipapi.co/json/", cdn: true},
+	{url: "https://ipwho.is/", cdn: true},
+	{url: "https://api.ip.sb/geoip", cdn: true},
 }
 
 // lookupTimeout 是一次出口查询等待全部查询服务的总时限
@@ -65,15 +72,19 @@ func Check(ctx context.Context, proxy string) error {
 	return connection.Close()
 }
 
-// answer 是查询服务的响应：ipinfo.io 的国家代码在 country，其余在 country_code；ipwho.is 的时区是带 id 的对象，其余是字符串
+// answer 是查询服务的响应：国家代码在 country 或 country_code，时区是字符串或带 id 的对象，ipquery.io 的字段在 location 内
 type answer struct {
 	IP          string          `json:"ip"`
 	Country     string          `json:"country"`
 	CountryCode string          `json:"country_code"`
 	Timezone    json.RawMessage `json:"timezone"`
+	Location    struct {
+		CountryCode string `json:"country_code"`
+		Timezone    string `json:"timezone"`
+	} `json:"location"`
 }
 
-// Lookup 经 proxy 同时请求各查询服务，返回首个有效结果（IP、国家代码、时区与 CLDR 最可能语言）
+// Lookup 经 proxy 查询各查询服务，非 CDN 服务有有效结果时优先采用，全部失败后才使用 CDN 服务的结果（IP、国家代码、时区与 CLDR 最可能语言）
 // proxy 为空时直连，总时限 lookupTimeout
 func Lookup(ctx context.Context, proxy string) (Exit, error) {
 	client, err := newClient(proxy)
@@ -83,24 +94,57 @@ func Lookup(ctx context.Context, proxy string) (Exit, error) {
 	defer client.CloseIdleConnections()
 	ctx, cancel := context.WithTimeout(ctx, lookupTimeout)
 	defer cancel()
-	type result struct {
+	type lookupResult struct {
 		exit Exit
 		err  error
+		cdn  bool
 	}
-	results := make(chan result, len(lookupURLs))
-	for _, address := range lookupURLs {
-		go func() {
-			exit, err := query(ctx, client, address)
-			results <- result{exit, err}
-		}()
-	}
-	errs := make([]error, 0, len(lookupURLs))
-	for range lookupURLs {
-		result := <-results
-		if result.err == nil {
-			return result.exit, nil
+	results := make(chan lookupResult, len(lookupTargets))
+	preferredCount, fallbackCount := 0, 0
+	for _, target := range lookupTargets {
+		if target.cdn {
+			fallbackCount++
+		} else {
+			preferredCount++
 		}
-		errs = append(errs, result.err)
+		go func(target lookupTarget) {
+			exit, err := query(ctx, client, target.url)
+			results <- lookupResult{exit: exit, err: err, cdn: target.cdn}
+		}(target)
+	}
+	errs := make([]error, 0, len(lookupTargets))
+	pendingPreferred, pendingFallback := preferredCount, fallbackCount
+	var fallbackExit *Exit
+	for pendingPreferred > 0 {
+		outcome := <-results
+		if outcome.cdn {
+			pendingFallback--
+			if outcome.err != nil {
+				errs = append(errs, outcome.err)
+			} else if fallbackExit == nil {
+				exit := outcome.exit
+				fallbackExit = &exit
+			}
+			continue
+		}
+		pendingPreferred--
+		if outcome.err != nil {
+			errs = append(errs, outcome.err)
+			continue
+		}
+		return outcome.exit, nil
+	}
+	if fallbackExit != nil {
+		return *fallbackExit, nil
+	}
+	for pendingFallback > 0 {
+		outcome := <-results
+		pendingFallback--
+		if outcome.err != nil {
+			errs = append(errs, outcome.err)
+			continue
+		}
+		return outcome.exit, nil
 	}
 	return Exit{}, errors.Join(errs...)
 }
@@ -174,18 +218,24 @@ func parse(body []byte) (Exit, error) {
 	if code == "" {
 		code = value.Country
 	}
+	if code == "" {
+		code = value.Location.CountryCode
+	}
 	country, locale, ok := resolveCountry(strings.TrimSpace(code))
 	if !ok {
 		return Exit{}, fmt.Errorf("响应中的国家代码无效: %q", code)
 	}
 	var zone string
-	if json.Unmarshal(value.Timezone, &zone) != nil {
+	if err := json.Unmarshal(value.Timezone, &zone); err != nil {
 		var object struct {
 			ID string `json:"id"`
 		}
-		if json.Unmarshal(value.Timezone, &object) == nil {
+		if err := json.Unmarshal(value.Timezone, &object); err == nil {
 			zone = object.ID
 		}
+	}
+	if zone == "" {
+		zone = value.Location.Timezone
 	}
 	if _, err := time.LoadLocation(zone); err != nil || zone == "" || zone == "Local" {
 		return Exit{}, fmt.Errorf("响应中的时区无效: %q", zone)
