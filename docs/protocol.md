@@ -282,9 +282,9 @@ Google 邮箱的小写形式同时作为账户目录、管理页面标识和日�
 
 新账户的 locale 与 timezone 未填写时按出口地理位置填写，已有账户保留原有的语言与时区：
 
-1. 服务经账户出口（账户代理、代理池或全局代理，没有代理时直连）同时请求 `ipinfo.io/json`、`ipapi.co/json/`、`ipwho.is`、`api.ip.sb/geoip`，取第一个给出有效 IP、国家代码与 IANA 时区的结果，总时限 5 秒
+1. 服务经账户出口（账户代理、代理池或全局代理，没有代理时直连）同时请求 `ipinfo.io/json`、`api.ipquery.io/?format=json`、`ipapi.co/json/`、`ipwho.is/`、`api.ip.sb/geoip`；前两个不在 CDN，有有效结果时优先采用，全部失败后才使用后三个的结果。取首个给出有效 IP、国家代码与 IANA 时区的结果，总时限 5 秒
 2. 语言取该国 CLDR 最可能的语言与国家组合，例如 JP 为 ja-JP、TW 为 zh-TW、CH 为 de-CH
-3. 四个服务都没有给出有效结果时，未填写的项取本机的语言与时区（Windows 为当前用户的区域设置与系统时区，其他系统为 `LC_ALL`、`LC_MESSAGES`、`LANG` 与 `TZ`、`/etc/localtime`），写一条带失败原因的 WARN 日志，添加照常完成
+3. 各服务都没有给出有效结果时，未填写的项取本机的语言与时区（Windows 为当前用户的区域设置与系统时区，其他系统为 `LC_ALL`、`LC_MESSAGES`、`LANG` 与 `TZ`、`/etc/localtime`），写一条带失败原因的 WARN 日志，添加照常完成
 
 查询请求只带默认请求头，不含账户信息。管理端账户页的出口 IP 区块用同一查询显示各出口的 IP 与国家，查询失败的出口以红色标出、悬停显示原因。
 
